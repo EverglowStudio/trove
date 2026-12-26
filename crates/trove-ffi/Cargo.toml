@@ -50,6 +50,7 @@ web-sys = { version = "0.3", optional = true, features = [
 [target.'cfg(unix)'.dependencies]
 trove-media-library = { path = "../trove-media-library" }
 base64 = "0.22"
+sha2 = "=0.10.9"
 tempfile = { version = "3", optional = true }
 trove-management = { path = "../trove-management" }
 trove-browser-contract = { path = "../trove-browser-contract" }
@@ -77,6 +78,5 @@ tower = { version = "0.5", features = ["util"] }
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.31", default-features = false, features = ["fs"] }
 png = "=0.18.1"
-sha2 = "=0.10.9"
 tokio = { workspace = true, features = ["signal"] }
 url = "2"

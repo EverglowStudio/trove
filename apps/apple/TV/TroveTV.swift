@@ -28,9 +28,9 @@ final class TroveTV: UIResponder, UIApplicationDelegate {
             let exists = FileManager.default.fileExists(atPath: directory.path)
             let empty = try !exists || FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty
             if !empty {
-                library = try await TroveLibrary.openExisting(root: directory.path, workspaceId: "personal", location: .local)
+                library = try await TroveLibrary.openExisting(root: directory.path, workspaceId: "default", location: .local)
             } else {
-                library = try await TroveLibrary.initializeLocal(root: directory.path, workspaceId: "personal")
+                library = try await TroveLibrary.initializeLocal(root: directory.path, workspaceId: "default")
             }
             self.library = library
             let shelf = MediaSourcesController(browser: TroveMediaBrowser(library: library))

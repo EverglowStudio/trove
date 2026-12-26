@@ -19,10 +19,12 @@ pairings fail. The fixed-version read cache requires the existing HTTP(S) transp
 Embedded Rust hosts use `from_host(host, workspace_id, location)`. This opens no
 second Owner or CAS and leaves the supplied Host open after product close. The
 outer owner must close the product before closing the Host. A second live Library
-for the same root cannot reopen its exclusive media cache.
+for the same location cannot reopen its exclusive media cache.
 
-The cache uses the read cache's unchanged default limits and the private `media-cache` child
-of the Host root. CAS, ingest staging, mount caches and `media-derive-scratch`
+Each cache uses the default read cache limits. Local reads own `media-cache` under
+the Host root. Each peer owns `media-cache.peer-<digest>` there, scoped by the
+workspace and pairing ID. Both can be active and close independently.
+CAS, ingest staging, mount caches and `media-derive-scratch`
 remain separate. Media sources borrow this cache; an individual source never
 closes the cache, product Client or Host.
 

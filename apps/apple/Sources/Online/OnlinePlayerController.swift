@@ -387,7 +387,7 @@ final class OnlinePlayerController: UIViewController {
         panel.addTextField { $0.placeholder = "Offset in milliseconds" }
         panel.addTextField { $0.placeholder = "Blocked words, separated by commas" }
         let providers = browser.snapshot().plugins.filter { $0.capabilities.contains("lookupDanmaku") }
-        if !providers.isEmpty && !playback.isLocal() && providers.count <= 16 {
+        if !providers.isEmpty && !playback.isFiled() && providers.count <= 16 {
             let names = providers.map(\.name).joined(separator: ", ")
             panel.addAction(UIAlertAction(title: "Match title with \(names)", style: .default) { [weak self, weak panel] _ in
                 guard let self, let query = panel?.textFields?.first?.text else { return }
@@ -489,7 +489,7 @@ final class OnlinePlayerController: UIViewController {
             }
             item("Playback details") { $0.showRenderReport() }
         }
-        if !playback.isLocal() {
+        if !playback.isFiled() {
             item("Metadata") { $0.metadata() }
             #if !os(tvOS)
             item(transfer == nil ? "Download" : "Cancel download") { $0.download() }

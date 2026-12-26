@@ -23,6 +23,18 @@ pub use tracks::TroveCommentMatch;
 use trove_core::library::media::{PlaybackSession, PlaybackStart};
 use trove_media_library as host;
 
+// UniFFI can poll on a small Swift cooperative stack. Build and poll the
+// catalog future on Rust's executor. Dropping the caller also cancels it.
+async fn catalog_task<T, F>(start: impl FnOnce() -> F + Send + 'static) -> Result<T, LibraryError>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, LibraryError>> + Send + 'static,
+{
+    let task = weft_core::spawn(async move { Box::pin(start()).await });
+    let _cancel = task.cancellation_token().drop_guard();
+    task.wait().await.map_err(|_| LibraryError::Worker)?
+}
+
 impl From<host::Error> for LibraryError {
     fn from(error: host::Error) -> Self {
         use host::Error::*;
@@ -194,6 +206,7 @@ enum Entry {
     Saved {
         clip: String,
         target: crate::LibraryMediaOpenTarget,
+        origin: Arc<TroveLibrary>,
     },
 }
 
@@ -252,6 +265,7 @@ struct ParentPage {
 struct Browser {
     collection: Option<Arc<Entry>>,
     show_all_downloads: bool,
+    saved_origin: Option<Arc<TroveLibrary>>,
     sessions: Vec<std::sync::Weak<weft_media::MediaSession>>,
     parents: Vec<ParentPage>,
     next: u64,
@@ -308,6 +322,7 @@ impl Browser {
 
     fn clear(&mut self) {
         self.parents.clear();
+        self.saved_origin = None;
         self.collection = None;
         self.selected = None;
         self.cursor = None;
@@ -358,6 +373,7 @@ impl Browser {
 
 #[derive(Clone, uniffi::Object)]
 pub struct TroveMediaBrowser {
+    peers: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<TroveLibrary>>>>,
     shutdown: Arc<std::sync::OnceLock<weft_core::task::Owned<bool>>>,
     authority: Arc<MediaAuthority>,
     store: Arc<tokio::sync::Mutex<Option<Installations>>>,
@@ -502,6 +518,7 @@ impl TroveMediaBrowser {
     #[uniffi::constructor]
     pub fn new(library: Arc<TroveLibrary>) -> Arc<Self> {
         Arc::new(Self {
+            peers: Arc::default(),
             shutdown: Arc::default(),
             authority: Arc::default(),
             store: Arc::default(),
@@ -679,7 +696,7 @@ impl TroveMediaBrowser {
     }
 
     pub async fn next_page(&self, revision: u64) -> Result<(), LibraryError> {
-        let (id, title, cursor, collection, all) = {
+        let (id, title, cursor, collection, all, origin) = {
             let mut b = self.lock();
             if b.revision != revision {
                 return Err(LibraryError::Cancelled);
@@ -695,13 +712,16 @@ impl TroveMediaBrowser {
                 b.cursor.clone().ok_or(LibraryError::NotFound)?,
                 collection,
                 b.show_all_downloads,
+                b.saved_origin.clone(),
             )
         };
         if let Some((ticket, entry)) = collection {
             return self.open_collection(ticket, entry, Some(cursor)).await;
         }
         if id.is_none() {
-            return self.list_saved(cursor, all).await;
+            let origin = origin.ok_or(LibraryError::NotFound)?;
+            let ticket = self.lock().begin()?;
+            return self.list_saved(ticket, origin, cursor, all).await;
         }
         self.list(
             id.ok_or(LibraryError::NotFound)?,
@@ -752,48 +772,52 @@ impl TroveMediaBrowser {
         index: u32,
         device: String,
     ) -> Result<Arc<TroveOnlinePlayback>, LibraryError> {
-        let (ticket, entry) = {
-            let mut b = self.lock();
-            let entry = b.entry(revision, index)?;
-            (b.begin()?, entry)
-        };
-        let opened = match entry.as_ref() {
-            Entry::Collection(_) => return Err(LibraryError::InvalidInput),
-            Entry::Catalog(e) => e.open().await?,
-            Entry::File(e) => e.open().await?,
-            Entry::Saved { .. } => return self.play_saved(ticket, entry, &device).await,
-        };
-        let session = opened.session.clone();
-        let result = async {
-            self.lock().check(ticket)?;
-            let library = self.library.core_library().0;
-            let _admission = self.authority.enter().await?;
-            let binding = opened.register(&library, &entry.listing().title).await?;
-            let tracks = Arc::new(Tracks::load(&entry, &binding.clip_id).await?);
-            self.lock().check(ticket)?;
-            let progress = library
-                .media()
-                .start(&binding.clip_id, &device, PlaybackStart::Resume)
-                .await?;
-            self.track(ticket, &opened.session)?;
-            Ok(Arc::new(TroveOnlinePlayback {
-                authority: self.authority.clone(),
-                library: self.library.clone(),
-                media: Arc::new(TroveMediaSession {
-                    inner: opened.session,
-                }),
-                work: Some(binding.work_id),
-                tracks,
-                _local: None,
-                entry,
-                progress,
-            }))
-        }
-        .await;
-        if result.is_err() {
-            let _ = session.close().await;
-        }
-        result
+        let owner = self.clone();
+        catalog_task(move || async move {
+            let (ticket, entry) = {
+                let mut b = owner.lock();
+                let entry = b.entry(revision, index)?;
+                (b.begin()?, entry)
+            };
+            let opened = match entry.as_ref() {
+                Entry::Collection(_) => return Err(LibraryError::InvalidInput),
+                Entry::Catalog(e) => e.open().await?,
+                Entry::File(e) => e.open().await?,
+                Entry::Saved { .. } => return owner.play_saved(ticket, entry, &device).await,
+            };
+            let session = opened.session.clone();
+            let result = async {
+                owner.lock().check(ticket)?;
+                let library = owner.library.core_library().0;
+                let _admission = owner.authority.enter().await?;
+                let binding = opened.register(&library, &entry.listing().title).await?;
+                let tracks = Arc::new(Tracks::load(&entry, &binding.clip_id).await?);
+                owner.lock().check(ticket)?;
+                let progress = library
+                    .media()
+                    .start(&binding.clip_id, &device, PlaybackStart::Resume)
+                    .await?;
+                owner.track(ticket, &opened.session)?;
+                Ok(Arc::new(TroveOnlinePlayback {
+                    authority: owner.authority.clone(),
+                    library: owner.library.clone(),
+                    media: Arc::new(TroveMediaSession {
+                        inner: opened.session,
+                    }),
+                    work: Some(binding.work_id),
+                    tracks,
+                    _local: None,
+                    entry,
+                    progress,
+                }))
+            }
+            .await;
+            if result.is_err() {
+                let _ = session.close().await;
+            }
+            result
+        })
+        .await
     }
 
     pub async fn close(&self) {
@@ -844,12 +868,19 @@ impl TroveMediaBrowser {
         for session in sessions.into_iter().filter_map(|s| s.upgrade()) {
             clean &= session.close().await.is_ok_and(|r| r == Default::default());
         }
+        let peers = std::mem::take(&mut *self.peers.lock().await);
+        for peer in peers.into_values() {
+            let report = peer.close().await;
+            clean &= report.media_drained
+                && report.first_error.is_none()
+                && report.cleanup_errors.is_empty();
+        }
         store.take();
         clean
     }
 }
 
-#[derive(uniffi::Object)]
+#[derive(Clone, uniffi::Object)]
 pub struct TroveOnlinePlayback {
     authority: Arc<MediaAuthority>,
     entry: Arc<Entry>,
@@ -868,6 +899,10 @@ impl TroveOnlinePlayback {
     }
 
     pub fn is_local(&self) -> bool {
+        self.is_filed() && !self.library.is_remote_media()
+    }
+
+    pub fn is_filed(&self) -> bool {
         self.work.is_none()
     }
 
@@ -903,13 +938,18 @@ impl TroveOnlinePlayback {
         position_ms: u64,
         completed: bool,
     ) -> Result<bool, LibraryError> {
-        let _admission = self.authority.enter().await?;
-        Ok(self
-            .library
-            .core_library()
-            .0
-            .media()
-            .save(&self.progress, sequence, position_ms, completed)
-            .await?)
+        let owner = self.clone();
+        catalog_task(move || async move {
+            let _admission = owner.authority.enter().await?;
+            owner.library.verify_pairing_live().await?;
+            Ok(owner
+                .library
+                .core_library()
+                .0
+                .media()
+                .save(&owner.progress, sequence, position_ms, completed)
+                .await?)
+        })
+        .await
     }
 }

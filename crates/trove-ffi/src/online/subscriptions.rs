@@ -214,7 +214,7 @@ impl Session {
                 let stop = &stop;
                 async move {
                     if !stop.is_cancelled() {
-                        let _ = self.check(id, Some(stop)).await;
+                        let _ = self.check(id, true, stop).await;
                     }
                 }
             },
@@ -231,7 +231,8 @@ impl Session {
     async fn check(
         &self,
         id: String,
-        automatic: Option<&CancellationToken>,
+        automatic: bool,
+        caller: &CancellationToken,
     ) -> Result<MediaRefresh, LibraryError> {
         if self.closed.is_cancelled() {
             return Err(LibraryError::Closed);
@@ -249,7 +250,7 @@ impl Session {
                 key.clone(),
                 Active {
                     stop: stop.clone(),
-                    automatic: automatic.is_some(),
+                    automatic,
                 },
             );
             self.tx.send_modify(|s| {
@@ -277,7 +278,7 @@ impl Session {
             let schedule = MediaSchedule::open(&store, self.library.workspace_id(), &id)
                 .await
                 .map_err(error)?;
-            let report = if automatic.is_some() {
+            let report = if automatic {
                 schedule.refresh_due_rss(root, probe, &stop).await
             } else {
                 schedule.refresh_rss(root, probe, &stop).await
@@ -303,7 +304,7 @@ impl Session {
         let result = tokio::select! {biased;
             _=self.closed.cancelled()=>{stop.cancel();work.await}
             _=closing.cancelled()=>{stop.cancel();work.await}
-            _=async{match automatic{Some(token)=>token.cancelled().await,None=>std::future::pending().await}}=>{stop.cancel();work.await}
+            _=caller.cancelled()=>{stop.cancel();work.await}
             r=&mut work=>r,
         };
         if !closing.is_cancelled() && !self.closed.is_cancelled() {
@@ -367,8 +368,12 @@ impl TroveSubscriptions {
     }
 
     pub async fn restore(&self) -> Result<(), LibraryError> {
-        let _edit = self.session.edits.lock().await;
-        self.session.reload(&self.session.local()?.0).await
+        let session = self.session.clone();
+        super::catalog_task(move || async move {
+            let _edit = session.edits.lock().await;
+            session.reload(&session.local()?.0).await
+        })
+        .await
     }
 
     /// Call only after explicit confirmation of the exact feed and same-origin
@@ -379,19 +384,23 @@ impl TroveSubscriptions {
         url: String,
         scope: MediaDownloadScope,
     ) -> Result<String, LibraryError> {
-        let _edit = self.session.edits.lock().await;
-        let (store, _) = self.session.local()?;
-        let id = LocalRss::approve(
-            &store,
-            self.session.library.workspace_id(),
-            title,
-            url,
-            scope.into(),
-        )
+        let session = self.session.clone();
+        super::catalog_task(move || async move {
+            let _edit = session.edits.lock().await;
+            let (store, _) = session.local()?;
+            let id = LocalRss::approve(
+                &store,
+                session.library.workspace_id(),
+                title,
+                url,
+                scope.into(),
+            )
+            .await
+            .map_err(error)?;
+            session.reload(&store).await?;
+            Ok(id)
+        })
         .await
-        .map_err(error)?;
-        self.session.reload(&store).await?;
-        Ok(id)
     }
 
     pub async fn set_scope(
@@ -399,28 +408,36 @@ impl TroveSubscriptions {
         id: String,
         scope: MediaDownloadScope,
     ) -> Result<(), LibraryError> {
-        let _edit = self.session.edits.lock().await;
-        let (store, root) = self.session.local()?;
-        let schedule = MediaSchedule::open(&store, self.session.library.workspace_id(), &id)
-            .await
-            .map_err(error)?;
-        schedule.set_rss_scope(scope.into()).await.map_err(error)?;
-        self.session.edited(&store, root, id, false).await
+        let session = self.session.clone();
+        super::catalog_task(move || async move {
+            let _edit = session.edits.lock().await;
+            let (store, root) = session.local()?;
+            let schedule = MediaSchedule::open(&store, session.library.workspace_id(), &id)
+                .await
+                .map_err(error)?;
+            schedule.set_rss_scope(scope.into()).await.map_err(error)?;
+            session.edited(&store, root, id, false).await
+        })
+        .await
     }
 
     pub async fn set_automatic(&self, id: String, enabled: bool) -> Result<(), LibraryError> {
-        let _edit = self.session.edits.lock().await;
-        let (store, root) = self.session.local()?;
-        let schedule = MediaSchedule::open(&store, self.session.library.workspace_id(), &id)
-            .await
-            .map_err(error)?;
-        schedule.set_rss_automatic(enabled).await.map_err(error)?;
-        if enabled {
-            self.session.wake.notify_one();
-            self.session.reload(&store).await
-        } else {
-            self.session.edited(&store, root, id, true).await
-        }
+        let session = self.session.clone();
+        super::catalog_task(move || async move {
+            let _edit = session.edits.lock().await;
+            let (store, root) = session.local()?;
+            let schedule = MediaSchedule::open(&store, session.library.workspace_id(), &id)
+                .await
+                .map_err(error)?;
+            schedule.set_rss_automatic(enabled).await.map_err(error)?;
+            if enabled {
+                session.wake.notify_one();
+                session.reload(&store).await
+            } else {
+                session.edited(&store, root, id, true).await
+            }
+        })
+        .await
     }
 
     pub async fn set_filters(
@@ -430,16 +447,20 @@ impl TroveSubscriptions {
         subtitle_group: Option<String>,
         simplified_chinese: bool,
     ) -> Result<(), LibraryError> {
-        let _edit = self.session.edits.lock().await;
-        let (store, root) = self.session.local()?;
-        let schedule = MediaSchedule::open(&store, self.session.library.workspace_id(), &id)
-            .await
-            .map_err(error)?;
-        schedule
-            .set_rss_filters(height, subtitle_group, simplified_chinese)
-            .await
-            .map_err(error)?;
-        self.session.edited(&store, root, id, false).await
+        let session = self.session.clone();
+        super::catalog_task(move || async move {
+            let _edit = session.edits.lock().await;
+            let (store, root) = session.local()?;
+            let schedule = MediaSchedule::open(&store, session.library.workspace_id(), &id)
+                .await
+                .map_err(error)?;
+            schedule
+                .set_rss_filters(height, subtitle_group, simplified_chinese)
+                .await
+                .map_err(error)?;
+            session.edited(&store, root, id, false).await
+        })
+        .await
     }
 
     /// Start on foreground entry. This never grants consent to a subscription.
@@ -481,7 +502,14 @@ impl TroveSubscriptions {
     }
 
     pub async fn refresh(&self, id: String) -> Result<MediaRefresh, LibraryError> {
-        self.session.check(id, None).await
+        // A detached observer must still let the transfer release its claim.
+        let session = self.session.clone();
+        let stop = CancellationToken::new();
+        let _cancel = stop.clone().drop_guard();
+        weft_core::spawn(async move { session.check(id, false, &stop).await })
+            .wait()
+            .await
+            .map_err(|_| LibraryError::Worker)?
     }
 }
 

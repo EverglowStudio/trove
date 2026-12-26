@@ -260,8 +260,22 @@ pub(super) async fn assemble(
             (client, Some(expected))
         }
     };
-    // This private media cache is disjoint from CAS, staging, mount-cache and derivation scratch.
-    let cache_root = host.get().files().root().join("media-cache");
+    // Each live library closes its own exclusive cache. Bind peer leases to the
+    // exact workspace and pairing, even on case-insensitive filesystems.
+    let files = host.get().files();
+    let root = files.root();
+    let cache_root = match &location {
+        LibraryLocation::Local => root.join("media-cache"),
+        LibraryLocation::Pair { pairing_id } => {
+            use sha2::{Digest, Sha256};
+            let scope = Sha256::new()
+                .chain_update(workspace.as_bytes())
+                .chain_update([0])
+                .chain_update(pairing_id.as_bytes())
+                .finalize();
+            root.join(format!("media-cache.peer-{scope:x}"))
+        }
+    };
     let cache =
         tokio::task::spawn_blocking(move || FileCache::open(cache_root, CacheLimits::default()))
             .await;

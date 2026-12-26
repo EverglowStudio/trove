@@ -151,28 +151,32 @@ impl TroveOnlinePlayback {
         &self,
         candidates: Vec<Arc<TroveMediaCandidate>>,
     ) -> Result<bool, LibraryError> {
-        let _admission = self.authority.enter().await?;
-        if candidates.is_empty() || candidates.len() > 8 {
-            return Err(LibraryError::InvalidInput);
-        }
-        let mut patches = Vec::with_capacity(candidates.len());
-        for row in candidates {
-            if !Arc::ptr_eq(&row.authority, &self.authority) || !row.provider.is_active() {
-                return Err(LibraryError::Cancelled);
+        let owner = self.clone();
+        super::catalog_task(move || async move {
+            let _admission = owner.authority.enter().await?;
+            if candidates.is_empty() || candidates.len() > 8 {
+                return Err(LibraryError::InvalidInput);
             }
-            patches.push(MediaMetadata {
-                provider: row.provider_id(),
-                revision: row.version.clone(),
-                title: Some(row.title()),
-                summary: row.summary(),
-            });
-        }
-        let work = self.work.as_deref().ok_or(LibraryError::Unsupported)?;
-        let library = self.library.core_library().0;
-        Ok(library
-            .media()
-            .apply_library_metadata(work, &patches)
-            .await?
-            .changed)
+            let mut patches = Vec::with_capacity(candidates.len());
+            for row in candidates {
+                if !Arc::ptr_eq(&row.authority, &owner.authority) || !row.provider.is_active() {
+                    return Err(LibraryError::Cancelled);
+                }
+                patches.push(MediaMetadata {
+                    provider: row.provider_id(),
+                    revision: row.version.clone(),
+                    title: Some(row.title()),
+                    summary: row.summary(),
+                });
+            }
+            let work = owner.work.as_deref().ok_or(LibraryError::Unsupported)?;
+            let library = owner.library.core_library().0;
+            Ok(library
+                .media()
+                .apply_library_metadata(work, &patches)
+                .await?
+                .changed)
+        })
+        .await
     }
 }

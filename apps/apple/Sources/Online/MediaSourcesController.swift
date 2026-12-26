@@ -63,9 +63,9 @@ final class MediaSourcesController: UITableViewController {
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         switch section {
         #if os(tvOS)
-        case 0: 3
+        case 0: 4
         #else
-        case 0: 6
+        case 0: 7
         #endif
         case 1: projection.plugins.count + projection.inactive.count
         default: projection.entries.count + (projection.hasNext ? 1 : 0) + (projection.hasParent ? 1 : 0)
@@ -85,8 +85,8 @@ final class MediaSourcesController: UITableViewController {
         var config = cell.defaultContentConfiguration()
         switch indexPath.section {
         case 0:
-            config.text = ["Plugin repository", "Manifest URL", "WebDAV folder", "Continue offline", "Subscriptions", "Downloads"][indexPath.row]
-            let symbol = ["plus.circle", "plus.circle", "plus.circle", "play.circle", "calendar", "arrow.down.circle"][indexPath.row]
+            config.text = ["Plugin repository", "Manifest URL", "WebDAV folder", "Paired library", "Continue offline", "Subscriptions", "Downloads"][indexPath.row]
+            let symbol = ["plus.circle", "plus.circle", "plus.circle", "externaldrive.connected.to.line.below", "play.circle", "calendar", "arrow.down.circle"][indexPath.row]
             config.image = UIImage(systemName: symbol)
         case 1:
             let plugin = (projection.plugins + projection.inactive)[indexPath.row]
@@ -117,17 +117,21 @@ final class MediaSourcesController: UITableViewController {
         guard action == nil else { return }
         switch indexPath.section {
         case 0:
-            #if !os(tvOS)
             if indexPath.row == 3 {
+                pairedLibrary()
+                return
+            }
+            #if !os(tvOS)
+            if indexPath.row == 4 {
                 perform { [browser] in try await browser.continueOffline() }
                 return
             }
-            if indexPath.row == 4 {
+            if indexPath.row == 5 {
                 let feeds = MediaSubscriptionsController(service: browser.subscriptions())
                 navigationController?.pushViewController(feeds, animated: true)
                 return
             }
-            if indexPath.row == 5 {
+            if indexPath.row == 6 {
                 perform { [browser] in try await browser.downloads() }
                 return
             }
@@ -157,6 +161,25 @@ final class MediaSourcesController: UITableViewController {
                 }
             }
         }
+    }
+
+    private func pairedLibrary() {
+        let panel = UIAlertController(title: "Paired library",
+            message: "Enter an existing pairing ID for this workspace. Playback progress is saved on the paired library.",
+            preferredStyle: .alert)
+        panel.addTextField {
+            $0.placeholder = "Pairing ID"
+            $0.autocapitalizationType = .none
+            $0.autocorrectionType = .no
+        }
+        for (label, all) in [("Continue watching", false), ("Browse episodes", true)] {
+            panel.addAction(UIAlertAction(title: label, style: .default) { [weak self, weak panel] _ in
+                guard let self, let field = panel?.textFields?.first, let key = field.text, !key.isEmpty else { return }
+                perform { [browser] in try await browser.pairedFiles(pairingId: key, all: all) }
+            })
+        }
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
     }
 
     private func perform(_ work: @escaping @MainActor () async throws -> Void) {
