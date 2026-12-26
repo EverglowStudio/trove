@@ -542,8 +542,9 @@ pub enum RouteOpsMetric {
 }
 
 /// Portable `rust-state` feature owning node-scoped route catalogs and precedence rules.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Intentionally omits `Serialize`/`Deserialize` so unconfigured engines cannot record raw
+/// `ImportRouteFeed` URLs or bodies under `RecordingPolicy::Replayable` (R02).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteOps {
     node_id: String,
     workspace_id: String,

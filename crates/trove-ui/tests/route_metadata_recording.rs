@@ -1,15 +1,13 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-//! R02: `RouteOps` with R3 sensitivity/classification rejects `Replayable`
-//! recording and isolates `ImportRouteFeed` URL and body bytes under `MetadataOnly`.
+//! R02: `RouteOps` intentionally omits `Serialize`/`FlightRecordable` so raw
+//! `ImportRouteFeed` URLs and body bytes can never enter a `Replayable` tape,
+//! and both unconfigured and R3-configured `MetadataOnly` engines leak zero bytes.
 
 use futures::StreamExt;
 use rust_state::{
-    ActorError, ClaimAuthority, Engine, WorkClassification,
-    recording::{
-        DispatchMeta, FlightConfig, FlightError, Origin, RecordingPolicy, RecordingProfile,
-        TapeMeta,
-    },
+    ClaimAuthority, Engine, WorkClassification,
+    recording::{DispatchMeta, FlightConfig, FlightError, Origin, TapeMeta},
 };
 use std::{
     num::NonZeroUsize,
@@ -22,6 +20,37 @@ use tokio::sync::Notify;
 use trove_ui::management_ops::routes::{
     RouteCatalogSnapshot, RouteOps, RouteOpsIntent, RouteOpsReply, RouteOpsWork,
 };
+
+macro_rules! assert_not_impl_flight_recordable {
+    ($ty:ty) => {
+        const _: fn() = || {
+            trait AmbiguousIfImpl<A> {
+                fn some_item() {}
+            }
+            impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
+            struct Invalid;
+            impl<T: ?Sized + rust_state::recording::FlightRecordable> AmbiguousIfImpl<Invalid> for T {}
+            let _ = <$ty as AmbiguousIfImpl<_>>::some_item;
+        };
+    };
+}
+
+macro_rules! assert_not_impl_serialize {
+    ($ty:ty) => {
+        const _: fn() = || {
+            trait AmbiguousIfImpl<A> {
+                fn some_item() {}
+            }
+            impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
+            struct Invalid;
+            impl<T: ?Sized + serde::Serialize> AmbiguousIfImpl<Invalid> for T {}
+            let _ = <$ty as AmbiguousIfImpl<_>>::some_item;
+        };
+    };
+}
+
+assert_not_impl_flight_recordable!(RouteOps);
+assert_not_impl_serialize!(RouteOps);
 
 fn classify_route_work(work: &RouteOpsWork) -> WorkClassification {
     match work {
@@ -45,53 +74,10 @@ fn is_sensitive_route_work(work: &RouteOpsWork) -> bool {
     )
 }
 
-#[tokio::test]
-async fn route_ops_rejects_replayable_and_isolates_import_feed_under_metadata_only() {
+async fn run_import_feed_metadata_only(configured: bool, session_instance_id: u64) {
     let secret_url = "https://secret-feed.example.invalid/sub?token=TOP_SECRET_R02_TOKEN_9f8e7d";
     let secret_body = b"TOP_SECRET_R02_FEED_PAYLOAD_YAML_node_password_xyz123".to_vec();
 
-    // 1. Replayable MUST be rejected when custom classifier is configured.
-    let rejected_classifier = Engine::builder(RouteOps::new("node-r02"))
-        .classify_host_work(classify_route_work)
-        .flight_recording(
-            RecordingPolicy::Replayable,
-            RecordingProfile::Flight,
-            FlightConfig::default(),
-            1,
-        )
-        .expect("configure replayable recording")
-        .start(|_, _, _| async {
-            Ok(RouteOpsReply::MutationSucceeded {
-                subscription_id: None,
-            })
-        });
-    assert!(
-        matches!(rejected_classifier, Err(ActorError::StartFailed)),
-        "classifier-protected RouteOps must reject Replayable with StartFailed"
-    );
-
-    // 2. Replayable MUST also be rejected when sensitive vault + ClaimAuthority are configured.
-    let rejected_vault = Engine::builder(RouteOps::new("node-r02"))
-        .sensitive_host_work(is_sensitive_route_work)
-        .claim_authority(ClaimAuthority::new())
-        .flight_recording(
-            RecordingPolicy::Replayable,
-            RecordingProfile::Flight,
-            FlightConfig::default(),
-            2,
-        )
-        .expect("configure replayable recording")
-        .start(|_, _, _| async {
-            Ok(RouteOpsReply::MutationSucceeded {
-                subscription_id: None,
-            })
-        });
-    assert!(
-        matches!(rejected_vault, Err(ActorError::StartFailed)),
-        "vault-protected RouteOps must reject Replayable with StartFailed"
-    );
-
-    // 3. MetadataOnly MUST succeed and leak zero bytes of URL or body.
     let imported = Arc::new(AtomicUsize::new(0));
     let imported_driver = Arc::clone(&imported);
     let catalog_loaded = Arc::new(Notify::new());
@@ -99,12 +85,19 @@ async fn route_ops_rejects_replayable_and_isolates_import_feed_under_metadata_on
     let expected_url = secret_url.to_owned();
     let expected_body = secret_body.clone();
 
-    let engine = Engine::builder(RouteOps::new("node-r02"))
+    let builder = Engine::builder(RouteOps::new("node-r02"))
         .events(NonZeroUsize::new(16).unwrap())
-        .classify_host_work(classify_route_work)
-        .sensitive_host_work(is_sensitive_route_work)
-        .claim_authority(ClaimAuthority::new())
-        .metadata_recording(FlightConfig::default(), 3)
+        .metadata_recording(FlightConfig::default(), session_instance_id);
+    let builder = if configured {
+        builder
+            .classify_host_work(classify_route_work)
+            .sensitive_host_work(is_sensitive_route_work)
+            .claim_authority(ClaimAuthority::new())
+    } else {
+        builder
+    };
+
+    let engine = builder
         .start(move |_, work, _| {
             let imported_driver = Arc::clone(&imported_driver);
             let catalog_loaded_driver = Arc::clone(&catalog_loaded_driver);
@@ -196,4 +189,10 @@ async fn route_ops_rejects_replayable_and_isolates_import_feed_under_metadata_on
     assert!(!debug.contains(body_text));
 
     engine.shutdown().await.expect("shutdown RouteOps engine");
+}
+
+#[tokio::test]
+async fn route_ops_unconfigured_and_r3_metadata_only_isolate_import_feed() {
+    run_import_feed_metadata_only(false, 1).await;
+    run_import_feed_metadata_only(true, 2).await;
 }

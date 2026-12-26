@@ -1708,8 +1708,12 @@ impl WorkspaceSession {
         ];
 
         for &(id, title, pin_state, layout) in defaults {
-            let pane_id = session.alloc_id("pane");
-            let session_id = session.alloc_id("vs");
+            let pane_id = session
+                .try_alloc_id("pane")
+                .expect("fresh workspace pane id");
+            let session_id = session
+                .try_alloc_id("vs")
+                .expect("fresh workspace session id");
             let pane = Pane {
                 pane_id: pane_id.clone(),
                 kind: PaneKind::View(ViewPaneState {
@@ -1738,7 +1742,9 @@ impl WorkspaceSession {
             if id == TAB_RECENT_IMPORTS {
                 session.focused_pane_id = Some(pane_id);
             }
-            session.insert_tab_record(tab, None);
+            session
+                .try_insert_tab_record(tab, None)
+                .expect("fresh workspace tab id");
         }
 
         session
@@ -1850,14 +1856,40 @@ impl WorkspaceSession {
             .any(|tab| tab.tab_id == candidate || tab.root.contains_id(candidate))
     }
 
-    fn alloc_id(&mut self, prefix: &str) -> String {
+    fn try_alloc_id(&mut self, prefix: &str) -> Option<String> {
         loop {
             let n = self.next_seq;
-            self.next_seq = self.next_seq.saturating_add(1);
+            if n >= u64::MAX / 2 {
+                return None;
+            }
+            let next = n.checked_add(1)?;
+            if next >= u64::MAX / 2 {
+                return None;
+            }
+            self.next_seq = next;
             let candidate = format!("{prefix}-{n}");
             if !self.id_in_use(&candidate) {
-                return candidate;
+                return Some(candidate);
             }
+        }
+    }
+
+    fn split_exists(&self, tab_id: &str, split_id: &str) -> bool {
+        self.tabs
+            .get(tab_id)
+            .is_some_and(|tab| tab.root.split_ratio_exists(split_id))
+    }
+
+    fn reconcile_split_preview(&mut self, cx: &mut Context<WorkspaceWork, WorkspaceFact>) {
+        if let Some((tab_id, split_id, _)) = &self.split_preview
+            && (tab_id != &self.active_tab_id || !self.split_exists(tab_id, split_id))
+        {
+            self.split_preview = None;
+        }
+        if let Some((tab_id, split_id, _)) = self.divider_debounce.pending()
+            && !self.split_exists(tab_id, split_id)
+        {
+            self.divider_debounce.cancel(cx);
         }
     }
 
@@ -1875,7 +1907,11 @@ impl WorkspaceSession {
         self.unpinned_tabs.retain(|id| id != tab_id);
     }
 
-    fn insert_tab_record(&mut self, mut tab: WorkspaceTab, target_index: Option<usize>) -> TabId {
+    fn try_insert_tab_record(
+        &mut self,
+        mut tab: WorkspaceTab,
+        target_index: Option<usize>,
+    ) -> Option<TabId> {
         // Guard against ever silently overwriting an existing tab record (B01/B05/B07).
         if self.tabs.contains_key(&tab.tab_id) {
             let prefix = tab
@@ -1884,7 +1920,7 @@ impl WorkspaceSession {
                 .map(|(p, _)| p)
                 .filter(|p| !p.is_empty())
                 .unwrap_or("tab");
-            tab.tab_id = self.alloc_id(prefix);
+            tab.tab_id = self.try_alloc_id(prefix)?;
         }
         let tab_id = tab.tab_id.clone();
         let pin_state = tab.pin_state;
@@ -1898,7 +1934,7 @@ impl WorkspaceSession {
             }
             None => section.push(tab_id.clone()),
         }
-        tab_id
+        Some(tab_id)
     }
 
     fn find_pane_global(&self, pane_id: &str) -> Option<(&TabId, &Pane)> {
@@ -2046,7 +2082,8 @@ impl WorkspaceSession {
         (pane_ids, view_session_ids, media_pane_ids)
     }
 
-    fn reopen_independent_tab(&mut self, view_id: &str) -> TabId {
+    fn try_reopen_independent_tab(&mut self, view_id: &str) -> Option<TabId> {
+        let saved_seq = self.next_seq;
         let title = match view_id {
             TAB_SUBSCRIPTIONS => "Subscriptions",
             TAB_RECENT_IMPORTS => "Recent Imports",
@@ -2062,12 +2099,22 @@ impl WorkspaceSession {
             _ => ViewLayout::List,
         };
         let tab_id = if self.tabs.contains_key(view_id) {
-            self.alloc_id("tab")
+            let Some(id) = self.try_alloc_id("tab") else {
+                self.next_seq = saved_seq;
+                return None;
+            };
+            id
         } else {
             view_id.to_owned()
         };
-        let pane_id = self.alloc_id("pane");
-        let session_id = self.alloc_id("vs");
+        let Some(pane_id) = self.try_alloc_id("pane") else {
+            self.next_seq = saved_seq;
+            return None;
+        };
+        let Some(session_id) = self.try_alloc_id("vs") else {
+            self.next_seq = saved_seq;
+            return None;
+        };
         let tab = WorkspaceTab {
             tab_id: tab_id.clone(),
             title: title.into(),
@@ -2094,8 +2141,8 @@ impl WorkspaceSession {
             stacked_selections: BTreeMap::new(),
             committed_ratio: None,
         };
-        self.insert_tab_record(tab, None);
-        tab_id
+        self.try_insert_tab_record(tab, None)?;
+        Some(tab_id)
     }
 
     fn first_available_tab_id(&self) -> Option<TabId> {
@@ -2224,6 +2271,9 @@ impl Feature for WorkspaceSession {
     const SCHEMA: &'static str = "trove.ui.workspace/v2";
 
     fn check(&self) -> Result<(), &'static str> {
+        if self.next_seq >= u64::MAX / 2 {
+            return Err("workspace.next_seq_exhausted");
+        }
         if self.tabs.values().any(|tab| tab.committed_ratio.is_some()) {
             return Err("workspace.committed_ratio_leaked");
         }
@@ -2231,11 +2281,7 @@ impl Feature for WorkspaceSession {
             if !ratio.is_finite() || !(0.1..=0.9).contains(ratio) {
                 return Err("workspace.split_preview_ratio");
             }
-            if !self
-                .tabs
-                .get(tab_id)
-                .is_some_and(|tab| tab.root.split_ratio_exists(split_id))
-            {
+            if !self.split_exists(tab_id, split_id) {
                 return Err("workspace.split_preview_target");
             }
         }
@@ -2362,9 +2408,15 @@ impl Feature for WorkspaceSession {
                         if existing_same_view {
                             tab_id.clone()
                         } else {
-                            let pane_id = self.alloc_id("pane");
-                            let session_id = self.alloc_id("vs");
-                            let fresh_id = self.alloc_id("tab");
+                            let saved_seq = self.next_seq;
+                            let (Some(pane_id), Some(session_id), Some(fresh_id)) = (
+                                self.try_alloc_id("pane"),
+                                self.try_alloc_id("vs"),
+                                self.try_alloc_id("tab"),
+                            ) else {
+                                self.next_seq = saved_seq;
+                                return;
+                            };
                             let tab = WorkspaceTab {
                                 tab_id: fresh_id,
                                 title: title.clone(),
@@ -2391,11 +2443,20 @@ impl Feature for WorkspaceSession {
                                 stacked_selections: BTreeMap::new(),
                                 committed_ratio: None,
                             };
-                            self.insert_tab_record(tab, None)
+                            let Some(inserted) = self.try_insert_tab_record(tab, None) else {
+                                self.next_seq = saved_seq;
+                                return;
+                            };
+                            inserted
                         }
                     } else {
-                        let pane_id = self.alloc_id("pane");
-                        let session_id = self.alloc_id("vs");
+                        let saved_seq = self.next_seq;
+                        let (Some(pane_id), Some(session_id)) =
+                            (self.try_alloc_id("pane"), self.try_alloc_id("vs"))
+                        else {
+                            self.next_seq = saved_seq;
+                            return;
+                        };
                         let tab = WorkspaceTab {
                             tab_id: tab_id.clone(),
                             title: title.clone(),
@@ -2422,7 +2483,11 @@ impl Feature for WorkspaceSession {
                             stacked_selections: BTreeMap::new(),
                             committed_ratio: None,
                         };
-                        self.insert_tab_record(tab, None)
+                        let Some(inserted) = self.try_insert_tab_record(tab, None) else {
+                            self.next_seq = saved_seq;
+                            return;
+                        };
+                        inserted
                     };
                     if *select {
                         let prev = self.active_tab_id.clone();
@@ -2443,7 +2508,8 @@ impl Feature for WorkspaceSession {
                     };
                     // Preserves tab pane tree, session IDs, selection, playback progress, and `player_pinned`!
                     tab.pin_state = *pin_state;
-                    self.insert_tab_record(tab, *target_index);
+                    self.try_insert_tab_record(tab, *target_index)
+                        .expect("removed tab id stays unique");
                     self.persist_snapshot(cx);
                 }
                 WorkspaceIntent::ReorderTabInSection {
@@ -2604,11 +2670,24 @@ impl Feature for WorkspaceSession {
                         }
                     };
 
-                    let new_tab_id = self.alloc_id("split");
-                    let new_split_id = self.alloc_id("sp");
-                    let new_view_pane_id = self.alloc_id("pane");
-                    let new_media_pane_id = self.alloc_id("pane");
-                    let new_session_id = self.alloc_id("vs");
+                    let saved_seq = self.next_seq;
+                    let (
+                        Some(new_tab_id),
+                        Some(new_split_id),
+                        Some(new_view_pane_id),
+                        Some(new_media_pane_id),
+                        Some(new_session_id),
+                    ) = (
+                        self.try_alloc_id("split"),
+                        self.try_alloc_id("sp"),
+                        self.try_alloc_id("pane"),
+                        self.try_alloc_id("pane"),
+                        self.try_alloc_id("vs"),
+                    )
+                    else {
+                        self.next_seq = saved_seq;
+                        return;
+                    };
 
                     let left_view_pane = Pane {
                         pane_id: new_view_pane_id.clone(),
@@ -2647,7 +2726,10 @@ impl Feature for WorkspaceSession {
                     if self.active_fixed_entry.is_none() {
                         self.leave_tab(&leaving, cx);
                     }
-                    let inserted_tab_id = self.insert_tab_record(new_tab, None);
+                    let Some(inserted_tab_id) = self.try_insert_tab_record(new_tab, None) else {
+                        self.next_seq = saved_seq;
+                        return;
+                    };
                     self.active_tab_id = inserted_tab_id.clone();
                     self.active_fixed_entry = None;
                     self.focused_pane_id = Some(new_media_pane_id.clone());
@@ -2989,6 +3071,9 @@ impl Feature for WorkspaceSession {
                     {
                         return;
                     }
+                    let Some(split_id) = self.try_alloc_id("sp") else {
+                        return;
+                    };
                     let Some(mut source_tab) = self.tabs.remove(source_tab_id) else {
                         return;
                     };
@@ -3007,7 +3092,6 @@ impl Feature for WorkspaceSession {
                         self.remove_from_sections(source_tab_id);
                     }
 
-                    let split_id = self.alloc_id("sp");
                     if let Some(mut target_tab) = self.tabs.remove(target_tab_id) {
                         let (new_root, inserted) = target_tab.root.split_at_edge(
                             target_pane_id,
@@ -3021,12 +3105,17 @@ impl Feature for WorkspaceSession {
                         self.tabs.insert(target_tab_id.clone(), target_tab);
                         if inserted {
                             self.active_tab_id = target_tab_id.clone();
+                            self.reconcile_split_preview(cx);
                             cx.fact(WorkspaceFact::PaneTreeReorganized {
                                 tab_id: target_tab_id.clone(),
                                 preserved_pane_ids: preserved,
                             });
                             self.persist_snapshot(cx);
+                        } else {
+                            self.reconcile_split_preview(cx);
                         }
+                    } else {
+                        self.reconcile_split_preview(cx);
                     }
                 }
                 WorkspaceIntent::SplitPaneAtEdge {
@@ -3044,7 +3133,9 @@ impl Feature for WorkspaceSession {
                     {
                         return;
                     }
-                    let split_id = self.alloc_id("sp");
+                    let Some(split_id) = self.try_alloc_id("sp") else {
+                        return;
+                    };
                     if source_tab_id == target_tab_id {
                         let Some(mut tab) = self.tabs.remove(source_tab_id) else {
                             return;
@@ -3059,6 +3150,7 @@ impl Feature for WorkspaceSession {
                         let mut preserved = Vec::new();
                         tab.root.collect_pane_ids(&mut preserved);
                         self.tabs.insert(source_tab_id.clone(), tab);
+                        self.reconcile_split_preview(cx);
                         cx.fact(WorkspaceFact::PaneTreeReorganized {
                             tab_id: source_tab_id.clone(),
                             preserved_pane_ids: preserved,
@@ -3094,11 +3186,14 @@ impl Feature for WorkspaceSession {
                             target_tab.root.collect_pane_ids(&mut preserved);
                             self.tabs.insert(target_tab_id.clone(), target_tab);
                             self.active_tab_id = target_tab_id.clone();
+                            self.reconcile_split_preview(cx);
                             cx.fact(WorkspaceFact::PaneTreeReorganized {
                                 tab_id: target_tab_id.clone(),
                                 preserved_pane_ids: preserved,
                             });
                             self.persist_snapshot(cx);
+                        } else {
+                            self.reconcile_split_preview(cx);
                         }
                     }
                 }
@@ -3204,6 +3299,13 @@ impl Feature for WorkspaceSession {
                     if let Some(tab) = self.tabs.get_mut(tab_id) {
                         self.split_preview = None;
                         tab.root.equalize();
+                        if self
+                            .divider_debounce
+                            .pending()
+                            .is_some_and(|(pending_tab, _, _)| pending_tab == tab_id)
+                        {
+                            self.divider_debounce.cancel(cx);
+                        }
                         let mut preserved = Vec::new();
                         tab.root.collect_pane_ids(&mut preserved);
                         cx.fact(WorkspaceFact::PaneTreeReorganized {
@@ -3245,6 +3347,33 @@ impl Feature for WorkspaceSession {
                     let Some(removed_tab) = self.tabs.remove(tab_id) else {
                         return;
                     };
+                    let was_active =
+                        self.active_tab_id == *tab_id && self.active_fixed_entry.is_none();
+                    let mut reopened_source_view = false;
+                    let replacement_tab_id = if was_active {
+                        match &removed_tab.kind {
+                            TabKind::Split {
+                                source_tab_id,
+                                source_view_id,
+                            } => {
+                                if self.tabs.contains_key(source_tab_id) {
+                                    Some(source_tab_id.clone())
+                                } else {
+                                    reopened_source_view = true;
+                                    self.try_reopen_independent_tab(source_view_id)
+                                }
+                            }
+                            TabKind::Independent { .. } => self
+                                .first_available_tab_id()
+                                .or_else(|| self.try_reopen_independent_tab(TAB_RECENT_IMPORTS)),
+                        }
+                    } else {
+                        Some(self.active_tab_id.clone())
+                    };
+                    let Some(next_active_tab_id) = replacement_tab_id else {
+                        self.tabs.insert(tab_id.clone(), removed_tab);
+                        return;
+                    };
                     self.remove_from_sections(tab_id);
                     let (pane_ids, view_session_ids, media_pane_ids) =
                         Self::collect_tab_resources(&removed_tab);
@@ -3278,37 +3407,10 @@ impl Feature for WorkspaceSession {
                         media_pane_ids,
                     });
 
-                    let was_active =
-                        self.active_tab_id == *tab_id && self.active_fixed_entry.is_none();
-                    let mut reopened_source_view = false;
-                    let next_active_tab_id = if was_active {
-                        match &removed_tab.kind {
-                            TabKind::Split {
-                                source_tab_id,
-                                source_view_id,
-                            } => {
-                                if self.tabs.contains_key(source_tab_id) {
-                                    self.enter_tab(source_tab_id, cx);
-                                    source_tab_id.clone()
-                                } else {
-                                    reopened_source_view = true;
-                                    let reopened = self.reopen_independent_tab(source_view_id);
-                                    self.enter_tab(&reopened, cx);
-                                    reopened
-                                }
-                            }
-                            TabKind::Independent { .. } => {
-                                let fallback = self.first_available_tab_id().unwrap_or_else(|| {
-                                    self.reopen_independent_tab(TAB_RECENT_IMPORTS)
-                                });
-                                self.enter_tab(&fallback, cx);
-                                fallback
-                            }
-                        }
-                    } else {
-                        // Closing a background tab preserves current focus (B06)!
-                        self.active_tab_id.clone()
-                    };
+                    if was_active {
+                        self.enter_tab(&next_active_tab_id, cx);
+                    }
+                    self.reconcile_split_preview(cx);
 
                     cx.fact(WorkspaceFact::TabClosed {
                         closed_tab_id: tab_id.clone(),
