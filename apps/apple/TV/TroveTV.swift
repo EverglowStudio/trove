@@ -6,7 +6,6 @@ import TroveFfiApple
 @MainActor
 final class TroveTV: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
-    private var library: TroveLibrary?
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         let window = UIWindow(frame: UIScreen.main.bounds)
@@ -32,8 +31,7 @@ final class TroveTV: UIResponder, UIApplicationDelegate {
             } else {
                 library = try await TroveLibrary.initializeLocal(root: directory.path, workspaceId: "default")
             }
-            self.library = library
-            let shelf = MediaSourcesController(browser: TroveMediaBrowser(library: library))
+            let shelf = MediaSourcesController(library: library)
             window?.rootViewController = UINavigationController(rootViewController: shelf)
         } catch {
             let panel = UIAlertController(title: "Cannot open media library", message: nil, preferredStyle: .alert)

@@ -9,12 +9,24 @@ final class MediaSourcesController: UITableViewController {
     private var action: Task<Void, Never>?
     private let busy = UIActivityIndicatorView(style: .medium)
 
+    #if os(tvOS)
+    private let library: TroveLibrary
+
+    init(library: TroveLibrary) {
+        self.library = library
+        browser = TroveMediaBrowser(library: library)
+        projection = browser.snapshot()
+        super.init(style: .plain)
+        title = "Media"
+    }
+    #else
     init(browser: TroveMediaBrowser) {
         self.browser = browser
         projection = browser.snapshot()
         super.init(style: .plain)
         title = "Media"
     }
+    #endif
 
     required init?(coder: NSCoder) { nil }
 
@@ -179,7 +191,11 @@ final class MediaSourcesController: UITableViewController {
         }
         panel.addAction(UIAlertAction(title: "Download to NAS…", style: .default) { [weak self, weak panel] _ in
             guard let self, let key = panel?.textFields?.first?.text, !key.isEmpty else { return }
+            #if os(tvOS)
+            let imports = MediaNasImportsController(library: library, pairingId: key)
+            #else
             let imports = MediaNasImportsController(browser: browser, pairingId: key)
+            #endif
             navigationController?.pushViewController(imports, animated: true)
         })
         panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))

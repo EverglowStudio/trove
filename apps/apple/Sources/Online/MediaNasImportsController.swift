@@ -3,7 +3,12 @@ import TroveFfiApple
 
 @MainActor
 final class MediaNasImportsController: UITableViewController {
+    #if os(tvOS)
+    private let library: TroveLibrary
+    private var managementApp: TroveUiApp?
+    #else
     private let browser: TroveMediaBrowser
+    #endif
     private let pairingId: String
     private var service: TroveNasImports?
     private var page: NasImportPage?
@@ -14,12 +19,21 @@ final class MediaNasImportsController: UITableViewController {
     private var message = "Management authorization required."
     private var firstAppearance = true
 
+    #if os(tvOS)
+    init(library: TroveLibrary, pairingId: String) {
+        self.library = library
+        self.pairingId = pairingId
+        super.init(style: .plain)
+        title = "Download to NAS"
+    }
+    #else
     init(browser: TroveMediaBrowser, pairingId: String) {
         self.browser = browser
         self.pairingId = pairingId
         super.init(style: .plain)
         title = "Download to NAS"
     }
+    #endif
 
     required init?(coder: NSCoder) { nil }
 
@@ -65,6 +79,13 @@ final class MediaNasImportsController: UITableViewController {
             self.service = nil
             Task { await service.close() }
         }
+        #if os(tvOS)
+        if let app = managementApp {
+            managementApp = nil
+            // Rust seals new calls and drains the panel browser, including any pending open.
+            Task { _ = await app.close() }
+        }
+        #endif
         page = nil
         needsRefresh = false
         message = "Session closed. Authorize again to check NAS status before requesting a download."
@@ -81,10 +102,15 @@ final class MediaNasImportsController: UITableViewController {
             $0.autocapitalizationType = .none
             $0.autocorrectionType = .no
         }
-        panel.addAction(UIAlertAction(title: "List episodes", style: .default) { [weak self, weak panel] _ in
+        #if os(tvOS)
+        let confirm = "Allow Remote Management and List Episodes"
+        #else
+        let confirm = "List episodes"
+        #endif
+        panel.addAction(UIAlertAction(title: confirm, style: .default) { [weak self, weak panel] _ in
             guard let field = panel?.textFields?.first, let token = field.text else { return }
             field.text = nil
-            guard let self, self.prompt === panel, !token.isEmpty else { return }
+            guard let self, let panel, self.prompt === panel, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             prompt = nil
             open(token: token)
         })
@@ -97,19 +123,30 @@ final class MediaNasImportsController: UITableViewController {
 
     private func open(token: String) {
         message = "Checking NAS access…"
-        action = Task { @MainActor [weak self, browser, pairingId] in
+        action = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
             do {
+                #if os(tvOS)
+                let app = try TroveUiApp.fromLibrary(library: library, nodeId: "apple-local", commandStorePath: nil)
+                managementApp = app
+                _ = try await app.setManagementAuthorization(
+                    localManagement: true, remoteManagement: true, managementNodeId: nil)
                 try Task.checkCancellation()
+                guard let browser = try await app.onlineMedia() else {
+                    throw LibraryError.Unsupported
+                }
+                try Task.checkCancellation()
+                #endif
                 let service = try await browser.pairedImports(pairingId: pairingId, managementToken: token)
-                guard let self, !Task.isCancelled else {
+                guard !Task.isCancelled else {
                     await service.close()
                     return
                 }
                 action = nil
                 observe(service)
             } catch {
-                guard let self, !Task.isCancelled else { return }
-                action = nil
+                guard !Task.isCancelled else { return }
+                close()
                 message = "Unable to list episodes. Check the connection, library pairing and Management permission."
                 tableView.reloadData()
             }
@@ -183,7 +220,15 @@ final class MediaNasImportsController: UITableViewController {
         let panel = UIAlertController(title: "Download to paired library \(pairingId)?",
             message: "\(episode.title) · Season \(episode.season), episode \(episode.number)\nThe NAS may use network bandwidth and disk space to download and publish this episode. No file is saved on this device. Leaving this panel does not cancel an accepted request.",
             preferredStyle: .alert)
+        #if os(tvOS)
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self, weak panel] _ in
+            guard let self, let panel, self.prompt === panel else { return }
+            prompt = nil
+            close()
+        })
+        #else
         panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        #endif
         panel.addAction(UIAlertAction(title: "Download to NAS", style: .default) { [weak self, weak panel] _ in
             guard let self, let panel, self.prompt === panel, let service = self.service,
                   self.action == nil, !self.needsRefresh, self.page?.revision == revision else { return }
