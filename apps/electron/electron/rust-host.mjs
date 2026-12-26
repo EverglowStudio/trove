@@ -786,6 +786,26 @@ export function createElectronRustHost({
     if (rev < slot.lastAcceptedRevision) {
       return false;
     }
+    if (slot.isCoordinatorFacade && domain === "mediaStage") {
+      // The coordinator assigns JS revisions in arrival order. A delayed open
+      // or dispatch reply must not replace a newer generation or its ready URL.
+      const previous = latestSnapshots.get(snapshotKey(domain, handleId));
+      if (previous?.sessionInstanceId === slot.sessionInstanceId) {
+        const generation = toSafeUint(envelope.generation, 0);
+        if (generation < previous.generation) return false;
+        if (generation === previous.generation && previous.mediaStream) {
+          const state = safeJsonParse(envelope.json);
+          // Rust retries advance the generation. Within it an opening snapshot
+          // precedes readiness. Errors and teardown still need to reach the host.
+          if (
+            state?.active_media_generation === null &&
+            state.current_target &&
+            state.close_phase?.phase === "idle" &&
+            state.playback_state?.state !== "error"
+          ) return false;
+        }
+      }
+    }
     return true;
   }
 

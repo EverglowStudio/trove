@@ -1425,6 +1425,7 @@ function createMockFfiHarness(options = {}) {
     connectCalls,
     fromLibraryCalls,
     openWorkspaceCalls,
+    makeMediaHandle,
     observedReadAtGenerations,
     handleStats: () => ({
       totalAcquired,
@@ -3856,6 +3857,106 @@ describe("Review regression suite: P0-1 packaged trust root, P1-5 MediaStage Res
 });
 
 describe("Wave 3C: TroveUiCoordinatorHandle + Dual-Class TroveUiCommandJournal restart & lost-receipt recovery", () => {
+  test("coordinator keeps the ready media URL across late dispatch and stream snapshots", async () => {
+    const hostFailure = createSignal();
+    const harness = createMockFfiHarness({ enableCoordinator: true });
+    const mediaProtocol = createMediaProtocolController({ releaseReference: harness.bindings.releaseReference });
+    const tracker = createBatchTracker();
+    const host = createElectronRustHost({
+      bindings: harness.bindings,
+      mediaProtocol,
+      cacheRoot: tempRoot,
+      onSnapshotBatch: tracker.onSnapshotBatch,
+      onHostError: hostFailure.resolve,
+      coalesceMs: 0,
+    });
+    await host.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-media" });
+    try {
+      const coord = harness.sessions.coordinator;
+      const entered = createSignal();
+      const release = createSignal();
+      const target = { row_id: "clip-2", file_id: "clip-2", media_kind: "video" };
+      let current = {
+        media_generation: 2, active_media_generation: null, current_target: target,
+        close_phase: { phase: "idle" }, playback_state: { state: "playing" },
+      };
+      const earlier = JSON.stringify(current);
+      coord.mediaStageSnapshotJson = () => {
+        if (!current) throw new Error("media pane is not active");
+        return JSON.stringify(current);
+      };
+      coord.activeMediaForPane = () =>
+        current?.active_media_generation ? harness.makeMediaHandle("clip-2", 1024) : null;
+      coord.dispatchMediaStageJson = async () => {
+        entered.resolve();
+        await release.promise;
+        return earlier;
+      };
+      const paneId = await host.openMediaFromView({ tabId: "tab-1", viewPaneId: "pane-1", target });
+      const stream = coord.mediaStageStatesJson(paneId);
+      const dispatch = host.dispatch({
+        domain: "mediaStage", handleId: paneId, intent: { kind: "play" },
+      });
+      await entered.promise;
+      current = { ...current, active_media_generation: 2 };
+      stream.push(coord.mediaStageSnapshotJson(paneId));
+      await tracker.waitFor((batches) =>
+        batches.some((b) => b.updates.some((u) => u.handleId === paneId && u.mediaStream?.url)),
+      );
+      const snapshot = () => host.getSnapshot("mediaStage", paneId);
+      const url = snapshot().mediaStream.url;
+      release.resolve();
+      await dispatch;
+      const afterDispatch = snapshot();
+
+      // The next pull proves the pump consumed the late event even if it discarded it.
+      const next = stream.next;
+      const deliver = async (json) => {
+        const consumed = createSignal();
+        stream.next = () => {
+          consumed.resolve();
+          return next();
+        };
+        stream.push(json);
+        expect(await Promise.race([consumed.promise, hostFailure.promise])).toBeUndefined();
+      };
+      await deliver(earlier);
+      const afterOpening = snapshot();
+      await deliver(JSON.stringify({ ...current, media_generation: 1, active_media_generation: 1 }));
+      const ready = coord.mediaStageSnapshotJson(paneId);
+      const response = await mediaProtocol.handleRequest(
+        new Request(url, { headers: { Range: "bytes=0-15" } }),
+      );
+      expect(response.status).toBe(206);
+      expect((await response.arrayBuffer()).byteLength).toBe(16);
+      for (const cursor of [afterDispatch, afterOpening, snapshot()]) {
+        expect(cursor.payloadJson).toBe(ready);
+        expect(cursor.mediaStream?.url === url).toBe(true);
+      }
+
+      const error = JSON.stringify({
+        ...current, active_media_generation: null, playback_state: { state: "error" },
+      });
+      await deliver(error);
+      expect(snapshot().payloadJson).toBe(error);
+
+      // Rust may retire a pane while its final state is still in the JS stream.
+      const closing = JSON.stringify({
+        ...current, active_media_generation: null, close_phase: { phase: "draining_reads" },
+      });
+      current = null;
+      await deliver(closing);
+      expect(snapshot().payloadJson).toBe(closing);
+      expect(snapshot().mediaStream).toBeNull();
+      await host.dispatch({ domain: "workspace", intent: { kind: "close_pane", pane_id: paneId } });
+      expect(snapshot()).toBeNull();
+      expect((await mediaProtocol.handleRequest(new Request(url, { method: "HEAD" }))).status).toBe(404);
+    } finally {
+      await host.close();
+    }
+    expect(harness.handleStats().liveCount).toBe(0);
+  });
+
   test("wires TroveUiCoordinatorHandle (reconcilePanes, openMediaFromView, lookupWorkRatingContext, reportPaneThumbnailRange, column prefs, R2 close)", async () => {
     const harness = createMockFfiHarness({
       enableCoordinator: true,
