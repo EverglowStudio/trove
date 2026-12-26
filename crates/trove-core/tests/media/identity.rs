@@ -112,3 +112,78 @@ async fn merge() {
     tv.close().await.unwrap();
     phone.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn independently_initialized_media_libraries_converge() {
+    scenario(merge_independent_libraries).await;
+}
+
+async fn merge_independent_libraries() {
+    use futures::StreamExt;
+    use weft_core::proto::weft::items::v1::PeerRequest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str| {
+        let url = format!("sqlite:{}", dir.path().join(name).display());
+        async move { Owner::open(&url).await.unwrap() }
+    };
+    let phone = open("phone.db").await;
+    let tv = open("tv.db").await;
+    let a = Library::local(phone.clone(), "personal");
+    let b = Library::local(tv.clone(), "personal");
+    let first = source();
+    let second = MediaSource {
+        work: "w2".into(),
+        ..source()
+    };
+    // No pairing or shared schema journal before either offline write.
+    a.media().initialize().await.unwrap();
+    b.media().initialize().await.unwrap();
+    let left = a.media().register(&first, "Phone").await.unwrap();
+    let right = b.media().register(&second, "TV").await.unwrap();
+    assert_ne!(left.work_id, right.work_id);
+
+    let (mut pair, stop, server) = serve(&phone, &a).await;
+    tv.item_pair(pair.clone()).await.unwrap();
+    let mut statuses = tv.item_watch_peer(PeerRequest {
+        pairing_id: pair.pairing_id.clone(),
+        scope: pair.scope.clone(),
+        ..Default::default()
+    });
+    tokio::select! {
+        () = converge(&a, &b) => {}
+        () = async {
+            while let Some(status) = statuses.next().await {
+                let status = status.unwrap();
+                if !status.error.is_empty() {
+                    eprintln!("Media sync {}: {}", status.phase, status.error);
+                }
+            }
+        } => panic!("Media sync closed before convergence"),
+    }
+    drop(statuses);
+    pair.enabled = false;
+    tv.item_pair(pair).await.unwrap();
+    stop.cancel();
+    server.await.unwrap().unwrap();
+
+    for library in [&a, &b] {
+        let merged = library.state().await.unwrap();
+        assert!(
+            library
+                .schema_issues(String::new(), 1)
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        let media = library.media();
+        media.initialize().await.unwrap();
+        assert_eq!(media.register(&first, "Phone").await.unwrap(), left);
+        assert_eq!(media.register(&second, "TV").await.unwrap(), right);
+        assert_eq!(library.state().await.unwrap(), merged);
+    }
+    drop((a, b));
+    tv.close().await.unwrap();
+    phone.close().await.unwrap();
+}
