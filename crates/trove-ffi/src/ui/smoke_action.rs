@@ -268,8 +268,22 @@ impl TroveUiActionCenter {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::{library::TroveLibrary, ui::TroveUiApp};
+    use crate::{LibraryLocation, library::TroveLibrary, ui::TroveUiApp};
     use trove_ui::{ActionIntent, WorkRatingInput};
+
+    async fn replay_actions(tape: &[u8]) -> serde_json::Value {
+        use trove_ui::smoke_replay::{verify_action_tape, verify_environment};
+
+        let report: serde_json::Value =
+            serde_json::from_str(&verify_action_tape(tape).unwrap()).unwrap();
+        let environment: serde_json::Value =
+            serde_json::from_str(&verify_environment(tape).await.unwrap()).unwrap();
+        assert_eq!(report["workspace_id"], "ui-smoke-action");
+        let result = &environment["sessions"][0]["result"];
+        assert_eq!(result["verified"], true);
+        assert_eq!(result["events"], report["sessions"][0]["event_count"]);
+        report
+    }
 
     #[tokio::test]
     async fn live_action_capture_checks_fixture_and_drains_on_finish_and_close() {
@@ -342,9 +356,7 @@ mod tests {
         .await
         .unwrap();
         let tape = actions.finish_ui_smoke_recording().await.unwrap();
-        let verified = trove_ui::smoke_replay::verify_action_tape(&tape).unwrap();
-        let report: serde_json::Value = serde_json::from_str(&verified).unwrap();
-        assert_eq!(report["workspace_id"], "ui-smoke-action");
+        let report = replay_actions(&tape).await;
         let users = report["user_actions"].as_array().unwrap();
         assert_eq!(users.len(), 1);
         assert_eq!(users[0]["action_name"], "work.rate");
@@ -352,7 +364,7 @@ mod tests {
         assert!(engine.flight_recording_stats().await.unwrap().is_none());
         assert!(actions.finish_ui_smoke_recording().await.is_err());
         actions
-            .start_ui_smoke_recording(workspace, fixture)
+            .start_ui_smoke_recording(workspace, fixture.clone())
             .await
             .unwrap();
         assert!(actions.close().await.clean);
@@ -369,5 +381,26 @@ mod tests {
         );
         assert!(app.close().await.clean);
         assert!(library.close().await.first_error.is_none());
+
+        // The second launch opens the same fixture without issuing another rating.
+        let reopened = TroveLibrary::open_existing(
+            dir.path().join("fixture").to_string_lossy().into_owned(),
+            "ui-smoke-action".into(),
+            LibraryLocation::Local,
+        )
+        .await
+        .unwrap();
+        let app = TroveUiApp::from_library(reopened.clone(), "local".into(), None).unwrap();
+        let actions = app.open_action_center().unwrap();
+        actions
+            .start_ui_smoke_recording(app.open_workspace(None).unwrap(), fixture)
+            .await
+            .unwrap();
+        let tape = actions.finish_ui_smoke_recording().await.unwrap();
+        let report = replay_actions(&tape).await;
+        assert!(report["user_actions"].as_array().unwrap().is_empty());
+        assert!(actions.close().await.clean);
+        assert!(app.close().await.clean);
+        assert!(reopened.close().await.first_error.is_none());
     }
 }
