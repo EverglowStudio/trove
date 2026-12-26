@@ -75,6 +75,7 @@ private final class Driver {
     private var until: ContinuousClock.Instant = .now
     private var last: Record = [:]
     private var commandID: String?
+    private var originalReason: String?
 
     init(run: SmokeLaunch, plan: Plan, works: [String: String], deadline: ContinuousClock.Instant) {
         self.run = run
@@ -117,7 +118,7 @@ private final class Driver {
         return data
     }
 
-    private func facts(_ query: String? = nil) throws -> Record? {
+    private func readFacts() throws -> Record? {
         guard let value = try read("facts")?["rust"] as? Record else { return nil }
         last = value
         if let commands = value["commands"] as? [Record],
@@ -129,7 +130,11 @@ private final class Driver {
                   commandID == nil || commandID == id else { throw Failure("Rating command changed") }
             commandID = id
         }
-        guard value["ready"] as? Bool == true else { return nil }
+        return value
+    }
+
+    private func facts(_ query: String? = nil) throws -> Record? {
+        guard let value = try readFacts(), value["ready"] as? Bool == true else { return nil }
         if let query, value["query"] as? String != query { return nil }
         return value
     }
@@ -210,19 +215,30 @@ private final class Driver {
     private func detail(_ name: String, rated: Bool, after id: String? = nil) throws -> (Record, Record) {
         let title = element("trove.inspector.title")
         let rating = element("trove.inspector.rating-value")
+        var reconciled = false
         return try wait("detail \(name)") {
-            guard let state = try facts(plan.query), matches(state, rated: rated),
-                  let work = works[name], state["selected"] as? String == work,
-                  state["inspected"] as? String == work,
-                  let commands = state["commands"] as? [Record] else { return nil }
+            guard let state = try readFacts(), let commands = state["commands"] as? [Record] else { return nil }
             if let id {
-                guard commands.count == 1, let command = commands.first,
-                      command["id"] as? String == commandID,
-                      command["work_id"] as? String == id, command["confirmed"] as? Bool == true,
+                guard let command = commands.first else { return nil }
+                guard let original = commandID, command["id"] as? String == original,
+                      command["work_id"] as? String == id else { throw Failure("Rating command changed") }
+                if command["status"] as? String == "unknown_awaiting_reconcile" {
+                    originalReason = originalReason ?? command["reason"] as? String
+                    let button = element("trove.smoke.reconcile.\(original)")
+                    if !reconciled && usable(button) && ContinuousClock.now < until {
+                        reconciled = true
+                        button.click()
+                    }
+                    return nil
+                }
+                guard command["confirmed"] as? Bool == true,
                       command["status"] as? String == "succeeded",
                       command["rating100"] as? Int == plan.stars * 20 else { return nil }
             } else if !commands.isEmpty { throw Failure("Unexpected rating command") }
-            guard title.exists, rating.exists, title.isHittable, rating.isHittable, usable(star) else { return nil }
+            guard state["ready"] as? Bool == true, state["query"] as? String == plan.query,
+                  matches(state, rated: rated), let work = works[name],
+                  state["selected"] as? String == work, state["inspected"] as? String == work,
+                  title.exists, rating.exists, title.isHittable, rating.isHittable, usable(star) else { return nil }
             let shown = text(title)
             let value = text(rating)
             guard shown == name else { return nil }
@@ -262,8 +278,13 @@ private final class Driver {
             try save("select", ["rust": before, "ui": ui])
             begin()
             star.click()
-            let (after, updated) = try detail(plan.target, rated: true, after: works[plan.target])
-            try save("rate", ["rust": after, "ui": updated])
+            do {
+                let (after, updated) = try detail(plan.target, rated: true, after: works[plan.target])
+                try save("rate", ["rust": after, "ui": updated])
+            } catch {
+                guard let originalReason, let commandID else { throw error }
+                throw Failure("Rating \(commandID) initially unknown: \(originalReason). \(error)")
+            }
         } else {
             try select(plan.target)
             let (state, restored) = try detail(plan.target, rated: true)

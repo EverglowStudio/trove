@@ -49,7 +49,7 @@ fn sample() -> (String, Value, Value) {
             2 => json!({"title": "Sunset 01", "stars": null, "enabled": true}),
             3 => {
                 step["rust"]["commands"] = json!([{"id": "cmd", "work_id": "a",
-                    "rating100": 80, "confirmed": true, "status": "succeeded"}]);
+                    "rating100": 80, "confirmed": true, "status": "succeeded", "reason": null}]);
                 json!({"title": "Sunset 01", "stars": 4})
             }
             5 => json!({"titles": TITLES, "title": "Sunset 01", "stars": 4,
@@ -129,6 +129,7 @@ fn rejects_stale_ui_missing_nulls_wrong_targets_and_retries() {
             "/3/rust/commands/0/status",
             json!("unknown_awaiting_reconcile"),
         ),
+        ("/3/rust/commands/0/reason", json!("rejected")),
         ("/3/rust/commands/0/confirmed", json!(false)),
         ("/3/rust/commands/0/rating100", json!(60)),
         ("/3/ui/stars", json!(3)),
@@ -204,6 +205,7 @@ fn observes_real_snapshot_types_and_checks_receipt_identity() {
         serde_json::from_str::<Value>(&text).unwrap()
     };
     let facts = project(&view, &inspector, &actions);
+    assert!(facts["commands"][0].get("reason").is_none());
     assert_eq!(facts["ready"], true);
     assert_eq!(facts["selected"], "a");
     assert_eq!(facts["inspected"], "a");
@@ -219,4 +221,93 @@ fn observes_real_snapshot_types_and_checks_receipt_identity() {
             .unwrap_err()
             .contains("private")
     );
+}
+
+#[test]
+fn lost_rating_receipt_reconciles_original_command_without_resending() {
+    use crate::action_center::{
+        ActionIntent, ActionReply, ActionWork, ReconcileOutcome, WorkRatingInput,
+    };
+    use rust_state::{Effect, Store};
+
+    for outcome in [
+        ReconcileOutcome::ConfirmedSucceeded {
+            receipt: serde_json::from_value(json!({
+                "command_id":"cmd","new_rating100":80,
+                "confirmed_version":[{"peer_id":"1","counter":1}]
+            }))
+            .unwrap(),
+        },
+        ReconcileOutcome::ConfirmedFailed {
+            error: crate::error::UiError::conflict("version changed"),
+        },
+    ] {
+        let mut store = Store::new(ActionCenter::new());
+        let rate = store.send(ActionIntent::RateWork {
+            command_id: "cmd".into(),
+            work_id: "a".into(),
+            binding_id: None,
+            expected_version: None,
+            previous_rating100: None,
+            input: WorkRatingInput::Stars { stars: 4 },
+            active_filter_may_exclude: true,
+        });
+        let Effect::Run {
+            id,
+            work: ActionWork::ExecuteWorkRating { .. },
+        } = &rate.step.effects[0]
+        else {
+            panic!("expected a rating write")
+        };
+        let lost = store.receive(
+            *id,
+            ActionReply::OutcomeUnknown {
+                command_id: "cmd".into(),
+                reason: "receipt lost".into(),
+            },
+        );
+        let pending = commands(lost.view).unwrap();
+        assert_eq!(pending[0].status, "unknown_awaiting_reconcile");
+        assert_eq!(pending[0].reason.as_deref(), Some("receipt lost"));
+
+        let check = store.send(ActionIntent::ReconcilePending);
+        let [
+            Effect::Run {
+                id,
+                work:
+                    ActionWork::ReconcileCommand {
+                        command_id,
+                        target_entity_id,
+                        ..
+                    },
+            },
+        ] = check.step.effects.as_slice()
+        else {
+            panic!("expected only a receipt query")
+        };
+        assert_eq!(command_id, &pending[0].id);
+        assert_eq!(target_entity_id, &pending[0].work_id);
+        let success = matches!(&outcome, ReconcileOutcome::ConfirmedSucceeded { .. });
+        let done = store.receive(
+            *id,
+            ActionReply::Reconciled {
+                command_id: command_id.clone(),
+                outcome,
+            },
+        );
+        let result = commands(done.view).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].id, pending[0].id);
+        assert_eq!(result[0].confirmed, success);
+        if success {
+            assert_eq!(result[0].rating100, Some(80));
+            assert!(result[0].reason.is_none());
+        } else {
+            assert_eq!(result[0].status, "failed");
+            assert_eq!(
+                result[0].reason.as_deref(),
+                Some("Conflict: version changed")
+            );
+        }
+    }
 }

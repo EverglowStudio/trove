@@ -109,6 +109,8 @@ struct Command {
     id: String,
     work_id: String,
     status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     rating100: Option<i64>,
     confirmed: bool,
@@ -145,13 +147,13 @@ fn commands(actions: ActionCenterSnapshot) -> Result<Vec<Command>, String> {
         {
             return Err("unexpected smoke mutation".into());
         }
-        let (status, rating100, confirmed) = match record.status {
-            CommandStatus::Queued => ("queued", None, false),
-            CommandStatus::Pending => ("pending", None, false),
-            CommandStatus::UnknownAwaitingReconcile { .. } => {
-                ("unknown_awaiting_reconcile", None, false)
+        let (status, rating100, confirmed, reason) = match record.status {
+            CommandStatus::Queued => ("queued", None, false, None),
+            CommandStatus::Pending => ("pending", None, false, None),
+            CommandStatus::UnknownAwaitingReconcile { reason } => {
+                ("unknown_awaiting_reconcile", None, false, Some(reason))
             }
-            CommandStatus::Failed { .. } => ("failed", None, false),
+            CommandStatus::Failed { error } => ("failed", None, false, Some(error.to_string())),
             CommandStatus::Succeeded { receipt } => {
                 let confirmed = receipt.command_id == id
                     && receipt
@@ -163,13 +165,14 @@ fn commands(actions: ActionCenterSnapshot) -> Result<Vec<Command>, String> {
                     && record.frozen.previous_rating100.is_none()
                     && matches!(parse_rating_patch_from_params(&record.frozen.params),
                         Ok(RatingPatch::Set { value }) if Some(value) == receipt.new_rating100);
-                ("succeeded", receipt.new_rating100, confirmed)
+                ("succeeded", receipt.new_rating100, confirmed, None)
             }
         };
         result.push(Command {
             id,
             work_id: record.target_entity_id,
             status: status.into(),
+            reason,
             rating100,
             confirmed,
         });
@@ -374,6 +377,7 @@ fn check_facts(
         if command.id.trim().is_empty()
             || &command.work_id != target
             || command.status != "succeeded"
+            || command.reason.is_some()
             || command.rating100 != Some(rating)
             || !command.confirmed
         {

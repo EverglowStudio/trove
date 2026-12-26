@@ -58,6 +58,33 @@ final class InspectorViewController: UIViewController {
     private var starButtons: [UIButton] = []
     private let clearRatingButton = UIButton(type: .system)
     private let ratingBlockedLabel = UILabel()
+    #if TROVE_UI_SMOKE
+    private let reconcileButton = UIButton(type: .system)
+
+    private var unknownRatingID: String? {
+        guard currentActionCenter.unresolvedCount == 1,
+              let work = resolvedWorkIdForWrite,
+              let id = currentActionCenter.activeByEntity[work],
+              let command = currentActionCenter.commands[id],
+              command.commandId == id, command.targetEntityId == work,
+              command.actionKey == "work.rate", command.idempotentReconcilable,
+              case .unknownAwaitingReconcile = command.status else { return nil }
+        return id
+    }
+
+    private func refreshReconcileButton() {
+        reconcileButton.isHidden = unknownRatingID == nil
+        reconcileButton.accessibilityIdentifier = unknownRatingID.map { "trove.smoke.reconcile.\($0)" }
+    }
+
+    @objc private func reconcileRating() {
+        guard let id = unknownRatingID else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.unknownRatingID == id else { return }
+            _ = await self.host.dispatchAction(.reconcilePending)
+        }
+    }
+    #endif
 
     // Metadata fields, relations & members
     private let fieldsStack = UIStackView()
@@ -404,6 +431,12 @@ final class InspectorViewController: UIViewController {
         ratingBlockedLabel.accessibilityIdentifier = "trove.inspector.rating-blocked"
 
         let ratingInner = UIStackView(arrangedSubviews: [ratingHeaderRow, starsStack, ratingBlockedLabel])
+        #if TROVE_UI_SMOKE
+        reconcileButton.setTitle("Reconcile rating", for: .normal)
+        reconcileButton.addTarget(self, action: #selector(reconcileRating), for: .touchUpInside)
+        ratingInner.addArrangedSubview(reconcileButton)
+        refreshReconcileButton()
+        #endif
         ratingInner.axis = .vertical
         ratingInner.spacing = 6
         ratingInner.translatesAutoresizingMaskIntoConstraints = false
@@ -653,6 +686,9 @@ final class InspectorViewController: UIViewController {
     }
 
     private func renderRating(detail: InspectorDetail, snapshot: InspectorSnapshot) {
+        #if TROVE_UI_SMOKE
+        refreshReconcileButton()
+        #endif
         let rating = detail.rating100
         ratingValueLabel.text = Self.describeRating(rating)
 
@@ -758,6 +794,9 @@ final class InspectorViewController: UIViewController {
 
     private func applyActionCenterSnapshot(_ snapshot: ActionCenterSnapshot) {
         currentActionCenter = snapshot
+        #if TROVE_UI_SMOKE
+        refreshReconcileButton()
+        #endif
 
         // P1-7 + Sink 9a: Track in-flight Undo strictly until terminal state or cleared/replaced `latestUndo`,
         // then record consumption in Rust `InspectorSession` (never in a local Swift Set!).

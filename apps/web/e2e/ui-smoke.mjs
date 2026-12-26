@@ -168,6 +168,8 @@ function workspace(host, works) {
   let deadline;
   let rating = false;
   let commandId;
+  let reconciled = false;
+  let originalReason;
   const remaining = () => {
     const milliseconds = deadline - Date.now();
     assert(milliseconds > 0, "Smoke step deadline exceeded");
@@ -185,8 +187,20 @@ function workspace(host, works) {
         const [command] = last.commands;
         commandId ??= command.id;
         assert(commandId && command.id === commandId && command.work_id === works[target], "Rating command changed");
-        if (["queued", "pending", "unknown_awaiting_reconcile"].includes(command.status)) return false;
-        assert.equal(command.status, "succeeded", "Rating command failed");
+        if (command.status === "unknown_awaiting_reconcile") {
+          originalReason ??= command.reason;
+          const badge = page.getByTestId("action-uncertain-badge");
+          const reconcile = badge.getByRole("button", { name: "Reconcile", exact: true });
+          if (!reconciled && await reconcile.isVisible()) {
+            assert.equal(await badge.locator(".trove-badge").innerText({ timeout: remaining() }),
+              "1 awaiting verification", "Expected only the original rating to need reconciliation");
+            reconciled = true;
+            await reconcile.click({ timeout: remaining() });
+          }
+          return false;
+        }
+        if (["queued", "pending"].includes(command.status)) return false;
+        assert.equal(command.status, "succeeded", `Rating ${command.id} failed: ${command.reason}`);
         assert(command.confirmed && command.rating100 === stars * 20, "Invalid rating receipt");
       }
       return last.ready && await matches(last);
@@ -276,8 +290,13 @@ function workspace(host, works) {
         case "rate": {
           rating = true;
           await rate.click({ timeout: remaining() });
-          const { rust, ui } = await detail(target, true);
-          return { rust, ui: { title: ui.title, stars: ui.stars } };
+          try {
+            const { rust, ui } = await detail(target, true);
+            return { rust, ui: { title: ui.title, stars: ui.stars } };
+          } catch (cause) {
+            if (!originalReason) throw cause;
+            throw new Error(`Rating ${commandId} initially unknown: ${originalReason}. ${cause.message}`, { cause });
+          }
         }
         case "reopen": {
           await open(true);
@@ -319,7 +338,7 @@ async function exercise(host, launch) {
     }
   } catch (error) {
     failure = error;
-    console.error("Failed step", current, "last facts", driver?.last());
+    console.error("Failed step", current, "last facts", JSON.stringify(driver?.last()));
     await page.screenshot({ path: join(dir, "failure.png"), timeout: 2000 }).catch(console.error);
   }
   if (tracing) {
