@@ -1494,7 +1494,7 @@ async fn rejects_incompatible_presentation_definition_or_seed_digest_without_wri
     let owner = Owner::open("sqlite::memory:").await.unwrap();
     let library = Library::local(owner.clone(), "incompatible-presentation");
     let mut command = schema().command(library.space()).unwrap();
-    let (temp_id, indexed) = command
+    let (temp_id, indexed, unindexed) = command
         .mutations
         .iter_mut()
         .find_map(|mutation| {
@@ -1513,13 +1513,46 @@ async fn rejects_incompatible_presentation_definition_or_seed_digest_without_wri
             let indexed = definition.clone();
             assert_eq!(indexed["value_index"], true);
             definition["value_index"] = false.into();
-            Some((temp_id.clone(), indexed))
+            Some((temp_id.clone(), indexed, definition.clone()))
         })
         .unwrap();
+    // SchemaSet also writes the atomic definition after creating its Item.
+    let atomic = command
+        .mutations
+        .iter_mut()
+        .find_map(|mutation| {
+            let ItemMutation::EditProperties {
+                item: ItemRef::Temp(id),
+                mutations,
+            } = mutation
+            else {
+                return None;
+            };
+            if id.as_str() != temp_id.as_str() {
+                return None;
+            }
+            mutations.iter_mut().find_map(|edit| match edit {
+                ItemPropertyMutation::MapSet {
+                    path,
+                    key,
+                    value: ItemPropertyValue::Atomic(value),
+                } if path.is_empty() && key.as_str() == SCHEMA_DEFINITION_PROPERTY => Some(value),
+                _ => None,
+            })
+        })
+        .expect("atomic presentation definition");
+    assert_eq!(*atomic, indexed);
+    *atomic = unindexed.clone();
+
     let installed = library
         .apply(command.command_id, None, command.mutations)
         .await
         .unwrap();
+    let id = installed.created_items[&temp_id].clone();
+    assert_eq!(
+        library.get(id.clone()).await.unwrap().properties[SCHEMA_DEFINITION_PROPERTY],
+        unindexed
+    );
     let before = library.state().await.unwrap();
     let catalog = library.catalog();
     assert_eq!(
@@ -1538,19 +1571,29 @@ async fn rejects_incompatible_presentation_definition_or_seed_digest_without_wri
             "fixture:edit-index".into(),
             None,
             vec![ItemMutation::EditProperties {
-                item: ItemRef::Id(installed.created_items[&temp_id].clone()),
+                item: ItemRef::Id(id.clone()),
                 mutations: vec![ItemPropertyMutation::MapSet {
                     path: Vec::new(),
                     key: SCHEMA_DEFINITION_PROPERTY.into(),
-                    value: ItemPropertyValue::Atomic(indexed),
+                    value: ItemPropertyValue::Atomic(indexed.clone()),
                 }],
             }],
         )
         .await
         .unwrap();
+    assert_eq!(
+        library.get(id).await.unwrap().properties[SCHEMA_DEFINITION_PROPERTY],
+        indexed
+    );
     let before = library.state().await.unwrap();
-    assert!(catalog.initialize().await.is_err());
-    assert!(catalog.initialize_verified().await.is_err());
+    assert_eq!(
+        catalog.initialize().await.unwrap_err().code,
+        ErrorCode::Aborted
+    );
+    assert_eq!(
+        catalog.initialize_verified().await.unwrap_err().code,
+        ErrorCode::Aborted
+    );
     assert_eq!(library.state().await.unwrap(), before);
     drop(library);
     owner.close().await.unwrap();
