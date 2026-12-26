@@ -79,7 +79,7 @@ async fn remote_management_revocation_blocks_nas_imports_but_keeps_browsing() {
         .initialize()
         .await
         .unwrap();
-    let pair = pair_with_consumer(&h.host, h.temporary.path(), Some(stop.clone())).await;
+    let pair = pair_with_consumer(&h.host, h.temporary.path(), true).await;
     let local = TroveLibrary::from_host(pair.mac.clone(), WORKSPACE.into(), LibraryLocation::Local)
         .await
         .unwrap();
