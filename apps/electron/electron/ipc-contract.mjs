@@ -682,9 +682,10 @@ export function validateSetViewportAnchorRequest(request) {
     throw new TypeError("visibleRowIds must be an array of at most 2048 row IDs");
   }
   const visibleRowIds = rawVisible.map((id, i) => assertNonEmptyString(id, `visibleRowIds[${i}]`));
-  const rawOffset = request.pixelOffset ?? request.pixel_offset ?? null;
-  const pixelOffset =
-    rawOffset == null ? null : assertFiniteNonNegative(rawOffset, "pixelOffset");
+  const pixelOffset = request.pixelOffset ?? request.pixel_offset ?? null;
+  if (pixelOffset !== null && !Number.isFinite(pixelOffset)) {
+    throw new TypeError("pixelOffset must be a finite number or null");
+  }
   return {
     paneId,
     firstVisibleRowId,

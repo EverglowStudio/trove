@@ -2415,6 +2415,7 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
     const harness = createMockFfiHarness();
     const origFromLibrary = harness.bindings.trove_ffi.TroveUiApp.fromLibrary;
     const parityCalls = [];
+    const anchorOffsets = [];
 
     harness.bindings.trove_ffi.TroveUiApp.fromLibrary = (lib, nodeId, cmdPath) => {
       const app = origFromLibrary(lib, nodeId, cmdPath);
@@ -2469,7 +2470,12 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
       };
       app.openBatchViewJson = async (paneId, batchContextJson) => {
         parityCalls.push({ op: "openBatchViewJson", paneId, batchContextJson });
-        return app.openView(paneId, "batch");
+        const view = await app.openView(paneId, "batch");
+        view.setViewportAnchor = async (_firstVisibleRowId, _visibleRowIds, pixelOffset) => {
+          anchorOffsets.push(pixelOffset);
+          return view.snapshot();
+        };
+        return view;
       };
       app.resolveViewReferenceJson = async (viewId) => {
         parityCalls.push({ op: "resolveViewReferenceJson", viewId });
@@ -2516,12 +2522,19 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
       paneId: "vs-batch",
       batchContext: { run_command_id: "run-9", work_ids: ["w-1", "w-2"] },
     });
-    await host.setViewportAnchor({
+    const anchor = {
       paneId: "vs-batch",
       firstVisibleRowId: "row-1",
       visibleRowIds: ["row-1", "row-2"],
-      pixelOffset: 12,
-    });
+    };
+    for (const pixelOffset of [-12.5, 0, 12.25, null]) {
+      await host.setViewportAnchor({ ...anchor, pixelOffset });
+    }
+    await host.setViewportAnchor(anchor);
+    for (const pixelOffset of [NaN, Infinity, -Infinity, "12"]) {
+      await expect(host.setViewportAnchor({ ...anchor, pixelOffset })).rejects.toThrow("pixelOffset");
+    }
+    expect(anchorOffsets).toEqual([-12.5, 0, 12.25, null, null]);
     await host.reloadViewDefinition({ paneId: "vs-batch", viewId: "recent_imports" });
     await host.dispatchViewRowAction({
       paneId: "vs-batch",
