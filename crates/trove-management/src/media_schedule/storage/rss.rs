@@ -7,17 +7,21 @@ use super::{
 };
 use crate::{
     Error, ManagementStore, Result,
-    media_schedule::{Preferences, Scope, id},
+    media_schedule::{Episode, Preferences, Scope, id},
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use tokio::sync::Notify;
+
 use trove_core::library::catalog::{
     ExternalId, SubscriptionConfig, SubscriptionDraft, SubscriptionFilters, SubscriptionKind,
     SubscriptionRoute,
 };
 use weft_core::CancellationToken;
 
+pub const RSS_INTERVAL_MS: i64 = 15 * 60 * 1000;
+const CALENDAR_LIMIT: usize = 256;
 pub(super) const SOURCE: &str = "media-rss";
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -25,12 +29,31 @@ pub enum RssScope {
     Paused,
     All,
     Season(u32),
+    NewEpisodes,
+    NewSeason(u32),
 }
 
 #[derive(Serialize, Deserialize)]
 pub(in crate::media_schedule) struct Grant {
     pub(super) url: String,
     scope: RssScope,
+    // None is an explicit absence of local scheduling consent.
+    next_poll_ms: Option<i64>,
+    #[serde(default)]
+    baseline_pending: bool,
+    #[serde(default)]
+    highest: BTreeMap<u32, u32>,
+    #[serde(default)]
+    calendar: Vec<RssEpisode>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RssEpisode {
+    pub episode: Episode,
+    pub first_seen_ms: i64,
+    pub published_at_ms: Option<i64>,
+    #[serde(skip)]
+    pub published: bool,
 }
 
 pub struct LocalRss {
@@ -38,6 +61,11 @@ pub struct LocalRss {
     pub title: String,
     pub origin: String,
     pub scope: RssScope,
+    pub next_poll_ms: Option<i64>,
+    pub height: Option<u16>,
+    pub subtitle_group: Option<String>,
+    pub simplified_chinese: bool,
+    pub calendar: Vec<RssEpisode>,
 }
 
 fn catalog(e: weft_core::ConnectError) -> Error {
@@ -86,15 +114,21 @@ pub(super) fn authorized(state: &State, item: &SubscriptionItem) -> Result<()> {
 }
 
 impl RssScope {
-    fn preferences(self) -> Result<Preferences> {
-        let mut p = Preferences::online_only();
+    fn new_only(self) -> bool {
+        matches!(self, Self::NewEpisodes | Self::NewSeason(_))
+    }
+
+    fn apply(self, p: &mut Preferences, known: &[Episode]) -> Result<()> {
+        p.set_scope(None, Scope::Off, &[]);
         match self {
             Self::Paused => {}
             Self::All => p.set_scope(None, Scope::All, &[]),
             Self::Season(n @ 1..=999) => p.set_scope(Some(n), Scope::All, &[]),
+            Self::NewEpisodes => p.set_scope(None, Scope::New, known),
+            Self::NewSeason(n @ 1..=999) => p.set_scope(Some(n), Scope::New, known),
             _ => return Err(Error::Invalid("invalid season")),
         }
-        Ok(p)
+        Ok(())
     }
 }
 
@@ -115,7 +149,8 @@ impl LocalRss {
             return Err(Error::Invalid("invalid series title"));
         }
         let url = endpoint(&url)?.to_string();
-        let prefs = scope.preferences()?;
+        let mut prefs = Preferences::online_only();
+        scope.apply(&mut prefs, &[])?;
         let library = store.library(workspace)?;
         library.catalog().initialize().await.map_err(catalog)?;
         let draft = SubscriptionDraft {
@@ -150,7 +185,14 @@ impl LocalRss {
                 binding(state, item)?;
             } else {
                 state.revision = item.revision;
-                state.rss = Some(Grant { url, scope });
+                state.rss = Some(Grant {
+                    url,
+                    scope,
+                    next_poll_ms: None,
+                    baseline_pending: scope.new_only(),
+                    highest: Default::default(),
+                    calendar: vec![],
+                });
                 state.preferences = Some(prefs);
             }
             Ok(item.item_id.clone())
@@ -182,11 +224,26 @@ impl LocalRss {
                         let Ok(grant) = binding(state, item) else {
                             return Ok(None);
                         };
+                        let prefs = state.preferences.as_ref().ok_or(Error::Schema)?;
+                        let mut calendar = grant.calendar.clone();
+                        for row in &mut calendar {
+                            let prefix = format!("{}:{}:", row.episode.season, row.episode.number);
+                            row.published = state
+                                .slots
+                                .range(prefix.clone()..)
+                                .take_while(|(key, _)| key.starts_with(&prefix))
+                                .any(|(_, slot)| slot.published.is_some());
+                        }
                         Ok(Some(Self {
                             id: item.item_id.clone(),
                             title: item.subscription.title.clone(),
                             origin: endpoint(&grant.url)?.origin().ascii_serialization(),
                             scope: grant.scope,
+                            next_poll_ms: grant.next_poll_ms,
+                            height: prefs.height,
+                            subtitle_group: prefs.subtitle_group.clone(),
+                            simplified_chinese: prefs.simplified_chinese,
+                            calendar,
                         }))
                     })
                     .await?;
@@ -200,17 +257,175 @@ impl LocalRss {
     }
 }
 
+/// Update the local calendar and freeze the first successful scan before selection.
+/// Retain season maxima independently of the bounded UI history.
+pub(super) fn record(
+    state: &mut State,
+    episodes: impl Iterator<Item = (Episode, Option<i64>)>,
+    now: i64,
+) -> Result<()> {
+    let Some(grant) = state.rss.as_mut() else {
+        return Ok(());
+    };
+    for (episode, published_at_ms) in episodes {
+        if published_at_ms.is_none_or(|date| date <= now) {
+            let high = grant.highest.entry(episode.season).or_default();
+            *high = (*high).max(episode.number);
+        }
+        if let Some(row) = grant.calendar.iter_mut().find(|r| r.episode == episode) {
+            if let Some(date) = published_at_ms {
+                row.published_at_ms = Some(row.published_at_ms.map_or(date, |old| old.min(date)));
+            }
+        } else {
+            grant.calendar.push(RssEpisode {
+                episode,
+                first_seen_ms: now,
+                published_at_ms,
+                published: false,
+            });
+        }
+    }
+    // Keep the newest episode numbers. An old entry on a long feed must not
+    // repeatedly reappear as newly discovered after it leaves the window.
+    grant.calendar.sort_by_key(|r| std::cmp::Reverse(r.episode));
+    grant.calendar.truncate(CALENDAR_LIMIT);
+    grant
+        .calendar
+        .sort_by_key(|r| std::cmp::Reverse(r.published_at_ms.unwrap_or(r.first_seen_ms)));
+    if grant.baseline_pending {
+        grant.scope.apply(
+            state.preferences.as_mut().ok_or(Error::Schema)?,
+            &grant.known(),
+        )?;
+        grant.baseline_pending = false;
+    }
+    Ok(())
+}
+
+impl Grant {
+    fn known(&self) -> Vec<Episode> {
+        self.highest
+            .iter()
+            .map(|(&season, &number)| Episode { season, number })
+            .collect()
+    }
+}
+
+impl LocalRss {
+    /// Run one serial foreground loop per host workspace. The callback must use
+    /// refresh_due_rss, which claims a deadline atomically across observers.
+    pub async fn run<F, Fut>(
+        store: &ManagementStore,
+        workspace: &str,
+        stop: &CancellationToken,
+        wake: &Notify,
+        mut refresh: F,
+    ) -> Result<()>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        if cfg!(target_os = "tvos") {
+            return Err(Error::Disabled);
+        }
+        while !stop.is_cancelled() {
+            let rows = Self::list(store, workspace).await?;
+            let mut deadline = store.now_ms().saturating_add(RSS_INTERVAL_MS);
+            for row in rows {
+                if stop.is_cancelled() {
+                    return Ok(());
+                }
+                if row.scope == RssScope::Paused {
+                    continue;
+                }
+                let Some(due) = row.next_poll_ms else {
+                    continue;
+                };
+                let now = store.now_ms();
+                if due <= now {
+                    refresh(row.id).await;
+                    deadline = deadline.min(now.saturating_add(RSS_INTERVAL_MS));
+                } else {
+                    deadline = deadline.min(due)
+                }
+            }
+            let wait = deadline
+                .saturating_sub(store.now_ms())
+                .clamp(1, RSS_INTERVAL_MS) as u64;
+            tokio::select! {biased;
+                _=stop.cancelled()=>break,
+                _=wake.notified()=>{},
+                _=tokio::time::sleep(Duration::from_millis(wait))=>{},
+            }
+        }
+        Ok(())
+    }
+}
+
 impl MediaSchedule {
     pub async fn set_rss_scope(&self, scope: RssScope) -> Result<()> {
-        let prefs = scope.preferences()?;
         self.change(|state, item, _| {
             self.local_executor(item)?;
             binding(state, item)?;
-            state.rss.as_mut().ok_or(Error::Disabled)?.scope = scope;
-            state.preferences = Some(prefs);
+            let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
+            if grant.scope != scope {
+                scope.apply(
+                    state.preferences.as_mut().ok_or(Error::Schema)?,
+                    &grant.known(),
+                )?;
+                grant.scope = scope;
+                grant.baseline_pending = scope.new_only() && grant.highest.is_empty();
+            }
             Ok(())
         })
         .await
+    }
+
+    pub async fn set_rss_automatic(&self, enabled: bool) -> Result<()> {
+        self.change(|state, item, now| {
+            self.local_executor(item)?;
+            binding(state, item)?;
+            let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
+            if enabled {
+                grant.next_poll_ms.get_or_insert(now);
+            } else {
+                grant.next_poll_ms = None;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_rss_filters(
+        &self,
+        height: Option<u16>,
+        subtitle_group: Option<String>,
+        simplified_chinese: bool,
+    ) -> Result<()> {
+        if !matches!(height, None | Some(480 | 720 | 1080 | 2160)) {
+            return Err(Error::Invalid("unsupported RSS height"));
+        }
+        self.change(|state, item, _| {
+            self.local_executor(item)?;
+            binding(state, item)?;
+            let prefs = state.preferences.as_mut().ok_or(Error::Schema)?;
+            prefs.height = height;
+            prefs.subtitle_group = subtitle_group
+                .map(|g| g.trim().to_owned())
+                .filter(|g| !g.is_empty());
+            prefs.simplified_chinese = simplified_chinese;
+            prefs.validate()
+        })
+        .await
+    }
+
+    pub async fn refresh_due_rss(
+        &self,
+        staging: PathBuf,
+        probe: impl Into<crate::media_schedule::VideoProbe>,
+        stop: &CancellationToken,
+    ) -> Result<RefreshReport> {
+        self.check_rss(staging, probe, stop, true).await
     }
 
     pub async fn refresh_rss(
@@ -219,10 +434,28 @@ impl MediaSchedule {
         probe: impl Into<crate::media_schedule::VideoProbe>,
         stop: &CancellationToken,
     ) -> Result<RefreshReport> {
+        self.check_rss(staging, probe, stop, false).await
+    }
+
+    async fn check_rss(
+        &self,
+        staging: PathBuf,
+        probe: impl Into<crate::media_schedule::VideoProbe>,
+        stop: &CancellationToken,
+        scheduled: bool,
+    ) -> Result<RefreshReport> {
         let url = self
-            .change(|state, item, _| {
+            .change(|state, item, now| {
                 self.authorize_source(SOURCE, state, item)?;
-                endpoint(&binding(state, item)?.url)
+                super::publication::stopped(stop)?;
+                let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
+                if scheduled && grant.next_poll_ms.is_none_or(|due| due > now) {
+                    return Err(Error::Disabled);
+                }
+                if grant.next_poll_ms.is_some() {
+                    grant.next_poll_ms = Some(now.saturating_add(RSS_INTERVAL_MS));
+                }
+                endpoint(&grant.url)
             })
             .await?;
         self.store

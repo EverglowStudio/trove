@@ -17,7 +17,7 @@ pub use storage::{
     MediaSchedule,
     http::{Download, EpisodeMatch, FeedEntry, HttpFeed},
     refresh::RefreshReport,
-    rss::{LocalRss, RssScope},
+    rss::{LocalRss, RSS_INTERVAL_MS, RssEpisode, RssScope},
 };
 
 /// Native verifier selected by the Host. External commands are unavailable on iOS.

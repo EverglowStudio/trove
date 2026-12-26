@@ -198,11 +198,10 @@ impl MediaSchedule {
         let authorize = |state: &mut State, item: &SubscriptionItem, _: i64| {
             stopped(stop)?;
             self.authorize_source(&claim.release.source, state, item)?;
-            if !state
-                .preferences
-                .as_ref()
-                .is_some_and(|p| p.includes(claim.target.episode))
-            {
+            if !state.preferences.as_ref().is_some_and(|p| {
+                p.includes(claim.target.episode)
+                    && p.select(std::slice::from_ref(&claim.release)).is_some()
+            }) {
                 return Err(Error::Disabled);
             }
             if state

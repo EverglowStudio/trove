@@ -98,26 +98,45 @@ impl HttpFeed {
         stop: &CancellationToken,
     ) -> Result<RefreshReport> {
         let entries = self.poll(s, stop).await?;
-        let (series, prefs) = s
+        let series = s
             .change(|state, item, _| {
                 self.authorized(s, state, item)?;
-                Ok((
-                    item.subscription.title.clone(),
-                    state.preferences.clone().ok_or(Error::Disabled)?,
-                ))
+                Ok(item.subscription.title.clone())
             })
             .await?;
         let mut report = RefreshReport {
             discovered: entries.len(),
             ..Default::default()
         };
-        let mut selected = BTreeMap::new();
+        let mut matched = Vec::new();
         for entry in entries {
             let Some(m) = EpisodeMatch::from_release_name(&series, season, &entry.title) else {
                 report.unmatched += 1;
                 continue;
             };
-            if !prefs.includes(m.target.episode)
+            matched.push((entry, m));
+        }
+        let (prefs, now) = s
+            .change(|state, item, now| {
+                self.authorized(s, state, item)?;
+                super::publication::stopped(stop)?;
+                if item.subscription.title != series {
+                    return Err(Error::Conflict);
+                }
+                super::rss::record(
+                    state,
+                    matched
+                        .iter()
+                        .map(|(entry, m)| (m.target.episode, entry.published_at_ms)),
+                    now,
+                )?;
+                Ok((state.preferences.clone().ok_or(Error::Disabled)?, now))
+            })
+            .await?;
+        let mut selected = BTreeMap::new();
+        for (entry, m) in matched {
+            if entry.published_at_ms.is_some_and(|date| date > now)
+                || !prefs.includes(m.target.episode)
                 || prefs.select(&[self.candidate(&entry, &m)]).is_none()
             {
                 report.skipped += 1;

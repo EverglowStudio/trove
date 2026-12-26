@@ -22,6 +22,8 @@ struct Channel {
 }
 #[derive(Deserialize)]
 struct Entry {
+    #[serde(rename = "pubDate")]
+    pub_date: Option<String>,
     guid: Option<String>,
     title: String,
     enclosure: Option<Enclosure>,
@@ -47,6 +49,7 @@ pub struct HttpFeed {
 }
 
 pub struct FeedEntry {
+    pub(super) published_at_ms: Option<i64>,
     pub title: String,
     pub guid: String,
     url: Url,
@@ -201,7 +204,13 @@ impl HttpFeed {
             .to_hex()
             .to_string();
             if seen.insert(object.clone()) {
+                let published_at_ms = entry
+                    .pub_date
+                    .as_deref()
+                    .and_then(|date| rc_zip::chrono::DateTime::parse_from_rfc2822(date.trim()).ok())
+                    .map(|date| date.timestamp_millis());
                 entries.push(FeedEntry {
+                    published_at_ms,
                     title: entry.title,
                     guid,
                     url,
