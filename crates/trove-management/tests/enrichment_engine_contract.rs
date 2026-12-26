@@ -5876,7 +5876,6 @@ async fn lane_a_body_preserves_selected_summary_credit_and_undo() {
     .await;
     let work = &ids[0];
     let media = library.media();
-    media.initialize_metadata().await.unwrap();
     media
         .apply_metadata(
             work,
