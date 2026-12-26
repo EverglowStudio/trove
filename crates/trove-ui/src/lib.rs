@@ -182,7 +182,8 @@ pub use coordinator::{
 };
 #[cfg(feature = "flight-recording")]
 pub use coordinator_recording::{
-    MAX_CAUSAL_EDGES, MAX_RETIRED_SESSIONS, a1_to_synthetic_action_script,
+    DEFAULT_MAX_RETIRED_BYTES, DEFAULT_MAX_RETIRED_EVENTS, MAX_CAUSAL_EDGES,
+    MAX_CONCURRENT_EXPORTS, MAX_RETIRED_SESSIONS, a1_to_synthetic_action_script,
 };
 pub use error::{
     MediaItemKind, PaneId, SplitId, TabId, UiDebounceDeadline, UiError, UiErrorCode, ViewSessionId,

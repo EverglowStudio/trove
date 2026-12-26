@@ -413,7 +413,20 @@ pub struct TroveUiCoordinator {
     view_panes: SessionGroup<PaneId, Arc<Engine<ViewSession>>>,
     media_panes: SessionGroup<PaneId, Arc<Engine<MediaStageSession>>>,
     inspector_panes: SessionGroup<PaneId, Arc<Engine<InspectorSession>>>,
-    pane_bridges: Mutex<BTreeMap<PaneId, Vec<BridgeHandle>>>,
+    #[cfg(feature = "flight-recording")]
+    view_route_group: SessionGroup<u64, Arc<Engine<ViewSession>>>,
+    #[cfg(feature = "flight-recording")]
+    media_route_group: SessionGroup<u64, Arc<Engine<MediaStageSession>>>,
+    #[cfg(feature = "flight-recording")]
+    inspector_route_group: SessionGroup<u64, Arc<Engine<InspectorSession>>>,
+    #[cfg(feature = "flight-recording")]
+    action_route_group: SessionGroup<u64, Arc<Engine<ActionCenter>>>,
+    #[cfg(feature = "flight-recording")]
+    workspace_route_group: SessionGroup<u64, Arc<Engine<WorkspaceSession>>>,
+    #[cfg(feature = "flight-recording")]
+    pane_bridges: Mutex<BTreeMap<u64, Vec<BridgeHandle>>>,
+    #[cfg(not(feature = "flight-recording"))]
+    pane_bridges: Mutex<BTreeMap<(&'static str, PaneId), Vec<BridgeHandle>>>,
     core_bridges: Mutex<Vec<BridgeHandle>>,
     scoped_calls: ScopedCallHub<(), ()>,
     next_command_seq: Arc<AtomicU64>,
@@ -422,6 +435,8 @@ pub struct TroveUiCoordinator {
     retained_close_errors: Mutex<Vec<String>>,
     #[cfg(feature = "flight-recording")]
     recording: Arc<Mutex<crate::coordinator_recording::CoordinatorRecording>>,
+    #[cfg(feature = "flight-recording")]
+    export_semaphore: tokio::sync::Semaphore,
     closed: AtomicBool,
 }
 
@@ -441,201 +456,330 @@ impl TroveUiCoordinator {
             SessionGroup::new();
         let scoped_calls = ScopedCallHub::new();
         #[cfg(feature = "flight-recording")]
+        let view_route_group: SessionGroup<u64, Arc<Engine<ViewSession>>> = SessionGroup::new();
+        #[cfg(feature = "flight-recording")]
+        let media_route_group: SessionGroup<u64, Arc<Engine<MediaStageSession>>> =
+            SessionGroup::new();
+        #[cfg(feature = "flight-recording")]
+        let inspector_route_group: SessionGroup<u64, Arc<Engine<InspectorSession>>> =
+            SessionGroup::new();
+        #[cfg(feature = "flight-recording")]
+        let action_route_group: SessionGroup<u64, Arc<Engine<ActionCenter>>> = SessionGroup::new();
+        #[cfg(feature = "flight-recording")]
+        let workspace_route_group: SessionGroup<u64, Arc<Engine<WorkspaceSession>>> =
+            SessionGroup::new();
+        #[cfg(feature = "flight-recording")]
         let recording = Arc::new(Mutex::new(
             crate::coordinator_recording::CoordinatorRecording::new(),
         ));
+        #[cfg(feature = "flight-recording")]
+        let (conn_instance_id, ws_instance_id, action_instance_id) = {
+            let rec = recording.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                rec.connection.instance_id,
+                rec.workspace.instance_id,
+                rec.action_center.instance_id,
+            )
+        };
+        #[cfg(feature = "flight-recording")]
+        {
+            let _ = action_route_group.adopt_if_absent(action_instance_id, Arc::clone(&action_center));
+            let _ = workspace_route_group.adopt_if_absent(ws_instance_id, Arc::clone(&workspace));
+        }
 
         let mut core_bridges = Vec::new();
 
         // Bridge 1 (Sink 3 & 9a): ActionCenter -> InspectorGroup & ViewGroup
         if let Ok(builder) = Bridge::from_engine(&action_center, 0) {
-            let insp_group = inspector_panes.clone();
-            let view_group = view_panes.clone();
             let insp_table = Arc::new(action_center_to_inspector_routes());
             let view_table = Arc::new(action_center_to_view_routes());
             #[cfg(feature = "flight-recording")]
-            let builder = {
-                let rec = Arc::clone(&recording);
-                let source_instance = rec
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .action_center
-                    .instance_id;
-                builder.on_causal_delivery(move |event| {
-                    let rule = event.rule;
-                    crate::coordinator_recording::record_bridge_event(
-                        &rec,
-                        source_instance,
-                        event,
-                        |guard, key| {
-                            let pane_id = key?;
-                            if rule == "action_center->inspectors" {
-                                guard.active_inspectors.get(pane_id).map(|m| m.instance_id)
-                            } else {
-                                guard.active_views.get(pane_id).map(|m| m.instance_id)
+            let handle = {
+                let insp_group = inspector_route_group.clone();
+                let view_group = view_route_group.clone();
+                let tracker =
+                    crate::coordinator_recording::BridgeDeliveryTracker::new(Arc::clone(&recording));
+                let tracker_insp = tracker.clone();
+                let tracker_view = tracker.clone();
+                let tracker_obs = tracker.clone();
+                builder
+                    .on_causal_delivery(move |event| {
+                        tracker_obs.finish_item(action_instance_id, event);
+                    })
+                    .route_to_group(
+                        "action_center->inspectors",
+                        insp_group.clone(),
+                        false,
+                        move |fact| {
+                            let intents = insp_table.evaluate(fact);
+                            if intents.is_empty() {
+                                return Vec::new();
                             }
+                            let keys = insp_group.keys();
+                            tracker_insp.begin_mapped(&keys, |rec, ti| {
+                                if rec.is_active_inspector(ti) {
+                                    intents.clone()
+                                } else {
+                                    Vec::new()
+                                }
+                            })
                         },
-                    );
-                })
+                    )
+                    .route_to_group(
+                        "action_center->views",
+                        view_group.clone(),
+                        false,
+                        move |fact| {
+                            let intents = view_table.evaluate(fact);
+                            if intents.is_empty() {
+                                return Vec::new();
+                            }
+                            let keys = view_group.keys();
+                            tracker_view.begin_mapped(&keys, |rec, ti| {
+                                if rec.is_active_view(ti) {
+                                    intents.clone()
+                                } else {
+                                    Vec::new()
+                                }
+                            })
+                        },
+                    )
+                    .start()
             };
-            let handle = builder
-                .route_to_group(
-                    "action_center->inspectors",
-                    insp_group.clone(),
-                    false,
-                    move |fact| {
-                        let intents = insp_table.evaluate(fact);
-                        if intents.is_empty() {
-                            return Vec::new();
-                        }
-                        let mut out = Vec::new();
-                        for key in insp_group.keys() {
-                            for intent in &intents {
-                                out.push((key.clone(), intent.clone()));
+            #[cfg(not(feature = "flight-recording"))]
+            let handle = {
+                let insp_group = inspector_panes.clone();
+                let view_group = view_panes.clone();
+                builder
+                    .route_to_group(
+                        "action_center->inspectors",
+                        insp_group.clone(),
+                        false,
+                        move |fact| {
+                            let intents = insp_table.evaluate(fact);
+                            if intents.is_empty() {
+                                return Vec::new();
                             }
-                        }
-                        out
-                    },
-                )
-                .route_to_group(
-                    "action_center->views",
-                    view_group.clone(),
-                    false,
-                    move |fact| {
-                        let intents = view_table.evaluate(fact);
-                        if intents.is_empty() {
-                            return Vec::new();
-                        }
-                        let mut out = Vec::new();
-                        for key in view_group.keys() {
-                            for intent in &intents {
-                                out.push((key.clone(), intent.clone()));
+                            let mut out = Vec::new();
+                            for key in insp_group.keys() {
+                                for intent in &intents {
+                                    out.push((key.clone(), intent.clone()));
+                                }
                             }
-                        }
-                        out
-                    },
-                )
-                .start();
+                            out
+                        },
+                    )
+                    .route_to_group(
+                        "action_center->views",
+                        view_group.clone(),
+                        false,
+                        move |fact| {
+                            let intents = view_table.evaluate(fact);
+                            if intents.is_empty() {
+                                return Vec::new();
+                            }
+                            let mut out = Vec::new();
+                            for key in view_group.keys() {
+                                for intent in &intents {
+                                    out.push((key.clone(), intent.clone()));
+                                }
+                            }
+                            out
+                        },
+                    )
+                    .start()
+            };
             core_bridges.push(handle);
         }
 
         // Bridge 2 (Sink 8): Workspace audio ownership mutex -> all MediaStage panes
         if let Ok(builder) = Bridge::from_engine(&workspace, 0) {
-            let media_group = media_panes.clone();
             #[cfg(feature = "flight-recording")]
-            let builder = {
-                let rec = Arc::clone(&recording);
-                let source_instance = rec
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .workspace
-                    .instance_id;
-                builder.on_causal_delivery(move |event| {
-                    crate::coordinator_recording::record_bridge_event(
-                        &rec,
-                        source_instance,
-                        event,
-                        |guard, key| guard.active_media.get(key?).map(|m| m.instance_id),
-                    );
-                })
-            };
-            let handle = builder
-                .route_to_group(
-                    "workspace.audio_mutex->media_panes",
-                    media_group.clone(),
-                    false,
-                    move |fact| match fact {
-                        WorkspaceFact::AudioOwnerChanged { active_pane_id, .. } => {
-                            let mut out = Vec::new();
-                            for pane_id in media_group.keys() {
-                                let is_owner = active_pane_id.as_deref() == Some(pane_id.as_str());
-                                out.push((
-                                    pane_id,
-                                    MediaStageIntent::SetAudioOwnership {
-                                        is_owner,
-                                        muted_by_coordinator: !is_owner,
-                                    },
-                                ));
+            let handle = {
+                let media_group = media_route_group.clone();
+                let tracker =
+                    crate::coordinator_recording::BridgeDeliveryTracker::new(Arc::clone(&recording));
+                let tracker_map = tracker.clone();
+                let tracker_obs = tracker.clone();
+                builder
+                    .on_causal_delivery(move |event| {
+                        tracker_obs.finish_item(ws_instance_id, event);
+                    })
+                    .route_to_group(
+                        "workspace.audio_mutex->media_panes",
+                        media_group.clone(),
+                        false,
+                        move |fact| match fact {
+                            WorkspaceFact::AudioOwnerChanged { active_pane_id, .. } => {
+                                let keys = media_group.keys();
+                                tracker_map.begin_mapped(&keys, |rec, ti| {
+                                    rec.active_media_pane_id(ti)
+                                        .map(|pane_id| {
+                                            let is_owner =
+                                                active_pane_id.as_deref() == Some(pane_id);
+                                            vec![MediaStageIntent::SetAudioOwnership {
+                                                is_owner,
+                                                muted_by_coordinator: !is_owner,
+                                            }]
+                                        })
+                                        .unwrap_or_default()
+                                })
                             }
-                            out
-                        }
-                        _ => Vec::new(),
-                    },
-                )
-                .start();
+                            _ => Vec::new(),
+                        },
+                    )
+                    .start()
+            };
+            #[cfg(not(feature = "flight-recording"))]
+            let handle = {
+                let media_group = media_panes.clone();
+                builder
+                    .route_to_group(
+                        "workspace.audio_mutex->media_panes",
+                        media_group.clone(),
+                        false,
+                        move |fact| match fact {
+                            WorkspaceFact::AudioOwnerChanged { active_pane_id, .. } => {
+                                let mut out = Vec::new();
+                                for pane_id in media_group.keys() {
+                                    let is_owner =
+                                        active_pane_id.as_deref() == Some(pane_id.as_str());
+                                    out.push((
+                                        pane_id,
+                                        MediaStageIntent::SetAudioOwnership {
+                                            is_owner,
+                                            muted_by_coordinator: !is_owner,
+                                        },
+                                    ));
+                                }
+                                out
+                            }
+                            _ => Vec::new(),
+                        },
+                    )
+                    .start()
+            };
             core_bridges.push(handle);
         }
 
         // Bridge 3 (Sink 4): Connection capability clamping & revocation -> ActionCenter & ViewGroup + R4 Calls
         if let Ok(builder) = Bridge::from_engine(&connection, 0) {
-            let view_group = view_panes.clone();
             let view_table = Arc::new(connection_to_view_routes());
             let calls_for_revoke = scoped_calls.clone();
             #[cfg(feature = "flight-recording")]
-            let builder = {
-                let rec = Arc::clone(&recording);
-                let source_instance = rec
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .connection
-                    .instance_id;
-                builder.on_causal_delivery(move |event| {
-                    let rule = event.rule;
-                    crate::coordinator_recording::record_bridge_event(
-                        &rec,
-                        source_instance,
-                        event,
-                        |guard, key| {
-                            if rule == "connection->views_and_calls" {
-                                guard.active_views.get(key?).map(|m| m.instance_id)
-                            } else {
-                                Some(guard.action_center.instance_id)
+            let handle = {
+                let action_group = action_route_group.clone();
+                let view_group = view_route_group.clone();
+                let action_table = Arc::new(connection_to_action_center_routes());
+                let tracker =
+                    crate::coordinator_recording::BridgeDeliveryTracker::new(Arc::clone(&recording));
+                let tracker_ac = tracker.clone();
+                let tracker_view = tracker.clone();
+                let tracker_obs = tracker.clone();
+                builder
+                    .on_causal_delivery(move |event| {
+                        tracker_obs.finish_item(conn_instance_id, event);
+                    })
+                    .route_to_group(
+                        "connection.caps->action_center",
+                        action_group,
+                        false,
+                        move |fact| {
+                            let intents = action_table.evaluate(fact);
+                            if intents.is_empty() {
+                                return Vec::new();
                             }
+                            tracker_ac.begin_mapped(&[action_instance_id], |_rec, _ti| {
+                                intents.clone()
+                            })
                         },
-                    );
-                })
+                    )
+                    .route_to_group(
+                        "connection->views_and_calls",
+                        view_group.clone(),
+                        false,
+                        move |fact| {
+                            match fact {
+                                ConnectionFact::CapabilitiesChanged {
+                                    revoked_capability_mask,
+                                    ..
+                                } if *revoked_capability_mask != 0 => {
+                                    let _ = calls_for_revoke
+                                        .revoke_capability(*revoked_capability_mask);
+                                }
+                                ConnectionFact::AuthorizationRevoked { .. } => {
+                                    let _ = calls_for_revoke.revoke_where(|_| true);
+                                }
+                                ConnectionFact::RouteInvalidated {
+                                    route_generation, ..
+                                } => {
+                                    let generation = *route_generation;
+                                    let _ = calls_for_revoke
+                                        .revoke_where(|scope| scope.generation < generation);
+                                }
+                                _ => {}
+                            }
+                            let intents = view_table.evaluate(fact);
+                            if intents.is_empty() {
+                                return Vec::new();
+                            }
+                            let keys = view_group.keys();
+                            tracker_view.begin_mapped(&keys, |rec, ti| {
+                                if rec.is_active_view(ti) {
+                                    intents.clone()
+                                } else {
+                                    Vec::new()
+                                }
+                            })
+                        },
+                    )
+                    .start()
             };
-            let handle = builder
-                .route_table_to(action_center.inbox(), connection_to_action_center_routes())
-                .route_to_group(
-                    "connection->views_and_calls",
-                    view_group.clone(),
-                    false,
-                    move |fact| {
-                        match fact {
-                            ConnectionFact::CapabilitiesChanged {
-                                revoked_capability_mask,
-                                ..
-                            } if *revoked_capability_mask != 0 => {
-                                let _ =
-                                    calls_for_revoke.revoke_capability(*revoked_capability_mask);
+            #[cfg(not(feature = "flight-recording"))]
+            let handle = {
+                let view_group = view_panes.clone();
+                builder
+                    .route_table_to(action_center.inbox(), connection_to_action_center_routes())
+                    .route_to_group(
+                        "connection->views_and_calls",
+                        view_group.clone(),
+                        false,
+                        move |fact| {
+                            match fact {
+                                ConnectionFact::CapabilitiesChanged {
+                                    revoked_capability_mask,
+                                    ..
+                                } if *revoked_capability_mask != 0 => {
+                                    let _ = calls_for_revoke
+                                        .revoke_capability(*revoked_capability_mask);
+                                }
+                                ConnectionFact::AuthorizationRevoked { .. } => {
+                                    let _ = calls_for_revoke.revoke_where(|_| true);
+                                }
+                                ConnectionFact::RouteInvalidated {
+                                    route_generation, ..
+                                } => {
+                                    let generation = *route_generation;
+                                    let _ = calls_for_revoke
+                                        .revoke_where(|scope| scope.generation < generation);
+                                }
+                                _ => {}
                             }
-                            ConnectionFact::AuthorizationRevoked { .. } => {
-                                let _ = calls_for_revoke.revoke_where(|_| true);
+                            let intents = view_table.evaluate(fact);
+                            if intents.is_empty() {
+                                return Vec::new();
                             }
-                            ConnectionFact::RouteInvalidated {
-                                route_generation, ..
-                            } => {
-                                let generation = *route_generation;
-                                let _ = calls_for_revoke
-                                    .revoke_where(|scope| scope.generation < generation);
+                            let mut out = Vec::new();
+                            for key in view_group.keys() {
+                                for intent in &intents {
+                                    out.push((key.clone(), intent.clone()));
+                                }
                             }
-                            _ => {}
-                        }
-                        let intents = view_table.evaluate(fact);
-                        if intents.is_empty() {
-                            return Vec::new();
-                        }
-                        let mut out = Vec::new();
-                        for key in view_group.keys() {
-                            for intent in &intents {
-                                out.push((key.clone(), intent.clone()));
-                            }
-                        }
-                        out
-                    },
-                )
-                .start();
+                            out
+                        },
+                    )
+                    .start()
+            };
             core_bridges.push(handle);
         }
 
@@ -647,6 +791,16 @@ impl TroveUiCoordinator {
             view_panes,
             media_panes,
             inspector_panes,
+            #[cfg(feature = "flight-recording")]
+            view_route_group,
+            #[cfg(feature = "flight-recording")]
+            media_route_group,
+            #[cfg(feature = "flight-recording")]
+            inspector_route_group,
+            #[cfg(feature = "flight-recording")]
+            action_route_group,
+            #[cfg(feature = "flight-recording")]
+            workspace_route_group,
             pane_bridges: Mutex::new(BTreeMap::new()),
             core_bridges: Mutex::new(core_bridges),
             scoped_calls,
@@ -656,6 +810,10 @@ impl TroveUiCoordinator {
             retained_close_errors: Mutex::new(Vec::new()),
             #[cfg(feature = "flight-recording")]
             recording,
+            #[cfg(feature = "flight-recording")]
+            export_semaphore: tokio::sync::Semaphore::new(
+                crate::coordinator_recording::MAX_CONCURRENT_EXPORTS,
+            ),
             closed: AtomicBool::new(false),
         }))
     }
@@ -692,8 +850,105 @@ impl TroveUiCoordinator {
         &self.scoped_calls
     }
 
-    /// Enable unified `RST4` flight recording across all coordinator-owned core and
-    /// active pane sessions using one shared monotonic `global_sequence` (R11/R12).
+    /// Current coordinator recording authorization generation (R13).
+    #[cfg(feature = "flight-recording")]
+    pub fn recording_auth_generation(&self) -> u64 {
+        self.recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .auth_generation
+            .load(Ordering::Acquire)
+    }
+
+    /// Whether flight recording is currently authorized and enabled on this coordinator.
+    #[cfg(feature = "flight-recording")]
+    pub fn is_flight_recording_enabled(&self) -> bool {
+        self.recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enabled
+    }
+
+    /// Configure global retired archive limits (session count, resident bytes including
+    /// indexes, and total event count), immediately evicting oldest archives if needed.
+    #[cfg(feature = "flight-recording")]
+    pub fn set_recording_archive_limits(
+        &self,
+        max_retired_sessions: usize,
+        max_retired_bytes: usize,
+        max_retired_events: u64,
+    ) {
+        self.recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_archive_limits(crate::coordinator_recording::ArchiveLimits {
+                max_retired_sessions,
+                max_retired_bytes,
+                max_retired_events,
+            });
+    }
+
+    /// Synchronously invalidate active exports, disable Bridge edge collection, wipe
+    /// retired archives/retiring entries/causal edges, and revoke every live engine
+    /// recorder (R13).
+    #[cfg(feature = "flight-recording")]
+    pub async fn revoke_flight_recording(&self) -> Result<(), rust_state::recording::FlightError> {
+        let targets = {
+            let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+            let mut targets = vec![
+                crate::coordinator_recording::CoordinatorEngineRef::Connection(Arc::clone(
+                    &self.connection,
+                )),
+                crate::coordinator_recording::CoordinatorEngineRef::Workspace(Arc::clone(
+                    &self.workspace,
+                )),
+                crate::coordinator_recording::CoordinatorEngineRef::ActionCenter(Arc::clone(
+                    &self.action_center,
+                )),
+                crate::coordinator_recording::CoordinatorEngineRef::Thumbnails(Arc::clone(
+                    &self.thumbnails,
+                )),
+            ];
+            for retiring in rec.retiring_sessions.values() {
+                targets.push(retiring.engine.clone());
+            }
+            for (_, engine) in self.view_panes.entries() {
+                targets.push(crate::coordinator_recording::CoordinatorEngineRef::View(
+                    engine,
+                ));
+            }
+            for (_, engine) in self.media_panes.entries() {
+                targets.push(crate::coordinator_recording::CoordinatorEngineRef::Media(
+                    engine,
+                ));
+            }
+            for (_, engine) in self.inspector_panes.entries() {
+                targets.push(
+                    crate::coordinator_recording::CoordinatorEngineRef::Inspector(engine),
+                );
+            }
+            rec.revoke_sync();
+            targets
+        };
+
+        let mut first_err = None;
+        for target in targets {
+            if let Err(err) = target.revoke().await
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Transactionally enable unified `RST4` flight recording across all coordinator-owned
+    /// core and active pane sessions using one shared monotonic `global_sequence` (R11/R12).
+    /// Publishes `enabled = true` only after every engine succeeds; any error or cancellation
+    /// rolls back and revokes all partially enabled engines.
     /// Management sessions (`RouteOps`, `SubscriptionOps`, `PortableManagementCore`)
     /// are never owned here and remain strictly `MetadataOnly`.
     #[cfg(feature = "flight-recording")]
@@ -701,107 +956,245 @@ impl TroveUiCoordinator {
         &self,
         mut config: rust_state::recording::FlightConfig,
     ) -> Result<(), rust_state::recording::FlightError> {
-        let (conn_meta, ws_meta, action_meta, thumb_meta, views, media, insp) = {
-            let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::coordinator_recording::CoordinatorEngineRef;
+
+        struct EnableRollbackGuard {
+            recording: Arc<Mutex<crate::coordinator_recording::CoordinatorRecording>>,
+            auth_gen: u64,
+            enabled: Vec<CoordinatorEngineRef>,
+            committed: bool,
+        }
+
+        impl Drop for EnableRollbackGuard {
+            fn drop(&mut self) {
+                if self.committed {
+                    return;
+                }
+                {
+                    let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+                    if rec.auth_generation.load(Ordering::Acquire) == self.auth_gen {
+                        rec.revoke_sync();
+                    }
+                }
+                let to_revoke = std::mem::take(&mut self.enabled);
+                if !to_revoke.is_empty()
+                    && let Ok(handle) = tokio::runtime::Handle::try_current()
+                {
+                    handle.spawn(async move {
+                        for target in to_revoke {
+                            let _ = target.revoke().await;
+                        }
+                    });
+                }
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum TargetSlot {
+            Connection,
+            Workspace,
+            ActionCenter,
+            Thumbnails,
+            View,
+            Media,
+            Inspector,
+        }
+
+        let (auth_gen, plan) = {
+            let rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+            if rec.enabled {
+                return Err(rust_state::recording::FlightError::PolicyRejected(
+                    "flight recording already enabled",
+                ));
+            }
+            let auth_gen = rec.auth_generation.load(Ordering::Acquire);
+            let mut plan: Vec<(
+                TargetSlot,
+                Option<PaneId>,
+                crate::coordinator_recording::SessionMeta,
+                CoordinatorEngineRef,
+            )> = vec![
+                (
+                    TargetSlot::Connection,
+                    None,
+                    rec.connection.clone(),
+                    CoordinatorEngineRef::Connection(Arc::clone(&self.connection)),
+                ),
+                (
+                    TargetSlot::Workspace,
+                    None,
+                    rec.workspace.clone(),
+                    CoordinatorEngineRef::Workspace(Arc::clone(&self.workspace)),
+                ),
+                (
+                    TargetSlot::ActionCenter,
+                    None,
+                    rec.action_center.clone(),
+                    CoordinatorEngineRef::ActionCenter(Arc::clone(&self.action_center)),
+                ),
+                (
+                    TargetSlot::Thumbnails,
+                    None,
+                    rec.thumbnails.clone(),
+                    CoordinatorEngineRef::Thumbnails(Arc::clone(&self.thumbnails)),
+                ),
+            ];
+            for (pid, m) in &rec.active_views {
+                if let Some(e) = self.view_panes.get(pid) {
+                    plan.push((
+                        TargetSlot::View,
+                        Some(pid.clone()),
+                        m.clone(),
+                        CoordinatorEngineRef::View(e),
+                    ));
+                }
+            }
+            for (pid, m) in &rec.active_media {
+                if let Some(e) = self.media_panes.get(pid) {
+                    plan.push((
+                        TargetSlot::Media,
+                        Some(pid.clone()),
+                        m.clone(),
+                        CoordinatorEngineRef::Media(e),
+                    ));
+                }
+            }
+            for (pid, m) in &rec.active_inspectors {
+                if let Some(e) = self.inspector_panes.get(pid) {
+                    plan.push((
+                        TargetSlot::Inspector,
+                        Some(pid.clone()),
+                        m.clone(),
+                        CoordinatorEngineRef::Inspector(e),
+                    ));
+                }
+            }
+            let session_count = plan.len().max(1);
+            let per_session_bytes =
+                (rec.archive_limits.max_retired_bytes / session_count).max(config.page_bytes.max(1));
+            config.max_session_bytes = config.max_session_bytes.min(per_session_bytes);
+            config.max_frame_bytes = config.max_frame_bytes.min(config.max_session_bytes);
+            let per_session_uncomp = (rec.archive_limits.max_retired_bytes / session_count)
+                .max(config.max_session_bytes);
+            config.max_retained_uncompressed_bytes = config
+                .max_retained_uncompressed_bytes
+                .min(per_session_uncomp);
+            let per_session_events =
+                usize::try_from((rec.archive_limits.max_retired_events / session_count as u64).max(1))
+                    .unwrap_or(usize::MAX);
+            config.max_retained_events = config.max_retained_events.min(per_session_events);
             config.global_sequence = Some(Arc::clone(&rec.global_sequence));
-            rec.config = config.clone();
-            rec.enabled = true;
-            let views: Vec<_> = rec
-                .active_views
-                .iter()
-                .filter_map(|(pid, m)| self.view_panes.get(pid).map(|e| (pid.clone(), m.clone(), e)))
-                .collect();
-            let media: Vec<_> = rec
-                .active_media
-                .iter()
-                .filter_map(|(pid, m)| {
-                    self.media_panes
-                        .get(pid)
-                        .map(|e| (pid.clone(), m.clone(), e))
-                })
-                .collect();
-            let insp: Vec<_> = rec
-                .active_inspectors
-                .iter()
-                .filter_map(|(pid, m)| {
-                    self.inspector_panes
-                        .get(pid)
-                        .map(|e| (pid.clone(), m.clone(), e))
-                })
-                .collect();
-            (
-                rec.connection.clone(),
-                rec.workspace.clone(),
-                rec.action_center.clone(),
-                rec.thumbnails.clone(),
-                views,
-                media,
-                insp,
-            )
+            (auth_gen, plan)
         };
 
-        crate::coordinator_recording::enable_engine_recording(&self.connection, &config, &conn_meta)
-            .await?;
-        crate::coordinator_recording::enable_engine_recording(&self.workspace, &config, &ws_meta)
-            .await?;
-        crate::coordinator_recording::enable_engine_recording(
-            &self.action_center,
-            &config,
-            &action_meta,
-        )
-        .await?;
-        crate::coordinator_recording::enable_engine_recording(
-            &self.thumbnails,
-            &config,
-            &thumb_meta,
-        )
-        .await?;
-        {
+        let mut guard = EnableRollbackGuard {
+            recording: Arc::clone(&self.recording),
+            auth_gen,
+            enabled: Vec::with_capacity(plan.len()),
+            committed: false,
+        };
+        let mut enabled_meta = Vec::with_capacity(plan.len());
+
+        for (slot, pid_opt, meta, eng) in plan {
+            if self
+                .recording
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .auth_generation
+                .load(Ordering::Acquire)
+                != auth_gen
+            {
+                let to_revoke = std::mem::take(&mut guard.enabled);
+                guard.committed = true;
+                for target in to_revoke {
+                    let _ = target.revoke().await;
+                }
+                return Err(rust_state::recording::FlightError::Revoked);
+            }
+            let zero_facts = eng.has_zero_facts();
+            if let Err(err) = eng.enable(&config, &meta).await {
+                let to_revoke = std::mem::take(&mut guard.enabled);
+                guard.committed = true;
+                {
+                    let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+                    if rec.auth_generation.load(Ordering::Acquire) == auth_gen {
+                        rec.revoke_sync();
+                    }
+                }
+                for target in to_revoke {
+                    let _ = target.revoke().await;
+                }
+                return Err(err);
+            }
+            guard.enabled.push(eng);
+            enabled_meta.push((slot, pid_opt, meta.instance_id, zero_facts));
+        }
+
+        let committed_ok = {
             let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-            rec.connection.recorded = true;
-            rec.workspace.recorded = true;
-            rec.action_center.recorded = true;
-            rec.thumbnails.recorded = true;
-        }
-        for (pid, meta, engine) in views {
-            crate::coordinator_recording::enable_engine_recording(&engine, &config, &meta).await?;
-            if let Some(entry) = self
-                .recording
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active_views
-                .get_mut(&pid)
-                && entry.instance_id == meta.instance_id
-            {
-                entry.recorded = true;
+            if rec.auth_generation.load(Ordering::Acquire) != auth_gen {
+                false
+            } else {
+                rec.config = config;
+                rec.enabled = true;
+                for (slot, pid_opt, instance_id, zero_facts) in enabled_meta {
+                    match (slot, pid_opt) {
+                        (TargetSlot::Connection, _) => {
+                            rec.connection.recorded = true;
+                            rec.connection.fact_cursor_baseline_zero = zero_facts;
+                        }
+                        (TargetSlot::Workspace, _) => {
+                            rec.workspace.recorded = true;
+                            rec.workspace.fact_cursor_baseline_zero = zero_facts;
+                        }
+                        (TargetSlot::ActionCenter, _) => {
+                            rec.action_center.recorded = true;
+                            rec.action_center.fact_cursor_baseline_zero = zero_facts;
+                        }
+                        (TargetSlot::Thumbnails, _) => {
+                            rec.thumbnails.recorded = true;
+                            rec.thumbnails.fact_cursor_baseline_zero = zero_facts;
+                        }
+                        (TargetSlot::View, Some(pid)) => {
+                            if let Some(entry) = rec.active_views.get_mut(&pid)
+                                && entry.instance_id == instance_id
+                            {
+                                entry.recorded = true;
+                                entry.fact_cursor_baseline_zero = zero_facts;
+                            }
+                        }
+                        (TargetSlot::Media, Some(pid)) => {
+                            if let Some(entry) = rec.active_media.get_mut(&pid)
+                                && entry.instance_id == instance_id
+                            {
+                                entry.recorded = true;
+                                entry.fact_cursor_baseline_zero = zero_facts;
+                            }
+                        }
+                        (TargetSlot::Inspector, Some(pid)) => {
+                            if let Some(entry) = rec.active_inspectors.get_mut(&pid)
+                                && entry.instance_id == instance_id
+                            {
+                                entry.recorded = true;
+                                entry.fact_cursor_baseline_zero = zero_facts;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                true
             }
-        }
-        for (pid, meta, engine) in media {
-            crate::coordinator_recording::enable_engine_recording(&engine, &config, &meta).await?;
-            if let Some(entry) = self
-                .recording
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active_media
-                .get_mut(&pid)
-                && entry.instance_id == meta.instance_id
-            {
-                entry.recorded = true;
+        };
+
+        if !committed_ok {
+            let to_revoke = std::mem::take(&mut guard.enabled);
+            guard.committed = true;
+            for target in to_revoke {
+                let _ = target.revoke().await;
             }
+            return Err(rust_state::recording::FlightError::Revoked);
         }
-        for (pid, meta, engine) in insp {
-            crate::coordinator_recording::enable_engine_recording(&engine, &config, &meta).await?;
-            if let Some(entry) = self
-                .recording
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active_inspectors
-                .get_mut(&pid)
-                && entry.instance_id == meta.instance_id
-            {
-                entry.recorded = true;
-            }
-        }
+        guard.committed = true;
         Ok(())
     }
 
@@ -851,148 +1244,145 @@ impl TroveUiCoordinator {
         meta: rust_state::recording::TapeMeta,
         authorized_logs: Vec<rust_state::recording::bundle::BundleLogEntry>,
     ) -> Result<rust_state::recording::bundle::RsBundle, rust_state::recording::FlightError> {
+        let auth_gen = self.recording_auth_generation();
+        self.export_bundle_with_auth(meta, auth_gen, authorized_logs)
+            .await
+    }
+
+    /// Freeze and export an `RSB1` multi-session bundle bound strictly to
+    /// `expected_auth_gen` (R11/R13). Fails closed with `FlightError::Revoked` if the
+    /// coordinator is disabled or revoked before, during, or right before returning.
+    #[cfg(feature = "flight-recording")]
+    pub async fn export_bundle_with_auth(
+        &self,
+        meta: rust_state::recording::TapeMeta,
+        expected_auth_gen: u64,
+        authorized_logs: Vec<rust_state::recording::bundle::BundleLogEntry>,
+    ) -> Result<rust_state::recording::bundle::RsBundle, rust_state::recording::FlightError> {
+        use crate::coordinator_recording::{CoordinatorEngineRef, CutConditions};
+
+        let _permit = self.export_semaphore.try_acquire().map_err(|_| {
+            rust_state::recording::FlightError::BudgetExceeded("max_concurrent_exports")
+        })?;
         let limits = rust_state::recording::ReplayLimits::default();
         let (
-            conn_meta,
-            ws_meta,
-            action_meta,
-            thumb_meta,
-            views,
-            media,
-            insp,
+            topo_start,
+            in_flight_start,
+            gseq_start,
+            retiring_start_empty,
+            archive_start_ok,
             retired,
-            causal_edges,
-            causal_edges_evicted,
-            retired_sessions_evicted,
+            to_export,
         ) = {
             let rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-            let views: Vec<_> = rec
-                .active_views
-                .iter()
-                .filter(|(_, m)| m.recorded)
-                .filter_map(|(pid, m)| self.view_panes.get(pid).map(|e| (m.clone(), e)))
-                .collect();
-            let media: Vec<_> = rec
-                .active_media
-                .iter()
-                .filter(|(_, m)| m.recorded)
-                .filter_map(|(pid, m)| self.media_panes.get(pid).map(|e| (m.clone(), e)))
-                .collect();
-            let insp: Vec<_> = rec
-                .active_inspectors
-                .iter()
-                .filter(|(_, m)| m.recorded)
-                .filter_map(|(pid, m)| self.inspector_panes.get(pid).map(|e| (m.clone(), e)))
-                .collect();
+            rec.validate_enabled_generation(expected_auth_gen)?;
+            let mut to_export = Vec::new();
+            if rec.connection.recorded {
+                to_export.push((
+                    rec.connection.clone(),
+                    CoordinatorEngineRef::Connection(Arc::clone(&self.connection)),
+                ));
+            }
+            if rec.workspace.recorded {
+                to_export.push((
+                    rec.workspace.clone(),
+                    CoordinatorEngineRef::Workspace(Arc::clone(&self.workspace)),
+                ));
+            }
+            if rec.action_center.recorded {
+                to_export.push((
+                    rec.action_center.clone(),
+                    CoordinatorEngineRef::ActionCenter(Arc::clone(&self.action_center)),
+                ));
+            }
+            if rec.thumbnails.recorded {
+                to_export.push((
+                    rec.thumbnails.clone(),
+                    CoordinatorEngineRef::Thumbnails(Arc::clone(&self.thumbnails)),
+                ));
+            }
+            for (pid, m) in &rec.active_views {
+                if m.recorded
+                    && let Some(e) = self.view_panes.get(pid)
+                {
+                    to_export.push((m.clone(), CoordinatorEngineRef::View(e)));
+                }
+            }
+            for (pid, m) in &rec.active_media {
+                if m.recorded
+                    && let Some(e) = self.media_panes.get(pid)
+                {
+                    to_export.push((m.clone(), CoordinatorEngineRef::Media(e)));
+                }
+            }
+            for (pid, m) in &rec.active_inspectors {
+                if m.recorded
+                    && let Some(e) = self.inspector_panes.get(pid)
+                {
+                    to_export.push((m.clone(), CoordinatorEngineRef::Inspector(e)));
+                }
+            }
+            for retiring in rec.retiring_sessions.values() {
+                if retiring.auth_generation == expected_auth_gen {
+                    to_export.push((retiring.meta.clone(), retiring.engine.clone()));
+                }
+            }
             (
-                rec.connection.clone(),
-                rec.workspace.clone(),
-                rec.action_center.clone(),
-                rec.thumbnails.clone(),
-                views,
-                media,
-                insp,
+                rec.topology_version,
+                rec.in_flight_deliveries.load(Ordering::Acquire),
+                rec.global_sequence.load(Ordering::Acquire),
+                rec.retiring_sessions.is_empty(),
+                rec.archive_failures.is_empty(),
                 rec.retired_sessions.iter().cloned().collect::<Vec<_>>(),
-                rec.causal_edges.iter().cloned().collect::<Vec<_>>(),
-                rec.causal_edges_evicted,
-                rec.retired_sessions_evicted,
+                to_export,
             )
         };
 
         let mut decoded = retired;
-        if conn_meta.recorded {
-            decoded.push(
-                crate::coordinator_recording::export_session_index(
-                    &self.connection,
-                    &conn_meta,
-                    None,
-                    meta.clone(),
-                    &limits,
-                )
-                .await?,
-            );
-        }
-        if ws_meta.recorded {
-            decoded.push(
-                crate::coordinator_recording::export_session_index(
-                    &self.workspace,
-                    &ws_meta,
-                    None,
-                    meta.clone(),
-                    &limits,
-                )
-                .await?,
-            );
-        }
-        if action_meta.recorded {
-            decoded.push(
-                crate::coordinator_recording::export_session_index(
-                    &self.action_center,
-                    &action_meta,
-                    None,
-                    meta.clone(),
-                    &limits,
-                )
-                .await?,
-            );
-        }
-        if thumb_meta.recorded {
-            decoded.push(
-                crate::coordinator_recording::export_session_index(
-                    &self.thumbnails,
-                    &thumb_meta,
-                    None,
-                    meta.clone(),
-                    &limits,
-                )
-                .await?,
-            );
-        }
-        for (m, engine) in views {
-            decoded.push(
-                crate::coordinator_recording::export_session_index(
-                    &engine,
-                    &m,
-                    None,
-                    meta.clone(),
-                    &limits,
-                )
-                .await?,
-            );
-        }
-        for (m, engine) in media {
-            decoded.push(
-                crate::coordinator_recording::export_session_index(
-                    &engine,
-                    &m,
-                    None,
-                    meta.clone(),
-                    &limits,
-                )
-                .await?,
-            );
-        }
-        for (m, engine) in insp {
-            decoded.push(
-                crate::coordinator_recording::export_session_index(
-                    &engine,
-                    &m,
-                    None,
-                    meta.clone(),
-                    &limits,
-                )
-                .await?,
-            );
+        for (m, engine) in to_export {
+            let exported = engine.export(&m, false, meta.clone(), &limits).await?;
+            self.recording
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .validate_enabled_generation(expected_auth_gen)?;
+            decoded.push(exported);
         }
 
-        Ok(crate::coordinator_recording::assemble_bundle(
+        // Capture causal edges AFTER freezing all sessions so cut-window consistency is verified.
+        let (causal_edges, conditions) = {
+            let rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+            rec.validate_enabled_generation(expected_auth_gen)?;
+            let topo_end = rec.topology_version;
+            let in_flight_end = rec.in_flight_deliveries.load(Ordering::Acquire);
+            let gseq_end = rec.global_sequence.load(Ordering::Acquire);
+            let retiring_end_empty = rec.retiring_sessions.is_empty();
+            let archive_end_ok = rec.archive_failures.is_empty();
+            let causal_edges: Vec<_> = rec.causal_edges.iter().cloned().collect();
+            let conditions = CutConditions {
+                topology_unchanged: topo_start == topo_end,
+                quiescent_in_flight: in_flight_start == 0 && in_flight_end == 0,
+                quiescent_global_seq: gseq_start == gseq_end,
+                no_retiring_sessions: retiring_start_empty && retiring_end_empty,
+                no_archive_failures: archive_start_ok && archive_end_ok,
+                causal_edges_evicted: rec.causal_edges_evicted,
+                retired_sessions_evicted: rec.retired_sessions_evicted,
+            };
+            (causal_edges, conditions)
+        };
+
+        let bundle = crate::coordinator_recording::assemble_bundle(
             meta,
             decoded,
             causal_edges,
-            causal_edges_evicted,
-            retired_sessions_evicted,
+            conditions,
             authorized_logs,
-        ))
+            &limits,
+        )?;
+        self.recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .validate_enabled_generation(expected_auth_gen)?;
+        Ok(bundle)
     }
 
     /// Project the A1 user behavior timeline (strictly `Origin::User` events only).
@@ -1061,10 +1451,47 @@ impl TroveUiCoordinator {
             });
         }
 
-        // Snapshot and archive any recorded panes about to be retired BEFORE reconcile
-        // initiates Engine close (R12: distinct session_instance_id per lifetime).
+        let mut retirement_errors = Vec::new();
+
+        // Generation-keyed retirement with final barrier, terminal export, and cancellation
+        // safety (R12/R13): stops new Bridge admissions before waiting for in-flight deliveries,
+        // keeps retiring sessions visible to concurrent exporters while awaiting terminal export,
+        // and records any archive failure or cancellation into `archive_failures` so M2 is never
+        // falsely certified.
         #[cfg(feature = "flight-recording")]
         {
+            use crate::coordinator_recording::{CoordinatorEngineRef, RetiringSessionMeta};
+
+            #[derive(Clone, Copy)]
+            enum RetireKind {
+                View,
+                Media,
+                Inspector,
+            }
+
+            struct RetireDropGuard {
+                recording: Arc<Mutex<crate::coordinator_recording::CoordinatorRecording>>,
+                auth_gen: u64,
+                pending_ids: BTreeSet<u64>,
+            }
+
+            impl Drop for RetireDropGuard {
+                fn drop(&mut self) {
+                    if self.pending_ids.is_empty() {
+                        return;
+                    }
+                    let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+                    if rec.auth_generation.load(Ordering::Acquire) != self.auth_gen {
+                        return;
+                    }
+                    for id in self.pending_ids.iter() {
+                        rec.retiring_sessions.remove(id);
+                        rec.archive_failures
+                            .push(format!("retirement cancelled for session instance {id}"));
+                    }
+                }
+            }
+
             let retiring_views: Vec<_> = self
                 .view_panes
                 .entries()
@@ -1083,82 +1510,172 @@ impl TroveUiCoordinator {
                 .into_iter()
                 .filter(|(k, _)| !topo.inspector_panes.contains(k))
                 .collect();
-            let limits = rust_state::recording::ReplayLimits::default();
-            let mut to_archive_views = Vec::new();
-            let mut to_archive_media = Vec::new();
-            let mut to_archive_insp = Vec::new();
-            let ended_seq = {
+
+            let (auth_gen, enabled, retiring_plan, bridge_ids, notify) = {
                 let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-                let ended = rec.global_sequence.load(Ordering::Acquire);
+                let auth_gen = rec.auth_generation.load(Ordering::Acquire);
+                let enabled = rec.enabled;
+                let notify = Arc::clone(&rec.delivery_notify);
+                let mut plan = Vec::new();
+                let mut bridge_ids = Vec::new();
+                if !retiring_views.is_empty()
+                    || !retiring_media.is_empty()
+                    || !retiring_inspectors.is_empty()
+                {
+                    rec.topology_version = rec.topology_version.saturating_add(1);
+                }
                 for (pid, engine) in retiring_views {
-                    if let Some(meta) = rec.active_views.remove(&pid)
-                        && meta.recorded
-                    {
-                        to_archive_views.push((meta, engine));
+                    if let Some(meta) = rec.active_views.remove(&pid) {
+                        bridge_ids.push(meta.instance_id);
+                        let eng_ref = CoordinatorEngineRef::View(engine);
+                        let was_recorded = enabled && meta.recorded;
+                        if was_recorded {
+                            rec.retiring_sessions.insert(
+                                meta.instance_id,
+                                RetiringSessionMeta {
+                                    meta: meta.clone(),
+                                    auth_generation: auth_gen,
+                                    engine: eng_ref.clone(),
+                                },
+                            );
+                        }
+                        plan.push((RetireKind::View, pid, meta, eng_ref, was_recorded));
                     }
                 }
                 for (pid, engine) in retiring_media {
-                    if let Some(meta) = rec.active_media.remove(&pid)
-                        && meta.recorded
-                    {
-                        to_archive_media.push((meta, engine));
+                    if let Some(meta) = rec.active_media.remove(&pid) {
+                        bridge_ids.push(meta.instance_id);
+                        let eng_ref = CoordinatorEngineRef::Media(engine);
+                        let was_recorded = enabled && meta.recorded;
+                        if was_recorded {
+                            rec.retiring_sessions.insert(
+                                meta.instance_id,
+                                RetiringSessionMeta {
+                                    meta: meta.clone(),
+                                    auth_generation: auth_gen,
+                                    engine: eng_ref.clone(),
+                                },
+                            );
+                        }
+                        plan.push((RetireKind::Media, pid, meta, eng_ref, was_recorded));
                     }
                 }
                 for (pid, engine) in retiring_inspectors {
-                    if let Some(meta) = rec.active_inspectors.remove(&pid)
-                        && meta.recorded
-                    {
-                        to_archive_insp.push((meta, engine));
+                    if let Some(meta) = rec.active_inspectors.remove(&pid) {
+                        bridge_ids.push(meta.instance_id);
+                        let eng_ref = CoordinatorEngineRef::Inspector(engine);
+                        let was_recorded = enabled && meta.recorded;
+                        if was_recorded {
+                            rec.retiring_sessions.insert(
+                                meta.instance_id,
+                                RetiringSessionMeta {
+                                    meta: meta.clone(),
+                                    auth_generation: auth_gen,
+                                    engine: eng_ref.clone(),
+                                },
+                            );
+                        }
+                        plan.push((RetireKind::Inspector, pid, meta, eng_ref, was_recorded));
                     }
                 }
-                ended
+                (auth_gen, enabled, plan, bridge_ids, notify)
             };
-            for (meta, engine) in to_archive_views {
-                if let Ok(decoded) = crate::coordinator_recording::export_session_index(
-                    &engine,
-                    &meta,
-                    Some(ended_seq),
-                    rust_state::recording::TapeMeta::default(),
-                    &limits,
-                )
-                .await
-                {
-                    self.recording
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push_retired(decoded);
+
+            let mut retired_bridges = Vec::new();
+            {
+                let mut map = self.pane_bridges.lock().unwrap_or_else(|e| e.into_inner());
+                for id in bridge_ids {
+                    if let Some(list) = map.remove(&id) {
+                        retired_bridges.extend(list);
+                    }
                 }
             }
-            for (meta, engine) in to_archive_media {
-                if let Ok(decoded) = crate::coordinator_recording::export_session_index(
-                    &engine,
-                    &meta,
-                    Some(ended_seq),
-                    rust_state::recording::TapeMeta::default(),
-                    &limits,
-                )
-                .await
-                {
-                    self.recording
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push_retired(decoded);
+            for (idx, b) in retired_bridges.into_iter().enumerate() {
+                let report = b.close().await;
+                if !report.is_clean() {
+                    retirement_errors.push(format!(
+                        "retired bridge #{idx} failed close: total_errors={}, errors={:?}",
+                        report.total_errors, report.errors
+                    ));
                 }
             }
-            for (meta, engine) in to_archive_insp {
-                if let Ok(decoded) = crate::coordinator_recording::export_session_index(
-                    &engine,
-                    &meta,
-                    Some(ended_seq),
-                    rust_state::recording::TapeMeta::default(),
-                    &limits,
-                )
-                .await
-                {
-                    self.recording
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push_retired(decoded);
+
+            let mut guard = RetireDropGuard {
+                recording: Arc::clone(&self.recording),
+                auth_gen,
+                pending_ids: retiring_plan
+                    .iter()
+                    .filter(|(_, _, _, _, rec)| *rec)
+                    .map(|(_, _, m, _, _)| m.instance_id)
+                    .collect(),
+            };
+            let limits = rust_state::recording::ReplayLimits::default();
+            for (kind, pid, meta, eng_ref, was_recorded) in retiring_plan {
+                let instance_id = meta.instance_id;
+                let drain_res = weft_core::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        {
+                            let rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+                            if rec.in_flight_by_target.get(&instance_id).copied().unwrap_or(0) == 0
+                            {
+                                return;
+                            }
+                        }
+                        notified.await;
+                    }
+                })
+                .await;
+
+                if was_recorded && enabled {
+                    let export_res = eng_ref
+                        .export(&meta, true, rust_state::recording::TapeMeta::default(), &limits)
+                        .await;
+                    guard.pending_ids.remove(&instance_id);
+                    let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+                    let still_valid =
+                        rec.enabled && rec.auth_generation.load(Ordering::Acquire) == auth_gen;
+                    if still_valid {
+                        rec.retiring_sessions.remove(&instance_id);
+                        if drain_res.is_err() {
+                            let msg = format!(
+                                "retirement barrier timed out for pane `{pid}` (instance {instance_id})"
+                            );
+                            rec.archive_failures.push(msg.clone());
+                            retirement_errors.push(msg);
+                        }
+                        match export_res {
+                            Ok(decoded) => rec.push_retired(decoded),
+                            Err(err) => {
+                                let msg = format!(
+                                    "archive retired pane `{pid}` (instance {instance_id}): {err}"
+                                );
+                                rec.archive_failures.push(msg.clone());
+                                retirement_errors.push(msg);
+                            }
+                        }
+                    } else {
+                        rec.retiring_sessions.remove(&instance_id);
+                    }
+                } else if drain_res.is_err() {
+                    let msg = format!(
+                        "retirement barrier timed out for pane `{pid}` (instance {instance_id})"
+                    );
+                    retirement_errors.push(msg);
+                }
+
+                match kind {
+                    RetireKind::View => {
+                        let _ = self.view_route_group.close_key(&instance_id);
+                    }
+                    RetireKind::Media => {
+                        let _ = self.media_route_group.close_key(&instance_id);
+                    }
+                    RetireKind::Inspector => {
+                        let _ = self.inspector_route_group.close_key(&instance_id);
+                    }
                 }
             }
         }
@@ -1183,82 +1700,244 @@ impl TroveUiCoordinator {
             })
             .map_err(|_| UiError::new(UiErrorCode::Closed, "inspector group closed"))?;
 
-        // Allocate fresh R12 session_instance_ids for newly spawned panes and enable
-        // recording if active before attaching per-pane Bridges.
+        // Register/repair R12 session metadata and route-group entries for ALL active panes
+        // (not only `change.spawned`), surface dynamic-pane enablement failures, and ensure
+        // idempotent per-instance Bridge attachment even after earlier cancellations (P1-8).
         #[cfg(feature = "flight-recording")]
         {
-            let (enabled, cfg, new_views, new_media, new_insp) = {
+            use crate::coordinator_recording::CoordinatorEngineRef;
+
+            #[derive(Clone, Copy)]
+            enum ActiveKind {
+                View,
+                Media,
+                Inspector,
+            }
+
+            let view_entries = self.view_panes.entries();
+            let media_entries = self.media_panes.entries();
+            let insp_entries = self.inspector_panes.entries();
+
+            let (auth_gen, enabled, cfg, to_adopt, to_enable) = {
                 let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-                let mut new_views = Vec::new();
-                for pid in &view_change.spawned {
-                    if let Some(engine) = self.view_panes.get(pid) {
+                let auth_gen = rec.auth_generation.load(Ordering::Acquire);
+                let enabled = rec.enabled;
+                let cfg = rec.config.clone();
+                let mut to_adopt = Vec::new();
+                let mut to_enable = Vec::new();
+
+                for (pid, engine) in &view_entries {
+                    let existing_meta = rec.active_views.get(pid).cloned();
+                    let stale_identity = existing_meta.as_ref().is_some_and(|m| {
+                        self.view_route_group
+                            .get(&m.instance_id)
+                            .is_some_and(|rg| !Arc::ptr_eq(&rg, engine))
+                    });
+                    if existing_meta.is_none() || stale_identity {
+                        rec.topology_version = rec.topology_version.saturating_add(1);
                         let meta = rec.alloc_pane("view");
                         rec.active_views.insert(pid.clone(), meta.clone());
-                        new_views.push((pid.clone(), meta, engine));
+                        to_adopt.push((
+                            ActiveKind::View,
+                            meta.instance_id,
+                            CoordinatorEngineRef::View(Arc::clone(engine)),
+                        ));
+                        if enabled {
+                            to_enable.push((
+                                ActiveKind::View,
+                                pid.clone(),
+                                meta,
+                                CoordinatorEngineRef::View(Arc::clone(engine)),
+                            ));
+                        }
+                    } else if let Some(meta) = existing_meta
+                        && self.view_route_group.get(&meta.instance_id).is_none()
+                    {
+                        to_adopt.push((
+                            ActiveKind::View,
+                            meta.instance_id,
+                            CoordinatorEngineRef::View(Arc::clone(engine)),
+                        ));
                     }
                 }
-                let mut new_media = Vec::new();
-                for pid in &media_change.spawned {
-                    if let Some(engine) = self.media_panes.get(pid) {
+                for (pid, engine) in &media_entries {
+                    let existing_meta = rec.active_media.get(pid).cloned();
+                    let stale_identity = existing_meta.as_ref().is_some_and(|m| {
+                        self.media_route_group
+                            .get(&m.instance_id)
+                            .is_some_and(|rg| !Arc::ptr_eq(&rg, engine))
+                    });
+                    if existing_meta.is_none() || stale_identity {
+                        rec.topology_version = rec.topology_version.saturating_add(1);
                         let meta = rec.alloc_pane("media_stage");
                         rec.active_media.insert(pid.clone(), meta.clone());
-                        new_media.push((pid.clone(), meta, engine));
+                        to_adopt.push((
+                            ActiveKind::Media,
+                            meta.instance_id,
+                            CoordinatorEngineRef::Media(Arc::clone(engine)),
+                        ));
+                        if enabled {
+                            to_enable.push((
+                                ActiveKind::Media,
+                                pid.clone(),
+                                meta,
+                                CoordinatorEngineRef::Media(Arc::clone(engine)),
+                            ));
+                        }
+                    } else if let Some(meta) = existing_meta
+                        && self.media_route_group.get(&meta.instance_id).is_none()
+                    {
+                        to_adopt.push((
+                            ActiveKind::Media,
+                            meta.instance_id,
+                            CoordinatorEngineRef::Media(Arc::clone(engine)),
+                        ));
                     }
                 }
-                let mut new_insp = Vec::new();
-                for pid in &inspector_change.spawned {
-                    if let Some(engine) = self.inspector_panes.get(pid) {
+                for (pid, engine) in &insp_entries {
+                    let existing_meta = rec.active_inspectors.get(pid).cloned();
+                    let stale_identity = existing_meta.as_ref().is_some_and(|m| {
+                        self.inspector_route_group
+                            .get(&m.instance_id)
+                            .is_some_and(|rg| !Arc::ptr_eq(&rg, engine))
+                    });
+                    if existing_meta.is_none() || stale_identity {
+                        rec.topology_version = rec.topology_version.saturating_add(1);
                         let meta = rec.alloc_pane("inspector");
                         rec.active_inspectors.insert(pid.clone(), meta.clone());
-                        new_insp.push((pid.clone(), meta, engine));
+                        to_adopt.push((
+                            ActiveKind::Inspector,
+                            meta.instance_id,
+                            CoordinatorEngineRef::Inspector(Arc::clone(engine)),
+                        ));
+                        if enabled {
+                            to_enable.push((
+                                ActiveKind::Inspector,
+                                pid.clone(),
+                                meta,
+                                CoordinatorEngineRef::Inspector(Arc::clone(engine)),
+                            ));
+                        }
+                    } else if let Some(meta) = existing_meta
+                        && self.inspector_route_group.get(&meta.instance_id).is_none()
+                    {
+                        to_adopt.push((
+                            ActiveKind::Inspector,
+                            meta.instance_id,
+                            CoordinatorEngineRef::Inspector(Arc::clone(engine)),
+                        ));
                     }
                 }
-                (rec.enabled, rec.config.clone(), new_views, new_media, new_insp)
+                (auth_gen, enabled, cfg, to_adopt, to_enable)
             };
+
+            for (kind, instance_id, eng_ref) in to_adopt {
+                match (kind, eng_ref) {
+                    (ActiveKind::View, CoordinatorEngineRef::View(e)) => {
+                        let _ = self.view_route_group.adopt_if_absent(instance_id, e);
+                    }
+                    (ActiveKind::Media, CoordinatorEngineRef::Media(e)) => {
+                        let _ = self.media_route_group.adopt_if_absent(instance_id, e);
+                    }
+                    (ActiveKind::Inspector, CoordinatorEngineRef::Inspector(e)) => {
+                        let _ = self.inspector_route_group.adopt_if_absent(instance_id, e);
+                    }
+                    _ => {}
+                }
+            }
+
             if enabled {
-                for (pid, meta, engine) in new_views {
-                    if crate::coordinator_recording::enable_engine_recording(&engine, &cfg, &meta)
-                        .await
-                        .is_ok()
-                        && let Some(entry) = self
-                            .recording
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .active_views
-                            .get_mut(&pid)
-                        && entry.instance_id == meta.instance_id
-                    {
-                        entry.recorded = true;
-                    }
-                }
-                for (pid, meta, engine) in new_media {
-                    if crate::coordinator_recording::enable_engine_recording(&engine, &cfg, &meta)
-                        .await
-                        .is_ok()
-                        && let Some(entry) = self
-                            .recording
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .active_media
-                            .get_mut(&pid)
-                        && entry.instance_id == meta.instance_id
-                    {
-                        entry.recorded = true;
-                    }
-                }
-                for (pid, meta, engine) in new_insp {
-                    if crate::coordinator_recording::enable_engine_recording(&engine, &cfg, &meta)
-                        .await
-                        .is_ok()
-                        && let Some(entry) = self
-                            .recording
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .active_inspectors
-                            .get_mut(&pid)
-                        && entry.instance_id == meta.instance_id
-                    {
-                        entry.recorded = true;
+                for (kind, pid, meta, eng_ref) in to_enable {
+                    let zero_facts = eng_ref.has_zero_facts();
+                    match eng_ref.enable(&cfg, &meta).await {
+                        Ok(()) => {
+                            let still_matches = {
+                                let mut rec =
+                                    self.recording.lock().unwrap_or_else(|e| e.into_inner());
+                                if !rec.enabled
+                                    || rec.auth_generation.load(Ordering::Acquire) != auth_gen
+                                {
+                                    false
+                                } else {
+                                    match (kind, &eng_ref) {
+                                        (ActiveKind::View, CoordinatorEngineRef::View(e)) => {
+                                            let same_live = self
+                                                .view_panes
+                                                .get(&pid)
+                                                .is_some_and(|live| Arc::ptr_eq(&live, e));
+                                            if same_live
+                                                && let Some(entry) = rec.active_views.get_mut(&pid)
+                                                && entry.instance_id == meta.instance_id
+                                            {
+                                                entry.recorded = true;
+                                                entry.fact_cursor_baseline_zero = zero_facts;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        (ActiveKind::Media, CoordinatorEngineRef::Media(e)) => {
+                                            let same_live = self
+                                                .media_panes
+                                                .get(&pid)
+                                                .is_some_and(|live| Arc::ptr_eq(&live, e));
+                                            if same_live
+                                                && let Some(entry) = rec.active_media.get_mut(&pid)
+                                                && entry.instance_id == meta.instance_id
+                                            {
+                                                entry.recorded = true;
+                                                entry.fact_cursor_baseline_zero = zero_facts;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        (
+                                            ActiveKind::Inspector,
+                                            CoordinatorEngineRef::Inspector(e),
+                                        ) => {
+                                            let same_live = self
+                                                .inspector_panes
+                                                .get(&pid)
+                                                .is_some_and(|live| Arc::ptr_eq(&live, e));
+                                            if same_live
+                                                && let Some(entry) =
+                                                    rec.active_inspectors.get_mut(&pid)
+                                                && entry.instance_id == meta.instance_id
+                                            {
+                                                entry.recorded = true;
+                                                entry.fact_cursor_baseline_zero = zero_facts;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        _ => false,
+                                    }
+                                }
+                            };
+                            if !still_matches {
+                                let _ = eng_ref.revoke().await;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = eng_ref.revoke().await;
+                            let kind_name = match kind {
+                                ActiveKind::View => "view",
+                                ActiveKind::Media => "media",
+                                ActiveKind::Inspector => "inspector",
+                            };
+                            let msg = format!(
+                                "enable recording for {kind_name} pane `{pid}` (instance {}): {err}",
+                                meta.instance_id
+                            );
+                            self.recording
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .archive_failures
+                                .push(msg.clone());
+                            retirement_errors.push(msg);
+                        }
                     }
                 }
             }
@@ -1288,86 +1967,182 @@ impl TroveUiCoordinator {
             }
         }
 
-        // Attach per-pane declarative R2 bridges for newly spawned views and inspectors.
-        for pane_id in &view_change.spawned {
-            if let Some(view_engine) = self.view_panes.get(pane_id)
-                && let Ok(builder) = Bridge::from_engine(&view_engine, 0)
-            {
-                let tab_id = tab_for_pane
-                    .get(pane_id)
-                    .cloned()
-                    .unwrap_or_else(|| ws.active_tab_id.clone());
-                #[cfg(feature = "flight-recording")]
-                let builder = {
-                    let rec = Arc::clone(&self.recording);
-                    let source_instance = rec
+        // Idempotent per-instance Bridge attachment and repair across ALL active views and
+        // inspectors (validating original engine identity after any await).
+        #[cfg(feature = "flight-recording")]
+        {
+            let (ws_instance_id, action_instance_id, active_views, active_inspectors) = {
+                let rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+                let views: Vec<_> = rec
+                    .active_views
+                    .iter()
+                    .filter_map(|(pid, m)| {
+                        self.view_panes
+                            .get(pid)
+                            .map(|e| (pid.clone(), m.instance_id, e))
+                    })
+                    .collect();
+                let insps: Vec<_> = rec
+                    .active_inspectors
+                    .iter()
+                    .filter_map(|(pid, m)| {
+                        self.inspector_panes
+                            .get(pid)
+                            .map(|e| (pid.clone(), m.instance_id, e))
+                    })
+                    .collect();
+                (
+                    rec.workspace.instance_id,
+                    rec.action_center.instance_id,
+                    views,
+                    insps,
+                )
+            };
+
+            for (pane_id, instance_id, view_engine) in active_views {
+                let still_live = self
+                    .view_panes
+                    .get(&pane_id)
+                    .is_some_and(|live| Arc::ptr_eq(&live, &view_engine))
+                    && self
+                        .recording
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .active_views
-                        .get(pane_id)
-                        .map(|m| m.instance_id)
-                        .unwrap_or(0);
-                    builder.on_causal_delivery(move |event| {
-                        crate::coordinator_recording::record_bridge_event(
-                            &rec,
-                            source_instance,
-                            event,
-                            |guard, _| Some(guard.workspace.instance_id),
-                        );
-                    })
-                };
-                let handle = builder
-                    .route_table_to(
-                        self.workspace.inbox(),
-                        view_to_workspace_routes(tab_id, pane_id.clone()),
-                    )
-                    .start();
-                self.pane_bridges
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entry(pane_id.clone())
-                    .or_default()
-                    .push(handle);
+                        .is_active_view(instance_id);
+                if !still_live {
+                    continue;
+                }
+                let mut map = self.pane_bridges.lock().unwrap_or_else(|e| e.into_inner());
+                if map.contains_key(&instance_id) {
+                    continue;
+                }
+                if let Ok(builder) = Bridge::from_engine(&view_engine, 0) {
+                    let tab_id = tab_for_pane
+                        .get(&pane_id)
+                        .cloned()
+                        .unwrap_or_else(|| ws.active_tab_id.clone());
+                    let route_table = Arc::new(view_to_workspace_routes(tab_id, pane_id));
+                    let tracker = crate::coordinator_recording::BridgeDeliveryTracker::new(
+                        Arc::clone(&self.recording),
+                    );
+                    let tracker_map = tracker.clone();
+                    let tracker_obs = tracker.clone();
+                    let handle = builder
+                        .on_causal_delivery(move |event| {
+                            tracker_obs.finish_item(instance_id, event);
+                        })
+                        .route_to_group(
+                            "view.media_open_ready->workspace",
+                            self.workspace_route_group.clone(),
+                            false,
+                            move |fact| {
+                                let intents = route_table.evaluate(fact);
+                                if intents.is_empty() {
+                                    return Vec::new();
+                                }
+                                tracker_map.begin_mapped(&[ws_instance_id], |_rec, _ti| {
+                                    intents.clone()
+                                })
+                            },
+                        )
+                        .start();
+                    map.insert(instance_id, vec![handle]);
+                }
+            }
+
+            for (pane_id, instance_id, insp_engine) in active_inspectors {
+                let still_live = self
+                    .inspector_panes
+                    .get(&pane_id)
+                    .is_some_and(|live| Arc::ptr_eq(&live, &insp_engine))
+                    && self
+                        .recording
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_active_inspector(instance_id);
+                if !still_live {
+                    continue;
+                }
+                let mut map = self.pane_bridges.lock().unwrap_or_else(|e| e.into_inner());
+                if map.contains_key(&instance_id) {
+                    continue;
+                }
+                if let Ok(builder) = Bridge::from_engine(&insp_engine, 0) {
+                    let seq = Arc::clone(&self.next_command_seq);
+                    let route_table = Arc::new(inspector_to_action_center_routes(move || {
+                        format!("coord-cmd-{}", seq.fetch_add(1, Ordering::AcqRel))
+                    }));
+                    let tracker = crate::coordinator_recording::BridgeDeliveryTracker::new(
+                        Arc::clone(&self.recording),
+                    );
+                    let tracker_map = tracker.clone();
+                    let tracker_obs = tracker.clone();
+                    let handle = builder
+                        .on_causal_delivery(move |event| {
+                            tracker_obs.finish_item(instance_id, event);
+                        })
+                        .route_to_group(
+                            "inspector.write_prepared->action_center",
+                            self.action_route_group.clone(),
+                            false,
+                            move |fact| {
+                                let intents = route_table.evaluate(fact);
+                                if intents.is_empty() {
+                                    return Vec::new();
+                                }
+                                tracker_map.begin_mapped(&[action_instance_id], |_rec, _ti| {
+                                    intents.clone()
+                                })
+                            },
+                        )
+                        .start();
+                    map.insert(instance_id, vec![handle]);
+                }
             }
         }
-        for pane_id in &inspector_change.spawned {
-            if let Some(insp_engine) = self.inspector_panes.get(pane_id)
-                && let Ok(builder) = Bridge::from_engine(&insp_engine, 0)
-            {
-                let seq = Arc::clone(&self.next_command_seq);
-                #[cfg(feature = "flight-recording")]
-                let builder = {
-                    let rec = Arc::clone(&self.recording);
-                    let source_instance = rec
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .active_inspectors
-                        .get(pane_id)
-                        .map(|m| m.instance_id)
-                        .unwrap_or(0);
-                    builder.on_causal_delivery(move |event| {
-                        crate::coordinator_recording::record_bridge_event(
-                            &rec,
-                            source_instance,
-                            event,
-                            |guard, _| Some(guard.action_center.instance_id),
-                        );
-                    })
-                };
-                let handle = builder
-                    .route_table_to(
-                        self.action_center.inbox(),
-                        inspector_to_action_center_routes(move || {
-                            format!("coord-cmd-{}", seq.fetch_add(1, Ordering::AcqRel))
-                        }),
-                    )
-                    .start();
-                self.pane_bridges
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entry(pane_id.clone())
-                    .or_default()
-                    .push(handle);
+
+        #[cfg(not(feature = "flight-recording"))]
+        {
+            // Attach per-pane declarative R2 bridges (idempotently repairing any missing route).
+            // Key by `(kind, pane_id)` because View and Inspector panes share the same `PaneId`.
+            for (pane_id, view_engine) in self.view_panes.entries() {
+                let key = ("view", pane_id.clone());
+                let mut map = self.pane_bridges.lock().unwrap_or_else(|e| e.into_inner());
+                if map.contains_key(&key) {
+                    continue;
+                }
+                if let Ok(builder) = Bridge::from_engine(&view_engine, 0) {
+                    let tab_id = tab_for_pane
+                        .get(&pane_id)
+                        .cloned()
+                        .unwrap_or_else(|| ws.active_tab_id.clone());
+                    let handle = builder
+                        .route_table_to(
+                            self.workspace.inbox(),
+                            view_to_workspace_routes(tab_id, pane_id),
+                        )
+                        .start();
+                    map.insert(key, vec![handle]);
+                }
+            }
+            for (pane_id, insp_engine) in self.inspector_panes.entries() {
+                let key = ("inspector", pane_id.clone());
+                let mut map = self.pane_bridges.lock().unwrap_or_else(|e| e.into_inner());
+                if map.contains_key(&key) {
+                    continue;
+                }
+                if let Ok(builder) = Bridge::from_engine(&insp_engine, 0) {
+                    let seq = Arc::clone(&self.next_command_seq);
+                    let handle = builder
+                        .route_table_to(
+                            self.action_center.inbox(),
+                            inspector_to_action_center_routes(move || {
+                                format!("coord-cmd-{}", seq.fetch_add(1, Ordering::AcqRel))
+                            }),
+                        )
+                        .start();
+                    map.insert(key, vec![handle]);
+                }
             }
         }
 
@@ -1388,20 +2163,32 @@ impl TroveUiCoordinator {
             .map(|c| c.key().clone())
             .collect();
 
-        let mut retired_bridges = Vec::new();
+        #[cfg(not(feature = "flight-recording"))]
         {
-            let mut map = self.pane_bridges.lock().unwrap_or_else(|e| e.into_inner());
-            for pid in retired_view_panes
-                .iter()
-                .chain(&retired_media_panes)
-                .chain(&retired_inspector_panes)
+            let mut retired_bridges = Vec::new();
             {
-                if let Some(list) = map.remove(pid) {
-                    retired_bridges.extend(list);
+                let mut map = self.pane_bridges.lock().unwrap_or_else(|e| e.into_inner());
+                for pid in &retired_view_panes {
+                    if let Some(list) = map.remove(&("view", pid.clone())) {
+                        retired_bridges.extend(list);
+                    }
+                }
+                for pid in &retired_inspector_panes {
+                    if let Some(list) = map.remove(&("inspector", pid.clone())) {
+                        retired_bridges.extend(list);
+                    }
+                }
+            }
+            for (idx, b) in retired_bridges.into_iter().enumerate() {
+                let report = b.close().await;
+                if !report.is_clean() {
+                    retirement_errors.push(format!(
+                        "retired bridge #{idx} failed close: total_errors={}, errors={:?}",
+                        report.total_errors, report.errors
+                    ));
                 }
             }
         }
-        let mut retirement_errors = Vec::new();
         for (pid, err) in &view_change.errors {
             retirement_errors.push(format!("spawn view pane `{pid}`: {err}"));
         }
@@ -1410,15 +2197,6 @@ impl TroveUiCoordinator {
         }
         for (pid, err) in &inspector_change.errors {
             retirement_errors.push(format!("spawn inspector pane `{pid}`: {err}"));
-        }
-        for (idx, b) in retired_bridges.into_iter().enumerate() {
-            let report = b.close().await;
-            if !report.is_clean() {
-                retirement_errors.push(format!(
-                    "retired bridge #{idx} failed close: total_errors={}, errors={:?}",
-                    report.total_errors, report.errors
-                ));
-            }
         }
         for pid in &retired_media_panes {
             self.pending_media_opens
@@ -1668,9 +2446,16 @@ impl TroveUiCoordinator {
         }
         let pane_bridges =
             std::mem::take(&mut *self.pane_bridges.lock().unwrap_or_else(|e| e.into_inner()));
-        for (pane_id, handles) in pane_bridges {
+        #[cfg(feature = "flight-recording")]
+        for (instance_id, handles) in pane_bridges {
             for (idx, handle) in handles.into_iter().enumerate() {
-                barrier.add_session(0, format!("pane-bridge-{pane_id}-{idx}"), handle);
+                barrier.add_session(0, format!("pane-bridge-{instance_id}-{idx}"), handle);
+            }
+        }
+        #[cfg(not(feature = "flight-recording"))]
+        for ((kind, pane_id), handles) in pane_bridges {
+            for (idx, handle) in handles.into_iter().enumerate() {
+                barrier.add_session(0, format!("pane-bridge-{kind}-{pane_id}-{idx}"), handle);
             }
         }
 
@@ -3044,5 +3829,420 @@ mod tests {
             "expected retained persist error: {:?}",
             coord.retained_close_errors()
         );
+    }
+
+    #[cfg(feature = "flight-recording")]
+    fn start_test_coordinator_for_recording() -> Arc<TroveUiCoordinator> {
+        let events = NonZeroUsize::new(64).unwrap();
+        let connection = Arc::new(
+            Engine::builder(ConnectionSession::new("n", "ws"))
+                .events(events)
+                .start(|_, _, _| async {
+                    Ok::<ConnectionReply, _>(ConnectionReply::RouteFailed {
+                        route_generation: 0,
+                        phase: crate::ConnectionPhase::Offline,
+                        error: UiError::not_found("stub"),
+                    })
+                })
+                .unwrap(),
+        );
+        let workspace = Arc::new(
+            Engine::builder(WorkspaceSession::new("ws"))
+                .events(events)
+                .start(|_, work, _| async move {
+                    Ok::<WorkspaceReply, _>(match work {
+                        crate::WorkspaceWork::PersistWorkspace { .. } => WorkspaceReply::Persisted,
+                        crate::WorkspaceWork::DrainTabResources { tab_id, .. } => {
+                            WorkspaceReply::TabDrained { tab_id }
+                        }
+                        crate::WorkspaceWork::DrainAllSessions { .. } => {
+                            WorkspaceReply::AllSessionsDrained
+                        }
+                        crate::WorkspaceWork::DebounceTimer { slot, .. } => {
+                            WorkspaceReply::DebounceTimerFired { slot }
+                        }
+                        other => {
+                            let (kind, target) = other.directive().unwrap();
+                            WorkspaceReply::DirectiveCompleted {
+                                kind,
+                                target: target.to_owned(),
+                                error: None,
+                            }
+                        }
+                    })
+                })
+                .unwrap(),
+        );
+        let action_center = Arc::new(
+            Engine::builder(ActionCenter::new())
+                .events(events)
+                .start(|_, _, _| async {
+                    Ok::<ActionReply, _>(ActionReply::Failed {
+                        command_id: String::new(),
+                        error: UiError::not_found("stub"),
+                    })
+                })
+                .unwrap(),
+        );
+        let thumbnails = Arc::new(
+            Engine::builder(ThumbnailWindowSession::new("c", ResourceBudget::default()))
+                .events(events)
+                .start(|_, _, _| async {
+                    Ok::<crate::ThumbnailReply, _>(crate::ThumbnailReply::LeaseReleased {
+                        lease_id: String::new(),
+                    })
+                })
+                .unwrap(),
+        );
+        TroveUiCoordinator::start(connection, workspace, action_center, thumbnails).unwrap()
+    }
+
+    #[cfg(feature = "flight-recording")]
+    async fn reconcile_test_coord(coord: &TroveUiCoordinator) -> PaneReconcileSummary {
+        let events = NonZeroUsize::new(64).unwrap();
+        let spec = app_builtin_views()
+            .into_iter()
+            .find(|p| p.id == "recent_imports")
+            .unwrap()
+            .spec;
+        coord
+            .reconcile_panes(
+                move |pid, sid| {
+                    Ok(Arc::new(
+                        Engine::builder(ViewSession::new(sid.clone(), pid.clone(), spec.clone()))
+                            .events(events)
+                            .start(|_, _, _| async {
+                                Ok::<ViewReply, _>(ViewReply::Failed {
+                                    generation: 0,
+                                    direction: None,
+                                    error: UiError::not_found("stub"),
+                                })
+                            })
+                            .unwrap(),
+                    ))
+                },
+                |pid| {
+                    Ok(Arc::new(
+                        Engine::builder(MediaStageSession::new(pid.clone()))
+                            .events(events)
+                            .start(|_, _, _| async {
+                                Ok::<MediaStageReply, _>(MediaStageReply::AudioStopped {
+                                    error: None,
+                                })
+                            })
+                            .unwrap(),
+                    ))
+                },
+                |_| {
+                    Ok(Arc::new(
+                        Engine::builder(InspectorSession::new())
+                            .events(events)
+                            .start(|_, _, _| async {
+                                Ok::<InspectorReply, _>(InspectorReply::LoadFailed {
+                                    generation: 0,
+                                    error: UiError::not_found("stub"),
+                                })
+                            })
+                            .unwrap(),
+                    ))
+                },
+            )
+            .await
+            .expect("reconcile test coord")
+    }
+
+    #[cfg(feature = "flight-recording")]
+    #[tokio::test]
+    async fn flight_recording_retiring_session_visible_and_concurrent_cut_stays_m1_parallel() {
+        use crate::coordinator_recording::{CoordinatorEngineRef, RetiringSessionMeta};
+        use rust_state::recording::{FlightConfig, TapeMeta, bundle::ConsistencyMode};
+
+        let coord = start_test_coordinator_for_recording();
+        let summary = reconcile_test_coord(&coord).await;
+        let pane_id = summary.spawned_view_panes[0].clone();
+        coord
+            .enable_flight_recording(FlightConfig::default())
+            .await
+            .expect("enable");
+
+        // Move active view pane into retiring_sessions while keeping its engine live,
+        // simulating a concurrent export executing mid-retirement (P1 R12 / R11).
+        let retiring_id = {
+            let mut rec = coord.recording.lock().unwrap_or_else(|e| e.into_inner());
+            let auth_gen = rec.auth_generation.load(Ordering::Acquire);
+            let meta = rec.active_views.remove(&pane_id).expect("active view meta");
+            let engine = coord.view_panes.get(&pane_id).expect("view engine");
+            let id = meta.instance_id;
+            rec.retiring_sessions.insert(
+                id,
+                RetiringSessionMeta {
+                    meta,
+                    auth_generation: auth_gen,
+                    engine: CoordinatorEngineRef::View(engine),
+                },
+            );
+            id
+        };
+
+        let bundle = coord
+            .export_bundle(TapeMeta::default())
+            .await
+            .expect("export while retiring");
+        assert!(
+            bundle
+                .manifest
+                .sessions
+                .iter()
+                .any(|s| s.instance_id == retiring_id),
+            "retiring session MUST stay visible to concurrent exporters"
+        );
+        assert_eq!(
+            bundle.manifest.consistency,
+            ConsistencyMode::M1Parallel,
+            "concurrent cut during retirement MUST stay M1Parallel"
+        );
+        let _ = coord.close().await;
+    }
+
+    #[cfg(feature = "flight-recording")]
+    #[tokio::test]
+    async fn flight_recording_delayed_bridge_completion_keeps_immutable_target_instance() {
+        use crate::coordinator_recording::BridgeDeliveryTracker;
+        use rust_state::{BridgeCausalEvent, BridgeCausalOutcome, recording::FlightConfig};
+
+        let coord = start_test_coordinator_for_recording();
+        let summary = reconcile_test_coord(&coord).await;
+        let pane_id = summary.spawned_view_panes[0].clone();
+        coord
+            .enable_flight_recording(FlightConfig::default())
+            .await
+            .expect("enable");
+
+        let (old_id, source_id, tracker) = {
+            let rec = coord.recording.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                rec.active_views[&pane_id].instance_id,
+                rec.connection.instance_id,
+                BridgeDeliveryTracker::new(Arc::clone(&coord.recording)),
+            )
+        };
+        let queued = tracker.begin_mapped(&[old_id], |rec, ti| {
+            if rec.is_active_view(ti) {
+                vec![()]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].0, old_id);
+
+        // Replace the SAME pane_id key with a brand new instance_id BEFORE on_causal_delivery runs.
+        let replacement_id = {
+            let mut rec = coord.recording.lock().unwrap_or_else(|e| e.into_inner());
+            rec.active_views.remove(&pane_id);
+            let replacement = rec.alloc_pane("view");
+            let id = replacement.instance_id;
+            rec.active_views.insert(pane_id.clone(), replacement);
+            id
+        };
+        assert_ne!(old_id, replacement_id);
+
+        tracker.finish_item(
+            source_id,
+            BridgeCausalEvent {
+                rule: "connection->views_and_calls",
+                fact_cursor: 1,
+                delivery_index: 1,
+                target_sequence: Some(1),
+                target_key: Some(old_id.to_string()),
+                outcome: BridgeCausalOutcome::Applied,
+            },
+        );
+
+        {
+            let rec = coord.recording.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(rec.in_flight_deliveries.load(Ordering::Acquire), 0);
+            let edge = rec.causal_edges.back().expect("edge recorded");
+            assert_eq!(edge.target_instance, Some(old_id));
+            assert_ne!(edge.target_instance, Some(replacement_id));
+        }
+        let _ = coord.close().await;
+    }
+
+    #[cfg(feature = "flight-recording")]
+    #[tokio::test]
+    async fn flight_recording_enablement_rollback_and_dynamic_enable_failure_surface() {
+        use rust_state::recording::{FlightConfig, FlightError, TapeMeta, bundle::ConsistencyMode};
+
+        // 1. Failing core enablement rolls back already-enabled engines and leaves enabled = false.
+        let coord = start_test_coordinator_for_recording();
+        let _ = coord.thumbnails().begin_close().wait().await;
+        let err = coord
+            .enable_flight_recording(FlightConfig::default())
+            .await
+            .expect_err("closed thumbnails must fail enable");
+        assert!(matches!(err, FlightError::Closed));
+        assert!(!coord.is_flight_recording_enabled());
+        assert!(matches!(
+            coord
+                .connection()
+                .export_flight_tape(None, TapeMeta::default())
+                .await,
+            Err(FlightError::Disabled | FlightError::Revoked)
+        ));
+        let _ = coord.close().await;
+
+        // 2. Dynamic pane enablement failure is surfaced in retirement_errors and invalidates M2.
+        let coord2 = start_test_coordinator_for_recording();
+        coord2
+            .enable_flight_recording(FlightConfig::default())
+            .await
+            .expect("enable coord2");
+        let events = NonZeroUsize::new(16).unwrap();
+        let spec = app_builtin_views()
+            .into_iter()
+            .find(|p| p.id == "recent_imports")
+            .unwrap()
+            .spec;
+        let closed_inspector = Arc::new(
+            Engine::builder(InspectorSession::new())
+                .events(events)
+                .start(|_, _, _| async {
+                    Ok::<InspectorReply, _>(InspectorReply::LoadFailed {
+                        generation: 0,
+                        error: UiError::not_found("stub"),
+                    })
+                })
+                .unwrap(),
+        );
+        let _ = closed_inspector.begin_close().wait().await;
+        let summary = coord2
+            .reconcile_panes(
+                move |pid, sid| {
+                    let eng = Arc::new(
+                        Engine::builder(ViewSession::new(sid.clone(), pid.clone(), spec.clone()))
+                            .events(events)
+                            .start(|_, _, _| async {
+                                Ok::<ViewReply, _>(ViewReply::Failed {
+                                    generation: 0,
+                                    direction: None,
+                                    error: UiError::not_found("stub"),
+                                })
+                            })
+                            .unwrap(),
+                    );
+                    Ok(eng)
+                },
+                |pid| {
+                    let eng = Arc::new(
+                        Engine::builder(MediaStageSession::new(pid.clone()))
+                            .events(events)
+                            .start(|_, _, _| async {
+                                Ok::<MediaStageReply, _>(MediaStageReply::AudioStopped {
+                                    error: None,
+                                })
+                            })
+                            .unwrap(),
+                    );
+                    Ok(eng)
+                },
+                move |_| Ok(Arc::clone(&closed_inspector)),
+            )
+            .await
+            .expect("reconcile with closed inspector");
+        assert!(
+            summary
+                .retirement_errors
+                .iter()
+                .any(|e| e.contains("enable recording for inspector pane")),
+            "expected surfaced dynamic enable failure, got {:?}",
+            summary.retirement_errors
+        );
+        let bundle = coord2
+            .export_bundle(TapeMeta::default())
+            .await
+            .expect("export");
+        assert_eq!(bundle.manifest.consistency, ConsistencyMode::M1Parallel);
+        let _ = coord2.close().await;
+    }
+
+    #[cfg(feature = "flight-recording")]
+    #[tokio::test]
+    async fn flight_recording_late_enablement_stays_m1_and_bridge_repair_and_export_limit() {
+        use rust_state::recording::{FlightConfig, FlightError, TapeMeta, bundle::ConsistencyMode};
+
+        let coord = start_test_coordinator_for_recording();
+        let first = reconcile_test_coord(&coord).await;
+        let pane_id = first.spawned_view_panes[0].clone();
+        let view_instance = coord
+            .session_instance_id_for_view(&pane_id)
+            .expect("view instance");
+
+        // Emit a fact BEFORE enabling recording -> baseline MUST be non-zero (never rebased to 0).
+        coord
+            .connection()
+            .dispatch(ConnectionIntent::UpdateCapabilities {
+                capabilities: Capabilities::all(),
+            })
+            .await
+            .expect("pre-enable connection update");
+        coord
+            .enable_flight_recording(FlightConfig::default())
+            .await
+            .expect("late enable");
+        {
+            let rec = coord.recording.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !rec.connection.fact_cursor_baseline_zero,
+                "late-enabled connection MUST NOT claim zero fact-cursor baseline"
+            );
+        }
+        let late_bundle = coord
+            .export_bundle(TapeMeta::default())
+            .await
+            .expect("late bundle");
+        assert_eq!(late_bundle.manifest.consistency, ConsistencyMode::M1Parallel);
+
+        // Simulate missing Bridge after an earlier cancelled reconcile; next reconcile repairs it
+        // and subsequent reconciles keep strictly 1 Bridge handle per instance_id.
+        let removed_bridges = coord
+            .pane_bridges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&view_instance)
+            .expect("existing view bridge");
+        for b in removed_bridges {
+            let _ = b.close().await;
+        }
+        let _ = reconcile_test_coord(&coord).await;
+        assert_eq!(
+            coord
+                .pane_bridges
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&view_instance)
+                .map(Vec::len),
+            Some(1)
+        );
+        let _ = reconcile_test_coord(&coord).await;
+        assert_eq!(
+            coord
+                .pane_bridges
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&view_instance)
+                .map(Vec::len),
+            Some(1)
+        );
+
+        // Saturate export semaphore -> extra concurrent export rejected cleanly.
+        let p1 = coord.export_semaphore.try_acquire().expect("permit 1");
+        let p2 = coord.export_semaphore.try_acquire().expect("permit 2");
+        assert!(matches!(
+            coord.export_bundle(TapeMeta::default()).await,
+            Err(FlightError::BudgetExceeded("max_concurrent_exports"))
+        ));
+        drop((p1, p2));
+        let _ = coord.close().await;
     }
 }

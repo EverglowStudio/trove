@@ -399,3 +399,121 @@ async fn coordinator_live_bundle_m2_closure_r12_spans_and_a1_a2_projections() {
 
     let _report = coord.close().await;
 }
+
+#[tokio::test]
+async fn coordinator_revoke_wipes_archives_and_blocks_stale_exports_and_disabled_edges() {
+    use rust_state::recording::FlightError;
+
+    let coord = start_coordinator();
+    let initial = reconcile(&coord).await;
+    let sample_view_pane = initial.spawned_view_panes[0].clone();
+
+    coord
+        .enable_flight_recording(FlightConfig::default())
+        .await
+        .expect("enable gen 1");
+    let gen1 = coord.recording_auth_generation();
+
+    // Create and retire a temp pane so retired_sessions contains a gen-1 archive.
+    let _ = coord
+        .workspace()
+        .dispatch_with_meta(
+            WorkspaceIntent::AddViewTab {
+                tab_id: "tab-gen1-secret".into(),
+                view_id: "recent_imports".into(),
+                title: "Gen1 Secret".into(),
+                layout: None,
+                select: true,
+            },
+            DispatchMeta::user().with_action("add_gen1_tab"),
+        )
+        .await
+        .expect("add gen1 tab");
+    let spawned = reconcile(&coord).await;
+    let gen1_pane = spawned.spawned_view_panes[0].clone();
+    let gen1_instance = coord
+        .session_instance_id_for_view(&gen1_pane)
+        .expect("gen1 instance id");
+
+    let _ = coord
+        .workspace()
+        .dispatch_with_meta(
+            WorkspaceIntent::CloseTab {
+                tab_id: "tab-gen1-secret".into(),
+            },
+            DispatchMeta::user().with_action("close_gen1_tab"),
+        )
+        .await
+        .expect("close gen1 tab");
+    let _ = reconcile(&coord).await;
+
+    // Revoke authorization (R13).
+    coord
+        .revoke_flight_recording()
+        .await
+        .expect("revoke flight recording");
+    assert!(!coord.is_flight_recording_enabled());
+    assert!(coord.recording_auth_generation() > gen1);
+
+    // Exports fail closed immediately after revocation.
+    assert!(matches!(
+        coord.export_bundle(TapeMeta::default()).await,
+        Err(FlightError::Revoked)
+    ));
+    assert!(matches!(
+        coord
+            .export_bundle_with_auth(TapeMeta::default(), gen1, Vec::new())
+            .await,
+        Err(FlightError::Revoked)
+    ));
+
+    // Business Bridges keep routing while recording is revoked, without collecting causal edges.
+    let _ = coord
+        .connection()
+        .dispatch(ConnectionIntent::UpdateCapabilities {
+            capabilities: Capabilities::all(),
+        })
+        .await
+        .expect("grant while revoked");
+    let _ = coord
+        .connection()
+        .dispatch(ConnectionIntent::SetCapabilityCeiling {
+            ceiling: Capabilities::none(),
+        })
+        .await
+        .expect("clamp while revoked");
+    wait_for_read_only(&coord, &sample_view_pane, true).await;
+
+    // Re-enable for generation 2; prior-account archive and revoked edges MUST NOT appear.
+    coord
+        .enable_flight_recording(FlightConfig::default())
+        .await
+        .expect("enable gen 2");
+    assert!(matches!(
+        coord
+            .export_bundle_with_auth(TapeMeta::default(), gen1, Vec::new())
+            .await,
+        Err(FlightError::Revoked)
+    ));
+    let gen2_bundle = coord
+        .export_bundle(TapeMeta::default())
+        .await
+        .expect("export gen 2");
+    assert!(
+        gen2_bundle
+            .manifest
+            .sessions
+            .iter()
+            .all(|s| s.instance_id != gen1_instance),
+        "revoked gen-1 retired archive MUST NOT leak into gen-2 bundle"
+    );
+    assert!(
+        gen2_bundle.causal_links.is_empty(),
+        "Bridge edges during revoked window MUST NOT be collected: {:?}",
+        gen2_bundle.causal_links
+    );
+    // Re-enabled after facts already fired -> stays honestly M1Parallel (no cursor-0 rebase).
+    assert_eq!(gen2_bundle.manifest.consistency, ConsistencyMode::M1Parallel);
+
+    let _ = coord.close().await;
+}
