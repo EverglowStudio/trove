@@ -1,0 +1,452 @@
+//! Native host for individually approved media catalogs and metadata sources.
+//! Media addresses and credentials stay inside the Rust host, never in Item IDs.
+pub mod dav;
+mod network;
+mod package;
+mod registry;
+pub mod timeline;
+
+pub use network::Credential;
+use network::Transport;
+pub use package::{Approval, Package, Preview};
+pub use registry::{Repository, RepositoryEntry, Slot, Trial};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Weak},
+};
+use tokio::sync::RwLock;
+pub use trove_integration_protocol::{MetadataLookupKey, TitleHints};
+use trove_media_script::{CancellationToken, Limits, ScriptError};
+use url::Url;
+use weft_media::{MediaSession, SourceIdentity};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("invalid media package or result")]
+    Invalid,
+    #[error("operation not authorized")]
+    Denied,
+    #[error("plugin no longer active")]
+    Disabled,
+    #[error("operation not supported by the selected source")]
+    Unsupported,
+    #[error("authentication required")]
+    Login,
+    #[error("source rate limited")]
+    Limited,
+    #[error("bounded response exceeded")]
+    Budget,
+    #[error("media request failed")]
+    Transport,
+    #[error("source has no reliable version")]
+    Unversioned,
+    #[error("script failed: {0}")]
+    Script(#[from] ScriptError),
+    #[error("media library unavailable")]
+    Library,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Candidate {
+    pub id: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub source_url: Option<String>,
+    pub year: Option<u16>,
+    pub poster: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Entry {
+    key: String,
+    title: String,
+    work: Option<String>,
+    season: Option<String>,
+    cut: Option<String>,
+    episode: Option<String>,
+    source_url: Option<String>,
+    stream: Option<String>,
+    subtitle: Option<String>,
+    danmaku: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Episode {
+    pub key: String,
+    pub title: String,
+    pub source_url: Option<String>,
+    work: String,
+    season: String,
+    cut: String,
+    episode: String,
+    stream: Option<Url>,
+    subtitle: Option<Url>,
+    danmaku: Option<Url>,
+    owner: Arc<Source>,
+}
+
+pub struct Page {
+    pub items: Vec<Episode>,
+    pub cursor: Option<String>,
+}
+
+pub struct Opened {
+    pub session: Arc<MediaSession>,
+    pub source: trove_core::library::media::MediaSource,
+}
+
+impl Opened {
+    /// Call only on an explicit library action. Merely browsing never writes Items.
+    pub async fn register(
+        &self,
+        library: &trove_core::library::Library,
+        title: &str,
+    ) -> Result<trove_core::library::media::MediaBinding> {
+        let media = library.media();
+        media.initialize().await.map_err(|_| Error::Library)?;
+        media
+            .register(&self.source, title)
+            .await
+            .map_err(|_| Error::Library)
+    }
+}
+
+impl Episode {
+    pub async fn subtitle(&self) -> Result<Option<String>> {
+        let Some(url) = self.subtitle.as_ref() else {
+            return Ok(None);
+        };
+        let _lease = self.owner.lease().await?;
+        let text = self.owner.http.text(url.as_str(), 8 << 20).await?;
+        self.owner.check()?;
+        Ok(Some(text))
+    }
+
+    pub async fn sidecar(&self, clip_id: &str) -> Result<Option<timeline::Track>> {
+        let Some(url) = self.danmaku.as_ref() else {
+            return Ok(None);
+        };
+        let _lease = self.owner.lease().await?;
+        let text = self
+            .owner
+            .http
+            .text(url.as_str(), timeline::MAX_XML_BYTES)
+            .await?;
+        let track = timeline::Track::parse_xml(clip_id, "sidecar", text.as_bytes())
+            .map_err(|_| Error::Invalid)?;
+        self.owner.check()?;
+        Ok(Some(track))
+    }
+
+    pub async fn chapters(&self) -> Result<Page> {
+        let source = &self.owner;
+        let _lease = source.lease().await?;
+        let value = source.call("detail", json!({"key":self.key})).await?;
+        if string(&value, "key")? != self.key {
+            return Err(Error::Invalid);
+        }
+        let mut page = source.page(value)?;
+        for episode in &mut page.items {
+            episode.work = self.work.clone();
+        }
+        Ok(page)
+    }
+
+    pub async fn comments(&self, clip_id: &str) -> Result<timeline::Track> {
+        let source = &self.owner;
+        let _lease = source.lease().await?;
+        let key = MetadataLookupKey::CanonicalExternalId {
+            provider: source.id().into(),
+            key: self.key.clone(),
+        };
+        let value = source.call("lookupDanmaku", json!({"key":key})).await?;
+        if string(&value, "id")? != self.key {
+            return Err(Error::Invalid);
+        }
+        let track = timeline::Track::parse_xml(
+            clip_id,
+            &source.instance,
+            string(&value, "xml")?.as_bytes(),
+        )
+        .map_err(|_| Error::Invalid)?;
+        source.check()?;
+        Ok(track)
+    }
+
+    pub async fn open(&self) -> Result<Opened> {
+        let plugin = &self.owner;
+        let _lease = plugin.lease().await?;
+        let url = match &self.stream {
+            Some(url) => url.clone(),
+            None => {
+                let stream = plugin
+                    .call("resolveStream", json!({"key": self.key}))
+                    .await?;
+                plugin.http.media_address(string(&stream, "url")?)?
+            }
+        };
+        let source_id = format!("{}:{}", plugin.instance, self.key);
+        let session = plugin.http.media(url, &source_id).await?;
+        let SourceIdentity::Versioned { version, .. } = session.snapshot().source.identity else {
+            return Err(Error::Unversioned);
+        };
+        if let Err(err) = plugin.check() {
+            let _ = session.close().await;
+            return Err(err);
+        }
+        let source = trove_core::library::media::MediaSource {
+            instance: plugin.instance.clone(),
+            work: self.work.clone(),
+            season: self.season.clone(),
+            episode: self.episode.clone(),
+            cut: self.cut.clone(),
+            source: self.key.clone(),
+            revision: blake3::hash(version.as_bytes()).to_hex().to_string(),
+        };
+        let mut live = plugin.sessions.lock().await;
+        live.retain(|s| s.strong_count() > 0);
+        live.push(Arc::downgrade(&session));
+        Ok(Opened { session, source })
+    }
+}
+
+pub struct Source {
+    instance: String,
+    scraper_id: Option<String>,
+    package: Package,
+    http: Arc<Transport>,
+    cancel: CancellationToken,
+    calls: RwLock<()>,
+    sessions: tokio::sync::Mutex<Vec<Weak<MediaSession>>>,
+}
+
+fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(Error::Invalid)
+}
+
+fn public_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 192 && s.chars().all(|c| c.is_alphanumeric() || "-_.:".contains(c))
+}
+
+fn validate_label(label: &str) -> Result<()> {
+    if label.trim().is_empty() || label.len() > 1024 || label.chars().any(char::is_control) {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+fn public_link(value: Option<String>) -> Result<Option<String>> {
+    value
+        .map(|s| {
+            let url = Url::parse(&s).map_err(|_| Error::Invalid)?;
+            if !matches!(url.scheme(), "https" | "http")
+                || url.host().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(Error::Invalid);
+            }
+            Ok(s)
+        })
+        .transpose()
+}
+
+impl Source {
+    pub fn id(&self) -> &str {
+        &self.package.id
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.cancel.is_cancelled()
+    }
+
+    async fn lease(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let guard = self.calls.read().await;
+        self.check()?;
+        Ok(guard)
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.is_active() {
+            Ok(())
+        } else {
+            Err(Error::Disabled)
+        }
+    }
+
+    /// Old handles cannot admit further work after this point.
+    pub async fn disable(&self) {
+        self.cancel.cancel();
+        drop(self.calls.write().await);
+        self.http.drain().await;
+        let mut sessions = self.sessions.lock().await;
+        for session in sessions.iter().filter_map(Weak::upgrade) {
+            let _ = session.close().await;
+        }
+        sessions.clear();
+    }
+
+    async fn call(&self, entry: &str, query: Value) -> Result<Value> {
+        if !self.package.capabilities.iter().any(|c| c == entry) {
+            return Err(Error::Unsupported);
+        }
+        let value = if let Some(script) = &self.package.script {
+            let http = self.http.clone();
+            let config =
+                json!({"baseUrl":http.base(), "provider": self.id(),"scraperId":self.scraper_id});
+            trove_media_script::run(
+                script,
+                entry,
+                query,
+                config,
+                Limits::default(),
+                self.cancel.child_token(),
+                move |request| {
+                    let http = http.clone();
+                    async move { http.script(request).await }
+                },
+            )
+            .await
+            .map_err(Error::from)
+        } else {
+            self.package.evaluate(&self.http, entry, &query).await
+        };
+        self.check()?;
+        value
+    }
+
+    pub async fn catalog(self: &Arc<Self>, title: &str, cursor: Option<&str>) -> Result<Page> {
+        self.browse(title, cursor, None).await
+    }
+
+    pub async fn browse(
+        self: &Arc<Self>,
+        title: &str,
+        cursor: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Page> {
+        let _lease = self.lease().await?;
+        if category.is_some_and(|s| !public_id(s))
+            || title.len() > 1024
+            || cursor.is_some_and(|v| v.len() > 1024)
+        {
+            return Err(Error::Invalid);
+        }
+        let page = self
+            .call(
+                "catalog",
+                json!({"title":title,"cursor":cursor,"category":category}),
+            )
+            .await?;
+        self.page(page)
+    }
+
+    fn page(self: &Arc<Self>, page: Value) -> Result<Page> {
+        let rows = page["items"].as_array().ok_or(Error::Invalid)?;
+        if rows.len() > 128 {
+            return Err(Error::Budget);
+        }
+        let mut seen = HashSet::new();
+        let mut items = Vec::with_capacity(rows.len());
+        for value in rows {
+            let row: Entry = serde_json::from_value(value.clone()).map_err(|_| Error::Invalid)?;
+            if !public_id(&row.key) || !seen.insert(row.key.clone()) {
+                return Err(Error::Invalid);
+            }
+            validate_label(&row.title)?;
+            let stream = row
+                .stream
+                .as_deref()
+                .map(|s| self.http.media_address(s))
+                .transpose()?;
+            if [&row.work, &row.season, &row.cut, &row.episode]
+                .into_iter()
+                .flatten()
+                .any(|s| !public_id(s))
+            {
+                return Err(Error::Invalid);
+            }
+            items.push(Episode {
+                work: row.work.unwrap_or_else(|| row.key.clone()),
+                season: row.season.unwrap_or_else(|| "default".into()),
+                episode: row.episode.unwrap_or_else(|| row.key.clone()),
+                cut: row.cut.unwrap_or_else(|| "original".into()),
+                key: row.key,
+                title: row.title,
+                source_url: public_link(row.source_url)?,
+                subtitle: row
+                    .subtitle
+                    .as_deref()
+                    .map(|s| self.http.address(s))
+                    .transpose()?,
+                danmaku: row
+                    .danmaku
+                    .as_deref()
+                    .map(|s| self.http.address(s))
+                    .transpose()?,
+                stream,
+                owner: self.clone(),
+            });
+        }
+        let cursor = match &page["cursor"] {
+            Value::Null => None,
+            Value::String(s) if !s.is_empty() && s.len() <= 1024 => Some(s.clone()),
+            _ => return Err(Error::Invalid),
+        };
+        self.check()?;
+        Ok(Page { items, cursor })
+    }
+
+    pub async fn lookup(&self, key: MetadataLookupKey) -> Result<Vec<Candidate>> {
+        let _lease = self.lease().await?;
+        let key = serde_json::to_value(key).map_err(|_| Error::Invalid)?;
+        if serde_json::to_vec(&key).map_err(|_| Error::Invalid)?.len() > 8192 {
+            return Err(Error::Budget);
+        }
+        if !self
+            .package
+            .lookup_keys
+            .iter()
+            .any(|kind| Some(kind.as_str()) == key["kind"].as_str())
+        {
+            return Err(Error::Unsupported);
+        }
+        if let Some(url) = key["url"].as_str() {
+            public_link(Some(url.into()))?;
+        }
+        let result = self
+            .call("lookupMetadata", json!({"key":key,"max_candidates":8}))
+            .await?;
+        let mut rows: Vec<Candidate> =
+            serde_json::from_value(result).map_err(|_| Error::Invalid)?;
+        if rows.len() > 8 {
+            return Err(Error::Budget);
+        }
+        let mut seen = HashSet::new();
+        for row in &mut rows {
+            if !public_id(&row.id)
+                || !seen.insert(row.id.clone())
+                || row.summary.as_ref().is_some_and(|s| s.len() > 2048)
+            {
+                return Err(Error::Invalid);
+            }
+            validate_label(&row.title)?;
+            row.source_url = public_link(row.source_url.take())?;
+            row.poster = public_link(row.poster.take())?;
+        }
+        self.check()?;
+        Ok(rows)
+    }
+}

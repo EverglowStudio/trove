@@ -240,6 +240,8 @@ fn listing(
                 cut: "original".into(),
                 source_url: None,
                 stream: Some(url),
+                subtitle: None,
+                danmaku: None,
                 owner: owner.clone(),
             };
             file = Some(File {

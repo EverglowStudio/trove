@@ -1,0 +1,26 @@
+[package]
+name = "trove-media-library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+trove-core = { path = "../trove-core" }
+trove-integration-protocol.workspace = true
+trove-media-script = { path = "../trove-media-script" }
+weft-media.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+blake3 = "1"
+url = "2"
+tokio = { workspace = true, features = ["time", "macros", "net"] }
+reqwest = { version = "=0.13.4", default-features = false, features = ["rustls", "json", "stream"] }
+quick-xml = "0.39.4"
+
+[dev-dependencies]
+tempfile = "3"
+weft-core.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }

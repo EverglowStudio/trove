@@ -1,0 +1,430 @@
+use super::{Approval, Error, Result};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, dns, header::*};
+use serde_json::Value;
+use std::{net::IpAddr, sync::Arc, time::Duration};
+use tokio::sync::RwLock;
+use trove_media_script::{CancellationToken, HttpRequest, ScriptError};
+use weft_media::{
+    BoxFuture, MediaError, MediaResult, MediaSession, RangeResponse, RangeUpstream, ReadChannel,
+    Representation, SourceDescriptor, SourceIdentity, VersionedRangeSource,
+};
+
+/// Supplied separately by the account owner, absent from manifests, debug output and script input.
+pub enum Credential {
+    ApiKey(String),
+    Bearer(String),
+    Basic(String),
+}
+
+pub(super) struct Transport {
+    client: Client,
+    public_client: Client,
+    media_hosts: Vec<String>,
+    base: Url,
+    post: bool,
+    cancel: CancellationToken,
+    pending: RwLock<()>,
+}
+
+// Check every address used to establish a connection, including fresh DNS responses.
+struct Resolver(bool);
+
+fn public(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v) => {
+            !(v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || v.is_broadcast()
+                || v.is_multicast()
+                || v.is_documentation()
+                || matches!(
+                    v.octets(),
+                    [0, ..] | [100, 64..=127, ..] | [198, 18..=19, ..] | [240..=255, ..]
+                ))
+        }
+        IpAddr::V6(v) => (v.segments()[0] & 0xe000) == 0x2000 && !v.is_multicast(),
+    }
+}
+
+impl dns::Resolve for Resolver {
+    fn resolve(&self, name: dns::Name) -> dns::Resolving {
+        let local = self.0;
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(move |addr| local || public(addr.ip()))
+                .collect::<Vec<_>>();
+            Ok(Box::new(addrs.into_iter()) as dns::Addrs)
+        })
+    }
+}
+
+fn valid(url: &Url) -> bool {
+    url.username().is_empty()
+        && url.password().is_none()
+        && url.host().is_some()
+        && url.fragment().is_none()
+        && url.as_str().len() <= 8192
+}
+
+fn header(resp: &Response, name: HeaderName) -> Result<Option<String>> {
+    let mut values = resp.headers().get_all(name).iter();
+    let first = values
+        .next()
+        .map(|v| v.to_str().map(str::to_owned))
+        .transpose()
+        .map_err(|_| Error::Invalid)?;
+    if values.next().is_some() {
+        return Err(Error::Invalid);
+    }
+    Ok(first)
+}
+
+async fn bounded(mut resp: Response, cap: usize) -> Result<Vec<u8>> {
+    if header(&resp, CONTENT_ENCODING)?.is_some_and(|s| !s.eq_ignore_ascii_case("identity")) {
+        return Err(Error::Invalid);
+    }
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(Error::Budget);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| Error::Transport)? {
+        if chunk.len() > cap - bytes.len() {
+            return Err(Error::Budget);
+        }
+        bytes.extend_from_slice(&chunk)
+    }
+    Ok(bytes)
+}
+
+impl Transport {
+    pub(super) fn new(
+        grant: &Approval,
+        domains: &[String],
+        cancel: CancellationToken,
+        credential: Option<Credential>,
+    ) -> Result<Self> {
+        let base = Url::parse(&grant.base).map_err(|_| Error::Invalid)?;
+        if !valid(&base)
+            || base.query().is_some()
+            || !(base.scheme() == "https" || (base.scheme() == "http" && grant.allow_local))
+            || (!domains.is_empty() && !domains.iter().any(|d| Some(d.as_str()) == base.host_str()))
+        {
+            return Err(Error::Denied);
+        }
+        let ip = match base.host() {
+            Some(url::Host::Ipv4(v)) => Some(IpAddr::V4(v)),
+            Some(url::Host::Ipv6(v)) => Some(IpAddr::V6(v)),
+            _ => None,
+        };
+        if !grant.allow_local && ip.is_some_and(|v| !public(v)) {
+            return Err(Error::Denied);
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        if let Some(credential) = credential {
+            let (name, value) = match credential {
+                Credential::ApiKey(key) => (HeaderName::from_static("apikey"), key),
+                Credential::Bearer(token) => (AUTHORIZATION, format!("Bearer {token}")),
+                Credential::Basic(encoded) => (AUTHORIZATION, format!("Basic {encoded}")),
+            };
+            let mut value = HeaderValue::from_str(&value).map_err(|_| Error::Invalid)?;
+            value.set_sensitive(true);
+            headers.insert(name, value);
+        }
+        let build = |local| {
+            Client::builder()
+                .user_agent("Trove/1.0")
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .no_zstd()
+                .dns_resolver(Arc::new(Resolver(local)))
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(15))
+        };
+        let client = build(grant.allow_local)
+            .default_headers(headers)
+            .build()
+            .map_err(|_| Error::Transport)?;
+        // An explicitly declared CDN receives neither the origin credentials nor LAN access.
+        let public_client = build(false).build().map_err(|_| Error::Transport)?;
+        Ok(Self {
+            public_client,
+            media_hosts: domains.to_vec(),
+            base,
+            post: grant.allow_post,
+            client,
+            cancel,
+            pending: RwLock::new(()),
+        })
+    }
+
+    pub(super) fn base(&self) -> &str {
+        self.base.as_str()
+    }
+
+    pub(super) fn address(&self, relative: &str) -> Result<Url> {
+        let url = self.base.join(relative).map_err(|_| Error::Invalid)?;
+        if !valid(&url) || url.origin() != self.base.origin() {
+            return Err(Error::Denied);
+        }
+        Ok(url)
+    }
+
+    pub(super) async fn drain(&self) {
+        drop(self.pending.write().await);
+    }
+
+    pub(super) fn media_address(&self, path: &str) -> Result<Url> {
+        let url = self.base.join(path).map_err(|_| Error::Invalid)?;
+        if !valid(&url) {
+            return Err(Error::Denied);
+        }
+        if url.origin() == self.base.origin() {
+            return Ok(url);
+        }
+        if url.scheme() == "https"
+            && url.port().is_none()
+            && matches!(url.host(), Some(url::Host::Domain(_)))
+            && self
+                .media_hosts
+                .iter()
+                .any(|d| Some(d.as_str()) == url.host_str())
+        {
+            return Ok(url);
+        }
+        Err(Error::Denied)
+    }
+
+    async fn run<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        let _busy = self.pending.read().await;
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(Error::Disabled),
+            result = work => result,
+        }
+    }
+
+    async fn value(&self, req: RequestBuilder) -> Result<Value> {
+        self.run(async {
+            let resp = req.send().await.map_err(|_| Error::Transport)?;
+            match resp.status() {
+                StatusCode::OK => (),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(Error::Login),
+                StatusCode::TOO_MANY_REQUESTS => return Err(Error::Limited),
+                _ => return Err(Error::Transport),
+            }
+            serde_json::from_slice(&bounded(resp, 1 << 20).await?).map_err(|_| Error::Invalid)
+        })
+        .await
+    }
+
+    pub(super) async fn json(&self, path: &str) -> Result<Value> {
+        self.value(self.client.get(self.address(path)?)).await
+    }
+
+    pub(super) async fn text(&self, path: &str, limit: usize) -> Result<String> {
+        let url = self.address(path)?;
+        self.run(async {
+            let resp = self
+                .client
+                .get(url)
+                .send()
+                .await
+                .map_err(|_| Error::Transport)?;
+            if resp.status() != StatusCode::OK {
+                return Err(Error::Transport);
+            }
+            String::from_utf8(bounded(resp, limit).await?).map_err(|_| Error::Invalid)
+        })
+        .await
+    }
+
+    pub(super) async fn propfind(&self, path: &str) -> Result<Vec<u8>> {
+        let url = self.address(path)?;
+        self.run(async {
+            let method=reqwest::Method::from_bytes(b"PROPFIND").map_err(|_|Error::Invalid)?;
+            let resp=self.client.request(method,url).header("depth","1").header(CONTENT_TYPE,"application/xml")
+                .body(r#"<propfind xmlns="DAV:"><prop><displayname/><resourcetype/><getcontentlength/><getetag/></prop></propfind>"#)
+                .send().await.map_err(|_|Error::Transport)?;
+            match resp.status().as_u16(){
+                207=>bounded(resp,4<<20).await,
+                401|403=>Err(Error::Login),
+                429=>Err(Error::Limited),
+                _=>Err(Error::Transport),
+            }
+        }).await
+    }
+
+    pub(super) async fn script(
+        &self,
+        request: HttpRequest,
+    ) -> std::result::Result<Value, ScriptError> {
+        let mut url = self
+            .address(&request.url)
+            .map_err(|_| ScriptError::Denied)?;
+        let options = request.options.as_object().ok_or(ScriptError::Denied)?;
+        let req = match request.method {
+            "GET" if options.keys().all(|k| k == "query") => {
+                if let Some(query) = options.get("query") {
+                    for (key, v) in query.as_object().ok_or(ScriptError::Denied)? {
+                        let value = match v {
+                            Value::String(s) => s.clone(),
+                            Value::Number(_) | Value::Bool(_) => v.to_string(),
+                            _ => return Err(ScriptError::Denied),
+                        };
+                        url.query_pairs_mut().append_pair(key, &value);
+                    }
+                }
+                if !valid(&url) {
+                    return Err(ScriptError::Limit);
+                }
+                self.client.get(url)
+            }
+            "POST" if self.post && options.len() == 1 && options.contains_key("body") => {
+                self.client.post(url).json(&options["body"])
+            }
+            _ => return Err(ScriptError::Denied),
+        };
+        self.value(req).await.map_err(|e| match e {
+            Error::Disabled => ScriptError::Cancelled,
+            Error::Budget => ScriptError::Limit,
+            _ => ScriptError::Http,
+        })
+    }
+
+    async fn range(
+        &self,
+        url: &Url,
+        offset: u64,
+        length: usize,
+        etag: Option<&str>,
+    ) -> Result<RangeResponse> {
+        let last = offset
+            .checked_add(length as u64)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or(Error::Invalid)?;
+        self.run(async {
+            let client = if url.origin() == self.base.origin() {
+                &self.client
+            } else {
+                &self.public_client
+            };
+            let mut req = client
+                .get(url.clone())
+                .header(ACCEPT_ENCODING, "identity")
+                .header(RANGE, format!("bytes={offset}-{last}"));
+            if let Some(tag) = etag {
+                req = req.header(IF_MATCH, tag);
+            }
+            let resp = req.send().await.map_err(|_| Error::Transport)?;
+            let status = resp.status().as_u16();
+            if status != 206 {
+                return Ok(RangeResponse {
+                    status,
+                    content_range: None,
+                    content_length: None,
+                    revision: None,
+                    bytes: Default::default(),
+                });
+            }
+            let revision = header(&resp, ETAG)?;
+            let content_range = header(&resp, CONTENT_RANGE)?;
+            let content_length = header(&resp, CONTENT_LENGTH)?.and_then(|s| s.parse::<u64>().ok());
+            let bytes = bounded(resp, length).await?.into();
+            Ok(RangeResponse {
+                status,
+                content_range,
+                content_length,
+                revision,
+                bytes,
+            })
+        })
+        .await
+    }
+
+    pub(super) async fn media(
+        self: &Arc<Self>,
+        url: Url,
+        source_id: &str,
+    ) -> Result<Arc<MediaSession>> {
+        let probe = self.range(&url, 0, 1, None).await?;
+        match probe.status {
+            401 | 403 => return Err(Error::Login),
+            429 => return Err(Error::Limited),
+            206 if probe.content_length == Some(1) && probe.bytes.len() == 1 => (),
+            _ => return Err(Error::Unversioned),
+        }
+        let size = probe
+            .content_range
+            .as_deref()
+            .and_then(|s| s.strip_prefix("bytes 0-0/"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .ok_or(Error::Unversioned)?;
+        let version = probe
+            .revision
+            .filter(|v| {
+                v.len() >= 3
+                    && v.len() <= 512
+                    && v.starts_with('"')
+                    && v.ends_with('"')
+                    && v[1..v.len() - 1]
+                        .bytes()
+                        .all(|b| b > 32 && b != b'"' && b != 127)
+            })
+            .ok_or(Error::Unversioned)?;
+        let desc = SourceDescriptor {
+            identity: SourceIdentity::Versioned {
+                source_id: source_id.to_owned(),
+                version: version.clone(),
+            },
+            channel: ReadChannel::Pinned,
+            representation: Representation::Original,
+            size,
+        };
+        let upstream = Arc::new(Remote {
+            http: self.clone(),
+            url,
+            version,
+        });
+        let source = VersionedRangeSource::new(desc, upstream).map_err(|_| Error::Invalid)?;
+        MediaSession::open(Arc::new(source)).map_err(|_| Error::Transport)
+    }
+}
+
+struct Remote {
+    http: Arc<Transport>,
+    url: Url,
+    version: String,
+}
+
+impl RangeUpstream for Remote {
+    fn read_range(
+        &self,
+        offset: u64,
+        length: usize,
+        cancel: weft_media::CancellationToken,
+    ) -> BoxFuture<'_, MediaResult<RangeResponse>> {
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                _=cancel.cancelled()=>Err(MediaError::Cancelled),
+                result=self.http.range(&self.url,offset,length,Some(&self.version))=>result.map_err(|e|match e {
+                    Error::Disabled=>MediaError::Cancelled,
+                    Error::Budget|Error::Invalid=>MediaError::Integrity,
+                    _=>MediaError::Io,
+                }),
+            }
+        })
+    }
+
+    fn close(&self) -> BoxFuture<'_, MediaResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}

@@ -301,6 +301,31 @@ impl Timeline {
             .filter(|cue| self.saved.filter.allows(cue)))
     }
 
+    /// Materialize the filtered, time-adjusted timeline for a native renderer.
+    pub fn to_xml(&self) -> Result<String> {
+        use std::fmt::Write;
+        let mut xml = String::from("<i>");
+        for cue in self.visible(self.clip_id(), 0, u64::MAX)? {
+            let time = cue.time_us;
+            write!(
+                xml,
+                r#"<d p="{}.{:06},{},{},{},0,0,0,0">{}</d>"#,
+                time / 1_000_000,
+                time % 1_000_000,
+                cue.mode,
+                cue.font_size,
+                cue.color,
+                quick_xml::escape::escape(&cue.text)
+            )
+            .map_err(|_| TimelineError::Invalid)?;
+            if xml.len() + 4 > MAX_XML_BYTES {
+                return Err(TimelineError::Budget);
+            }
+        }
+        xml.push_str("</i>");
+        Ok(xml)
+    }
+
     fn rebuild(&mut self) {
         self.cues.clear();
         let mut events = Vec::new();

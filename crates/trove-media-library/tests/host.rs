@@ -1,0 +1,374 @@
+use serde_json::json;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::Notify,
+};
+use trove_core::library::{
+    Library,
+    media::{MediaMetadata, MetadataPriority, PlaybackStart},
+};
+use trove_media_library::{
+    timeline::{Timeline, Track},
+    *,
+};
+use weft_core::service::Owner;
+use weft_media::{MediaError, WorkPriority};
+
+const META: &str = r#"export async function lookupMetadata(query,ctx) {
+    const response=await ctx.http.getJson("/search",{query:{q:query.key.hints.title}});
+    return response.items.map(r=>({id:r.id,title:r.name}));
+}"#;
+const CATALOG: &str = r#"export async function catalog(query,ctx) {
+    const response=await ctx.http.getJson("/catalog");
+    return {items:response.items.map(r=>({key:r.id,work:"show",title:r.name}))};
+}
+export function resolveStream({key}) { return {url:"/"+key+".mp4"}; }"#;
+
+fn script_manifest(id: &str) -> String {
+    let mut m = json!({"id":id,"version":"1","apiVersion":1,"entry":"main.js",
+        "permissions":{"network":[]},"capabilities":["catalog","resolveStream"]});
+    if id == "meta" {
+        m["capabilities"] = json!(["lookupMetadata"]);
+        m["lookupKeys"] = json!(["title_hints"]);
+    }
+    m.to_string()
+}
+
+fn template(base: &str, meta: bool) -> String {
+    let mut doc = json!({"id":"series","version":"1","type":"http-json","base":base,"rows":"/items",
+            "map":{"key":"/id","title":"/name"}});
+    if meta {
+        doc["lookup"] = json!("/search?q={title}");
+        doc["id"] = json!("meta2");
+    } else {
+        doc["list"] = json!("/catalog");
+        doc["map"]["stream"] = json!("/file");
+        doc["map"]["work"] = json!("/work");
+    }
+    doc.to_string()
+}
+
+fn key() -> MetadataLookupKey {
+    serde_json::from_value(json!({"kind":"title_hints","hints":{"title":"A&B"}})).unwrap()
+}
+
+#[derive(Default)]
+struct Counters {
+    replaced: AtomicBool,
+    contacted: AtomicUsize,
+    block: Notify,
+}
+
+struct Server {
+    base: String,
+    metrics: Arc<Counters>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort()
+    }
+}
+
+impl Server {
+    fn approve(&self, p: Package) -> Arc<Source> {
+        let digest = p.preview().digest.clone();
+        p.approve(Approval {
+            digest,
+            instance: "home".into(),
+            base: self.base.clone(),
+            allow_local: true,
+            allow_post: false,
+            scraper_id: None,
+        })
+        .unwrap()
+    }
+
+    fn script(&self, id: &str, script: &str) -> Arc<Source> {
+        self.approve(Package::parse(&script_manifest(id), Some(script)).unwrap())
+    }
+
+    async fn start(data: [Vec<u8>; 2]) -> Self {
+        let data = Arc::new(data);
+        let metrics = Arc::new(Counters::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let config = template(&base, false);
+        let package = Package::parse(&config, None).unwrap();
+        let index = json!([{"id":"series","digest":package.preview().digest,"manifest":"/config"}])
+            .to_string();
+        let counters = metrics.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (data, counters, config, index) = (
+                    data.clone(),
+                    counters.clone(),
+                    config.clone(),
+                    index.clone(),
+                );
+                tokio::spawn(async move {
+                    let mut raw = vec![];
+                    while !raw.ends_with(b"\r\n\r\n") && raw.len() < 16384 {
+                        let Ok(byte) = stream.read_u8().await else {
+                            return;
+                        };
+                        raw.push(byte);
+                    }
+                    let request = String::from_utf8(raw).unwrap().to_ascii_lowercase();
+                    let path = request.split_ascii_whitespace().nth(1).unwrap();
+                    counters.contacted.fetch_add(1, Ordering::SeqCst);
+                    let mut code = "200 OK";
+                    let mut extra = String::new();
+                    let bytes = match path {
+                        "/index" => index.into_bytes(),
+                        "/config" => config.into_bytes(),
+                        "/meta/manifest.json" => script_manifest("meta").into_bytes(),
+                        "/meta/main.js" => META.as_bytes().to_vec(),
+                        "/catalog" | "/search?q=a%26b" => json!({"items":[
+                            {"id":"e1","name":"First","work":"show","file":"e1.mp4"},
+                            {"id":"e2","name":"Next","work":"show","file":"e2.mp4"}]})
+                        .to_string()
+                        .into_bytes(),
+                        "/wait" => {
+                            counters.block.notify_one();
+                            let _ = stream.read_u8().await;
+                            return;
+                        }
+                        "/e1.mp4" | "/e2.mp4" => {
+                            let bytes = &data[usize::from(path == "/e2.mp4")];
+                            let range = request
+                                .lines()
+                                .find_map(|s| s.strip_prefix("range: bytes="))
+                                .unwrap();
+                            let (start, end) = range.split_once('-').unwrap();
+                            let (start, end) = (
+                                start.parse::<usize>().unwrap(),
+                                end.parse::<usize>().unwrap(),
+                            );
+                            if counters.replaced.load(Ordering::SeqCst)
+                                && request.contains("if-match: \"one\"")
+                            {
+                                code = "412 Precondition Failed";
+                                vec![]
+                            } else {
+                                code = "206 Partial Content";
+                                extra = format!(
+                                    "ETag: \"one\"\r\nContent-Range: bytes {start}-{end}/{}\r\n",
+                                    bytes.len()
+                                );
+                                bytes[start..=end].to_vec()
+                            }
+                        }
+                        _ => {
+                            code = "404 Not Found";
+                            vec![]
+                        }
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {code}\r\nConnection: close\r\n{extra}Content-Length: {}\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&bytes).await;
+                });
+            }
+        });
+        Self {
+            base,
+            metrics,
+            task,
+        }
+    }
+}
+
+async fn content(opened: &Opened) -> weft_media::MediaResult<Vec<u8>> {
+    let session = &opened.session;
+    let state = session.snapshot();
+    let mut output = vec![];
+    while output.len() < state.source.size as usize {
+        let offset = output.len();
+        let len = (state.source.size as usize - offset).min(256 << 10);
+        let chunk = session
+            .read_at(state.generation, offset as u64, len, WorkPriority::Visible)?
+            .wait()
+            .await?;
+        output.extend_from_slice(chunk.bytes()?);
+    }
+    Ok(output)
+}
+
+#[tokio::test]
+async fn repository_trials_and_cross_product() {
+    let server = Server::start([b"alpha".to_vec(), b"beta".to_vec()]).await;
+    let repo = Repository::new(&format!("{}/index", server.base), true).unwrap();
+    let mut entries = repo.index().await.unwrap();
+    let config = server.approve(repo.inspect(Some(&entries[0])).await.unwrap());
+    entries[0].digest = "0".repeat(64);
+    assert!(matches!(
+        repo.inspect(Some(&entries[0])).await,
+        Err(Error::Denied)
+    ));
+    let direct = Repository::new(&format!("{}/meta/manifest.json", server.base), true).unwrap();
+    let js = server.approve(direct.inspect(None).await.unwrap());
+    assert_eq!(server.metrics.contacted.load(Ordering::SeqCst), 5);
+    let scrapers = [
+        js,
+        server.approve(Package::parse(&template(&server.base, true), None).unwrap()),
+    ];
+    for src in [config, server.script("js", CATALOG)] {
+        for scraper in &scrapers {
+            let page = src.catalog("", None).await.unwrap();
+            let matches = scraper.lookup(key()).await.unwrap();
+            assert_eq!(matches.len(), 2);
+            let opened = page.items[1].open().await.unwrap();
+            assert_eq!(opened.source.work, "show");
+            assert_eq!(opened.source.episode, matches[1].id);
+            assert_eq!(content(&opened).await.unwrap(), b"beta");
+            assert!(opened.session.close().await.unwrap().first_error.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn reject_cross_origin_cancel_pending_and_invalidate_stale_handles() {
+    let server = Server::start([vec![1; 20], vec![2; 10]]).await;
+    let slot = Slot::default();
+    let source = server.script("js", CATALOG);
+    slot.install(source.clone(), Trial::Catalog).await.unwrap();
+    let item = source.catalog("", None).await.unwrap().items.remove(0);
+    let before = server.metrics.contacted.load(Ordering::SeqCst);
+    let bad = server.script(
+        "js",
+        r#"export async function catalog(q,c){
+        return await c.http.getJson("https://other.invalid/data");
+    }"#,
+    );
+    assert!(slot.install(bad.clone(), Trial::Catalog).await.is_err());
+    assert!(!bad.is_active());
+    assert!(Arc::ptr_eq(&source, &slot.current().await.unwrap()));
+    assert_eq!(server.metrics.contacted.load(Ordering::SeqCst), before);
+    let stream = item.open().await.unwrap();
+    server.metrics.replaced.store(true, Ordering::SeqCst);
+    assert_eq!(
+        content(&stream).await.unwrap_err(),
+        MediaError::SourceChanged
+    );
+    let next = server.script("js", CATALOG);
+    slot.install(next.clone(), Trial::Catalog).await.unwrap();
+    assert!(matches!(item.open().await, Err(Error::Disabled)));
+    let pending = server.script(
+        "wait",
+        r#"export async function catalog(q,c){
+        return await c.http.getJson("/wait");
+    }"#,
+    );
+    let reader = pending.clone();
+    let read = tokio::spawn(async move { reader.catalog("", None).await });
+    tokio::time::timeout(Duration::from_secs(3), server.metrics.block.notified())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), pending.disable())
+        .await
+        .unwrap();
+    assert!(matches!(read.await.unwrap(), Err(Error::Disabled)));
+    assert!(next.is_active());
+    slot.disable().await;
+    assert!(!next.is_active());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires TROVE_MEDIA_FIXTURES from tools/media_fixtures.py"]
+async fn two_episodes_to_item_graph() {
+    let root = PathBuf::from(std::env::var_os("TROVE_MEDIA_FIXTURES").unwrap());
+    let bytes = ["e1", "e2"].map(|id| std::fs::read(root.join(format!("{id}.mp4"))).unwrap());
+    let server = Server::start(bytes.clone()).await;
+    let source = server.approve(Package::parse(&template(&server.base, false), None).unwrap());
+    let scraper = server.script("meta", META);
+    let dir = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", dir.path().join("test.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::local(owner.clone(), "personal");
+    let page = source.catalog("", None).await.unwrap();
+    let mut clips = vec![];
+    for (idx, entry) in page.items.iter().enumerate() {
+        let opened = entry.open().await.unwrap();
+        let binding = opened.register(&library, &entry.title).await.unwrap();
+        assert_eq!(content(&opened).await.unwrap(), bytes[idx]);
+        let xml = std::fs::read(root.join(format!("{}.xml", entry.key))).unwrap();
+        let mut timeline = Timeline::new(&binding.clip_id).unwrap();
+        timeline
+            .set_track(
+                Track::parse_xml(&binding.clip_id, "sidecar", &xml).unwrap(),
+                0,
+            )
+            .unwrap();
+        let offline = Timeline::from_json(&binding.clip_id, &timeline.to_json().unwrap()).unwrap();
+        let cues = offline.range(&binding.clip_id, 0, 12_000_000).unwrap();
+        assert_eq!(cues.len(), 4);
+        assert!(
+            cues.iter()
+                .all(|c| c.text.starts_with(&format!("第{}集", idx + 1)))
+        );
+        let media = library.media();
+        let session = media
+            .start(&binding.clip_id, "phone", PlaybackStart::Resume)
+            .await
+            .unwrap();
+        let position = 4200 + idx as u64;
+        assert!(media.save(&session, 1, position, false).await.unwrap());
+        let row = scraper.lookup(key()).await.unwrap().remove(idx);
+        media
+            .apply_metadata(
+                &binding.work_id,
+                &[MediaMetadata {
+                    provider: scraper.id().into(),
+                    revision: "one".into(),
+                    title: Some(row.title.clone()),
+                    summary: None,
+                }],
+                &MetadataPriority {
+                    title: vec![scraper.id().into()],
+                    summary: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            opened.register(&library, &row.title).await.unwrap(),
+            binding
+        );
+        assert_eq!(
+            media.resume(&binding.clip_id).await.unwrap()[0].position_ms,
+            position
+        );
+        assert!(opened.session.close().await.unwrap().first_error.is_none());
+        println!(
+            "{} checked {} bytes and {} cues, resumed at {}ms",
+            entry.key,
+            bytes[idx].len(),
+            cues.len(),
+            position
+        );
+        clips.push(binding);
+    }
+    assert_eq!(clips[0].work_id, clips[1].work_id);
+    assert_ne!(clips[0].clip_id, clips[1].clip_id);
+    let tv = library
+        .media()
+        .start(&clips[0].clip_id, "tv", PlaybackStart::Resume)
+        .await
+        .unwrap();
+    assert_eq!(tv.position_ms, 4200);
+    source.disable().await;
+}
