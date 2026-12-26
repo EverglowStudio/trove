@@ -19,6 +19,7 @@ from apple_sources import (  # noqa: E402
     ROOT,
     build_generator,
     checkout_bindings_lock,
+    check_smoke_exports,
     digest,
     hashes,
     metadata,
@@ -27,12 +28,13 @@ from apple_sources import (  # noqa: E402
     unique,
 )
 
-PACKAGE = ROOT / "target/bindings/trove-electron"
-RECEIPT = ROOT / ".artifacts/electron/bindings.json"
+SMOKE = os.environ.get("TROVE_UI_SMOKE") == "1"
+PACKAGE = ROOT / "target/bindings" / ("ui-smoke-electron" if SMOKE else "trove-electron")
+RECEIPT = ROOT / ".artifacts" / ("ui-smoke-electron" if SMOKE else "electron") / "bindings.json"
 HOST = Path("native/hosts/napi/Cargo.toml")
 MANIFEST = ROOT / "crates/trove-ffi/Cargo.toml"
 CRATE = "trove_ffi"
-FEATURES = ("native-file-bindings", "owned-byte-bindings")
+FEATURES = ("native-file-bindings", "owned-byte-bindings") + (("ui-smoke",) if SMOKE else ())
 HOST_FEATURE_ARGS = ("--features", ",".join(f"{CRATE}/{feature}" for feature in FEATURES))
 REQUIRED_FILES = (
     Path("src/index.node.js"),
@@ -161,6 +163,7 @@ def verify_compiled_feature_surface() -> None:
     """Prove `native-file-bindings` and `owned-byte-bindings` were actually compiled into outputs."""
     dts_path = PACKAGE / "src/ffi/components/trove_ffi/index.d.ts"
     dts = dts_path.read_text()
+    check_smoke_exports(dts, SMOKE)
     missing_native = [sym for sym in REQUIRED_NATIVE_FILE_DTS_SYMBOLS if sym not in dts]
     if missing_native:
         raise RuntimeError(

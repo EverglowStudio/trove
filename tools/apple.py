@@ -21,6 +21,7 @@ from apple_sources import (
     atomic_replace_dir,
     build_generator,
     checkout_bindings_lock,
+    check_smoke_exports,
     default_apple_cache_dir,
     default_apple_provenance_dir,
     digest,
@@ -35,7 +36,8 @@ from apple_sources import (
 )
 
 APP = ROOT / "apps/apple"
-OUT = ROOT / ".artifacts/apple"
+SMOKE = os.environ.get("TROVE_UI_SMOKE") == "1"
+OUT = ROOT / (".artifacts/ui-smoke-apple" if SMOKE else ".artifacts/apple")
 PACKAGE = OUT / "bindings/artifacts/apple"
 REPORT = OUT / "bindings.json"
 TARGETS = ("aarch64-apple-ios-sim", "aarch64-apple-ios-macabi")
@@ -63,6 +65,10 @@ DESTINATIONS = {
 
 
 def binding_targets(args) -> list[str]:
+    if SMOKE:
+        if args.device_slice or getattr(args, "tvos", False):
+            raise ValueError("UI smoke bindings support only Mac Catalyst")
+        return [TARGETS[1]]
     targets = list(TARGETS)
     if args.device_slice:
         targets.append("aarch64-apple-ios")
@@ -189,6 +195,7 @@ def check_package(package: Path, targets: list[str] | None = None) -> dict:
         raise RuntimeError("需要 trove-ffi 真实生成的 TroveFfiApple Swift package")
     if ".macCatalyst(" not in text:
         raise RuntimeError("生成的 Swift package 缺少 macCatalyst 平台声明")
+    check_smoke_exports("\n".join(file.read_text() for file in package.rglob("*.swift")), SMOKE)
     frameworks = list(package.glob("*.xcframework"))
     if len(frameworks) != 1:
         raise RuntimeError("Swift package 必须包含唯一 XCFramework")
@@ -205,7 +212,9 @@ def check_package(package: Path, targets: list[str] | None = None) -> dict:
         framework = frameworks[0] / library["LibraryIdentifier"] / library["LibraryPath"]
         check_binary(framework / framework.stem, target)
         found.add(target)
-    if not found.issuperset(TARGETS):
+    if SMOKE and found != {TARGETS[1]}:
+        raise RuntimeError("UI smoke bindings require only the Catalyst slice")
+    if not SMOKE and not found.issuperset(TARGETS):
         raise RuntimeError("需要真实 simulator 与 macabi 两种 slice")
     if found.intersection(TV_TARGETS) and (not found.issuperset(TV_TARGETS) or ".tvOS(" not in text):
         raise RuntimeError("需要 tvOS 平台声明、真机及模拟器 slice")
@@ -227,7 +236,9 @@ def bindings(args, evidence: Path, env: dict) -> None:
             target = str(owned_target(before["cargo_target_directory"]))
             env.update(CARGO_TARGET_DIR=target, WEFT_CARGO_CONSUMER_ROOT=str(ROOT), WEFT_CARGO_CONSUMER_TARGET=target)
             targets = binding_targets(args)
-            cache_identity = shareable_cache_identity(before, targets, env)
+            features = ("native-file-bindings", "ui-smoke") if SMOKE else ("native-file-bindings",)
+            profile = "debug" if SMOKE else "release"
+            cache_identity = shareable_cache_identity(before, targets, env, profile=profile, cargo_features=features)
             cache_key = shareable_cache_key(cache_identity)
             cache_dir = default_apple_cache_dir(env)
             provenance_dir = default_apple_provenance_dir(env)
@@ -260,9 +271,9 @@ def bindings(args, evidence: Path, env: dict) -> None:
                     raise RuntimeError("未安装 Rust target；请由主 agent 协调：" + ", ".join(sorted(missing)))
                 generator = build_generator(before, env)
                 write(evidence / "generator.json", {"manifest": before["generator_manifest"], "executable": str(generator)})
-                command = [generator, "artifacts", "build", "--release",
+                command = [generator, "artifacts", "build", *([] if SMOKE else ["--release"]),
                            "--manifest-path", ROOT / "crates/trove-ffi/Cargo.toml", "--target", "apple",
-                           "--cargo-feature", "native-file-bindings",
+                           "--cargo-feature", ",".join(features),
                            "--managed-layout", "--package-dir", staged_bindings, "--no-format", "--crate", "trove_ffi"]
                 for apple_target in targets:
                     command += ["--apple-target", apple_target]
@@ -296,7 +307,7 @@ def bindings(args, evidence: Path, env: dict) -> None:
 
 
 def build(args, evidence: Path, env: dict) -> None:
-    env["TUIST_TROVE_LIBERIKA"] = "1" if env.get("TROVE_LIBERIKA") == "1" else "0"
+    env["TUIST_TROVE_LIBERIKA"] = "1" if not SMOKE and env.get("TROVE_LIBERIKA") == "1" else "0"
     target, platform = DESTINATIONS[args.platform]
     tv = target in TV_TARGETS
     if tv and env["TUIST_TROVE_LIBERIKA"] != "1":
@@ -318,7 +329,7 @@ def build(args, evidence: Path, env: dict) -> None:
         raise RuntimeError("Rust 来源或生成包已变化；需重新生成 bindings：" + ", ".join(stale))
     inputs = apple_inputs(before, artifacts)
     write(evidence / "inputs-before.json", inputs)
-    staged = APP / ".build/RustPackage"
+    staged = APP / (".build/SmokeRustPackage" if SMOKE else ".build/RustPackage")
     staged.parent.mkdir(parents=True, exist_ok=True)
     if staged.is_symlink():
         staged.unlink()
@@ -334,6 +345,8 @@ def build(args, evidence: Path, env: dict) -> None:
     run(["tuist", "version"], evidence, "tuist-version", env=env)
     run(["xcodebuild", "-version"], evidence, "xcode-version", env=env)
     run(["tuist", "generate", "--path", APP, "--no-open"], evidence, "tuist-generate", env=env, cwd=APP)
+    if args.command == "smoke-project":
+        return
     catalyst = args.platform == "catalyst"
     destination = f"generic/platform={platform}"
     derived = APP / f".build/DerivedData-{args.platform}"
@@ -376,8 +389,11 @@ def main() -> None:
     binding.add_argument("--device-slice", action="store_true", help="同时生成 iOS 真机 slice")
     binding.add_argument("--tvos", action="store_true", help="同时生成 Apple TV 真机和模拟器 slice")
     binding.add_argument("--no-cache", action="store_true", help="Disable shared cross-worktree cache and cold-build")
-    app = sub.add_parser("build", help="Tuist 生成工程并编译所选平台；运行必须另行验证")
-    app.add_argument("--platform", choices=DESTINATIONS, required=True)
+    if SMOKE:
+        sub.add_parser("smoke-project", help="Validate bindings and generate the isolated UI test project").set_defaults(platform="catalyst")
+    else:
+        app = sub.add_parser("build", help="Tuist 生成工程并编译所选平台；运行必须另行验证")
+        app.add_argument("--platform", choices=DESTINATIONS, required=True)
     args = parser.parse_args()
     if args.command == "sources":
         print(json.dumps(sources(args.offline), indent=2, ensure_ascii=False))

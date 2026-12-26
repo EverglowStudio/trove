@@ -12,10 +12,12 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
-from apple_sources import ROOT, build_generator, hashes, metadata, owned_target, sources  # noqa: E402
+from apple_sources import ROOT, build_generator, check_smoke_exports, hashes, metadata, owned_target, sources  # noqa: E402
 
-PACKAGE = ROOT / "target/bindings/wasm"
-RECEIPT = ROOT / ".artifacts/web/bindings.json"
+SMOKE = os.environ.get("TROVE_UI_SMOKE") == "1"
+PACKAGE = ROOT / "target/bindings" / ("ui-smoke-wasm" if SMOKE else "wasm")
+RECEIPT = ROOT / ".artifacts" / ("ui-smoke-wasm" if SMOKE else "web") / "bindings.json"
+HOST_FEATURES = ["--features", "trove_ffi/ui-smoke"] if SMOKE else []
 HOST = Path("native/hosts/wasm/Cargo.toml")
 TARGET = "wasm32-unknown-unknown"
 
@@ -56,7 +58,7 @@ def check_plan(plan: dict, origin: dict) -> None:
                 "profile": "release", "crate": "trove_ffi", "package_dir": str(PACKAGE),
                 "manifest_path": str(ROOT / "crates/trove-ffi/Cargo.toml"), "config": None,
                 "metadata_no_deps": False, "javascript_support_dir": None, "wasm_platform_exports": [],
-                "host_manifest_path": str(HOST), "cargo_features": [], "host_feature_args": [],
+                "host_manifest_path": str(HOST), "cargo_features": ["ui-smoke"] if SMOKE else [], "host_feature_args": HOST_FEATURES,
                 "wasm_bindgen_target": "web"}
     for field, value in expected.items():
         if field not in plan or plan[field] != value:
@@ -68,7 +70,7 @@ def check_plan(plan: dict, origin: dict) -> None:
 
 def host_graph(offline: bool) -> dict:
     # Match the generator's format-1 plan. Only the temporary host changes path.
-    graph = metadata(PACKAGE / HOST, offline, "--filter-platform", TARGET)
+    graph = metadata(PACKAGE / HOST, offline, "--filter-platform", TARGET, *HOST_FEATURES)
     root = graph["resolve"]["root"]
     packages = [{key: p[key] for key in ("id", "name", "version", "manifest_path", "source")}
                 for p in graph["packages"]]
@@ -93,6 +95,7 @@ def artifacts(origin: dict, offline: bool, plan: dict) -> dict:
                      "src/ffi/components/trove_ffi/index.d.ts", HOST):
         if not (PACKAGE / relative).is_file():
             raise RuntimeError(f"缺少正式生成文件：{relative}")
+    check_smoke_exports((PACKAGE / "src/ffi/components/trove_ffi/index.d.ts").read_text(), SMOKE)
     wasm = list((PACKAGE / "artifacts/browser").rglob("*.wasm"))
     if wasm != [PACKAGE / plan["artifact"]]:
         raise RuntimeError("需要与计划一致的唯一实际 WASM 模块")
@@ -131,7 +134,7 @@ def run(argv: list[str], evidence: Path, env: dict[str, str], origin: dict) -> d
 def build(args: argparse.Namespace) -> None:
     RECEIPT.unlink(missing_ok=True)
     origin = sources(args.offline)
-    evidence = ROOT / ".artifacts/web" / f"bindings-{time.time_ns()}"
+    evidence = RECEIPT.parent / f"bindings-{time.time_ns()}"
     evidence.mkdir(parents=True)
     write(evidence / "sources.json", origin)
     target = owned_target(args.target_dir or origin["cargo_target_directory"])
@@ -145,6 +148,8 @@ def build(args: argparse.Namespace) -> None:
                "--manifest-path", str(ROOT / "crates/trove-ffi/Cargo.toml"), "--target", "wasm",
                "--managed-layout", "--package-dir", str(PACKAGE), "--no-format", "--crate", "trove_ffi",
                "--wasm-target-dir", str(target / "binding-cache/trove-wasm")]
+    if SMOKE:
+        command.extend(["--cargo-feature", "ui-smoke"])
     plan = run(command, evidence, env, origin)
     generated = artifacts(origin, args.offline, plan)
     if sources(args.offline) != origin:

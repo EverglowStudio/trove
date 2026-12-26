@@ -142,6 +142,13 @@ def unique(data: dict, name: str) -> dict:
     return matches[0]
 
 
+def check_smoke_exports(source: str, smoke: bool) -> None:
+    """A feature plan alone does not prove the generated API surface."""
+    for symbol in ("uiSmokeObserveJson", "seedUiSmokeOpfs", "startUiSmokeRecording", "finishUiSmokeRecording"):
+        if (symbol in source) != smoke:
+            raise RuntimeError(f"Unexpected UI smoke feature surface: {symbol} (ui-smoke={smoke})")
+
+
 def digest(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
