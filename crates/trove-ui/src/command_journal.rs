@@ -544,7 +544,8 @@ impl DualClassCommandJournal {
             current.push(entry.clone());
             Ok((true, ()))
         })?;
-        if let Some(intent @ ActionIntent::RateWork { .. }) = entry.replay_intent
+        if let Some(intent @ (ActionIntent::RateWork { .. } | ActionIntent::DispatchUndo { .. })) =
+            entry.replay_intent
             && entry.status == JournalCommandStatus::Pending
         {
             session
@@ -571,17 +572,55 @@ impl DualClassCommandJournal {
             return self.record_ordinary_pending(entry);
         };
         let (_, current) = self.load_ordinary_raw_unlocked(&entry.workspace_id)?;
-        let matches_work = matches!(&intent,
-            ActionIntent::RateWork { command_id, work_id, expected_version, input, .. }
-                if command_id == &entry.command_id && work_id == &entry.target_entity_id
+        use trove_core::library::catalog::projection::RatingPatch;
+        // ExecuteWorkRating carries the concrete patch, not the original undo envelope.
+        // Keep the latter in the durable journal for recovery by the new command ID.
+        let matches_intent = |stored: &OrdinaryJournalEntry| match &intent {
+            ActionIntent::RateWork {
+                command_id,
+                work_id,
+                expected_version,
+                input,
+                ..
+            } => {
+                stored.action_key == entry.action_key
+                    && command_id == &entry.command_id
+                    && work_id == &entry.target_entity_id
                     && expected_version == &entry.frozen.expected_version
-                    && input.to_rating_patch().ok() == Some(patch));
-        if matches_work
+                    && input.to_rating_patch().ok() == Some(patch)
+            }
+            ActionIntent::DispatchUndo {
+                new_command_id,
+                undo_token,
+            } => {
+                let restore = undo_token
+                    .restore_rating100
+                    .map_or(RatingPatch::Clear, |value| RatingPatch::Set { value });
+                stored.action_key == "work.undo_rating"
+                    && new_command_id == &entry.command_id
+                    && !undo_token.original_command_id.trim().is_empty()
+                    && !undo_token.confirmed_version.is_empty()
+                    && entry.action_key
+                        == if undo_token.restore_rating100.is_some() {
+                            "work.rate"
+                        } else {
+                            "work.clearRating"
+                        }
+                    && undo_token.original_command_id != *new_command_id
+                    && stored.frozen.params["undo_of_command_id"].as_str()
+                        == Some(undo_token.original_command_id.as_str())
+                    && undo_token.work_id == entry.target_entity_id
+                    && Some(&undo_token.confirmed_version) == entry.frozen.expected_version.as_ref()
+                    && patch == restore
+            }
+            _ => false,
+        };
+        if entry.category == ActionCategory::WorkWrite
             && current.iter().any(|stored| {
                 stored.workspace_id == entry.workspace_id
                     && stored.command_id == entry.command_id
                     && stored.category == entry.category
-                    && stored.action_key == entry.action_key
+                    && matches_intent(stored)
                     && stored.target_entity_id == entry.target_entity_id
                     && stored.frozen.target_entity_id == entry.target_entity_id
                     && stored.frozen.expected_version == entry.frozen.expected_version
@@ -1224,6 +1263,86 @@ mod tests {
         let unknown = prepare("lost");
         journal.mark_all_ordinary_unknown("ws").unwrap();
         assert!(journal.checkpoint_rating(unknown, patch).is_err());
+    }
+
+    #[test]
+    fn prepared_undo_checks_the_original_command_version_and_restored_value() {
+        use crate::action_center::UndoToken;
+        use trove_core::library::catalog::projection::RatingPatch;
+        let journal = DualClassCommandJournal::new(Arc::new(InMemoryJournalStoragePort::new()));
+        let prepare = |id: &str, value: Option<i64>, original: &str| {
+            let version = vec![ItemPeerVersion {
+                peer_id: 19,
+                counter: 5,
+            }];
+            let mut entry = OrdinaryJournalEntry {
+                command_id: id.into(),
+                workspace_id: "ws".into(),
+                category: ActionCategory::WorkWrite,
+                action_key: "work.undo_rating".into(),
+                target_entity_id: "work".into(),
+                frozen: FrozenActionTarget {
+                    target_entity_id: "work".into(),
+                    binding_id: None,
+                    expected_version: Some(version.clone()),
+                    params: serde_json::json!({"undo_of_command_id":original}),
+                    previous_rating100: None,
+                    active_filter_may_exclude: false,
+                },
+                idempotent_reconcilable: true,
+                created_at_ms: 1,
+                status: JournalCommandStatus::Pending,
+                replay_intent: Some(ActionIntent::DispatchUndo {
+                    new_command_id: id.into(),
+                    undo_token: UndoToken {
+                        work_id: "work".into(),
+                        restore_rating100: value,
+                        confirmed_version: version,
+                        original_command_id: "original".into(),
+                        retain_playback: false,
+                    },
+                }),
+            };
+            journal.record_ordinary_pending(entry.clone()).unwrap();
+            entry.replay_intent = None;
+            entry.action_key = if value.is_some() {
+                "work.rate"
+            } else {
+                "work.clearRating"
+            }
+            .into();
+            entry
+        };
+        let entry = prepare("undo", None, "original");
+        journal
+            .checkpoint_rating(entry.clone(), RatingPatch::Clear)
+            .unwrap();
+        assert!(
+            journal
+                .checkpoint_rating(entry, RatingPatch::Clear)
+                .is_err()
+        );
+        let set = RatingPatch::Set { value: 35 };
+        journal
+            .checkpoint_rating(prepare("restore", Some(35), "original"), set)
+            .unwrap();
+        assert!(
+            journal
+                .checkpoint_rating(prepare("wrong", None, "unrelated"), RatingPatch::Clear)
+                .is_err()
+        );
+        assert!(
+            journal
+                .checkpoint_rating(prepare("value", None, "original"), set)
+                .is_err()
+        );
+        let mut stale = prepare("version", None, "original");
+        stale.frozen.expected_version = None;
+        assert!(
+            journal
+                .checkpoint_rating(stale, RatingPatch::Clear)
+                .is_err()
+        );
     }
 
     #[test]

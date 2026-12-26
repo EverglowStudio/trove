@@ -49,6 +49,7 @@ pub(super) fn rating_action(intent: &ActionIntent) -> DispatchMeta {
             ..
         } => user("work.clearRating"),
         ActionIntent::RateWork { .. } => user("work.rate"),
+        ActionIntent::DispatchUndo { .. } => user("work.undo_rating"),
         ActionIntent::Dispatch { action_key, .. } if action_key == "work.rate" => user("work.rate"),
         _ => DispatchMeta::default(),
     }
