@@ -674,12 +674,6 @@ export type ViewIntent =
   | { readonly kind: "request_page"; readonly direction: PageRequestDirection }
   | { readonly kind: "select"; readonly row_id: string | null }
   | { readonly kind: "set_visible"; readonly first_visible_row_id: string | null; readonly visible_row_ids: readonly string[] }
-  | {
-      readonly kind: "set_viewport_anchor";
-      readonly first_visible_row_id: string | null;
-      readonly visible_row_ids: readonly string[];
-      readonly pixel_offset?: number | null;
-    }
   | { readonly kind: "open_media"; readonly row_id: string; readonly member_index: number | null }
   | { readonly kind: "set_layout"; readonly layout: ViewLayout }
   | { readonly kind: "enter_search" }

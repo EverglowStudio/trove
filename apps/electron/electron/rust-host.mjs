@@ -874,16 +874,16 @@ export function createElectronRustHost({
     } else {
       scheduleFlush();
     }
-    if (domain === "actionCenter") {
+    if (domain === "actionCenter" && !coordinatorHandle) {
       syncActionSnapshotToCommandJournal(envelope.json);
     }
     return fullCursor;
   }
 
   /**
-   * P0-5: Synchronize EVERY accepted `actionCenter` snapshot (from async stream pumps,
-   * coordinator streams, dispatch, and dispatchViewRowAction) into `TroveUiCommandJournal`
-   * so settled commands never remain stuck in the durable journal across restarts.
+   * Standalone sessions mirror accepted snapshots into the journal. The unified
+   * coordinator owns its checkpoints and settlement in Rust. Mirroring a pending
+   * snapshot here can race the pre-write checkpoint and claim its ID twice.
    */
   function syncActionSnapshotToCommandJournal(snapshotJson) {
     if (!commandJournalHandle || !currentConnectionMeta?.workspaceId || typeof snapshotJson !== "string") {
@@ -3018,9 +3018,10 @@ export function createElectronRustHost({
         }
         const openJournalNative = getRustFfiMethod(uiApp, "open_command_journal");
         const openJournalWithPort = getRustFfiMethod(uiApp, "open_command_journal_with_port");
-        if (attachPortFn && openJournalNative) {
-          commandJournalHandle = trackHandle(openJournalNative(null));
-        } else if (openJournalWithPort) {
+        // The Rust writer can hold its journal lock while waiting for a JS storage
+        // callback. A synchronous JS snapshot must use a separate handle over the
+        // same CAS port, so it cannot block the callback on the main thread.
+        if (openJournalWithPort) {
           commandJournalHandle = trackHandle(openJournalWithPort(storagePort));
         } else if (openJournalNative) {
           commandJournalHandle = trackHandle(openJournalNative(persistencePaths.journalDir));
@@ -3655,10 +3656,9 @@ export function createElectronRustHost({
           )
         : await slot.handle.dispatchJson(
             JSON.stringify({
-              kind: "set_viewport_anchor",
+              kind: "set_visible",
               first_visible_row_id: request.firstVisibleRowId,
               visible_row_ids: request.visibleRowIds,
-              pixel_offset: request.pixelOffset,
             }),
           );
     if (
@@ -4325,7 +4325,7 @@ export function createElectronRustHost({
     const effectiveHandleId = slot.handleId;
     const instanceId = slot.sessionInstanceId;
     let envelope;
-    if (request.domain === "actionCenter" && commandJournalHandle && currentConnectionMeta?.workspaceId) {
+    if (!coordinatorHandle && request.domain === "actionCenter" && commandJournalHandle && currentConnectionMeta?.workspaceId) {
       const wsId = currentConnectionMeta.workspaceId;
       const parsedIntent = safeJsonParse(request.intentJson);
       const ordinaryEntry = buildOrdinaryJournalEntryFromIntent(wsId, parsedIntent, clock());

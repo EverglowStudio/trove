@@ -74,6 +74,7 @@ export async function launchElectron(dir, launch) {
   const pending = new Map();
   let sequence = 0;
   let closing;
+  let browser;
   let pid;
   const exited = new Promise((resolve) => {
     child.once("error", (error) => resolve({ error }));
@@ -88,7 +89,7 @@ export async function launchElectron(dir, launch) {
   createInterface({ input: child.stderr }).on("line", (line) => {
     const url = line.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/\S+)/)?.[1];
     if (url) endpoint.resolve(url);
-    else if (/Trove Electron|shutdown|Coordinator export:|Renderer .*close/.test(line)) {
+    else if (/Trove Electron|shutdown|Coordinator export:|Renderer .*close|FATAL|Check failed|panic|assertion failed|uncaught/i.test(line)) {
       console.error(line);
     }
   });
@@ -115,7 +116,12 @@ export async function launchElectron(dir, launch) {
   }
 
   async function shutdown() {
-    child.stdin.end("quit\n");
+    // Disconnect the remote CDP client before the app drains its renderer.
+    try {
+      if (browser?.isConnected()) await bounded(browser.close(), "CDP disconnect");
+    } finally {
+      child.stdin.end("quit\n");
+    }
     const { code, signal, error } = await bounded(exited, `Electron exit (pid ${child.pid})`, 20_000);
     if (error) throw error;
     const report = JSON.parse(await fs.readFile(path.join(dir, `close-${launch}.json`), "utf8"));
@@ -139,7 +145,7 @@ export async function launchElectron(dir, launch) {
       Promise.all([endpoint.promise, main.promise]), interrupted,
     ]), "Electron main process and CDP");
     assert(Number.isSafeInteger(pid) && pid > 0);
-    const browser = await chromium.connectOverCDP(url, { timeout: 10_000, noDefaults: true });
+    browser = await chromium.connectOverCDP(url, { timeout: 10_000, noDefaults: true });
     const [context] = browser.contexts();
     const page = context.pages()[0] ?? await context.waitForEvent("page", { timeout: 10_000 });
     await page.waitForURL("trove-app://app/index.html", { timeout: 10_000 });

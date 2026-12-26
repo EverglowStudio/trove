@@ -518,6 +518,7 @@ function createMockFfiHarness(options = {}) {
         },
         recordOrdinaryPendingJson(entryJson) {
           const entry = JSON.parse(entryJson);
+          eventsLog.push(`journal:recordOrdinary:${entry.command_id}`);
           const list = JSON.parse(port.load("ordinary_commands", entry.workspace_id) ?? "[]");
           if (list.some((e) => e.command_id === entry.command_id)) {
             throw new Error(`Conflict: duplicate command_id ${entry.command_id}`);
@@ -969,7 +970,7 @@ function createMockFfiHarness(options = {}) {
             return makeStorageBackedCommandJournal(attachedPort);
           },
           openCommandJournalWithPort(port) {
-            attachedPort = port;
+            if (attachedPort !== port) throw new Error("The independent handle must share the app's CAS port");
             eventsLog.push("openCommandJournalWithPort");
             return makeStorageBackedCommandJournal(port);
           },
@@ -3854,9 +3855,10 @@ describe("Wave 3C: TroveUiCoordinatorHandle + Dual-Class TroveUiCommandJournal r
     expect(harness.eventsLog).not.toContain("open:actionCenter");
     expect(harness.eventsLog).not.toContain("open:thumbnails");
     expect(harness.eventsLog).not.toContain("open:inspector");
-    // P0-5: Shared UiStoragePort attached BEFORE `openCommandJournal(null)`!
+    // The writer lock must never be taken from synchronous N-API snapshot delivery.
     expect(harness.eventsLog).toContain("attachStoragePort");
-    expect(harness.eventsLog).toContain("openCommandJournal");
+    expect(harness.eventsLog).toContain("openCommandJournalWithPort");
+    expect(harness.eventsLog).not.toContain("openCommandJournal");
 
     // Initial connect already spawned view pane-1 ("vs-1") and drained same-session coordinator thumbnail batch!
     expect(host.getSnapshot("view", "vs-1")).not.toBeNull();
@@ -3870,6 +3872,18 @@ describe("Wave 3C: TroveUiCoordinatorHandle + Dual-Class TroveUiCommandJournal r
       binding_id: "bind-42",
     });
     expect(host.lookupWorkRatingContext({ workId: "work-missing" })).toBeNull();
+
+    // A pending coordinator snapshot must not create a second checkpoint on the JS thread.
+    const priorSyncs = harness.eventsLog.filter((event) => event.startsWith("journal:syncFromActionSnapshot:"));
+    await host.dispatch({
+      domain: "actionCenter",
+      intent: {
+        kind: "rate_work", command_id: "coord-rate", work_id: "work-42",
+        input: { kind: "stars", stars: 4 }, previous_rating100: null,
+      },
+    });
+    expect(harness.eventsLog).not.toContain("journal:recordOrdinary:coord-rate");
+    expect(harness.eventsLog.filter((event) => event.startsWith("journal:syncFromActionSnapshot:"))).toEqual(priorSyncs);
 
     // 2. View -> Workspace -> MediaStage opening & pane reconciliation (real PaneReconcileSummary!)
     const mediaPaneId = await host.openMediaFromView({

@@ -230,7 +230,12 @@ function workspace(host, works) {
   async function select(title) {
     await rows.and(pane.getByText(title, { exact: true })).click();
     const toggle = pane.getByTestId(/^pane-inspector-toggle-/);
-    if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
+    if (await toggle.getAttribute("aria-expanded") === "false") {
+      // The floating drag handle can cover the center of the visible Inspector button.
+      await expect(toggle).toBeVisible({ timeout: remaining() });
+      await toggle.press("Space", { timeout: remaining() });
+      await expect(toggle).toHaveAttribute("aria-expanded", "true", { timeout: remaining() });
+    }
   }
 
   async function detail(title, rated) {

@@ -6018,10 +6018,9 @@ export class TroveWorkerRuntime {
           )
         : await pump.handle.dispatchJson(
             JSON.stringify({
-              kind: "set_viewport_anchor",
+              kind: "set_visible",
               first_visible_row_id: anchor.first_visible_row_id,
               visible_row_ids: visibleRowIds,
-              pixel_offset: anchor.pixel_offset,
             }),
           );
     if (this.closed || !this.isActivePump(pump)) {
