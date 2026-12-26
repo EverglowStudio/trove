@@ -11555,3 +11555,235 @@ async fn media_stage_playback_follows_set_playback_after_restore_seek_and_eof_re
     assert!(library.close().await.media_drained);
     host.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn automatic_view_route_reuses_live_mp4_reader_pane() {
+    use serde_json::Value;
+    use trove_ui::{PaneReconcileSummary, WorkspaceSnapshot};
+
+    struct Clip {
+        work: String,
+        file: String,
+        manifest: Manifest,
+        bytes: Vec<u8>,
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let host = TroveHost::initialize(host_config(tmp.path().join("route")))
+        .await
+        .unwrap();
+    let owner = host.files().owner();
+    let direct = Library::local(owner.clone(), WS_P0);
+    direct.catalog().initialize().await.unwrap();
+    direct.view_store().initialize().await.unwrap();
+    let dirs = direct
+        .apply(
+            "route:dir".into(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "videos".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![DIRECTORY_TYPE.into()],
+                title: "Videos".into(),
+                properties: ItemProperties::new(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let seed = async |name: &str, index: u8| {
+        let bytes = generate_playable_multichunk_mp4(tmp.path(), name, index);
+        let manifest = import_blob(&host, tmp.path(), name, &bytes).await;
+        let (work, file) = seed_work_in_dir(
+            &direct,
+            SeedWorkSpec {
+                dir_id: &dirs.created_items["videos"],
+                work_title: name,
+                media_kind: "video",
+                media_mime: "video/mp4",
+                file_name: name,
+                manifest: &manifest,
+                import_ms: 1_700_000_000_000 + i64::from(index),
+            },
+        )
+        .await;
+        owner
+            .item_mark_local_ready(direct.space(), file.clone())
+            .await
+            .unwrap();
+        Clip {
+            work,
+            file,
+            manifest,
+            bytes,
+        }
+    };
+    let first = seed("first.mp4", 1).await;
+    let second = seed("second.mp4", 2).await;
+    assert_ne!(first.manifest.hash, second.manifest.hash);
+    warm_search_until_ready(&owner, direct.space(), None)
+        .await
+        .unwrap();
+
+    let library = TroveLibrary::from_host(host.clone(), WS_P0.into(), LibraryLocation::Local)
+        .await
+        .unwrap();
+    let app = TroveUiApp::from_library(library.clone(), "route".into(), None).unwrap();
+    let coord = app.open_coordinator(None, None).unwrap();
+    coord.reconcile_panes_json().await.unwrap();
+    let workspace = || {
+        serde_json::from_str::<WorkspaceSnapshot>(&coord.workspace_snapshot_json().unwrap())
+            .unwrap()
+    };
+    let initial = workspace();
+    let PaneNode::Leaf(source) = &initial.tabs[&initial.active_tab_id].root else {
+        panic!("expected initial view")
+    };
+    let open = async |pane: &str, work: &str| {
+        let mut views = coord.view_states_json(pane.to_owned()).unwrap();
+        let dispatch = async |intent: ViewIntent| {
+            coord
+                .dispatch_view_json(pane.to_owned(), serde_json::to_string(&intent).unwrap())
+                .await
+                .unwrap();
+        };
+        dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await;
+        let (_, view) =
+            wait_json_stream(&mut views, |v: &ViewSnapshot| v.phase == ViewPhase::Ready).await;
+        let row = view
+            .rows
+            .iter()
+            .find(|r| r.work_id.as_deref() == Some(work))
+            .unwrap();
+        dispatch(ViewIntent::OpenMedia {
+            row_id: row.row_id.clone(),
+            member_index: None,
+        })
+        .await;
+        let (_, resolved) = wait_json_stream(&mut views, |v: &ViewSnapshot| {
+            v.resolved_media.is_some() || v.media_error.is_some()
+        })
+        .await;
+        assert_eq!(resolved.media_error, None);
+        let target = resolved.resolved_media.unwrap();
+        assert_eq!(target.session_id, view.session_id);
+        assert_eq!(target.query_generation, view.generation);
+        assert_eq!(target.row_id, row.row_id);
+        target
+    };
+    let mut tabs = coord.workspace_states_json();
+    let first_source = open(&source.pane_id, &first.work).await;
+    let (_, split) = wait_json_stream(&mut tabs, |w: &WorkspaceSnapshot| {
+        w.active_tab_id != initial.active_tab_id
+    })
+    .await;
+    let spawned: PaneReconcileSummary =
+        serde_json::from_str(&coord.reconcile_panes_json().await.unwrap()).unwrap();
+    let [pane] = spawned.spawned_media_panes.as_slice() else {
+        panic!("expected one media pane")
+    };
+    let [view] = spawned.spawned_view_panes.as_slice() else {
+        panic!("expected one split view")
+    };
+    let check = async |generation: u64, target: MediaOpenTarget, clip: &Clip| {
+        let mut states = coord.media_stage_states_json(pane.to_owned()).unwrap();
+        let (_, stage) = wait_json_stream(&mut states, |v: &Value| {
+            v["active_media_generation"] == generation
+        })
+        .await;
+        assert_eq!(stage["media_generation"], generation);
+        let active: MediaOpenTarget =
+            serde_json::from_value(stage["current_target"].clone()).unwrap();
+        assert_eq!(active, target);
+        assert_eq!(active.work_id.as_ref(), Some(&clip.work));
+        assert_eq!(active.file_id, clip.file);
+        assert_eq!(active.expected_hash, clip.manifest.hash);
+        assert_eq!(active.expected_size, clip.manifest.size);
+        let media = coord.active_media_for_pane(pane.to_owned()).unwrap();
+        assert_eq!(media.info().item_id, clip.file);
+        assert_eq!(media.info().file.hash, clip.manifest.hash);
+        assert!(
+            read_full_media_bytes(&media, clip.manifest.size).await == clip.bytes,
+            "generation {generation} returned different MP4 bytes"
+        );
+        media.media()
+    };
+    let previous = check(1, first_source, &first).await;
+
+    // No player is attached. Only settle host-owned directives, leaving reader work to Rust.
+    let ack = async |kind: &str, reply: MediaStageReply| {
+        let mut states = coord.media_stage_states_json(pane.to_owned()).unwrap();
+        let (_, stage) = wait_json_stream(&mut states, |v: &Value| {
+            v["pending_work"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["work"]["kind"] == kind)
+        })
+        .await;
+        let task = stage["pending_work"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["work"]["kind"] == kind)
+            .unwrap();
+        coord
+            .complete_media_stage_work_json(
+                pane.to_owned(),
+                serde_json::from_value(task.clone()).unwrap(),
+                serde_json::to_string(&reply).unwrap(),
+            )
+            .await
+            .unwrap();
+    };
+    let second_source = open(view, &second.work).await;
+    ack("stop_audio", MediaStageReply::AudioStopped { error: None }).await;
+    ack(
+        "retire_native_media",
+        MediaStageReply::NativeMediaRetired {
+            generation: 1,
+            error: None,
+        },
+    )
+    .await;
+    let current = check(2, second_source, &second).await;
+    wait_session_closed(&previous).await;
+    let after = workspace();
+    assert_eq!(after.tabs.len(), initial.tabs.len() + 1);
+    assert_eq!(after.active_tab_id, split.active_tab_id);
+    let root = &after.tabs[&after.active_tab_id].root;
+    assert_eq!(root.pane_count(), 2);
+    let player = root.find_pane(pane).unwrap().as_media().unwrap();
+    assert_eq!(player.binding.as_ref().unwrap().file_id, second.file);
+
+    coord
+        .dispatch_media_stage_json(
+            pane.to_owned(),
+            serde_json::to_string(&MediaStageIntent::Close).unwrap(),
+        )
+        .await
+        .unwrap();
+    ack("stop_audio", MediaStageReply::AudioStopped { error: None }).await;
+    ack(
+        "release_surfaces",
+        MediaStageReply::SurfacesReleased { error: None },
+    )
+    .await;
+    ack(
+        "await_backend_close",
+        MediaStageReply::BackendClosed {
+            acknowledged: true,
+            error: None,
+        },
+    )
+    .await;
+    wait_session_closed(&current).await;
+    assert!(coord.active_media_for_pane(pane.to_owned()).is_none());
+    assert!(coord.close().await.clean);
+    assert!(app.close().await.clean);
+    assert!(library.close().await.media_drained);
+    host.close().await.unwrap();
+}
