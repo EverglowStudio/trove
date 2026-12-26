@@ -12,7 +12,7 @@ use rc_zip::{
     parse::{Archive, Entry, Method},
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use trove_core::library::{
     Item, ItemFilter, ItemQuery, ItemQueryScope, Library,
     catalog::{
