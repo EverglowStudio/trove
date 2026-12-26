@@ -134,3 +134,12 @@ async fn rolling_sixty_five_consecutive_rotations_capacity_and_cold_start() {
 async fn rolling_multi_item_parity_proxy_and_long_media_continuity() {
     nas_rolling_upgrade::test_multi_item_proxy_service::run().await;
 }
+
+#[path = "nas_rolling_upgrade/test_media_handoff.rs"]
+mod test_media_handoff;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires empty local TROVE_TEST_DATABASE_URL_FILE and trusted Weft video tools"]
+async fn rolling_media_import_handoff() {
+    test_media_handoff::run().await;
+}
