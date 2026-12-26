@@ -10885,6 +10885,15 @@ async fn daemon_session_grants_are_owned_by_one_library_and_drained_on_failure()
 
 #[tokio::test]
 async fn daemon_session_grants_drain_after_established_platform_watch_disconnects() {
+    disconnect_established_platform_watch(false).await;
+}
+
+#[tokio::test]
+async fn daemon_session_grants_drain_selected_image_after_platform_watch_disconnects() {
+    disconnect_established_platform_watch(true).await;
+}
+
+async fn disconnect_established_platform_watch(select_image: bool) {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let host = TroveHost::initialize(host_config(dir.path().join("daemon")))
         .await
@@ -10914,30 +10923,66 @@ async fn daemon_session_grants_drain_after_established_platform_watch_disconnect
     let mut states = library.states();
 
     // The initial page is a unary read. Only a live watch can deliver this later change.
-    local
-        .apply(
-            "p0:watch".into(),
-            None,
-            vec![ItemMutation::Create {
-                temp_id: "marker".into(),
-                kind: ItemContentKind::Metadata,
-                types: vec![DIRECTORY_TYPE.into()],
-                title: "marker".into(),
-                properties: ItemProperties::new(),
-                file: None,
-            }],
+    let (marker, image) = if select_image {
+        let bytes = generate_real_png(24, 24);
+        let (id, file) = seed_file_item(
+            &host,
+            &local,
+            dir.path(),
+            "p0:watch",
+            "marker.png",
+            &bytes,
+            "image/png",
         )
-        .await
-        .unwrap();
+        .await;
+        (id, Some((file, bytes)))
+    } else {
+        let created = local
+            .apply(
+                "p0:watch".into(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "marker".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![DIRECTORY_TYPE.into()],
+                    title: "marker".into(),
+                    properties: ItemProperties::new(),
+                    file: None,
+                }],
+            )
+            .await
+            .unwrap();
+        (created.created_items["marker"].clone(), None)
+    };
     drop(local);
     tokio::time::timeout(DEADLINE, async {
         loop {
             let view = states.next().await.unwrap().unwrap();
             assert!(!view.closing && view.error.is_none());
-            if !view.loading && view.entries.iter().any(|row| row.display_name == "marker") {
+            if !view.loading && view.entries.iter().any(|row| row.item_id == marker) {
                 break;
             }
         }
+        // Keep both handles alive. Dropping the original starts its media close.
+        let selected = if let Some((file, bytes)) = image {
+            let original = library
+                .open_item(marker, file.hash, file.size)
+                .await
+                .unwrap();
+            assert_eq!(
+                read_media_slice(&original, 0, bytes.len() as u32)
+                    .await
+                    .unwrap(),
+                bytes
+            );
+            let selection = library.select_image(original.clone()).unwrap();
+            let view = selection.snapshot();
+            assert_eq!(view.phase, LibraryImagePhase::Selected);
+            assert_eq!(view.error, None);
+            Some((selection, original))
+        } else {
+            None
+        };
         stop.cancel();
         task.await.unwrap();
         loop {
@@ -10948,16 +10993,25 @@ async fn daemon_session_grants_drain_after_established_platform_watch_disconnect
             }
         }
         assert!(states.next().await.is_none());
+        if let Some((selection, original)) = selected {
+            assert_eq!(selection.snapshot().phase, LibraryImagePhase::Closed);
+            let child = selection.owned_cancel_and_wait().await;
+            assert!(child.operation_settled && child.media_drained);
+            assert_eq!(child.first_error, None);
+            assert!(child.cleanup_errors.is_empty());
+            assert!(original.media().snapshot().close_result.is_some());
+            original.close().await.unwrap();
+        }
     })
     .await
     .expect("the platform watch must deliver the change and terminate on disconnect");
     let report = library.close().await;
-    assert!(report.cache_closed && report.client_local_drained);
-    assert_eq!(report.first_error, None);
-    assert!(report.cleanup_errors.is_empty());
     assert_eq!(library.close().await, report);
     assert_eq!(host.revoke_file_workspace(WS_P0), 0);
     host.close().await.unwrap();
+    assert!(report.media_drained && report.cache_closed && report.client_local_drained);
+    assert_eq!(report.first_error, None);
+    assert!(report.cleanup_errors.is_empty());
 }
 
 #[tokio::test]

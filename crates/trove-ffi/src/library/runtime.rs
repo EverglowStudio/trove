@@ -1083,10 +1083,16 @@ impl Shared {
             match fact {
                 Fact::Invalidate(reason) => {
                     state.thumbnails.withdraw();
+                    let closing = state.directory().page.closing;
                     if let Some(selection) = &state.selection
-                        && (state.directory().page.closing || !selection.is_target_validated())
+                        && (closing || !selection.is_target_validated())
                     {
-                        if let Some(error) = reason {
+                        // The parent already owns the disconnect. Let the image report
+                        // only its own failures when it drains.
+                        let disconnecting = closing && state.disconnect.is_some();
+                        if let Some(error) = reason
+                            && !disconnecting
+                        {
                             selection.invalidate(error);
                         } else {
                             selection.begin_close();
