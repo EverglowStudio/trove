@@ -305,19 +305,28 @@ impl TroveUiCoordinatorHandle {
         let act_lib = core_library.clone();
         let act_store = command_store;
         let act_app = app_coordinator.clone();
+        // Bind the driver to this engine even when a standalone ActionCenter is also open.
+        let owner = Arc::new(OnceLock::<std::sync::Weak<Engine<ActionCenter>>>::new());
+        let driver_owner = owner.clone();
         let action_center = Arc::new(Engine::from_store(ac_store)?.events(events).start(
             move |_id, work, _cancel| {
                 let lib = act_lib.clone();
                 let store = act_store.clone();
                 let coord = act_app.clone();
+                let owner = driver_owner.clone();
                 async move {
-                    Ok(
-                        execute_action_work_with_journal_checkpoint(&lib, &store, &coord, work)
-                            .await,
+                    Ok(execute_action_work_with_journal_checkpoint(
+                        &lib,
+                        &store,
+                        &coord,
+                        work,
+                        || Some(owner.get()?.upgrade()?.snapshot()?.view),
                     )
+                    .await)
                 }
             },
         )?);
+        owner.get_or_init(|| Arc::downgrade(&action_center));
 
         // 4. ThumbnailWindowSession engine with R3 classification + pending_log + batch ack.
         let thumb_uuid = uuid::Uuid::now_v7();

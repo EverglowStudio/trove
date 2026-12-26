@@ -51,10 +51,7 @@ use std::{
 use tokio::sync::{Notify, watch};
 use trove_core::library::{
     ItemQueryScope, ItemReadVersion, ItemVersion, Library,
-    catalog::{
-        projection::RatingPatch,
-        search::{ResolvedSearchHit, SearchField, SearchHit, SearchKind, SearchMatch},
-    },
+    catalog::search::{ResolvedSearchHit, SearchField, SearchHit, SearchKind, SearchMatch},
     views::{
         AppViewQuery, ViewAnchor, ViewLayout, ViewRecord, ViewSource, ViewSpec,
         presets::{AppBuiltinMountRefs, AppBuiltinViewPreset, app_builtin_views_with_refs},
@@ -65,24 +62,24 @@ use trove_ui::{
     ActivityIntent, ActivityReply, ActivitySession, ActivitySnapshot, ActivityWork,
     BatchViewOpenContext, BoundaryNotice, BuiltinViewAlias, Capabilities, CommandPersistenceStore,
     CommandReceipt, ConnectionIntent, ConnectionPhase, ConnectionReply, ConnectionSession,
-    ConnectionSnapshot, ConnectionWork, DirectoryMountContext, EditorPermissions,
-    FrozenActionTarget, InspectorIntent, InspectorReply, InspectorSession, InspectorSnapshot,
-    InspectorWork, JournalCommandStatus, LayoutChrome, ListColumnPreferences, MediaItemKind,
-    MediaOpenTarget, MediaPaneBinding, MediaSequenceSource, MediaSequenceWindow,
-    MediaStageClosePhase, MediaStageError, MediaStageErrorKind, MediaStageFact, MediaStageIntent,
-    MediaStageReply, MediaStageSession, MediaStageSnapshot, MediaStageWork, OrdinaryJournalEntry,
-    OutputLease, PageRequestDirection, PaidSyncApplyReceiptState, PaidSyncPreviewState,
-    PendingSaveAsCommand, PendingSaveAsKey, PlaybackIntent, PlaybackState, ProviderGroupState,
-    ReconcileOutcome, Rect, ResourceBudget, RouteCatalogSnapshot, RouteChoiceValue, RouteOps,
-    RouteOpsIntent, RouteOpsReply, RouteOpsSnapshot, RouteOpsWork, RoutePoolDisplay,
-    SubscriptionOps, SubscriptionOpsIntent, SubscriptionOpsReply, SubscriptionOpsSnapshot,
-    SubscriptionOpsWork, SyncCommitRecord, SyncCommitState, ThumbnailIntent, ThumbnailKey,
-    ThumbnailReply, ThumbnailWindowSession, ThumbnailWindowSnapshot, ThumbnailWork, UiError,
-    UiErrorCode, VIEW_PAGE_SIZE, ViewEditorIntent, ViewEditorPhase, ViewEditorReply,
-    ViewEditorSession, ViewEditorSnapshot, ViewEditorWork, ViewIntent, ViewReference, ViewReply,
-    ViewSession, ViewSnapshot, ViewWork, WorkspaceIntent, WorkspaceJournalStore, WorkspaceReply,
-    WorkspaceSession, WorkspaceSnapshot, WorkspaceWork, build_batch_view_context,
-    build_batch_works_view_spec, canonical_category_for_action_key, compute_layout_with_stacks,
+    ConnectionSnapshot, ConnectionWork, DirectoryMountContext, EditorPermissions, InspectorIntent,
+    InspectorReply, InspectorSession, InspectorSnapshot, InspectorWork, JournalCommandStatus,
+    LayoutChrome, ListColumnPreferences, MediaItemKind, MediaOpenTarget, MediaPaneBinding,
+    MediaSequenceSource, MediaSequenceWindow, MediaStageClosePhase, MediaStageError,
+    MediaStageErrorKind, MediaStageFact, MediaStageIntent, MediaStageReply, MediaStageSession,
+    MediaStageSnapshot, MediaStageWork, OrdinaryJournalEntry, OutputLease, PageRequestDirection,
+    PaidSyncApplyReceiptState, PaidSyncPreviewState, PendingSaveAsCommand, PendingSaveAsKey,
+    PlaybackIntent, PlaybackState, ProviderGroupState, ReconcileOutcome, Rect, ResourceBudget,
+    RouteCatalogSnapshot, RouteChoiceValue, RouteOps, RouteOpsIntent, RouteOpsReply,
+    RouteOpsSnapshot, RouteOpsWork, RoutePoolDisplay, SubscriptionOps, SubscriptionOpsIntent,
+    SubscriptionOpsReply, SubscriptionOpsSnapshot, SubscriptionOpsWork, SyncCommitRecord,
+    SyncCommitState, ThumbnailIntent, ThumbnailKey, ThumbnailReply, ThumbnailWindowSession,
+    ThumbnailWindowSnapshot, ThumbnailWork, UiError, UiErrorCode, VIEW_PAGE_SIZE, ViewEditorIntent,
+    ViewEditorPhase, ViewEditorReply, ViewEditorSession, ViewEditorSnapshot, ViewEditorWork,
+    ViewIntent, ViewReference, ViewReply, ViewSession, ViewSnapshot, ViewWork, WorkspaceIntent,
+    WorkspaceJournalStore, WorkspaceReply, WorkspaceSession, WorkspaceSnapshot, WorkspaceWork,
+    build_batch_view_context, build_batch_works_view_spec, canonical_category_for_action_key,
+    compute_layout_with_stacks,
     driver::{
         CANONICAL_BUILTIN_SIMILAR_SEED, CommitSettlementCheck, SyncWatermarkSnapshot,
         check_commit_settled, confirm_remote_watermark_snapshot,
@@ -2069,6 +2066,7 @@ async fn execute_action_work_with_journal_checkpoint(
     store: &AppJournalCommandStore,
     coord: &AppCoordinator,
     work: ActionWork,
+    action_snapshot: impl FnOnce() -> Option<ActionCenterSnapshot>,
 ) -> ActionReply {
     if matches!(work, ActionWork::PersistUnresolved { .. }) {
         return execute_action_work_with_store(lib, store, work).await;
@@ -2166,39 +2164,15 @@ async fn execute_action_work_with_journal_checkpoint(
 
     // P0-9: Durable pre-dispatch checkpointing BEFORE executing any mutation on `Library`.
     let checkpointed_command_id: Option<String> = match &work {
-        ActionWork::ExecuteWorkRating {
-            command_id,
-            work_id,
-            patch,
-            expected_version,
-        } => {
-            let (action_key, params) = match patch {
-                RatingPatch::Set { value } => {
-                    ("work.rate", serde_json::json!({ "rating100": value }))
-                }
-                RatingPatch::Clear => ("work.clearRating", serde_json::json!({ "clear": true })),
-                RatingPatch::Keep => ("work.rate", serde_json::json!({})),
-            };
-            let entry = OrdinaryJournalEntry {
-                command_id: command_id.clone(),
-                workspace_id: store.workspace_id.clone(),
-                category: ActionCategory::WorkWrite,
-                action_key: action_key.to_owned(),
-                target_entity_id: work_id.clone(),
-                frozen: FrozenActionTarget {
-                    target_entity_id: work_id.clone(),
-                    binding_id: None,
-                    expected_version: expected_version.clone(),
-                    params,
-                    previous_rating100: None,
-                    active_filter_may_exclude: false,
-                },
-                idempotent_reconcilable: true,
-                created_at_ms: portable_unix_ms().unwrap_or(0),
-                status: JournalCommandStatus::Pending,
-                replay_intent: None,
-            };
-            if let Err(error) = store.current_journal().checkpoint_rating(entry, *patch) {
+        ActionWork::ExecuteWorkRating { command_id, .. } => {
+            let checkpoint = action_snapshot()
+                .ok_or_else(|| UiError::new(UiErrorCode::Closed, "action center unavailable"))
+                .and_then(|snapshot| {
+                    store
+                        .current_journal()
+                        .checkpoint_rating(&store.workspace_id, &snapshot, &work)
+                });
+            if let Err(error) = checkpoint {
                 return ActionReply::Failed {
                     command_id: command_id.clone(),
                     error,
@@ -2878,26 +2852,38 @@ impl TroveUiApp {
         let driver_lib = self.core_library.clone();
         let driver_store = self.command_store.clone();
         let coordinator = self.coordinator.clone();
-        let session = UiSession::start_from_store(
-            store,
-            |_: &ActionCenterSnapshot| 0,
-            |view, _| serde_json::to_string(view),
-            rows::Layout::Plain,
-            Delivery::Internal,
-            move |_id, work, _cancel| {
-                let lib = driver_lib.clone();
-                let st = driver_store.clone();
-                let coord = coordinator.clone();
-                async move {
-                    Ok(execute_action_work_with_journal_checkpoint(&lib, &st, &coord, work).await)
-                }
-            },
-        )?;
+        let owner = Arc::new(OnceLock::<Weak<TroveUiActionCenter>>::new());
+        let driver_owner = owner.clone();
+        let session =
+            UiSession::start_from_store(
+                store,
+                |_: &ActionCenterSnapshot| 0,
+                |view, _| serde_json::to_string(view),
+                rows::Layout::Plain,
+                Delivery::Internal,
+                move |_id, work, _cancel| {
+                    let lib = driver_lib.clone();
+                    let st = driver_store.clone();
+                    let coord = coordinator.clone();
+                    let owner = driver_owner.clone();
+                    async move {
+                        Ok(execute_action_work_with_journal_checkpoint(
+                            &lib,
+                            &st,
+                            &coord,
+                            work,
+                            || owner.get()?.upgrade()?.session.current_view().ok(),
+                        )
+                        .await)
+                    }
+                },
+            )?;
         let handle = Arc::new(TroveUiActionCenter {
             session,
             core_library: self.core_library.clone(),
             coordinator: self.coordinator.clone(),
         });
+        owner.get_or_init(|| Arc::downgrade(&handle));
         {
             let mut state = self
                 .registry
@@ -10682,6 +10668,97 @@ mod unit_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rating_checkpoint_recovers_committed_receipt_by_original_id() {
+        use trove_core::library::{ItemContentKind, ItemMutation, catalog};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = TroveLibrary::initialize_local(
+            dir.path().join("library").to_string_lossy().into_owned(),
+            "rating-recovery".into(),
+        )
+        .await
+        .unwrap();
+        let app = TroveUiApp::from_library(lib.clone(), "node".into(), None).unwrap();
+        let created = app
+            .core_library
+            .apply(
+                uuid::Uuid::now_v7().to_string(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "w".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), catalog::WORK_TYPE.into()],
+                    title: "Rating recovery".into(),
+                    properties: [(catalog::facts::SOURCE_PROVIDER.into(), "fixture".into())].into(),
+                    file: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let original = uuid::Uuid::now_v7().to_string();
+        let tx = Store::new(ActionCenter::new()).send(ActionIntent::RateWork {
+            command_id: original.clone(),
+            work_id: created.created_items["w"].clone(),
+            binding_id: None,
+            expected_version: None,
+            previous_rating100: None,
+            input: trove_ui::WorkRatingInput::Stars { stars: 4 },
+            active_filter_may_exclude: false,
+        });
+        let [rust_state::Effect::Run { work, .. }] = tx.step.effects.as_slice() else {
+            panic!("expected one rating write");
+        };
+        let store = app.command_store.as_ref();
+        store
+            .current_journal()
+            .checkpoint_rating(&store.workspace_id, &tx.view, work)
+            .unwrap();
+
+        // Commit once, then lose the reply before the FFI driver can settle the journal.
+        let committed =
+            execute_action_work_with_store(&app.core_library, store, work.clone()).await;
+        let ActionReply::Succeeded { receipt, .. } = committed else {
+            panic!("expected a committed rating");
+        };
+        let mut restored = Store::new(ActionCenter::from_persisted(
+            store.load_unresolved().unwrap(),
+        ));
+        let lookup = restored.send(ActionIntent::ReconcilePending);
+        let [
+            rust_state::Effect::Run {
+                work: check @ ActionWork::ReconcileCommand { .. },
+                ..
+            },
+        ] = lookup.step.effects.as_slice()
+        else {
+            panic!("expected one receipt lookup");
+        };
+        let reply = execute_action_work_with_journal_checkpoint(
+            &app.core_library,
+            store,
+            &app.coordinator,
+            check.clone(),
+            || None,
+        )
+        .await;
+        let ActionReply::Reconciled {
+            command_id,
+            outcome: ReconcileOutcome::ConfirmedSucceeded { receipt: recovered },
+        } = reply
+        else {
+            panic!("expected confirmation from the durable receipt");
+        };
+        assert_eq!(command_id, original);
+        assert_eq!(recovered.command_id, original);
+        assert_eq!(recovered.new_rating100, Some(80));
+        assert_eq!(recovered.confirmed_version, receipt.confirmed_version);
+        assert!(store.load_unresolved().unwrap().is_empty());
+        assert!(app.close().await.clean);
+        assert_eq!(lib.close().await.first_error, None);
+    }
+
     #[test]
     fn closed_reconcile_preserves_rating_id_until_a_live_receipt_check() {
         let mut center = Store::new(ActionCenter::new());
@@ -13608,7 +13685,7 @@ mod unit_tests {
             category: ActionCategory::WorkWrite,
             action_key: "work.rate".into(),
             target_entity_id: "work-h1".into(),
-            frozen: FrozenActionTarget {
+            frozen: trove_ui::FrozenActionTarget {
                 target_entity_id: "work-h1".into(),
                 binding_id: None,
                 expected_version: None,
