@@ -427,6 +427,96 @@ impl TroveUiCoordinatorHandle {
         .spec
     }
 
+    async fn reconcile_with(
+        &self,
+        resolve: impl AsyncFn(&str) -> Result<trove_ui::driver::ResolvedViewReference, UiFfiError>,
+    ) -> Result<String, UiFfiError> {
+        let ws = self
+            .inner
+            .workspace()
+            .snapshot()
+            .ok_or(UiFfiError::Closed)?
+            .view;
+        let mut view_refs: BTreeMap<PaneId, String> = BTreeMap::new();
+        let mut pending_batches = BTreeMap::new();
+        for tab in ws.tabs.values() {
+            tab.root.for_each_pane(&mut |pane| {
+                if let PaneKind::View(view) = &pane.kind {
+                    if let Ok(ViewReference::Batch { run_command_id }) =
+                        view.context.view_reference()
+                    {
+                        pending_batches.insert(pane.pane_id.clone(), run_command_id);
+                    } else {
+                        view_refs.insert(pane.pane_id.clone(), view.context.view_id.clone());
+                    }
+                }
+            });
+        }
+        let mut resolved_specs: BTreeMap<PaneId, (String, ViewSpec, Option<ItemVersion>)> =
+            BTreeMap::new();
+        for (pane_id, view_id) in view_refs {
+            if self.inner.view_panes().get(&pane_id).is_some() {
+                continue;
+            }
+            match resolve(&view_id).await {
+                Ok(resolved) => {
+                    resolved_specs.insert(
+                        pane_id,
+                        (resolved.view_id, resolved.spec, resolved.definition_version),
+                    );
+                }
+                Err(UiFfiError::NotFound { .. } | UiFfiError::InvalidInput { .. }) => {
+                    resolved_specs
+                        .insert(pane_id, (view_id, Self::default_fallback_view_spec(), None));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let summary = self
+            .inner
+            .reconcile_panes(
+                |pane_id, session_id| {
+                    if let Some(run_id) = pending_batches.remove(pane_id) {
+                        return self
+                            .spawn_view_engine(ViewSession::pending_batch(session_id, &run_id));
+                    }
+                    let (view_id, spec, version) =
+                        resolved_specs.remove(pane_id).unwrap_or_else(|| {
+                            (
+                                "recent_imports".to_owned(),
+                                Self::default_fallback_view_spec(),
+                                None,
+                            )
+                        });
+                    self.spawn_view_engine(
+                        ViewSession::new(session_id, view_id, spec)
+                            .with_definition_version(version),
+                    )
+                },
+                |pane_id| self.spawn_media_engine(pane_id),
+                |_pane_id| self.spawn_inspector_engine(),
+            )
+            .await?;
+
+        // Clean up host metadata for retired media panes without blocking on unacknowledged readers.
+        if !summary.retired_media_panes.is_empty() {
+            let mut meta = self.media_meta.lock().unwrap_or_else(|e| e.into_inner());
+            for pane_id in &summary.retired_media_panes {
+                if let Some(entry) = meta.remove(pane_id)
+                    && let Some((_, media)) = entry
+                        .active_media
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                {
+                    media.begin_close();
+                }
+            }
+        }
+
+        serde_json::to_string(&summary).map_err(UiFfiError::serialization)
+    }
+
     fn spawn_view_engine(
         &self,
         initial: ViewSession,
@@ -1252,90 +1342,8 @@ impl TroveUiCoordinatorHandle {
     /// Reconcile child pane `SessionGroup`s against `WorkspaceSnapshot`, spawning live
     /// View / Media / Inspector sessions + declarative R2 bridges and draining retired panes.
     pub async fn reconcile_panes_json(&self) -> Result<String, UiFfiError> {
-        let ws = self
-            .inner
-            .workspace()
-            .snapshot()
-            .ok_or(UiFfiError::Closed)?
-            .view;
-        let mut view_refs: BTreeMap<PaneId, String> = BTreeMap::new();
-        let mut pending_batches = BTreeMap::new();
-        for tab in ws.tabs.values() {
-            tab.root.for_each_pane(&mut |pane| {
-                if let PaneKind::View(view) = &pane.kind {
-                    if let Ok(ViewReference::Batch { run_command_id }) =
-                        view.context.view_reference()
-                    {
-                        pending_batches.insert(pane.pane_id.clone(), run_command_id);
-                    } else {
-                        view_refs.insert(pane.pane_id.clone(), view.context.view_id.clone());
-                    }
-                }
-            });
-        }
-        let mut resolved_specs: BTreeMap<PaneId, (String, ViewSpec, Option<ItemVersion>)> =
-            BTreeMap::new();
-        for (pane_id, view_id) in view_refs {
-            if self.inner.view_panes().get(&pane_id).is_some() {
-                continue;
-            }
-            match self.app_coordinator.resolve_view_for_host(&view_id).await {
-                Ok(resolved) => {
-                    resolved_specs.insert(
-                        pane_id,
-                        (resolved.view_id, resolved.spec, resolved.definition_version),
-                    );
-                }
-                Err(UiFfiError::NotFound { .. } | UiFfiError::InvalidInput { .. }) => {
-                    resolved_specs
-                        .insert(pane_id, (view_id, Self::default_fallback_view_spec(), None));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        let summary = self
-            .inner
-            .reconcile_panes(
-                |pane_id, session_id| {
-                    if let Some(run_id) = pending_batches.remove(pane_id) {
-                        return self
-                            .spawn_view_engine(ViewSession::pending_batch(session_id, &run_id));
-                    }
-                    let (view_id, spec, version) =
-                        resolved_specs.remove(pane_id).unwrap_or_else(|| {
-                            (
-                                "recent_imports".to_owned(),
-                                Self::default_fallback_view_spec(),
-                                None,
-                            )
-                        });
-                    self.spawn_view_engine(
-                        ViewSession::new(session_id, view_id, spec)
-                            .with_definition_version(version),
-                    )
-                },
-                |pane_id| self.spawn_media_engine(pane_id),
-                |_pane_id| self.spawn_inspector_engine(),
-            )
-            .await?;
-
-        // Clean up host metadata for retired media panes without blocking on unacknowledged readers.
-        if !summary.retired_media_panes.is_empty() {
-            let mut meta = self.media_meta.lock().unwrap_or_else(|e| e.into_inner());
-            for pane_id in &summary.retired_media_panes {
-                if let Some(entry) = meta.remove(pane_id)
-                    && let Some((_, media)) = entry
-                        .active_media
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                {
-                    media.begin_close();
-                }
-            }
-        }
-
-        serde_json::to_string(&summary).map_err(UiFfiError::serialization)
+        self.reconcile_with(async |id| self.app_coordinator.resolve_view_for_host(id).await)
+            .await
     }
 
     pub async fn dispatch_workspace_json(&self, intent_json: String) -> Result<String, UiFfiError> {
@@ -1737,5 +1745,156 @@ impl TroveUiCoordinatorHandle {
 impl ClosableSession for TroveUiCoordinatorHandle {
     fn close_erased(&self) -> BoxFuture<'_, UiCloseReport> {
         Box::pin(self.close())
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "tvos")))]
+mod reconcile_tests {
+    use super::*;
+    use crate::TroveUiApp;
+    use serde_json::{Value, json};
+
+    struct Host {
+        coordinator: Arc<TroveUiCoordinatorHandle>,
+        app: Arc<TroveUiApp>,
+        library: Arc<TroveLibrary>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Host {
+        async fn open() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let library = TroveLibrary::initialize_local(
+                dir.path().join("host").display().to_string(),
+                "default".into(),
+            )
+            .await
+            .unwrap();
+            let app = TroveUiApp::from_library(library.clone(), "phone".into(), None).unwrap();
+            let coordinator = app.open_coordinator(None, None).unwrap();
+            coordinator.reconcile_panes_json().await.unwrap();
+            Self {
+                coordinator,
+                app,
+                library,
+                _dir: dir,
+            }
+        }
+
+        async fn add(&self, tab: &str, view: &str) -> PaneId {
+            let c = &self.coordinator;
+            c.dispatch_workspace_json(
+                json!({"kind":"add_view_tab","tab_id":tab,"view_id":view,
+                       "title":tab,"layout":"list","select":true})
+                .to_string(),
+            )
+            .await
+            .unwrap();
+            let mut ids = Vec::new();
+            c.inner.workspace().snapshot().unwrap().view.tabs[tab]
+                .root
+                .collect_pane_ids(&mut ids);
+            assert_eq!(ids.len(), 1);
+            ids.pop().unwrap()
+        }
+
+        async fn close(self) {
+            let _ = self.coordinator.close().await;
+            let _ = self.app.close().await;
+            assert!(self.library.close().await.media_drained);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_inserted_during_resolution_stays_empty_until_bound() {
+        let host = Host::open().await;
+        let c = &host.coordinator;
+        host.add("trigger", "native").await;
+        // Interleave a workspace change after the first snapshot, before resolution returns.
+        let late = OnceLock::new();
+        c.reconcile_with(async |id| {
+            late.set(host.add("late", "batch:run-1").await).unwrap();
+            c.app_coordinator.resolve_view_for_host(id).await
+        })
+        .await
+        .unwrap();
+        let pane = late.into_inner().unwrap();
+        let snap = || -> Value {
+            serde_json::from_str(&c.view_snapshot_json(pane.clone()).unwrap()).unwrap()
+        };
+        let initial = snap();
+        assert_eq!(initial["view_id"], "batch:run-1");
+        assert_eq!(initial["rows"], json!([]));
+        assert!(initial["batch_context"].is_null());
+        c.dispatch_view_json(
+            pane.clone(),
+            json!({"kind":"request_page",
+            "direction":{"direction":"initial"}})
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(snap()["generation"], initial["generation"]);
+        let work = "00000000-0000-4000-8000-000000000001";
+        c.dispatch_view_json(
+            pane.clone(),
+            json!({"kind":"set_batch_context",
+                "context":{"run_command_id":"run-1","work_ids":[work],"has_pending_sync":false}
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(snap()["batch_context"]["work_ids"], json!([work]));
+        assert_ne!(snap()["generation"], initial["generation"]);
+        assert!(c.close().await.clean);
+        host.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conflicting_view_does_not_block_other_panes() {
+        let host = Host::open().await;
+        let c = &host.coordinator;
+        let old = host.add("old", "native").await;
+        c.reconcile_panes_json().await.unwrap();
+        c.dispatch_workspace_json(json!({"kind":"close_tab","tab_id":"old"}).to_string())
+            .await
+            .unwrap();
+        let id = "00000000-0000-4000-8000-000000000002";
+        let failed = host.add("conflict", id).await;
+        let pending = host.add("pending", "batch:run-2").await;
+        let summary = c
+            .reconcile_with(async |view| {
+                assert_eq!(view, id);
+                Err(UiFfiError::Conflict {
+                    message: "definition changed".into(),
+                })
+            })
+            .await
+            .unwrap();
+        let summary: Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(summary["retired_view_panes"], json!([old]));
+        assert_eq!(summary["spawned_view_panes"], json!([pending]));
+        assert!(c.inner.view_panes().get(&failed).is_none());
+        assert!(c.inner.view_panes().get(&old).is_none());
+        assert!(c.inner.view_panes().get(&pending).is_some());
+        let errors = summary["retirement_errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        let error = errors[0].as_str().unwrap();
+        assert!(error.contains(&failed) && error.contains("definition changed"));
+        assert!(matches!(
+            c.reconcile_with(async |_| {
+                Err(UiFfiError::PermissionDenied {
+                    message: "denied".into(),
+                })
+            })
+            .await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            c.reconcile_with(async |_| Err(UiFfiError::Closed)).await,
+            Err(UiFfiError::Closed)
+        ));
+        host.close().await;
     }
 }
