@@ -8205,6 +8205,12 @@ const UDS_FAULT_PASS_THROUGH: u8 = 0;
 const UDS_FAULT_DROP_CONNECTION: u8 = 1;
 const UDS_FAULT_RETURN_CONNECT_UNKNOWN: u8 = 2;
 
+#[derive(Default)]
+struct WatchGate {
+    ready: tokio::sync::Notify,
+    release: weft_core::CancellationToken,
+}
+
 /// Launch a real loopback HTTP/2 Connect server backed by `remote_owner` with deterministic
 /// fault injection (`CommitThenDropNextApply`, `TransientUnavailable`, `ResourceExhausted`,
 /// `CorruptManifestIdentity`) and an optional request counter.
@@ -8214,6 +8220,7 @@ async fn spawn_counted_fault_injecting_loopback_rpc(
     workspace: &'static str,
     fault_mode: Arc<std::sync::atomic::AtomicU8>,
     request_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    watch_gate: Option<Arc<WatchGate>>,
 ) -> (
     String,
     weft_core::CancellationToken,
@@ -8263,6 +8270,7 @@ async fn spawn_counted_fault_injecting_loopback_rpc(
                     let fhttp = file_http.clone();
                     let mode = fault_mode.clone();
                     let counter = request_count.clone();
+                    let watch_gate = watch_gate.clone();
                     let conn_stop = stop_task.clone();
                     conns.spawn(async move {
                         let hyper_svc = hyper::service::service_fn(move |req: http::Request<hyper::body::Incoming>| {
@@ -8271,6 +8279,7 @@ async fn spawn_counted_fault_injecting_loopback_rpc(
                             let fhttp = fhttp.clone();
                             let mode = mode.clone();
                             let counter = counter.clone();
+                            let watch_gate = watch_gate.clone();
                             async move {
                                 if let Some(ref c) = counter {
                                     c.fetch_add(1, Ordering::SeqCst);
@@ -8287,7 +8296,10 @@ async fn spawn_counted_fault_injecting_loopback_rpc(
                                         .unwrap();
                                     return Ok::<_, std::convert::Infallible>(resp);
                                 }
-                                if cur == FAULT_TRANSIENT_RESOURCE_EXHAUSTED {
+                                if cur == FAULT_TRANSIENT_RESOURCE_EXHAUSTED
+                                    && path.ends_with("/ReplayIntent")
+                                    && mode.compare_exchange(cur, FAULT_PASS_THROUGH, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                                {
                                     let resp = http::Response::builder()
                                         .status(http::StatusCode::TOO_MANY_REQUESTS)
                                         .header(http::header::CONTENT_TYPE, "application/json")
@@ -8357,6 +8369,10 @@ async fn spawn_counted_fault_injecting_loopback_rpc(
                                     );
                                 }
                                 let upstream = svc.call(req).await.expect("infallible connect service");
+                                if path.ends_with("/Watch") && let Some(gate) = watch_gate {
+                                    gate.ready.notify_one();
+                                    gate.release.cancelled().await;
+                                }
                                 Ok::<_, std::convert::Infallible>(upstream.map(Either::Right))
                             }
                         });
@@ -8390,8 +8406,15 @@ async fn spawn_fault_injecting_loopback_rpc(
     weft_core::CancellationToken,
     tokio::task::JoinHandle<()>,
 ) {
-    spawn_counted_fault_injecting_loopback_rpc(remote_owner, None, workspace, fault_mode, None)
-        .await
+    spawn_counted_fault_injecting_loopback_rpc(
+        remote_owner,
+        None,
+        workspace,
+        fault_mode,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Launch a fault-injecting Unix socket proxy in front of `target_sock` (`management.sock`).
@@ -8422,7 +8445,7 @@ async fn spawn_fault_injecting_uds_proxy(
                 Some(_) = conns.join_next() => {},
                 accepted = listener.accept() => {
                     let Ok((mut client, _)) = accepted else { break };
-                    let mode = fault_mode.load(Ordering::Acquire);
+                    let mode = fault_mode.swap(UDS_FAULT_PASS_THROUGH, Ordering::AcqRel);
                     if mode == UDS_FAULT_DROP_CONNECTION {
                         drop(client);
                         continue;
@@ -8530,8 +8553,18 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
 
     // 2. Launch fault-injecting loopback RPC server & UDS management proxy.
     let rpc_fault = Arc::new(AtomicU8::new(FAULT_PASS_THROUGH));
-    let (remote_url, rpc_stop, rpc_task) =
-        spawn_fault_injecting_loopback_rpc(remote_owner.clone(), WS_P0, rpc_fault.clone()).await;
+    // Watch delivery rechecks the same pairing as the foreground command. Keep real
+    // watch responses pending until W3 has observed revocation through its own precheck.
+    let watch_gate = Arc::new(WatchGate::default());
+    let (remote_url, rpc_stop, rpc_task) = spawn_counted_fault_injecting_loopback_rpc(
+        remote_owner.clone(),
+        None,
+        WS_P0,
+        rpc_fault.clone(),
+        None,
+        Some(watch_gate.clone()),
+    )
+    .await;
 
     let local_host = TroveHost::initialize(host_config(local_root))
         .await
@@ -8647,6 +8680,18 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
         Some(100)
     );
 
+    tokio::time::timeout(DEADLINE, watch_gate.ready.notified())
+        .await
+        .expect("watch response pending");
+    let assert_live = || {
+        let view = paired_lib.snapshot();
+        assert!(
+            !view.closing && !view.closed && view.error.is_none(),
+            "paired session: {view:?}"
+        );
+    };
+    assert_live();
+
     // 1st reconciliation attempt: transient Unavailable during pairing pre-check!
     mgmt_fault.store(UDS_FAULT_DROP_CONNECTION, Ordering::Release);
     let mut ac_facts = ac.facts();
@@ -8664,6 +8709,12 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
     .await
     .expect("wait awaiting_reconcile after transient pairing outage");
 
+    assert_eq!(
+        mgmt_fault.load(Ordering::Acquire),
+        UDS_FAULT_PASS_THROUGH,
+        "pairing connection was not dropped"
+    );
+    assert_live();
     let snap_after_pairing_outage: ActionCenterSnapshot =
         serde_json::from_str(&ac.snapshot().unwrap().json).unwrap();
     assert!(
@@ -8695,12 +8746,18 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
     })
     .await
     .expect("wait awaiting_reconcile after pairing Connect Unknown");
+    assert_eq!(
+        mgmt_fault.load(Ordering::Acquire),
+        UDS_FAULT_PASS_THROUGH,
+        "pairing Unknown fault was not consumed"
+    );
+    assert_live();
     let snap_after_pairing_unknown: ActionCenterSnapshot =
         serde_json::from_str(&ac.snapshot().unwrap().json).unwrap();
     assert!(
         matches!(
-            snap_after_pairing_unknown.commands[&cmd_w1].status,
-            CommandStatus::UnknownAwaitingReconcile { .. }
+            &snap_after_pairing_unknown.commands[&cmd_w1].status,
+            CommandStatus::UnknownAwaitingReconcile { reason } if reason.contains("injected unknown pairing precheck error")
         ),
         "Connect ErrorCode::Unknown during pairing pre-check MUST keep W1 UnknownAwaitingReconcile: {:?}",
         snap_after_pairing_unknown.commands[&cmd_w1].status
@@ -8712,7 +8769,6 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
     );
 
     // 2nd reconciliation attempt: pairing OK, receipt RPC hits transient ResourceExhausted!
-    mgmt_fault.store(UDS_FAULT_PASS_THROUGH, Ordering::Release);
     rpc_fault.store(FAULT_TRANSIENT_RESOURCE_EXHAUSTED, Ordering::Release);
     ac.dispatch_json(serde_json::to_string(&ActionIntent::ReconcilePending).unwrap())
         .await
@@ -8728,12 +8784,18 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
     .await
     .expect("wait awaiting_reconcile after ResourceExhausted");
 
+    assert_eq!(
+        rpc_fault.load(Ordering::Acquire),
+        FAULT_PASS_THROUGH,
+        "receipt rate limit was not consumed"
+    );
+    assert_live();
     let snap_after_rate_limit: ActionCenterSnapshot =
         serde_json::from_str(&ac.snapshot().unwrap().json).unwrap();
     assert!(
         matches!(
-            snap_after_rate_limit.commands[&cmd_w1].status,
-            CommandStatus::UnknownAwaitingReconcile { .. }
+            &snap_after_rate_limit.commands[&cmd_w1].status,
+            CommandStatus::UnknownAwaitingReconcile { reason } if reason.contains("simulated rate limit")
         ),
         "ResourceExhausted during receipt check MUST keep W1 UnknownAwaitingReconcile"
     );
@@ -8753,7 +8815,6 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
 
     // 3rd reconciliation attempt after recovery -> W1 confirms Succeeded (applied once),
     // then W2 pumps and commits 3 stars (60)!
-    rpc_fault.store(FAULT_PASS_THROUGH, Ordering::Release);
     ac.dispatch_json(serde_json::to_string(&ActionIntent::ReconcilePending).unwrap())
         .await
         .expect("dispatch ReconcilePending after recovery");
@@ -8771,6 +8832,7 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
         snap_recovered.commands[&cmd_w1].status,
         CommandStatus::Succeeded { .. }
     ));
+    assert_live();
     let upstream_after_w2 = remote_lib.get(work_id.clone()).await.expect("get work");
     assert_eq!(
         upstream_after_w2
@@ -8940,6 +9002,21 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
         other => panic!("expected deterministic Failed(PermissionDenied), got {other:?}"),
     }
 
+    assert_live();
+    watch_gate.release.cancel();
+    let mut views = paired_lib.states();
+    tokio::time::timeout(DEADLINE, async {
+        while let Some(Ok(view)) = views.next().await {
+            if view.closing {
+                assert_eq!(view.error, Some(LibraryError::PermissionDenied));
+                return;
+            }
+        }
+        panic!("watch ended before observing revoked pairing");
+    })
+    .await
+    .expect("watch observes pairing revocation");
+    drop(views);
     drop(ac_facts);
     drop(ac_states);
     let app_close = app.close().await;
@@ -8947,9 +9024,9 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
     let lib_close = paired_lib.close().await;
     assert!(lib_close.cache_closed && lib_close.client_local_drained);
     proxy_stop.cancel();
-    let _ = proxy_task.await;
+    proxy_task.await.expect("management proxy stopped");
     rpc_stop.cancel();
-    let _ = rpc_task.await;
+    rpc_task.await.expect("loopback RPC stopped");
     local_host.close().await.expect("close local host");
     drop(remote_lib);
     drop(remote_owner);
@@ -10115,6 +10192,7 @@ async fn native_pair_single_fetch_zero_rpc_after_revoke_and_integrity_slot_recyc
         WS_P0,
         fault_a.clone(),
         Some(rpc_count_a.clone()),
+        None,
     )
     .await;
     let fault_b = Arc::new(AtomicU8::new(FAULT_PASS_THROUGH));
@@ -10123,6 +10201,7 @@ async fn native_pair_single_fetch_zero_rpc_after_revoke_and_integrity_slot_recyc
         None,
         WS_P0,
         fault_b.clone(),
+        None,
         None,
     )
     .await;
