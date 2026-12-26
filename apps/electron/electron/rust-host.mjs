@@ -933,16 +933,19 @@ export function createElectronRustHost({
       return null;
     }
 
-    if (
-      activeUiGen !== null &&
-      slot.boundMedia &&
-      slot.boundMedia.activeMediaGeneration === activeUiGen
-    ) {
+    // During retirement activeMedia() can still return the previous reader. Only
+    // Rust's open receipt makes a stream attachable to the selected generation.
+    // Leave the outgoing stream to the normal retire/close drain.
+    if (activeUiGen === null || activeUiGen !== parsed.media_generation) {
+      return null;
+    }
+
+    if (slot.boundMedia?.activeMediaGeneration === activeUiGen) {
       return slot.boundMedia.descriptor;
     }
 
     if (typeof stage.activeMedia !== "function") {
-      return slot.boundMedia?.descriptor ?? null;
+      return null;
     }
 
     const mediaHandle = stage.activeMedia();
@@ -961,22 +964,10 @@ export function createElectronRustHost({
       info = null;
     }
 
-    const itemId = info?.itemId ?? info?.item_id ?? "";
     const fileHash = info?.file?.hash ?? "";
     const fileSize = info?.file?.size !== undefined ? Number(info.file.size) : undefined;
     const mediaType =
       info?.file?.mediaType ?? info?.file?.media_type ?? "application/octet-stream";
-    const mediaKey = `${String(activeUiGen ?? "")}:${itemId}:${fileHash}:${String(fileSize ?? "")}`;
-
-    if (slot.boundMedia && slot.boundMedia.mediaKey === mediaKey) {
-      try {
-        releaseReference(mediaHandle);
-      } catch {
-        // Ignore cleanup failure.
-      }
-      slot.boundMedia.activeMediaGeneration = activeUiGen;
-      return slot.boundMedia.descriptor;
-    }
 
     // Do NOT pass activeUiGen as TroveMediaSession read generation; mediaProtocol
     // queries `mediaSession.snapshot().generation` directly (P1-3).
@@ -997,7 +988,6 @@ export function createElectronRustHost({
     };
 
     slot.boundMedia = {
-      mediaKey,
       activeMediaGeneration: activeUiGen,
       descriptor,
     };

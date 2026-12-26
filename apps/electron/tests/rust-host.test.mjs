@@ -1249,7 +1249,7 @@ function createMockFfiHarness(options = {}) {
                   stageRev = ctx.revision;
                   if (intent.type === "OpenItem") {
                     const prevGen = uiGen;
-                    uiGen += 1;
+                    uiGen = intent.uiMediaGen ?? uiGen + 1;
                     // Real MediaStage emits RetireNativeMedia + StopAudio when switching from active media!
                     if (activeMediaConfig && intent.requireRetire) {
                       pendingOpen = {
@@ -1271,7 +1271,8 @@ function createMockFfiHarness(options = {}) {
                       return JSON.stringify({
                         pane_id: paneId,
                         media_generation: uiGen,
-                        active_media_generation: prevGen,
+                        // Rust keeps the outgoing handle until retirement, but hides its generation.
+                        active_media_generation: null,
                         current_target: { item_id: intent.itemId },
                         pending_work: pendingWork,
                       });
@@ -1288,7 +1289,7 @@ function createMockFfiHarness(options = {}) {
                     return JSON.stringify({
                       pane_id: paneId,
                       media_generation: uiGen,
-                      active_media_generation: intent.uiMediaGen ?? uiGen,
+                      active_media_generation: uiGen,
                       current_target: { item_id: intent.itemId },
                     });
                   }
@@ -1363,8 +1364,11 @@ function createMockFfiHarness(options = {}) {
                       json: JSON.stringify({
                         pane_id: paneId,
                         media_generation: uiGen,
-                        active_media_generation: activeMediaConfig ? activeMediaConfig.uiGen : null,
-                        current_target: activeMediaConfig ? { item_id: activeMediaConfig.itemId } : null,
+                        active_media_generation: pendingOpen ? null : activeMediaConfig?.uiGen ?? null,
+                        current_target:
+                          pendingOpen || activeMediaConfig
+                            ? { item_id: (pendingOpen ?? activeMediaConfig).itemId }
+                            : null,
                         pending_work: pendingWork,
                       }),
                     };
@@ -1823,11 +1827,13 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
       releaseReference: harness.bindings.releaseReference,
     });
     const hostWorkLog = [];
+    const tracker = createBatchTracker();
 
     const host = createElectronRustHost({
       bindings: harness.bindings,
       mediaProtocol,
       cacheRoot: tempRoot,
+      onSnapshotBatch: tracker.onSnapshotBatch,
       onMediaStageHostWork: ({ work }) => {
         hostWorkLog.push(work.kind);
       },
@@ -1852,7 +1858,7 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
     expect(harness.observedReadAtGenerations).toEqual([1n]);
 
     // Media switch emitting StopAudio + RetireNativeMedia MUST settle cleanly via completeWorkJson (P1-2)!
-    await host.dispatch({
+    const switching = await host.dispatch({
       domain: "mediaStage",
       handleId: "pane-m1",
       intent: { type: "OpenItem", itemId: "clip-2", sizeBytes: 2048, fill: 0xbb, requireRetire: true },
@@ -1862,6 +1868,23 @@ describe("P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-9, P1-11, P1-12: Parity & drain
         replies.some((r) => r.reply.kind === "audio_stopped") &&
         replies.some((r) => r.reply.kind === "native_media_retired"),
     );
+
+    // The selected target has changed, but activeMedia() may still return clip-1.
+    // A descriptor here would attach a soon-to-be revoked URL to clip-2.
+    expect(JSON.parse(switching.payloadJson).active_media_generation).toBeNull();
+    expect(switching.mediaStream).toBeNull();
+    await tracker.waitFor((batches) =>
+      batches.some((batch) =>
+        batch.updates.some(
+          (cursor) => cursor.handleId === "pane-m1" && cursor.mediaStream?.etag === '"sha256-clip-2"',
+        ),
+      ),
+    );
+    const replacement = host.getSnapshot("mediaStage", "pane-m1");
+    expect(replacement.mediaStream.url).not.toBe(c1.mediaStream.url);
+    const head = (url) => mediaProtocol.handleRequest(new Request(url, { method: "HEAD" }));
+    expect((await head(c1.mediaStream.url)).status).toBe(404);
+    expect((await head(replacement.mediaStream.url)).status).toBe(200);
 
     const stageReplies = harness.sessions["mediaStage:pane-m1"].__getCompletedWorkReplies();
     expect(stageReplies.map((r) => r.reply.kind)).toContain("audio_stopped");
