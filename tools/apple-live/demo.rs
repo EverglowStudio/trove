@@ -41,6 +41,14 @@ fn main() -> Outcome<()> {
 
 async fn preview() -> Outcome<()> {
     let (base, _server) = fixture::serve().await;
+    if std::env::args().nth(1).as_deref() == Some("--serve-tests") {
+        // Keep the same approved, loopback-only fixture alive for hosted XCTest.
+        use std::io::Write;
+        println!("{base}");
+        std::io::stdout().flush()?;
+        std::io::stdin().read_line(&mut String::new())?;
+        return Ok(());
+    }
     let path = tempfile::tempdir()?;
     let library = ffi::TroveLibrary::initialize_local(
         path.path().join("library").display().to_string(),
