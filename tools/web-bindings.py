@@ -14,7 +14,7 @@ import time
 
 sys.dont_write_bytecode = True
 from apple_sources import (  # noqa: E402
-    APPLE_MEDIA_DTS_SYMBOLS, ROOT, build_generator, check_smoke_exports, hashes, metadata, output,
+    APPLE_MEDIA_DTS_SYMBOLS, ROOT, build_generator, check_smoke_exports, digest, hashes, metadata, output,
     owned_target, sources,
 )
 
@@ -167,9 +167,28 @@ def smoke_library(manifest: Path, target: Path, env: dict[str, str]) -> Path:
     return libraries[0]
 
 
+def web_sources(offline: bool) -> dict:
+    origin = sources(offline)
+    for name in ("tools/web-bindings.py", "tools/apple_sources.py"):
+        path = ROOT / name
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError(f"缺少正式生成脚本或使用了符号链接：{name}")
+        origin["trove_inputs"][name] = digest(path)
+    return origin
+
+
+def check_inputs(origin: dict) -> dict:
+    # Keep the build commit in evidence, but compare the actual inputs across UI commits.
+    trove = origin["trove"].copy()
+    revision = trove.pop("revision", None)
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise RuntimeError("Trove revision 必须是完整的 Git SHA")
+    return origin | {"trove": trove}
+
+
 def build(args: argparse.Namespace) -> None:
     RECEIPT.unlink(missing_ok=True)
-    origin = sources(args.offline)
+    origin = web_sources(args.offline)
     evidence = RECEIPT.parent / f"bindings-{time.time_ns()}"
     evidence.mkdir(parents=True)
     write(evidence / "sources.json", origin)
@@ -192,7 +211,7 @@ def build(args: argparse.Namespace) -> None:
         command.extend(["--cargo-feature", "ui-smoke", "--library-path", str(library)])
     plan = run(command, evidence, env, origin)
     generated = artifacts(origin, args.offline, plan)
-    if sources(args.offline) != origin:
+    if web_sources(args.offline) != origin:
         raise RuntimeError("生成期间来源发生变化；制品不能记为通过")
     write(RECEIPT, {"schema": 2, "plan": plan, "sources": origin, "artifacts": generated,
                     "evidence": str(evidence), "build": "passed", "browser": "not run"})
@@ -203,8 +222,9 @@ def check(offline: bool) -> None:
     if not RECEIPT.is_file():
         raise RuntimeError("缺少 bindings 来源凭据；先由主 agent 运行 build 子命令")
     receipt = json.loads(RECEIPT.read_text())
-    origin = sources(offline)
-    if (receipt.get("schema") != 2 or receipt.get("build") != "passed" or receipt["sources"] != origin
+    origin = web_sources(offline)
+    if (receipt.get("schema") != 2 or receipt.get("build") != "passed"
+            or check_inputs(receipt["sources"]) != check_inputs(origin)
             or receipt["artifacts"] != artifacts(origin, offline, receipt["plan"])):
         raise RuntimeError("实际源码或生成制品已变化；请重新生成 bindings")
     fingerprint = hashlib.sha256(RECEIPT.read_bytes()).hexdigest()
@@ -221,7 +241,7 @@ def main() -> None:
     command.add_argument("--target-dir", type=Path, help="本 checkout 的 Cargo 缓存目录，默认使用 Cargo 配置")
     args = parser.parse_args()
     if args.command == "sources":
-        print(json.dumps(sources(args.offline), ensure_ascii=False, indent=2))
+        print(json.dumps(web_sources(args.offline), ensure_ascii=False, indent=2))
     elif args.command == "check":
         check(args.offline)
     else:

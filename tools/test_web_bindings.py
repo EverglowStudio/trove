@@ -1,5 +1,6 @@
 """Exercise Web generation with Cargo and weft-bindgen stubbed out."""
 import argparse
+from copy import deepcopy
 import importlib
 import json
 from pathlib import Path
@@ -27,8 +28,13 @@ class WebBindings(unittest.TestCase):
         self.enterContext(patch.object(apple_sources, "ROOT", root))
         self.enterContext(patch.multiple(web, ROOT=root, RECEIPT=root / "receipt.json", SMOKE=True,
                                          PACKAGE=root / "target/bindings/ui-smoke-wasm"))
-        self.enterContext(patch.object(web, "sources", return_value={
-            "cargo_target_directory": str(root / "target"), "generator_manifest": "manifest"}))
+        (root / "tools").mkdir()
+        for name in ("web-bindings.py", "apple_sources.py"):
+            (root / "tools" / name).write_text(name)
+        self.origin = {"trove": {"root": str(root), "revision": "a" * 40},
+                       "trove_inputs": {"Cargo.lock": "lock"}, "platform": {"revision": "c" * 40},
+                       "cargo_target_directory": str(root / "target"), "generator_manifest": "manifest"}
+        self.enterContext(patch.object(web, "sources", side_effect=lambda offline: deepcopy(self.origin)))
         self.metadata = self.enterContext(patch.object(web, "metadata"))
         self.build_generator = self.enterContext(patch.object(web, "build_generator", return_value="weft-bindgen"))
         self.enterContext(patch.object(web, "artifacts", return_value={}))
