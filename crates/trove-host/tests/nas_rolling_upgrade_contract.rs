@@ -143,3 +143,9 @@ mod test_media_handoff;
 async fn rolling_media_import_handoff() {
     test_media_handoff::run().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires empty local TROVE_TEST_DATABASE_URL_FILE, trusted Weft video tools, TROVE_MEDIA_FIXTURES and 40 GiB free"]
+async fn rolling_media_publish_after_handoff() {
+    test_media_handoff::publish_after_handoff().await;
+}
