@@ -266,7 +266,26 @@ async fn real_nas_tls_keeps_library_pair_and_management_authority_separate() {
     input.enable();
     let nas = runtime::NasHost::open(input.config.clone()).await.unwrap();
     let library = input.client(&nas, LIBRARY_TOKEN);
-    let mutation = mutation();
+    // Exercise a permitted workspace mutation through both transports. Global
+    // accounts are checked separately, including with both proofs present.
+    let mutation = Mutation {
+        command_id: uuid::Uuid::now_v7().to_string(),
+        record: Some(Record {
+            value: Some(record::Value::SubscriptionProviderRoute(
+                SubscriptionProviderRoute {
+                    id: uuid::Uuid::now_v7().to_string(),
+                    workspace_id: WORKSPACE.into(),
+                    provider: "fixture".into(),
+                    inherit: true,
+                    ..Default::default()
+                }
+                .into(),
+            )),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
     for proofs in [
         vec![],
         vec![LIBRARY_TOKEN],
@@ -434,6 +453,14 @@ async fn real_nas_tls_keeps_library_pair_and_management_authority_separate() {
         ErrorCode::PermissionDenied
     );
     drop(private);
+    assert_eq!(
+        authorized
+            .mutate(support::mutation())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
     let first = authorized
         .mutate(mutation.clone())
         .await
