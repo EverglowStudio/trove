@@ -1066,6 +1066,25 @@ impl TroveUiCoordinator {
         &self,
         config: rust_state::recording::FlightConfig,
     ) -> Result<(), rust_state::recording::FlightError> {
+        self.enable_recording(config, true).await
+    }
+
+    /// The FFI thumbnail engine classifies host work. It cannot be recorded for replay.
+    /// Leaving its recorded flag false also prevents certifying an M2 cut.
+    #[cfg(feature = "ui-smoke")]
+    pub async fn enable_ui_smoke_recording(
+        &self,
+    ) -> Result<(), rust_state::recording::FlightError> {
+        self.enable_recording(rust_state::recording::FlightConfig::default(), false)
+            .await
+    }
+
+    #[cfg(feature = "flight-recording")]
+    async fn enable_recording(
+        &self,
+        config: rust_state::recording::FlightConfig,
+        include_thumbnails: bool,
+    ) -> Result<(), rust_state::recording::FlightError> {
         use crate::coordinator_recording::CoordinatorEngineRef;
 
         #[derive(Clone, Copy)]
@@ -1149,13 +1168,15 @@ impl TroveUiCoordinator {
                                 rec.action_center.clone(),
                                 CoordinatorEngineRef::ActionCenter(Arc::clone(&action_center)),
                             ),
-                            (
+                        ];
+                        if include_thumbnails {
+                            plan.push((
                                 TargetSlot::Thumbnails,
                                 None,
                                 rec.thumbnails.clone(),
                                 CoordinatorEngineRef::Thumbnails(Arc::clone(&thumbnails)),
-                            ),
-                        ];
+                            ));
+                        }
                         for (pid, m) in &rec.active_views {
                             if let Some(e) = view_panes.get(pid) {
                                 plan.push((

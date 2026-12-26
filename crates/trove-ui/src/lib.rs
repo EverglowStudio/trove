@@ -19,6 +19,12 @@ pub mod error;
 pub mod inspector;
 pub mod management_ops;
 pub mod media_stage;
+#[cfg(feature = "ui-smoke")]
+pub mod smoke;
+#[cfg(feature = "ui-smoke")]
+pub mod smoke_fixture;
+#[cfg(all(feature = "ui-smoke", not(target_arch = "wasm32")))]
+pub mod smoke_replay;
 pub mod thumbnails;
 pub mod view_editor;
 pub mod view_session;
