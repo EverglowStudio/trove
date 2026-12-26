@@ -177,6 +177,11 @@ final class MediaSourcesController: UITableViewController {
                 perform { [browser] in try await browser.pairedFiles(pairingId: key, all: all) }
             })
         }
+        panel.addAction(UIAlertAction(title: "Download to NAS…", style: .default) { [weak self, weak panel] _ in
+            guard let self, let key = panel?.textFields?.first?.text, !key.isEmpty else { return }
+            let imports = MediaNasImportsController(browser: browser, pairingId: key)
+            navigationController?.pushViewController(imports, animated: true)
+        })
         panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         present(panel, animated: true)
     }
