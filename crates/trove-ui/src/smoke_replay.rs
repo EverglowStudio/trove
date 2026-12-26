@@ -230,15 +230,10 @@ pub fn verify_bundle(bytes: &[u8]) -> Result<String, String> {
 
 /// Verify the actual launch and rating command before crediting a recording.
 pub fn correlate(report: &str, launch: u8, workspace: &str, bytes: &[u8]) -> Result<(), String> {
-    let mut player = if bytes.starts_with(b"RST4") {
-        #[derive(serde::Deserialize)]
-        struct ReportIdentity {
-            workspace_id: String,
-        }
-        let identity: ReportIdentity =
-            serde_json::from_str(report).map_err(|_| "invalid smoke report")?;
+    let standalone = bytes.starts_with(b"RST4");
+    let mut player = if standalone {
         let player = checked_action_tape(bytes)?;
-        if identity.workspace_id != workspace || action_workspace(&player)? != workspace {
+        if action_workspace(&player)? != workspace {
             return Err("recording belongs to a different workspace".into());
         }
         player
@@ -273,7 +268,7 @@ pub fn correlate(report: &str, launch: u8, workspace: &str, bytes: &[u8]) -> Res
     let frame = player
         .seek(player.summary().total_events)
         .map_err(|e| e.to_string())?;
-    crate::smoke::match_recording(report, launch, frame.view.clone())
+    crate::smoke::match_recording(report, launch, workspace, standalone, frame.view.clone())
 }
 
 fn action_workspace(player: &ReplayPlayer<ActionCenter>) -> Result<&str, String> {
@@ -483,6 +478,41 @@ mod tests {
         assert_eq!(sessions[0]["result"]["events"], 1);
     }
 
+    fn reopened_report(platform: &str, workspace: &str) -> String {
+        let plan: serde_json::Value =
+            serde_json::from_str(&crate::smoke::plan("run-a", platform, workspace).unwrap())
+                .unwrap();
+        let mut report = json!({
+            "scenario": "search_and_rate", "run_id": "run-a", "workspace_id": workspace,
+            "platform": platform, "steps": plan["steps"]
+        });
+        for (i, step) in report["steps"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            step["pid"] = json!(if i < 5 { 77 } else { 88 });
+        }
+        report["steps"][5]["rust"] = json!({
+            "ready": true, "query": "sunset", "rows": [], "commands": [],
+            "selected": null, "inspected": null
+        });
+        report.to_string()
+    }
+
+    #[test]
+    fn rejects_an_unrelated_reopen_report_even_with_the_bundles_workspace_argument() {
+        let bytes = example().to_bytes(1).unwrap();
+        let id = "ui-smoke-test";
+        for platform in ["web", "electron"] {
+            correlate(&reopened_report(platform, id), 2, id, &bytes).unwrap();
+            let other = reopened_report(platform, "ui-smoke-other");
+            assert!(correlate(&other, 2, id, &bytes).is_err());
+        }
+        assert!(correlate(&reopened_report("mac", id), 2, id, &bytes).is_err());
+    }
+
     #[test]
     fn rejects_swapped_second_launch_tapes_with_empty_commands() {
         fn tape(version: &str) -> Vec<u8> {
@@ -500,28 +530,13 @@ mod tests {
         }
         let a = "ui-smoke-aaaaaaaaaaaaaaaaaaaaaaaa";
         let b = "ui-smoke-bbbbbbbbbbbbbbbbbbbbbbbb";
-        let plan: serde_json::Value =
-            serde_json::from_str(&crate::smoke::plan("run-a", "mac", a).unwrap()).unwrap();
-        let mut report = json!({
-            "scenario": "search_and_rate", "run_id": "run-a", "workspace_id": a,
-            "platform": "mac", "steps": plan["steps"]
-        });
-        for (i, step) in report["steps"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .enumerate()
-        {
-            step["pid"] = json!(if i < 5 { 77 } else { 88 });
-        }
-        report["steps"][5]["rust"] = json!({
-            "ready": true, "query": "sunset", "rows": [], "commands": [],
-            "selected": null, "inspected": null
-        });
-        let report = report.to_string();
+        let report = reopened_report("mac", a);
         let own = tape(&format!("0.1.0+workspace.{a}"));
         let other = tape(&format!("0.1.0+workspace.{b}"));
         correlate(&report, 2, a, &own).unwrap();
+        for platform in ["web", "electron"] {
+            assert!(correlate(&reopened_report(platform, a), 2, a, &own).is_err());
+        }
         verify_action_tape(&other).unwrap();
         assert!(correlate(&report, 2, a, &other).is_err());
         assert!(correlate(&report, 2, b, &other).is_err());

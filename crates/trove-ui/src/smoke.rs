@@ -496,9 +496,21 @@ pub fn validate(plan_json: &str, fixture_json: &str, report_json: &str) -> Resul
 pub(crate) fn match_recording(
     report: &str,
     launch: u8,
+    workspace: &str,
+    standalone: bool,
     actions: ActionCenterSnapshot,
 ) -> Result<(), String> {
     let report: Report = decode(report, "report")?;
+    // A clean second launch has no rating command to distinguish unrelated reports.
+    if report.workspace_id != workspace {
+        return Err("recording belongs to a different workspace".into());
+    }
+    if !matches!(
+        (report.platform.as_str(), standalone),
+        ("mac", true) | ("web" | "electron", false)
+    ) {
+        return Err("recording format does not match the host".into());
+    }
     let step = match launch {
         1 => &report.steps[3],
         2 => &report.steps[5],
