@@ -323,7 +323,6 @@ impl MediaSchedule {
         .map_err(catalog)?
         .clip_id;
         let version = library.state().await.map_err(catalog)?.applied_version;
-        self.change_locked(authorize).await?;
         let create = ItemMutation::Create {
             temp_id: "file".into(),
             kind: ItemContentKind::File,
@@ -352,6 +351,11 @@ impl MediaSchedule {
             },
         )
         .map_err(catalog)?;
+        self.change_locked(|state, item, now| {
+            authorize(state, item, now)?;
+            self.submitting_import(state, claim)
+        })
+        .await?;
         stopped(stop)?;
         // Once submitted, await the durable receipt even if cancellation arrives.
         let receipt = library

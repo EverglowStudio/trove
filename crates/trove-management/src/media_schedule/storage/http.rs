@@ -312,7 +312,7 @@ impl HttpFeed {
         }
     }
 
-    fn lock_partial(&self, claim: &Claim) -> Result<(PathBuf, std::fs::File)> {
+    pub(super) fn lock_partial(&self, claim: &Claim) -> Result<(PathBuf, std::fs::File)> {
         use std::os::unix::fs::OpenOptionsExt;
         let path = self.staging.join(format!("{}.part", claim.command));
         let mut options = std::fs::OpenOptions::new();

@@ -27,12 +27,19 @@ async fn rss_manual_receipt_survives_calendar_and_restart() {
     );
     let alternate = entry.replace(">a<", ">b<").replace("/a.mp4", "/b.mp4");
     let server = tokio::spawn(async move {
+        let newer = (2..=257)
+            .map(|n| {
+                entry
+                    .replace("E01", &format!("E{n:02}"))
+                    .replace(">a<", &format!(">{n}<"))
+            })
+            .collect::<String>();
         let mut feeds = [
             entry.clone(),
             entry.clone(),
             format!("{entry}{alternate}"),
             alternate,
-            String::new(),
+            newer,
         ]
         .into_iter();
         let mut ranges = 0;
@@ -47,7 +54,7 @@ async fn rss_manual_receipt_survives_calendar_and_restart() {
                 let items = feeds.next().unwrap();
                 let body = format!("<rss><channel>{items}</channel></rss>");
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
-                if items.is_empty() {
+                if feeds.len() == 0 {
                     assert_eq!(ranges, 3);
                     return;
                 }
@@ -112,6 +119,14 @@ async fn rss_manual_receipt_survives_calendar_and_restart() {
         );
     }
     server.await.unwrap();
+    let rows = LocalRss::import_candidates(&f.store, "media")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 256);
+    assert!(
+        rows.iter()
+            .all(|row| row.number != 1 && row.state == ImportState::Available)
+    );
     drop(schedule);
     f.close().await;
 
@@ -131,6 +146,27 @@ async fn rss_manual_receipt_survives_calendar_and_restart() {
     );
     assert_eq!(schedule.pending().await.unwrap(), [claim.clone()]);
     assert!(part.exists());
+    // A different command for the same episode cannot use this ticket.
+    schedule
+        .change(|state, _, _| {
+            let slot = state.slots.get_mut(&claim.target.key()?).unwrap();
+            slot.pending.as_mut().unwrap().command = id();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        schedule.request_episode(&ticket).await,
+        Err(Error::Disabled)
+    ));
+    schedule
+        .change(|state, _, _| {
+            let slot = state.slots.get_mut(&claim.target.key()?).unwrap();
+            slot.pending = Some(claim.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
     let path = held.get().unwrap();
     std::fs::rename(path.with_extension("held"), path).unwrap();
     let expected = &ticket;

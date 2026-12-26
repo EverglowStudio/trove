@@ -1,6 +1,8 @@
 //! NAS requests refer only to locally observed, unambiguous calendar entries.
 use super::*;
-use crate::media_schedule::{EpisodeMatch, FeedEntry, Release, Target, VideoProbe};
+use crate::media_schedule::{
+    Claim, EpisodeMatch, FeedEntry, Release, Target, Transfer, VideoProbe,
+};
 use sea_orm::{
     ConnectionTrait,
     sea_query::{Expr, ExprTrait, Query},
@@ -32,6 +34,8 @@ pub(super) struct Choice {
     ticket: String,
     seen_ms: i64,
     request: Option<Request>,
+    // Once submitted, only the original command may be reconciled.
+    publication: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +56,7 @@ impl Grant {
         for choice in &mut self.imports {
             choice.ticket = id();
             choice.request = None;
+            choice.publication = None;
         }
     }
 
@@ -59,6 +64,7 @@ impl Grant {
         for choice in &mut self.imports {
             if choice.target == *target {
                 choice.request = None;
+                choice.publication = None;
             }
         }
     }
@@ -102,7 +108,15 @@ impl HttpFeed {
                 .and_modify(|v| *v = None)
                 .or_insert(Some((entry, m)));
         }
+        // Calendar discovery cannot supersede a submitted episode. Keep its
+        // original ticket even if the enclosure disappears or becomes ambiguous.
         let mut choices = Vec::new();
+        for choice in &grant.imports {
+            if choice.publication.is_some() {
+                entries.remove(&choice.target.episode);
+                choices.push(choice.clone());
+            }
+        }
         for row in &grant.calendar {
             let Some(Some((entry, m))) = entries.get(&row.episode) else {
                 continue;
@@ -123,6 +137,7 @@ impl HttpFeed {
                     ticket: id(),
                     seen_ms: now,
                     request: None,
+                    publication: None,
                 });
             if choice.request.is_none() && now.saturating_sub(choice.seen_ms) > RSS_INTERVAL_MS {
                 choice.ticket = id();
@@ -143,6 +158,25 @@ impl HttpFeed {
 }
 
 impl Choice {
+    fn recovery<'a>(&self, state: &'a State) -> Result<Option<&'a Claim>> {
+        let Some(command) = &self.publication else {
+            return Ok(None);
+        };
+        let claim = state
+            .slots
+            .get(&self.target.key()?)
+            .and_then(|slot| slot.pending.as_ref())
+            .filter(|claim| {
+                claim.command == *command
+                    && claim.target == self.target
+                    && claim.expected == Transfer::Missing
+                    && claim.release.source == SOURCE
+                    && claim.release.object == self.release.object
+            })
+            .ok_or(Error::Disabled)?;
+        Ok(Some(claim))
+    }
+
     fn candidate(
         &self,
         state: &State,
@@ -155,7 +189,8 @@ impl Choice {
         if !grant.enabled()
             || !(1..=999).contains(&episode.season)
             || !(1..=99_999).contains(&episode.number)
-            || !grant.calendar.iter().any(|r| r.episode == episode)
+            || (self.recovery(state)?.is_none()
+                && !grant.calendar.iter().any(|r| r.episode == episode))
             || !prefs.includes(episode)
             || prefs.select(std::slice::from_ref(&self.release)).is_none()
         {
@@ -192,6 +227,15 @@ impl LocalRss {
         let mut result = Vec::new();
         Self::visit(store, workspace, |_, state, item, grant, now| {
             for choice in &grant.imports {
+                // Receipts outside the bounded calendar belong only to the driver.
+                if choice.publication.is_some()
+                    && !grant
+                        .calendar
+                        .iter()
+                        .any(|r| r.episode == choice.target.episode)
+                {
+                    continue;
+                }
                 match choice.candidate(state, item, now) {
                     Err(Error::Disabled) => continue,
                     Err(error) => return Err(error),
@@ -368,8 +412,29 @@ impl MediaSchedule {
         ticket: &str,
     ) -> Result<()> {
         let choice = binding(state, item)?.current(ticket)?;
-        if choice.candidate(state, item, self.store.now_ms())?.state != ImportState::Pending {
+        if choice.publication.is_some()
+            || choice.candidate(state, item, self.store.now_ms())?.state != ImportState::Pending
+        {
             return Err(Error::Disabled);
+        }
+        Ok(())
+    }
+
+    pub(in crate::media_schedule::storage) fn submitting_import(
+        &self,
+        state: &mut State,
+        claim: &Claim,
+    ) -> Result<()> {
+        if let Some(ticket) = &self.import_ticket {
+            let choice = state
+                .rss
+                .as_mut()
+                .and_then(|grant| grant.imports.iter_mut().find(|c| c.ticket == *ticket))
+                .ok_or(Error::Disabled)?;
+            if choice.target != claim.target || choice.release.object != claim.release.object {
+                return Err(Error::Conflict);
+            }
+            choice.publication = Some(claim.command.clone());
         }
         Ok(())
     }
@@ -382,20 +447,25 @@ impl MediaSchedule {
         probe: impl Into<VideoProbe>,
         stop: &CancellationToken,
     ) -> Result<RefreshReport> {
-        self.import_ticket = Some(ticket.clone());
         let mut changed = GRANTS_CHANGED.notified();
-        let (url, series, choice) = self
-            .change(|state, item, _| {
+        let (url, series, choice, recovery) = self
+            .change(|state, item, now| {
                 self.authorize_source(SOURCE, state, item)?;
                 super::super::publication::stopped(stop)?;
                 let grant = binding(state, item)?;
+                let choice = grant.current(&ticket)?;
+                if choice.candidate(state, item, now)?.state != ImportState::Pending {
+                    return Err(Error::Disabled);
+                }
                 Ok((
                     endpoint(&grant.url)?,
                     item.subscription.title.clone(),
-                    grant.current(&ticket)?.clone(),
+                    choice.clone(),
+                    choice.recovery(state)?.cloned(),
                 ))
             })
             .await?;
+        self.import_ticket = Some(ticket.clone());
         let feed = HttpFeed::new(&self, SOURCE, url, staging, probe)?;
         let transfer = CancellationToken::new();
         let run = async {
@@ -406,6 +476,17 @@ impl MediaSchedule {
                 .initialize()
                 .await
                 .map_err(catalog)?;
+            if let Some(claim) = recovery {
+                super::super::publication::stopped(stop)?;
+                let (path, _lock) = feed.lock_partial(&claim)?;
+                let done = Box::pin(self.reconcile(&claim, &path))
+                    .await?
+                    .ok_or(Error::Conflict)?;
+                return Ok(RefreshReport {
+                    published: vec![done],
+                    ..Default::default()
+                });
+            }
             let published = feed.recover_rss(&self, stop, Some(&choice.target)).await?;
             if !published.is_empty() {
                 return Ok(RefreshReport {
@@ -473,6 +554,8 @@ impl MediaSchedule {
                     .rss
                     .as_mut()
                     .and_then(|g| g.imports.iter_mut().find(|c| c.ticket == ticket))
+                    && choice.publication.is_none()
+                    && choice.request == Some(Request::Pending)
                 {
                     choice.request = Some(Request::Failed);
                 }
