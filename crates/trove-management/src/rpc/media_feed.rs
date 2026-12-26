@@ -95,7 +95,20 @@ pub(super) async fn admin(
             subscription,
         } => {
             let schedule = MediaSchedule::open(store, &workspace_id, &subscription).await?;
-            schedule.refresh_rss_calendar(&stop).await?;
+            active()?;
+            let cancel = weft_core::CancellationToken::new();
+            let refresh = schedule.refresh_rss_calendar(&cancel);
+            tokio::pin!(refresh);
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {
+                    cancel.cancel();
+                    let _ = refresh.await;
+                    return Err(Error::Fenced);
+                }
+                result = &mut refresh => result?,
+            }
+            active()?;
             reply.action = "refresh".into();
             reply.subscription = subscription;
         }

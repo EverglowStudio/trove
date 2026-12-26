@@ -105,9 +105,13 @@ async fn nas_download_is_scoped_and_reopens_from_the_authority() {
             .iter()
             .all(|v| v.season == 1 && v.phase == NasImportPhase::Available)
     );
-    service.request(page.revision, index as u32).await.unwrap();
+    service
+        .clone()
+        .request(page.revision, index as u32)
+        .await
+        .unwrap();
     assert!(matches!(
-        service.request(page.revision, index as u32).await,
+        service.clone().request(page.revision, index as u32).await,
         Err(LibraryError::VersionChanged)
     ));
     let submitted = stream.next().await.unwrap().unwrap();
@@ -127,7 +131,7 @@ async fn nas_download_is_scoped_and_reopens_from_the_authority() {
         .unwrap();
     assert_eq!(report.published.len(), 1);
     server.await.unwrap().unwrap();
-    service.reload().await.unwrap();
+    service.clone().reload().await.unwrap();
     let page = stream.next().await.unwrap().unwrap();
     assert_eq!(
         page.episodes.iter().find(|x| x.number == 2).unwrap().phase,
@@ -163,7 +167,10 @@ async fn nas_download_is_scoped_and_reopens_from_the_authority() {
     media.close().await.unwrap();
 
     pair.revoke.cancel();
-    assert_eq!(service.reload().await, Err(LibraryError::PermissionDenied));
+    assert_eq!(
+        service.clone().reload().await,
+        Err(LibraryError::PermissionDenied)
+    );
     assert!(stream.next().await.is_none());
     service.close().await;
     browser.close().await;
