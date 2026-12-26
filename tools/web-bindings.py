@@ -136,8 +136,9 @@ def smoke_library(manifest: Path, target: Path, env: dict[str, str]) -> Path:
     debug = directory / "debug"
     if owned_target(debug) != debug:
         raise RuntimeError("UI smoke Debug 目录越界")
+    # Match the scenario CLI’s dev dependencies or Cargo rebuilds the native graph.
     command = ["cargo", "build", "--locked", "--manifest-path", str(manifest), "--lib",
-               "--features", "ui-smoke", "--message-format=json-render-diagnostics"]
+               "--example", "ui_smoke", "--features", "ui-smoke", "--message-format=json-render-diagnostics"]
     cargo_env = dict(env, CARGO_TARGET_DIR=str(directory), CARGO_BUILD_BUILD_DIR=str(directory))
     messages = output(command, cwd=ROOT, env=cargo_env)
     matches = [m for line in messages.splitlines()

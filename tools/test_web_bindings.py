@@ -48,7 +48,8 @@ class WebBindings(unittest.TestCase):
         self.assertEqual(command[command.index("--cargo-feature") + 1], "ui-smoke")
         argv = self.cargo.call_args.args[0]
         self.assertEqual(argv, ["cargo", "build", "--locked", "--manifest-path", str(self.manifest),
-                                "--lib", "--features", "ui-smoke", "--message-format=json-render-diagnostics"])
+                                "--lib", "--example", "ui_smoke", "--features", "ui-smoke",
+                                "--message-format=json-render-diagnostics"])
         env = self.cargo.call_args.kwargs["env"]
         for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
             self.assertEqual(env[key], str(self.target))
