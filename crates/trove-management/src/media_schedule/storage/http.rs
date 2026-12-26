@@ -1,18 +1,39 @@
 //! RSS 2.0 MP4 enclosures. A host authorizes one feed on one subscription.
 //! Network locations are ephemeral and never enter the catalog or ledger.
-use super::publication::{reserve, stopped};
+use super::publication::{Publication, reserve, stopped, stream_error};
 use super::{MediaSchedule, State, SubscriptionItem};
 use crate::media_schedule::{
     Claim, Error, Release, ReleaseKind, Result, Target, Transfer, check_key, id,
 };
 use reqwest::{Client, Response, Url, header};
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
-use tokio::io::AsyncWriteExt;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio_util::bytes::Bytes;
 use weft_core::CancellationToken;
 
+mod partial;
+use partial::Partial;
+
+async fn blocking<T: Send + 'static>(
+    gate: tokio::sync::OwnedMutexGuard<()>,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let context = weft_core::diagnostics::file_io::current();
+    tokio::task::spawn_blocking(move || {
+        let _gate = gate;
+        context.scope_sync(work)
+    })
+    .await?
+}
+
 const MAX_FEED: usize = 1024 * 1024;
-const CHUNK: u64 = 4 * 1024 * 1024;
+const CHUNK: u64 = weft_core::files::CHECKPOINT_BYTES;
+const _: () = assert!(CHUNK.is_multiple_of(weft_core::files::CHUNK_SIZE as u64));
+
 #[derive(Deserialize)]
 struct Rss {
     channel: Channel,
@@ -312,19 +333,16 @@ impl HttpFeed {
         }
     }
 
-    pub(super) fn lock_partial(&self, claim: &Claim) -> Result<(PathBuf, std::fs::File)> {
-        use std::os::unix::fs::OpenOptionsExt;
+    pub(super) fn lock_partial(&self, claim: &Claim) -> Result<(PathBuf, Partial)> {
         let path = self.staging.join(format!("{}.part", claim.command));
-        let mut options = std::fs::OpenOptions::new();
-        options
-            .create(true)
-            .read(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW);
-        let file = options.open(&path)?;
-        file.try_lock().map_err(|_| Error::Conflict)?;
-        Ok((path, file))
+        let lock = Partial::lock(&path)?;
+        Ok((path, lock))
+    }
+
+    pub(super) fn retire(path: &Path) -> Result<()> {
+        partial::remove(path)?;
+        partial::remove(&path.with_extension("previous"))?;
+        partial::remove(&path.with_extension("chunks"))
     }
 
     // A filter edit can hide the original enclosure completely. Resolve its
@@ -358,15 +376,31 @@ impl HttpFeed {
             .await?;
         for claim in pending {
             stopped(stop)?;
-            let (path, _lock) = self.lock_partial(&claim)?;
+            let (path, partial) = self.lock_partial(&claim)?;
             // Serialize a negative receipt and retirement with apply_intent,
             // even when another caller supplied a different staging directory.
             let gate = s.store.subscription_gate.lock().await;
             if let Some(receipt) = s.publication_receipt(&claim).await? {
                 drop(gate);
                 recovered.push(s.complete_publication(&claim, &path, receipt, None).await?);
+                Self::retire(&path)?;
                 continue;
             }
+            // A crash can leave private CAS names even if a new filter
+            // retires this claim without ever starting a replacement writer.
+            s.change_locked(|state, item, _| {
+                stopped(stop)?;
+                self.authorized(s, state, item)
+            })
+            .await?;
+            let owner = s.store.maintenance_owner()?;
+            let files = owner.files().map_err(|e| Error::Catalog(e.into()))?;
+            let recovery = path.clone();
+            let _lock = tokio::task::spawn_blocking(move || {
+                files.discard_owned_file(recovery).map_err(stream_error)?;
+                Ok::<_, Error>(partial)
+            })
+            .await??;
             let key = claim.target.key()?;
             let aborted = s
                 .change_locked(|state, item, _| {
@@ -389,7 +423,7 @@ impl HttpFeed {
                 .await?;
             drop(gate);
             if aborted {
-                tokio::fs::remove_file(path).await?;
+                Self::retire(&path)?;
             }
         }
         Ok(recovered)
@@ -443,50 +477,89 @@ impl HttpFeed {
         tag: &str,
         stop: &CancellationToken,
     ) -> Result<Download> {
-        let (path, file) = self.lock_partial(claim)?;
-        let mut file = tokio::fs::File::from_std(file);
+        let (path, partial) = self.lock_partial(claim)?;
         if let Some(done) = s.reconcile(claim, &path).await? {
+            Self::retire(&path)?;
             return Ok(done);
         }
         let key = claim.target.key()?;
         let owner = s.store.maintenance_owner()?;
         let files = owner.files().map_err(|e| Error::Catalog(e.into()))?;
-        let store = files.store();
-        let cas = store.root();
-        let mut offset = file.metadata().await?.len();
-        if offset > e.length {
-            return Err(Error::Conflict);
+        let gate = || s.import_write_gate(claim, &key, stop);
+        let size = e.length;
+        let recovery = path.clone();
+        let mut stream = blocking(gate().await?, move || {
+            Ok(Box::new(partial.start(&files, recovery, size)?))
+        })
+        .await?;
+        while stream.recovering() {
+            let token = stop.clone();
+            stream = blocking(gate().await?, move || {
+                stream.replay(&token)?;
+                Ok(stream)
+            })
+            .await?;
         }
-        reserve(&self.staging, e.length - offset)?;
-        reserve(cas, e.length)?;
-        while offset < e.length {
-            s.change(|state, item, _| s.authorize_primary(state, item, &key, claim))
-                .await?;
-            let end = (offset + CHUNK - 1).min(e.length - 1);
-            let bytes = tokio::select! {
+        let mut next = self.receive(e, stream.offset, tag, stop).await?;
+        while let Some(bytes) = next {
+            // Admission of this write also authorizes the next request.
+            // Never hold the gate waiting for a socket. On network failure
+            // join the admitted writer before releasing the recovery lock.
+            let admission = gate().await?;
+            let end = stream.offset + bytes.len() as u64;
+            let token = stop.clone();
+            let write = blocking(admission, move || {
+                stream.write(&bytes, &token)?;
+                Ok(stream)
+            });
+            let receive = self.receive(e, end, tag, stop);
+            tokio::pin!(write, receive);
+            (stream, next) = tokio::select! {
                 biased;
-                _=stop.cancelled()=>return Err(Error::Closed),
-                result=async{
-                    let (r,_)=self.range(e,offset,end,Some(tag)).await?;
-                    r.bytes().await.map_err(network)
-                }=>result?,
+                result = &mut write => (result?, receive.await?),
+                result = &mut receive => (write.await?, result?),
             };
-            if bytes.len() as u64 != end - offset + 1 {
-                return Err(Error::Evidence("short enclosure range"));
-            }
-            let _gate = s.import_write_gate(claim, &key, stop).await?;
-            reserve(&self.staging, bytes.len() as u64)?;
-            file.write_all(&bytes).await?;
-            file.flush().await?;
-            offset = end + 1;
         }
-        {
-            let _gate = s.import_write_gate(claim, &key, stop).await?;
-            file.sync_all().await?;
+        let token = stop.clone();
+        let (owned, _lock) = blocking(gate().await?, move || {
+            let (owned, lock) = stream.finish(&token)?;
+            Ok((Box::new(owned), lock))
+        })
+        .await?;
+        let done = Box::pin(s.publish_candidate(
+            claim,
+            &path,
+            &self.verifier,
+            stop,
+            Publication::Stream(owned),
+        ))
+        .await?;
+        Self::retire(&path)?;
+        Ok(done)
+    }
+
+    async fn receive(
+        &self,
+        e: &FeedEntry,
+        start: u64,
+        tag: &str,
+        stop: &CancellationToken,
+    ) -> Result<Option<Bytes>> {
+        if start == e.length {
+            return Ok(None);
         }
-        if file.metadata().await?.len() != e.length {
-            return Err(Error::Conflict);
+        let end = (start + CHUNK - 1).min(e.length - 1);
+        let bytes = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err(Error::Closed),
+            result = async {
+                let (r, _) = self.range(e, start, end, Some(tag)).await?;
+                r.bytes().await.map_err(network)
+            } => result?,
+        };
+        if bytes.len() as u64 != end - start + 1 {
+            return Err(Error::Evidence("short enclosure range"));
         }
-        Box::pin(s.publish(claim, &path, &self.verifier, stop)).await
+        Ok(Some(bytes))
     }
 }

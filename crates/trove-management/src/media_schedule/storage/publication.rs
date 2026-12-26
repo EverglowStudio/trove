@@ -16,6 +16,23 @@ const RESERVE: u64 = crate::scratch::DEFAULT_SAFETY_MARGIN_BYTES;
 #[cfg(not(target_os = "ios"))]
 const RESERVE: u64 = 40 * 1024 * 1024 * 1024;
 
+pub(super) enum Publication {
+    Stream(Box<weft_core::files::OwnedFile>),
+    #[cfg(feature = "media-bt")]
+    File,
+}
+
+pub(super) fn stream_error(error: impl Into<weft_core::managed_files::ManagedFileError>) -> Error {
+    use weft_core::{files::FileError, managed_files::ManagedFileError};
+    match error.into() {
+        ManagedFileError::Closed | ManagedFileError::File(FileError::Cancelled) => Error::Closed,
+        ManagedFileError::File(FileError::Fenced) => Error::Fenced,
+        ManagedFileError::Capacity => Error::Capacity,
+        ManagedFileError::File(FileError::Io(e)) => e.into(),
+        _ => Error::Evidence("CAS stream interrupted"),
+    }
+}
+
 fn catalog(e: weft_core::ConnectError) -> Error {
     Error::Catalog(e.into())
 }
@@ -247,25 +264,35 @@ impl MediaSchedule {
         claim: &Claim,
         key: &str,
         stop: &CancellationToken,
-    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>> {
-        if self.import_ticket.is_none() {
-            return Ok(None);
-        }
-        let gate = self.store.subscription_gate.lock().await;
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let gate = self.store.subscription_gate.clone().lock_owned().await;
         self.change_locked(|state, item, _| {
             stopped(stop)?;
             self.authorize_primary(state, item, key, claim)
         })
         .await?;
-        Ok(Some(gate))
+        Ok(gate)
     }
 
+    #[cfg(feature = "media-bt")]
     pub(super) async fn publish(
         &self,
         claim: &Claim,
         path: &Path,
         verifier: &crate::media_schedule::VideoProbe,
         stop: &CancellationToken,
+    ) -> Result<Download> {
+        self.publish_candidate(claim, path, verifier, stop, Publication::File)
+            .await
+    }
+
+    pub(super) async fn publish_candidate(
+        &self,
+        claim: &Claim,
+        path: &Path,
+        verifier: &crate::media_schedule::VideoProbe,
+        stop: &CancellationToken,
+        candidate: Publication,
     ) -> Result<Download> {
         let key = claim.target.key()?;
         let library = self.store.library(&self.workspace)?;
@@ -284,20 +311,39 @@ impl MediaSchedule {
                 crate::media_schedule::mp4::validate(path, claim.release.length, stop).await?
             }
         }
-        reserve(cas, claim.release.length)?;
         let _guard = files.acquire_use().await.map_err(|_| Error::Closed)?;
-        let write_gate = self.import_write_gate(claim, &key, stop).await?;
-        let manifest = files
-            .import_file_cancellable(path, stop.clone())
-            .await
-            .map_err(|_| Error::Evidence("CAS import interrupted"))?;
+        let (manifest, _gate) = match candidate {
+            Publication::Stream(owned) => {
+                let gate = self.import_write_gate(claim, &key, stop).await?;
+                reserve(cas, 0)?;
+                let manifest = files
+                    .seal_owned_stream_cancellable(*owned, stop.clone())
+                    .await
+                    .map_err(stream_error)?;
+                (manifest, gate)
+            }
+            #[cfg(feature = "media-bt")]
+            Publication::File => {
+                reserve(cas, claim.release.length)?;
+                let gate = if self.import_ticket.is_some() {
+                    Some(self.import_write_gate(claim, &key, stop).await?)
+                } else {
+                    None
+                };
+                let manifest = files
+                    .import_file_cancellable(path, stop.clone())
+                    .await
+                    .map_err(|_| Error::Evidence("CAS import interrupted"))?;
+                let gate = match gate {
+                    Some(gate) => gate,
+                    None => self.store.subscription_gate.clone().lock_owned().await,
+                };
+                (manifest, gate)
+            }
+        };
         if manifest.size != claim.release.length {
             return Err(Error::Conflict);
         }
-        let _gate = match write_gate {
-            Some(gate) => gate,
-            None => self.store.subscription_gate.lock().await,
-        };
         let authorize = |state: &mut State, item: &SubscriptionItem, _: i64| {
             stopped(stop)?;
             self.authorize_primary(state, item, &key, claim)?;

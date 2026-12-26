@@ -14,7 +14,7 @@ async fn rss_disable_fences_last_range_and_cas() {
 async fn revoke_last_range() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (video, bytes, probe) = synthetic_mp4(root);
+    let (_, bytes, probe) = synthetic_mp4(root);
     let chunk = 4 * 1024 * 1024;
     let len = bytes.len();
     let hash = blake3::hash(&bytes).to_hex().to_string();
@@ -87,14 +87,23 @@ async fn revoke_last_range() {
     );
     let claim = control.pending().await.unwrap().pop().unwrap();
     let part = root.join(format!("{}.part", claim.command));
-    assert_eq!(std::fs::metadata(part).unwrap().len(), chunk as u64);
+    assert_eq!(std::fs::metadata(&part).unwrap().len(), chunk as u64);
+    assert!(part.metadata().unwrap().permissions().readonly());
+    assert_eq!(
+        part.with_extension("chunks").metadata().unwrap().len(),
+        (chunk / weft_core::files::CHUNK_SIZE * 32) as u64
+    );
 
     // Replay the second race at the publication boundary with all bytes
     // already available and the original ticket invalidated during verification.
     let mut stale = open().await.unwrap();
     stale.import_ticket = Some(ticket);
+    let complete = root.join("complete.part");
+    let mut writer = files.create_owned_file(&complete, len as u64).unwrap();
+    writer.write(&bytes, &stop).unwrap();
+    let candidate = publication::Publication::Stream(Box::new(writer.finish(&stop).unwrap()));
     assert!(matches!(
-        Box::pin(stale.publish(&claim, &video, &probe.into(), &stop)).await,
+        Box::pin(stale.publish_candidate(&claim, &complete, &probe.into(), &stop, candidate)).await,
         Err(Error::Disabled)
     ));
     assert!(

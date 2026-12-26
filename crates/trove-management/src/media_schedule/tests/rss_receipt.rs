@@ -30,6 +30,7 @@ async fn manual_submission(interrupted: bool) {
     let root = dir.path();
     let (_, bytes, _) = synthetic_mp4(root);
     let length = bytes.len();
+    let hash = blake3::hash(&bytes).to_hex().to_string();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let entry = format!(
@@ -129,7 +130,23 @@ async fn manual_submission(interrupted: bool) {
     );
     let claim = schedule.pending().await.unwrap().pop().unwrap();
     let part = root.join(format!("{}.part", claim.command));
-    assert!(part.exists());
+    let journal = part.with_extension("chunks");
+    assert!(journal.exists());
+    assert!(part.metadata().unwrap().permissions().readonly());
+    // Recovery must not reopen a sealed CAS alias for append.
+    let sealed = held
+        .get()
+        .map(|p| p.with_extension("held"))
+        .unwrap_or_else(|| f.owner.files().unwrap().store().ready_path(&hash).unwrap());
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            part.metadata().unwrap().ino(),
+            sealed.metadata().unwrap().ino()
+        );
+    }
+    assert_eq!(std::fs::read(&sealed).unwrap().len(), length);
     assert_eq!(
         schedule.request_episode(&ticket).await.unwrap().state,
         ImportState::Pending
@@ -159,6 +176,7 @@ async fn manual_submission(interrupted: bool) {
         assert_eq!(LocalRss::queued_imports(&f.store).await.unwrap(), 0);
         assert!(schedule.pending().await.unwrap().is_empty());
         assert!(!part.exists());
+        assert!(!journal.exists());
         drop(schedule);
         f.close().await;
         return;
@@ -263,6 +281,7 @@ async fn manual_submission(interrupted: bool) {
         .unwrap()
         .unwrap();
     assert!(!part.exists());
+    assert!(!journal.exists());
     schedule
         .change(|state, _, _| {
             let slot = &state.slots[&claim.target.key()?];

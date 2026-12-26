@@ -450,7 +450,11 @@ impl MediaSchedule {
         let gate = self.store.subscription_gate.lock().await;
         if let Some(receipt) = self.publication_receipt(claim).await? {
             drop(gate);
-            return self.complete_publication(claim, path, receipt, None).await;
+            let done = self
+                .complete_publication(claim, path, receipt, None)
+                .await?;
+            HttpFeed::retire(path)?;
+            return Ok(done);
         }
         // A crash can leave a committed marker without a catalog command.
         // Retire only this exact request and claim, without resubmitting.
@@ -476,7 +480,7 @@ impl MediaSchedule {
         })
         .await?;
         drop(gate);
-        tokio::fs::remove_file(path).await?;
+        HttpFeed::retire(path)?;
         Err(Error::Conflict)
     }
 
