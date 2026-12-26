@@ -1,3 +1,5 @@
+mod hls;
+
 use super::{Approval, Error, Result};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, dns, header::*};
 use serde_json::Value;
@@ -353,6 +355,13 @@ impl Transport {
         url: Url,
         source_id: &str,
     ) -> Result<Arc<MediaSession>> {
+        if url
+            .path()
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("m3u8"))
+        {
+            return self.hls(url, source_id).await;
+        }
         let probe = self.range(&url, 0, 1, None).await?;
         match probe.status {
             401 | 403 => return Err(Error::Login),
