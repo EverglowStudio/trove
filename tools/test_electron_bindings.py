@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
+    node_smoke = importlib.import_module("node-smoke")
     electron_bindings = importlib.import_module("electron-bindings")
 
 PLATFORM_REV = "a" * 40
@@ -288,6 +289,36 @@ class ElectronBindingsTests(unittest.TestCase):
         self.enterContext(patch.object(electron_bindings, "RECEIPT", self.receipt))
         self.enterContext(patch.object(electron_bindings, "MANIFEST", self.manifest))
 
+    def test_standalone_node_smoke_checks_the_same_generated_api_before_loading(self):
+        package = self.target / "bindings/trove-node"
+        populate_generated_package(package)
+        daemon = self.target / "trove-daemon"
+        daemon.touch()
+        self.enterContext(patch.object(sys, "argv", ["node-smoke.py", "--offline"]))
+        self.enterContext(patch.object(sys, "stdout", io.StringIO()))
+        self.enterContext(patch.object(node_smoke, "owned_target", return_value=self.target))
+        self.enterContext(patch.object(node_smoke, "sources", return_value=self.origin))
+        self.enterContext(patch.object(node_smoke, "build_generator", return_value=Path("weft-bindgen")))
+        self.enterContext(patch.object(node_smoke, "binary_artifact", return_value=daemon))
+        run = self.enterContext(patch.object(node_smoke, "run", return_value="{}"))
+        self.assertEqual(node_smoke.main(), 0)
+        args = run.call_args_list[0].args[0]
+        with self.subTest("features"):
+            self.assertEqual(args[args.index("--cargo-feature") + 1], "native-file-bindings,owned-byte-bindings")
+        for rel, symbol in (("src/ffi/components/trove_ffi/index.d.ts", "TroveDisplayCriteria"),
+                            ("native/node.rs", "TroveMetalPresenter")):
+            with self.subTest(rel):
+                source = package / rel
+                original = source.read_text()
+                source.write_text(original + symbol)
+                run.reset_mock()
+                try:
+                    with self.assertRaisesRegex(RuntimeError, symbol):
+                        node_smoke.main()
+                    self.assertEqual(run.call_count, 1)
+                finally:
+                    source.write_text(original)
+
     def test_build_command_uses_exact_node_target_features_and_disjoint_cache(self):
         generator = self.target / "binding-cache/generator/weft-bindgen"
         debug_cmd = electron_bindings.build_command(generator, self.target, profile="debug")
@@ -439,7 +470,7 @@ class ElectronBindingsTests(unittest.TestCase):
 
     def test_verify_compiled_feature_surface_rejects_missing_or_wrong_feature_exports(self):
         populate_generated_package(self.package)
-        electron_bindings.verify_compiled_feature_surface()
+        electron_bindings.verify_node_exports(self.package, smoke=False)
 
         dts_path = self.package / "src/ffi/components/trove_ffi/index.d.ts"
         original_dts = dts_path.read_text()
@@ -447,17 +478,17 @@ class ElectronBindingsTests(unittest.TestCase):
         # Missing `native-file-bindings` symbol (`connectDaemon`) -> fails!
         dts_path.write_text(original_dts.replace("connectDaemon", "removedSymbol"))
         with self.assertRaises(RuntimeError):
-            electron_bindings.verify_compiled_feature_surface()
+            electron_bindings.verify_node_exports(self.package, smoke=False)
 
         # Missing `owned-byte-bindings` symbol (`copyBytes`) -> fails!
         dts_path.write_text(original_dts.replace("copyBytes", "removedCopy"))
         with self.assertRaises(RuntimeError):
-            electron_bindings.verify_compiled_feature_surface()
+            electron_bindings.verify_node_exports(self.package, smoke=False)
 
         for symbol in ("copyInto", "TroveMetalPresenter", "TroveDisplayCriteria", "MediaRenderReport"):
             dts_path.write_text(original_dts + f"\nexport function {symbol}(): void;\n")
             with self.subTest(symbol=symbol), self.assertRaisesRegex(RuntimeError, symbol):
-                electron_bindings.verify_compiled_feature_surface()
+                electron_bindings.verify_node_exports(self.package, smoke=False)
         dts_path.write_text(original_dts)
 
         # Missing feature symbol in generated `native/node.rs` -> fails!
@@ -465,10 +496,10 @@ class ElectronBindingsTests(unittest.TestCase):
         original_rs = node_rs.read_text()
         node_rs.write_text(original_rs + "\nuse trove_ffi::TroveMetalPresenter;\n")
         with self.assertRaisesRegex(RuntimeError, "TroveMetalPresenter"):
-            electron_bindings.verify_compiled_feature_surface()
+            electron_bindings.verify_node_exports(self.package, smoke=False)
         node_rs.write_text(original_rs.replace("copy_bytes", "copy_into"))
         with self.assertRaises(RuntimeError):
-            electron_bindings.verify_compiled_feature_surface()
+            electron_bindings.verify_node_exports(self.package, smoke=False)
 
     def test_check_plan_rejects_feature_target_profile_or_uniffi_toml_drift(self):
         populate_generated_package(self.package)

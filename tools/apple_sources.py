@@ -144,6 +144,18 @@ def unique(data: dict, name: str) -> dict:
 
 
 APPLE_MEDIA_TYPES = ("TroveMetalPresenter", "TroveDisplayCriteria", "MediaRenderReport")
+NODE_FEATURES = ("native-file-bindings", "owned-byte-bindings")
+REQUIRED_NATIVE_FILE_DTS_SYMBOLS = (
+    "connectDaemon",
+    "openExisting",
+    "initializeLocal",
+    "openPortableManagementUnix",
+    "openFile",
+)
+REQUIRED_OWNED_BYTE_DTS_SYMBOLS = ("copyBytes",)
+FORBIDDEN_DTS_SYMBOLS = ("copyInto", *APPLE_MEDIA_TYPES)
+REQUIRED_NATIVE_NODE_RS_SYMBOLS = ("connect_daemon", "copy_bytes")
+FORBIDDEN_NATIVE_NODE_RS_SYMBOLS = ("copy_into", *APPLE_MEDIA_TYPES)
 
 
 def check_smoke_exports(source: str, smoke: bool) -> None:
@@ -151,6 +163,45 @@ def check_smoke_exports(source: str, smoke: bool) -> None:
     for symbol in ("uiSmokeObserveJson", "seedUiSmokeOpfs", "startUiSmokeRecording", "finishUiSmokeRecording"):
         if (symbol in source) != smoke:
             raise RuntimeError(f"Unexpected UI smoke feature surface: {symbol} (ui-smoke={smoke})")
+
+
+def verify_node_exports(package: Path, *, smoke: bool) -> None:
+    """Prove `native-file-bindings` and `owned-byte-bindings` were actually compiled into outputs."""
+    dts_path = package / "src/ffi/components/trove_ffi/index.d.ts"
+    dts = dts_path.read_text()
+    check_smoke_exports(dts, smoke)
+    missing_native = [sym for sym in REQUIRED_NATIVE_FILE_DTS_SYMBOLS if sym not in dts]
+    if missing_native:
+        raise RuntimeError(
+            "Generated trove_ffi TypeScript declarations lack native-file-bindings exports: "
+            + ", ".join(missing_native)
+        )
+    missing_owned = [sym for sym in REQUIRED_OWNED_BYTE_DTS_SYMBOLS if sym not in dts]
+    if missing_owned:
+        raise RuntimeError(
+            "Generated trove_ffi TypeScript declarations lack owned-byte-bindings exports: "
+            + ", ".join(missing_owned)
+        )
+    forbidden_dts = [sym for sym in FORBIDDEN_DTS_SYMBOLS if sym in dts]
+    if forbidden_dts:
+        raise RuntimeError(
+            "Generated trove_ffi TypeScript declarations unexpectedly contain unsupported exports: "
+            + ", ".join(forbidden_dts)
+        )
+
+    node_rs = (package / "native/node.rs").read_text()
+    missing_rs = [sym for sym in REQUIRED_NATIVE_NODE_RS_SYMBOLS if sym not in node_rs]
+    if missing_rs:
+        raise RuntimeError(
+            "Generated native/node.rs adapter lacks required feature-gated N-API symbols: "
+            + ", ".join(missing_rs)
+        )
+    forbidden_rs = [sym for sym in FORBIDDEN_NATIVE_NODE_RS_SYMBOLS if sym in node_rs]
+    if forbidden_rs:
+        raise RuntimeError(
+            "Generated native/node.rs adapter unexpectedly contains unsupported symbols: "
+            + ", ".join(forbidden_rs)
+        )
 
 
 def digest(path: Path) -> str:

@@ -11,7 +11,9 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from apple_sources import ROOT, binary_artifact, build_generator, owned_target, sources  # noqa: E402
+from apple_sources import (  # noqa: E402
+    NODE_FEATURES, ROOT, binary_artifact, build_generator, owned_target, sources, verify_node_exports,
+)
 
 
 def run(argv: list[str], *, cwd: Path = ROOT, env: dict[str, str]) -> str:
@@ -58,7 +60,7 @@ def main() -> int:
             "--target",
             "node",
             "--cargo-feature",
-            "native-file-bindings",
+            ",".join(NODE_FEATURES),
             "--managed-layout",
             "--package-dir",
             str(package_dir),
@@ -70,6 +72,7 @@ def main() -> int:
         ],
         env=env,
     )
+    verify_node_exports(package_dir, smoke=False)
     daemon = binary_artifact(ROOT / "crates/trove-host/Cargo.toml", "trove-daemon", env)
 
     entry = package_dir / "src/ffi/node/platform.js"

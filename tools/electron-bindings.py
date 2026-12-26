@@ -16,17 +16,17 @@ import tomllib
 
 sys.dont_write_bytecode = True
 from apple_sources import (  # noqa: E402
-    APPLE_MEDIA_TYPES,
+    NODE_FEATURES,
     ROOT,
     build_generator,
     checkout_bindings_lock,
-    check_smoke_exports,
     digest,
     hashes,
     metadata,
     owned_target,
     sources,
     unique,
+    verify_node_exports,
 )
 
 SMOKE = os.environ.get("TROVE_UI_SMOKE") == "1"
@@ -35,7 +35,7 @@ RECEIPT = ROOT / ".artifacts" / ("ui-smoke-electron" if SMOKE else "electron") /
 HOST = Path("native/hosts/napi/Cargo.toml")
 MANIFEST = ROOT / "crates/trove-ffi/Cargo.toml"
 CRATE = "trove_ffi"
-FEATURES = ("native-file-bindings", "owned-byte-bindings") + (("ui-smoke",) if SMOKE else ())
+FEATURES = NODE_FEATURES + (("ui-smoke",) if SMOKE else ())
 HOST_FEATURE_ARGS = ("--features", ",".join(f"{CRATE}/{feature}" for feature in FEATURES))
 REQUIRED_FILES = (
     Path("src/index.node.js"),
@@ -51,17 +51,6 @@ REQUIRED_FILES = (
 UNIFFI_HOST_PACKAGES = ("uniffi", "uniffi_core", "uniffi_macros", "uniffi_pipeline")
 REQUIRED_WEFT_PACKAGES = ("weft-core", "weft-media", "weft-archive")
 REQUIRED_RUNTIME_PACKAGES = ("rust-runtime", "rust-state")
-REQUIRED_NATIVE_FILE_DTS_SYMBOLS = (
-    "connectDaemon",
-    "openExisting",
-    "initializeLocal",
-    "openPortableManagementUnix",
-    "openFile",
-)
-REQUIRED_OWNED_BYTE_DTS_SYMBOLS = ("copyBytes",)
-FORBIDDEN_DTS_SYMBOLS = ("copyInto", *APPLE_MEDIA_TYPES)
-REQUIRED_NATIVE_NODE_RS_SYMBOLS = ("connect_daemon", "copy_bytes")
-FORBIDDEN_NATIVE_NODE_RS_SYMBOLS = ("copy_into", *APPLE_MEDIA_TYPES)
 RECEIPT_SCHEMA = 2
 
 
@@ -158,45 +147,6 @@ def derive_host_feature_args(host_manifest_path: Path, build_argv: list[str]) ->
         ["--features", ",".join(f"{CRATE}/{feat}" for feat in extra_cli)] if extra_cli else []
     )
     return combined, feature_args
-
-
-def verify_compiled_feature_surface() -> None:
-    """Prove `native-file-bindings` and `owned-byte-bindings` were actually compiled into outputs."""
-    dts_path = PACKAGE / "src/ffi/components/trove_ffi/index.d.ts"
-    dts = dts_path.read_text()
-    check_smoke_exports(dts, SMOKE)
-    missing_native = [sym for sym in REQUIRED_NATIVE_FILE_DTS_SYMBOLS if sym not in dts]
-    if missing_native:
-        raise RuntimeError(
-            "Generated trove_ffi TypeScript declarations lack native-file-bindings exports: "
-            + ", ".join(missing_native)
-        )
-    missing_owned = [sym for sym in REQUIRED_OWNED_BYTE_DTS_SYMBOLS if sym not in dts]
-    if missing_owned:
-        raise RuntimeError(
-            "Generated trove_ffi TypeScript declarations lack owned-byte-bindings exports: "
-            + ", ".join(missing_owned)
-        )
-    forbidden_dts = [sym for sym in FORBIDDEN_DTS_SYMBOLS if sym in dts]
-    if forbidden_dts:
-        raise RuntimeError(
-            "Generated trove_ffi TypeScript declarations unexpectedly contain unsupported exports: "
-            + ", ".join(forbidden_dts)
-        )
-
-    node_rs = (PACKAGE / "native/node.rs").read_text()
-    missing_rs = [sym for sym in REQUIRED_NATIVE_NODE_RS_SYMBOLS if sym not in node_rs]
-    if missing_rs:
-        raise RuntimeError(
-            "Generated native/node.rs adapter lacks required feature-gated N-API symbols: "
-            + ", ".join(missing_rs)
-        )
-    forbidden_rs = [sym for sym in FORBIDDEN_NATIVE_NODE_RS_SYMBOLS if sym in node_rs]
-    if forbidden_rs:
-        raise RuntimeError(
-            "Generated native/node.rs adapter unexpectedly contains unsupported symbols: "
-            + ", ".join(forbidden_rs)
-        )
 
 
 def build_command(generator: Path, target: Path, *, profile: str = "debug") -> list[str]:
@@ -512,7 +462,7 @@ def artifacts(origin: dict, offline: bool, plan: dict) -> dict:
     entry_text = (PACKAGE / "src/index.node.js").read_text()
     if "./ffi/node/index.js" not in entry_text:
         raise RuntimeError("Generated src/index.node.js does not export ./ffi/node/index.js")
-    verify_compiled_feature_surface()
+    verify_node_exports(PACKAGE, smoke=SMOKE)
     addon_dir = PACKAGE / "artifacts/node"
     addons = sorted(addon_dir.rglob("*.node")) if addon_dir.is_dir() else []
     expected_addon = PACKAGE / plan["artifact"]
