@@ -271,6 +271,11 @@ pub(super) struct RollingTransportConfig {
     pub(super) local_router_extra: Option<execution::Controls>,
 }
 
+pub(super) enum MediaConsumer {
+    Exclusive(Arc<OnceLock<CancellationToken>>),
+    Rolling(tokio::sync::watch::Receiver<Option<CancellationToken>>),
+}
+
 /// Assemble the authenticated LAN Connect router for both legacy and rolling modes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_lan_router(
@@ -279,7 +284,7 @@ pub(super) fn build_lan_router(
     workspace_id: String,
     account_private: weft_account_private::Authorizer,
     management_authorizer: Option<Authorizer>,
-    media_consumer: Option<Arc<OnceLock<CancellationToken>>>,
+    media_consumer: Option<MediaConsumer>,
     pull: Option<Arc<trove_host::subscription_pull::Receiver>>,
     receiver: Option<Arc<crate::writeback::receiver::Receiver>>,
     retention: Option<trove_host::execution_placement::replication::control::RetentionControl>,
@@ -326,7 +331,12 @@ pub(super) fn build_lan_router(
                 .with_trash_scope(trash_scope)
                 .with_workspace_scope(workspace_id);
             let rpc = match media_consumer {
-                Some(consumer) => rpc.with_nas_media_imports(account_private, consumer),
+                Some(MediaConsumer::Exclusive(consumer)) => {
+                    rpc.with_nas_media_imports(account_private, consumer)
+                }
+                Some(MediaConsumer::Rolling(consumer)) => {
+                    rpc.with_rolling_media_imports(account_private, consumer)
+                }
                 None => rpc,
             };
             Arc::new(rpc).register(router)
@@ -366,7 +376,7 @@ impl Transport {
             lan.workspace_id,
             lan.account_private,
             lan.management_authorizer,
-            Some(lan.media_consumer),
+            Some(MediaConsumer::Exclusive(lan.media_consumer)),
             lan.pull,
             lan.receiver,
             lan.retention,

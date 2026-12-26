@@ -5,22 +5,46 @@ use std::sync::OnceLock;
 
 pub(super) struct NasImports {
     library: Authorizer,
-    consumer: Arc<OnceLock<CancellationToken>>,
+    consumer: Box<dyn Fn() -> Option<CancellationToken> + Send + Sync>,
+}
+
+/// A request keeps its original consumer even across a same-epoch resume.
+pub(super) struct ImportPermit {
+    consumer: CancellationToken,
     epoch: CancellationToken,
 }
 
 impl Rpc {
-    /// Only the exclusive NAS listener installs this second authority. The
-    /// consumer publishes its lifetime after startup, never on rolling slots.
+    /// The exclusive listener and its consumer share one ownership epoch.
     pub fn with_nas_media_imports(
         mut self,
         library: Authorizer,
         consumer: Arc<OnceLock<CancellationToken>>,
     ) -> Self {
+        let epoch = self.management.owner_epoch_token();
         self.media_imports = Some(NasImports {
             library,
-            consumer,
-            epoch: self.management.owner_epoch_token(),
+            consumer: Box::new(move || {
+                if epoch.is_cancelled() {
+                    None
+                } else {
+                    consumer.get().cloned()
+                }
+            }),
+        });
+        self
+    }
+
+    /// A rolling listener survives promotion, handoff and resume. Only the
+    /// current driver can grant admission, never the standby router itself.
+    pub fn with_rolling_media_imports(
+        mut self,
+        library: Authorizer,
+        consumer: tokio::sync::watch::Receiver<Option<CancellationToken>>,
+    ) -> Self {
+        self.media_imports = Some(NasImports {
+            library,
+            consumer: Box::new(move || consumer.borrow().clone()),
         });
         self
     }
@@ -29,7 +53,7 @@ impl Rpc {
         &self,
         context: &RequestContext,
         workspace: &str,
-    ) -> std::result::Result<&NasImports, ConnectError> {
+    ) -> std::result::Result<ImportPermit, ConnectError> {
         self.require_subscription_run_authority(context, workspace)?;
         self.effective_workspace_scope()?;
         let imports = self
@@ -38,10 +62,14 @@ impl Rpc {
             .filter(|_| !self.local_admin)
             .ok_or_else(denied)?;
         (imports.library)(context)?;
-        if !imports.live() {
+        let permit = ImportPermit {
+            epoch: self.management.owner_epoch_token(),
+            consumer: (imports.consumer)().ok_or_else(denied)?,
+        };
+        if !permit.live() {
             return Err(denied());
         }
-        Ok(imports)
+        Ok(permit)
     }
 }
 
@@ -49,9 +77,9 @@ fn denied() -> ConnectError {
     ConnectError::permission_denied("active NAS media service required")
 }
 
-impl NasImports {
+impl ImportPermit {
     fn live(&self) -> bool {
-        !self.epoch.is_cancelled() && self.consumer.get().is_some_and(|stop| !stop.is_cancelled())
+        !self.epoch.is_cancelled() && !self.consumer.is_cancelled()
     }
 
     pub(super) async fn list(
@@ -60,6 +88,7 @@ impl NasImports {
         request: ListMediaImportsRequest,
     ) -> Result<MediaImports> {
         crate::store::known_fields(&request)?;
+        let _generation = management.acquire_owner_generation_guard()?;
         let _work = management.admit_work()?;
         if !self.live() {
             return Err(Error::Fenced);
@@ -77,6 +106,7 @@ impl NasImports {
         crate::store::known_fields(&request)?;
         crate::store::uuid(&request.subscription)?;
         crate::store::uuid(&request.ticket)?;
+        let _generation = management.acquire_owner_generation_guard()?;
         let _work = management.admit_work()?;
         if !self.live() {
             return Err(Error::Fenced);

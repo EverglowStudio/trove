@@ -122,6 +122,35 @@ impl Services {
     }
 }
 
+/// Bind LAN admission to the driver itself. A startup error, worker exit or
+/// host stop revokes the capability even if the router remains installed.
+fn launch_media(
+    management: Arc<Management>,
+    config: &Config,
+    probe: std::path::PathBuf,
+    admission: weft_ingest::DownloadAdmission,
+    stop: &CancellationToken,
+    dispatch: tracing::Dispatch,
+) -> Result<(NasMedia, CancellationToken)> {
+    if stop.is_cancelled() || management.owner_epoch_token().is_cancelled() {
+        return Err(Error::Invalid("NAS media requires active ownership"));
+    }
+    let lifetime = stop.child_token();
+    let guard = lifetime.clone().drop_guard();
+    let driver = NasMedia::start(
+        management,
+        Arc::new(move || {
+            let _keep_alive = &guard;
+            admission()
+        }),
+        config.workspace_id.clone(),
+        config.data_root.clone(),
+        probe,
+        dispatch,
+    )?;
+    Ok((driver, lifetime))
+}
+
 impl NasHost {
     /// Create only a new root and empty PG schema; do not listen or load TLS secrets.
     pub async fn initialize(config: Config) -> Result<Arc<Self>> {
@@ -748,21 +777,15 @@ impl Services {
         if self.media.is_some() || self.rolling.is_some() {
             return Err(Error::Invalid("media requires a single exclusive owner"));
         }
-        // The driver exclusively owns this admission callback. Revoke the
-        // capability on driver exit (including startup failure) or host stop.
-        let lifetime = stop.child_token();
-        let guard = lifetime.clone().drop_guard();
-        self.media = Some(NasMedia::start(
-            self.management.as_ref().expect("opened Management").clone(),
-            Arc::new(move || {
-                let _keep_alive = &guard;
-                admission()
-            }),
-            config.workspace_id.clone(),
-            config.data_root.clone(),
+        let (driver, lifetime) = launch_media(
+            self.current_management(),
+            config,
             probe,
+            admission,
+            stop,
             self.logging.as_ref().expect("opened logs").dispatch(),
-        )?);
+        )?;
+        self.media = Some(driver);
         consumer
             .set(lifetime)
             .map_err(|_| Error::Invalid("duplicate NAS media consumer"))?;
@@ -838,7 +861,10 @@ impl Services {
         }
         let media = match &self.media {
             Some(media) => media.close().await.map_err(Error::from),
-            None => Ok(()),
+            None => match &self.rolling {
+                Some(rolling) => rolling.close_media().await,
+                None => Ok(()),
+            },
         };
         // Transport may already have aborted a LAN handler after its grace period.
         // The adapter owns media derivation independently and must still join

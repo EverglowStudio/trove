@@ -1537,6 +1537,11 @@ impl Management {
         // `Error::HandedOff` and detach their proxy route leases cleanly BEFORE
         // awaiting background loops and in-flight direct executions.
         if let Err(error) = self.ingest.deactivate_writer_for_handoff().await {
+            // The generation was already removed from the gate. Even a failed
+            // handoff must join admitted imports before demotion or reactivation.
+            if let Some(generation) = &draining_gen {
+                generation.drain().await;
+            }
             let err: Error = error.into();
             if err.is_fenced() || matches!(err, Error::Closed) {
                 let _ = self.owner_gate.transition_to_demoted();

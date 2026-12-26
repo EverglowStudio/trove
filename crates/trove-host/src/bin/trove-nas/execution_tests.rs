@@ -16,7 +16,7 @@ use weft_ingest::jobs::{JobKey, SourceTarget};
 const TOKEN: &str = "p25-nas-execution-synthetic-token-0123456789abcdef";
 const WAIT: Duration = Duration::from_secs(30);
 
-fn input(root: &Path) -> config::Config {
+pub(super) fn input(root: &Path) -> config::Config {
     serde_json::from_value(serde_json::json!({
         "workspace_id": "p25", "health_listen": "127.0.0.1:0", "volume": {"id": uuid::Uuid::now_v7()},
         "data_root": root.join("nas"),
@@ -181,7 +181,7 @@ async fn get_error(
 
 /// Real SQLite/CAS/weft-ingest/Management resources placed in the original Services.
 /// This does not call NasHost::open, whose production storage remains PG-only.
-async fn sqlite_services(root: &Path) -> Services {
+pub(super) async fn sqlite_services(root: &Path) -> Services {
     let url = format!("sqlite:{}", root.join("nas-unit.db").display());
     Owner::migrate(&url).await.unwrap();
     let platform = Arc::new(Store::open_existing(&url).await.unwrap());

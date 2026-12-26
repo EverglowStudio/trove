@@ -325,7 +325,70 @@ impl TrackedTransfer {
     }
 }
 
+#[cfg(test)]
+#[path = "rolling_media_tests.rs"]
+mod rolling_media_tests;
+
+struct RollingMedia {
+    probe: PathBuf,
+    admission: weft_ingest::DownloadAdmission,
+    dispatch: tracing::Dispatch,
+    consumer: watch::Sender<Option<CancellationToken>>,
+    driver: Option<trove_host::product_runtime::NasMedia>,
+}
+
+impl RollingMedia {
+    fn start(
+        &mut self,
+        management: Arc<Management>,
+        config: &Config,
+        stop: &CancellationToken,
+        epoch: u64,
+        holder: &str,
+        layout: &Layout,
+    ) -> Result<()> {
+        use trove_management::OwnerLifecycle;
+        if self.driver.is_some()
+            || !layout.holds_exclusive()
+            || management.owner_lifecycle() != (OwnerLifecycle::Active { epoch })
+            || !matches!(management.store.writer_fence(), WriterFence::Active { epoch: e, holder_id }
+                if u64::try_from(e) == Ok(epoch) && holder_id == holder)
+        {
+            return Err(Error::Invalid(
+                "rolling NAS media requires the exclusive active writer",
+            ));
+        }
+        // LocalRss::run_nas scans durable pending tickets before due feeds.
+        // Each refresh reconciles publication by command ID before new I/O.
+        let (driver, lifetime) = super::launch_media(
+            management,
+            config,
+            self.probe.clone(),
+            self.admission.clone(),
+            stop,
+            self.dispatch.clone(),
+        )?;
+        self.driver = Some(driver);
+        self.consumer.send_replace(Some(lifetime));
+        Ok(())
+    }
+
+    async fn drain(&mut self) -> Result<()> {
+        if let Some(token) = self.consumer.send_replace(None) {
+            token.cancel();
+        }
+        // Keep the join handle in the slot across cancellation of an observer.
+        if let Some(driver) = &self.driver {
+            let result = driver.close().await;
+            self.driver = None;
+            result?;
+        }
+        Ok(())
+    }
+}
+
 struct ActivationState {
+    media: Option<RollingMedia>,
     ever_activated: bool,
     standby_routes: Option<weft_route::StandbyRoutes>,
     active_routes: Option<Arc<weft_route::RouteRuntime>>,
@@ -789,6 +852,13 @@ impl RollingController {
         } else {
             None
         };
+        let media = video_tools.as_ref().map(|tools| RollingMedia {
+            probe: tools.ffprobe.clone(),
+            admission,
+            dispatch: logging.dispatch(),
+            consumer: watch::channel(None).0,
+            driver: None,
+        });
         let remux = if let Some(tools) = video_tools {
             let adapter = RemoteRemux::start_with_admission(
                 owner.clone(),
@@ -838,7 +908,7 @@ impl RollingController {
             config.workspace_id.clone(),
             control_authorizer.clone(),
             lan.management_authorizer.clone(),
-            None, // Rolling slots never own the RSS consumer.
+            None, // Standby never admits media imports.
             None,
             None,
             None,
@@ -886,6 +956,7 @@ impl RollingController {
                 adopted_transfers: 0,
             }),
             activation: AsyncMutex::new(ActivationState {
+                media,
                 ever_activated: false,
                 standby_routes: Some(standby_routes),
                 active_routes: None,
@@ -993,6 +1064,47 @@ impl RollingController {
             controller,
             promoted_rx,
         })
+    }
+
+    /// All writer recovery and route adoption must succeed before exposing a
+    /// consumer. Do not suspend between launching it and committing the role.
+    async fn finish_activation(
+        &self,
+        act: &mut ActivationState,
+        management: Arc<Management>,
+        epoch: u64,
+    ) -> std::result::Result<(), ConnectError> {
+        if let Some(handle) = &act.transport_handle {
+            handle
+                .bind_root_management(management.clone())
+                .await
+                .map_err(nas_err_to_connect)?;
+        }
+        if let Some(media) = &mut act.media {
+            media
+                .start(
+                    management,
+                    &self.config,
+                    &self.process_stop,
+                    epoch,
+                    &self.instance_id,
+                    &self.layout,
+                )
+                .map_err(nas_err_to_connect)?;
+        }
+        Ok(())
+    }
+
+    async fn drain_media(&self) -> Result<()> {
+        if let Some(media) = &mut self.activation.lock().await.media {
+            media.drain().await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn close_media(&self) -> Result<()> {
+        let _guard = self.lifecycle.lock().await;
+        self.drain_media().await
     }
 
     pub(super) fn current_management(&self) -> Arc<Management> {
@@ -1430,6 +1542,13 @@ impl RollingController {
             handle.unbind_root_management().await;
         }
         let _ = deactivate_ingest_writer_for_handoff(self.ingest.clone()).await;
+        let management = self.current_management();
+        if matches!(
+            management.owner_lifecycle(),
+            trove_management::OwnerLifecycle::Active { .. }
+        ) {
+            let _ = management.demote_owner().await;
+        }
         self.fence_all_readonly().await;
         let _ = self.layout.release_exclusive();
         self.health_state.is_active.store(false, Ordering::Release);
@@ -1721,7 +1840,9 @@ impl RollingController {
                     self.config.workspace_id.clone(),
                     self.account_private.clone(),
                     self.management_authorizer.clone(),
-                    None, // No RSS consumer even after promotion.
+                    act.media.as_ref().map(|media| {
+                        crate::transport::MediaConsumer::Rolling(media.consumer.subscribe())
+                    }),
                     pull_receiver,
                     act.receiver.clone(),
                     retention,
@@ -1814,14 +1935,8 @@ impl RollingController {
                 .await
                 .map_err(|e| ConnectError::new(e.code(), format!("activate_owner failed: {e}")))?;
 
-            // Step 11: Bind `<data_root>/management.sock` strictly under `host.lock`.
-            if let Some(handle) = &act.transport_handle {
-                handle
-                    .bind_root_management(management.clone())
-                    .await
-                    .map_err(nas_err_to_connect)?;
-            }
-
+            self.finish_activation(&mut act, management, new_epoch)
+                .await?;
             Ok(adopted_count)
         }
         .await;
@@ -1831,6 +1946,7 @@ impl RollingController {
             Err(error) => {
                 self.rollback_failed_promote(&mut act, prev_role, prev_reader_gate)
                     .await;
+                promote_guard.commit(); // Rollback already completed under the lifecycle lock.
                 return Err(error);
             }
         };
@@ -2595,6 +2711,56 @@ impl RollingController {
         }
     }
 
+    /// Both an explicit resume and a failed handoff must reconcile the same
+    /// transfers before reopening Management and admitting media imports.
+    async fn resume_writer(
+        self: &Arc<Self>,
+        act: &mut ActivationState,
+        my_epoch: u64,
+    ) -> std::result::Result<usize, ConnectError> {
+        // Always reload committed route catalog from PostgreSQL before
+        // resuming Management.
+        if let Some(routes) = &act.active_routes {
+            routes.reload_from_store().await.map_err(|e| {
+                ConnectError::failed_precondition(format!(
+                    "route reload_from_store failed during resume: {e}"
+                ))
+            })?;
+        }
+
+        let (protected_stages, adopted_job_keys, attached_transfers) =
+            self.scan_and_attach_transfers(my_epoch).await?;
+        self.ingest
+            .activate_writer(&protected_stages, &adopted_job_keys)
+            .await
+            .map_err(|e| {
+                ConnectError::failed_precondition(format!(
+                    "ingest activate_writer failed during resume: {e}"
+                ))
+            })?;
+
+        let (adopted_claims, adopted_transfers) = self
+            .adopt_job_leases_for_transfers(attached_transfers, my_epoch, Some(&self.instance_id))
+            .await?;
+        let count = adopted_transfers.len();
+        self.replace_tracked_transfers(&adopted_transfers);
+
+        // Open the internal ReaderGate & bind root PolicyBridge BEFORE
+        // Management dispatches recovery executions; publish external
+        // HostRole::Active / health readiness only after resume succeeds.
+        self.bind_root_policy_bridge(act).await?;
+        self.set_reader_gate(ReaderGate::Activating { epoch: my_epoch });
+
+        let management = self.current_management();
+        management.install_adopted_claims(adopted_claims);
+        management
+            .resume_from_handoff(&self.config.workspace_id)
+            .await
+            .map_err(|e| ConnectError::new(e.code(), format!("resume_from_handoff failed: {e}")))?;
+        self.finish_activation(act, management, my_epoch).await?;
+        Ok(count)
+    }
+
     /// Restore Active ownership after a non-fenced error inside `handoff_prepare`
     /// by running full transfer reconciliation, lease adoption/reclaim, and
     /// Management recovery redispatch (or demoting cleanly if ownership was fenced).
@@ -2621,57 +2787,54 @@ impl RollingController {
             }
         }
 
-        let fence = WriterFence::Active {
-            epoch: my_epoch as i64,
-            holder_id: self.instance_id.clone(),
-        };
-        self.platform.set_writer_fence(fence.clone());
-        let _ = self
-            .owner
-            .storage(move |store| {
-                Box::pin(async move {
-                    store.set_writer_fence(fence);
-                    Ok(())
-                })
-            })
-            .await;
-        self.file_store.set_writer_fence(FileWriterFence::Active {
-            epoch: my_epoch,
-            holder_id: self.instance_id.clone(),
-        });
-
         let mut act = self.activation.lock().await;
-        if let Some(routes) = &act.active_routes {
-            let _ = routes.reload_from_store().await;
+        let restored: std::result::Result<usize, ConnectError> = async {
+            let this = self
+                .self_weak
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .ok_or_else(|| ConnectError::failed_precondition("rolling controller closed"))?;
+            let (epoch, holder) = self.authoritative_pg_epoch().await?;
+            if epoch != my_epoch || holder != self.instance_id {
+                return Err(ConnectError::failed_precondition(
+                    "writer changed during handoff recovery",
+                ));
+            }
+            let fence = WriterFence::Active {
+                epoch: my_epoch as i64,
+                holder_id: self.instance_id.clone(),
+            };
+            self.platform.set_writer_fence(fence.clone());
+            self.owner
+                .storage(move |store| {
+                    Box::pin(async move {
+                        store.set_writer_fence(fence);
+                        Ok(())
+                    })
+                })
+                .await?;
+            self.file_store.set_writer_fence(FileWriterFence::Active {
+                epoch: my_epoch,
+                holder_id: self.instance_id.clone(),
+            });
+            deactivate_ingest_writer_for_handoff(self.ingest.clone())
+                .await
+                .map_err(|_| {
+                    ConnectError::failed_precondition("ingest pause failed during handoff recovery")
+                })?;
+            this.resume_writer(&mut act, my_epoch).await
         }
-        if let Some(this) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
-            let _ = this.bind_root_policy_bridge(&mut act).await;
-        }
-        let (protected_stages, adopted_job_keys, attached_transfers) = self
-            .scan_and_attach_transfers(my_epoch)
-            .await
-            .unwrap_or_default();
-        let _ = deactivate_ingest_writer_for_handoff(self.ingest.clone()).await;
-        let _ = self
-            .ingest
-            .activate_writer(&protected_stages, &adopted_job_keys)
-            .await;
-        let mut tracked_count = 0usize;
-        if let Ok((claims, tracked)) = self
-            .adopt_job_leases_for_transfers(attached_transfers, my_epoch, Some(&self.instance_id))
-            .await
-        {
-            tracked_count = tracked.len();
-            self.replace_tracked_transfers(&tracked);
-            management.install_adopted_claims(claims);
-        }
-        self.set_reader_gate(ReaderGate::Activating { epoch: my_epoch });
-        let _ = management
-            .resume_from_handoff(&self.config.workspace_id)
-            .await;
-        if let Some(handle) = &act.transport_handle {
-            let _ = handle.bind_root_management(management.clone()).await;
-        }
+        .await;
+        let tracked_count = match restored {
+            Ok(count) => count,
+            Err(error) => {
+                tracing::warn!(target: "trove::nas", code = error.code.as_str(), "writer recovery failed after handoff");
+                drop(act);
+                let _ = management.demote_owner().await;
+                self.demote_after_fenced_handoff_prepare().await;
+                return;
+            }
+        };
         self.health_state.is_active.store(true, Ordering::Release);
         {
             let mut st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3998,6 +4161,7 @@ impl HostRolloutController for RollingController {
             };
 
             let management = self.current_management();
+            self.drain_media().await.map_err(nas_err_to_connect)?;
             let quiesce = match management.prepare_handoff_for_host(timeout_ms).await {
                 Ok(quiesce) => quiesce,
                 Err(error) => {
@@ -4108,6 +4272,7 @@ impl HostRolloutController for RollingController {
     fn demote(&self, _timeout_ms: u64) -> HostRolloutFuture<'_, HostStatus> {
         Box::pin(async move {
             let _guard = self.lifecycle.lock().await;
+            self.drain_media().await.map_err(nas_err_to_connect)?;
             // Detach any live detached transfers first so their proxy route leases
             // transfer cleanly before clearing `active_transfers` and demoting.
             deactivate_ingest_writer_for_handoff(self.ingest.clone())
@@ -4230,67 +4395,13 @@ impl HostRolloutController for RollingController {
             });
 
             let mut act = self.activation.lock().await;
-            let resume_result: std::result::Result<usize, ConnectError> = async {
-                // Always reload committed route catalog from PostgreSQL before
-                // resuming Management.
-                if let Some(routes) = &act.active_routes {
-                    routes.reload_from_store().await.map_err(|e| {
-                        ConnectError::failed_precondition(format!(
-                            "route reload_from_store failed during resume: {e}"
-                        ))
-                    })?;
-                }
-
-                let (protected_stages, adopted_job_keys, attached_transfers) =
-                    self.scan_and_attach_transfers(my_epoch).await?;
-                self.ingest
-                    .activate_writer(&protected_stages, &adopted_job_keys)
-                    .await
-                    .map_err(|e| {
-                        ConnectError::failed_precondition(format!(
-                            "ingest activate_writer failed during resume: {e}"
-                        ))
-                    })?;
-
-                let (adopted_claims, adopted_transfers) = self
-                    .adopt_job_leases_for_transfers(
-                        attached_transfers,
-                        my_epoch,
-                        Some(&self.instance_id),
-                    )
-                    .await?;
-                let count = adopted_transfers.len();
-                self.replace_tracked_transfers(&adopted_transfers);
-
-                // Open the internal ReaderGate & bind root PolicyBridge BEFORE
-                // Management dispatches recovery executions; publish external
-                // HostRole::Active / health readiness only after resume succeeds.
-                this.bind_root_policy_bridge(&mut act).await?;
-                self.set_reader_gate(ReaderGate::Activating { epoch: my_epoch });
-
-                let management = self.current_management();
-                management.install_adopted_claims(adopted_claims);
-                management
-                    .resume_from_handoff(&self.config.workspace_id)
-                    .await
-                    .map_err(|e| {
-                        ConnectError::new(e.code(), format!("resume_from_handoff failed: {e}"))
-                    })?;
-                if let Some(handle) = &act.transport_handle {
-                    handle
-                        .bind_root_management(management.clone())
-                        .await
-                        .map_err(nas_err_to_connect)?;
-                }
-                Ok(count)
-            }
-            .await;
-
+            let resume_result = this.resume_writer(&mut act, my_epoch).await;
             let adopted_count = match resume_result {
                 Ok(count) => count,
                 Err(err) => {
                     self.rollback_failed_promote(&mut act, HostRole::Demoted, prev_reader_gate)
                         .await;
+                    resume_guard.commit(); // Rollback already completed under the lifecycle lock.
                     return Err(err);
                 }
             };
@@ -4950,6 +5061,7 @@ mod tests {
                 adopted_transfers: 0,
             }),
             activation: AsyncMutex::new(ActivationState {
+                media: None,
                 ever_activated: false,
                 standby_routes: None,
                 active_routes: None,
