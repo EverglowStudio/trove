@@ -23,8 +23,11 @@ use rust_state::{
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
 use trove_core::library::views::presets::app_builtin_views;
 use trove_ui::{
+    a1_to_synthetic_action_script,
     action_center::{ActionCenter, ActionReply},
-    connection::{Capabilities, ConnectionIntent, ConnectionPhase, ConnectionReply, ConnectionSession},
+    connection::{
+        Capabilities, ConnectionIntent, ConnectionPhase, ConnectionReply, ConnectionSession,
+    },
     coordinator::TroveUiCoordinator,
     error::UiError,
     inspector::{InspectorReply, InspectorSession},
@@ -33,7 +36,6 @@ use trove_ui::{
     thumbnails::{ResourceBudget, ThumbnailReply, ThumbnailWindowSession},
     view_session::{ViewReply, ViewSession},
     workspace::{WorkspaceIntent, WorkspaceReply, WorkspaceSession, WorkspaceWork},
-    a1_to_synthetic_action_script,
 };
 
 macro_rules! assert_not_impl_flight_recordable {
@@ -92,7 +94,9 @@ fn start_coordinator() -> Arc<TroveUiCoordinator> {
                     WorkspaceWork::DrainTabResources { tab_id, .. } => {
                         Ok(WorkspaceReply::TabDrained { tab_id })
                     }
-                    WorkspaceWork::DrainAllSessions { .. } => Ok(WorkspaceReply::AllSessionsDrained),
+                    WorkspaceWork::DrainAllSessions { .. } => {
+                        Ok(WorkspaceReply::AllSessionsDrained)
+                    }
                     WorkspaceWork::DebounceTimer { slot, .. } => {
                         Ok(WorkspaceReply::DebounceTimerFired { slot })
                     }
@@ -120,10 +124,17 @@ fn start_coordinator() -> Arc<TroveUiCoordinator> {
             .expect("start action center engine"),
     );
     let thumbs = Arc::new(
-        Engine::builder(ThumbnailWindowSession::new("vp-1", ResourceBudget::default()))
-            .events(cap)
-            .start(|_, _, _| async { Ok::<ThumbnailReply, _>(ThumbnailReply::LeaseReleased { lease_id: String::new() }) })
-            .expect("start thumbnail engine"),
+        Engine::builder(ThumbnailWindowSession::new(
+            "vp-1",
+            ResourceBudget::default(),
+        ))
+        .events(cap)
+        .start(|_, _, _| async {
+            Ok::<ThumbnailReply, _>(ThumbnailReply::LeaseReleased {
+                lease_id: String::new(),
+            })
+        })
+        .expect("start thumbnail engine"),
     );
     TroveUiCoordinator::start(conn, ws, action, thumbs).expect("start coordinator")
 }
@@ -201,11 +212,7 @@ async fn reconcile(coord: &TroveUiCoordinator) -> trove_ui::coordinator::PaneRec
         .expect("reconcile panes")
 }
 
-async fn wait_for_read_only(
-    coord: &TroveUiCoordinator,
-    pane_id: &str,
-    expected: bool,
-) {
+async fn wait_for_read_only(coord: &TroveUiCoordinator, pane_id: &str, expected: bool) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let ac_ok = coord
@@ -374,7 +381,10 @@ async fn coordinator_live_bundle_m2_closure_r12_spans_and_a1_a2_projections() {
         .await
         .expect("export A1 timeline");
     let actions: Vec<&str> = a1.iter().map(|e| e.action_name.as_str()).collect();
-    assert!(actions.contains(&"clamp_capabilities"), "actions={actions:?}");
+    assert!(
+        actions.contains(&"clamp_capabilities"),
+        "actions={actions:?}"
+    );
     assert!(actions.contains(&"add_temp_tab"), "actions={actions:?}");
     assert!(actions.contains(&"close_temp_tab"), "actions={actions:?}");
     assert!(
@@ -537,7 +547,10 @@ async fn coordinator_revoke_wipes_archives_and_blocks_stale_exports_and_disabled
         gen2_bundle.causal_links
     );
     // Re-enabled after facts already fired -> stays honestly M1Parallel (no cursor-0 rebase).
-    assert_eq!(gen2_bundle.manifest.consistency, ConsistencyMode::M1Parallel);
+    assert_eq!(
+        gen2_bundle.manifest.consistency,
+        ConsistencyMode::M1Parallel
+    );
 
     let _ = coord.close().await;
 }
@@ -734,10 +747,7 @@ async fn p1_1_stale_enable_rollback_cannot_disable_newer_generation() {
     let _ = gen1_enable.as_mut().now_or_never();
 
     // Revoke generation 1 and successfully enable generation 2.
-    coord
-        .revoke_flight_recording()
-        .await
-        .expect("revoke gen 1");
+    coord.revoke_flight_recording().await.expect("revoke gen 1");
     coord
         .enable_flight_recording(FlightConfig::default())
         .await

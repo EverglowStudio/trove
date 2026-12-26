@@ -485,7 +485,8 @@ impl TroveUiCoordinator {
         };
         #[cfg(feature = "flight-recording")]
         {
-            let _ = action_route_group.adopt_if_absent(action_instance_id, Arc::clone(&action_center));
+            let _ =
+                action_route_group.adopt_if_absent(action_instance_id, Arc::clone(&action_center));
             let _ = workspace_route_group.adopt_if_absent(ws_instance_id, Arc::clone(&workspace));
         }
 
@@ -499,8 +500,9 @@ impl TroveUiCoordinator {
             let handle = {
                 let insp_group = inspector_route_group.clone();
                 let view_group = view_route_group.clone();
-                let tracker =
-                    crate::coordinator_recording::BridgeDeliveryTracker::new(Arc::clone(&recording));
+                let tracker = crate::coordinator_recording::BridgeDeliveryTracker::new(Arc::clone(
+                    &recording,
+                ));
                 let tracker_insp = tracker.clone();
                 let tracker_view = tracker.clone();
                 let tracker_obs = tracker.clone();
@@ -599,8 +601,9 @@ impl TroveUiCoordinator {
             #[cfg(feature = "flight-recording")]
             let handle = {
                 let media_group = media_route_group.clone();
-                let tracker =
-                    crate::coordinator_recording::BridgeDeliveryTracker::new(Arc::clone(&recording));
+                let tracker = crate::coordinator_recording::BridgeDeliveryTracker::new(Arc::clone(
+                    &recording,
+                ));
                 let tracker_map = tracker.clone();
                 let tracker_obs = tracker.clone();
                 builder
@@ -673,8 +676,9 @@ impl TroveUiCoordinator {
                 let action_group = action_route_group.clone();
                 let view_group = view_route_group.clone();
                 let action_table = Arc::new(connection_to_action_center_routes());
-                let tracker =
-                    crate::coordinator_recording::BridgeDeliveryTracker::new(Arc::clone(&recording));
+                let tracker = crate::coordinator_recording::BridgeDeliveryTracker::new(Arc::clone(
+                    &recording,
+                ));
                 let tracker_ac = tracker.clone();
                 let tracker_view = tracker.clone();
                 let tracker_obs = tracker.clone();
@@ -691,9 +695,8 @@ impl TroveUiCoordinator {
                             if intents.is_empty() {
                                 return Vec::new();
                             }
-                            tracker_ac.begin_mapped(&[action_instance_id], |_rec, _ti| {
-                                intents.clone()
-                            })
+                            tracker_ac
+                                .begin_mapped(&[action_instance_id], |_rec, _ti| intents.clone())
                         },
                     )
                     .route_to_group(
@@ -984,8 +987,9 @@ impl TroveUiCoordinator {
             let view_route_group = self.view_route_group.clone();
             let media_route_group = self.media_route_group.clone();
             let inspector_route_group = self.inspector_route_group.clone();
-            let (err_tx, err_rx) =
-                futures::channel::oneshot::channel::<Result<(), rust_state::recording::FlightError>>();
+            let (err_tx, err_rx) = futures::channel::oneshot::channel::<
+                Result<(), rust_state::recording::FlightError>,
+            >();
 
             let shared = rust_runtime::spawn(async move {
                 if let Some(prev_task) = prev {
@@ -1124,8 +1128,9 @@ impl TroveUiCoordinator {
             let media_panes = self.media_panes.clone();
             let inspector_panes = self.inspector_panes.clone();
             let cancelled_task = Arc::clone(&cancelled);
-            let (res_tx, res_rx) =
-                futures::channel::oneshot::channel::<Result<(), rust_state::recording::FlightError>>();
+            let (res_tx, res_rx) = futures::channel::oneshot::channel::<
+                Result<(), rust_state::recording::FlightError>,
+            >();
 
             let shared = rust_runtime::spawn(async move {
                 if let Some(prev_task) = prev {
@@ -1559,7 +1564,9 @@ impl TroveUiCoordinator {
 
         let mut decoded = retired;
         for (m, engine) in to_export {
-            let exported = engine.export(&m, false, None, meta.clone(), &limits).await?;
+            let exported = engine
+                .export(&m, false, None, meta.clone(), &limits)
+                .await?;
             self.recording
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1611,8 +1618,10 @@ impl TroveUiCoordinator {
     pub async fn export_a1_user_timeline(
         &self,
         meta: rust_state::recording::TapeMeta,
-    ) -> Result<Vec<rust_state::recording::bundle::A1TimelineEntry>, rust_state::recording::FlightError>
-    {
+    ) -> Result<
+        Vec<rust_state::recording::bundle::A1TimelineEntry>,
+        rust_state::recording::FlightError,
+    > {
         let bundle = self.export_bundle(meta).await?;
         Ok(crate::coordinator_recording::project_user_timeline(&bundle))
     }
@@ -1726,9 +1735,8 @@ impl TroveUiCoordinator {
                     if rec.auth_generation.load(Ordering::Acquire) == self.auth_gen {
                         for id in self.pending_ids.iter() {
                             rec.retiring_sessions.remove(id);
-                            rec.archive_failures.push(format!(
-                                "retirement cancelled for session instance {id}"
-                            ));
+                            rec.archive_failures
+                                .push(format!("retirement cancelled for session instance {id}"));
                         }
                     }
                 }
@@ -1945,7 +1953,12 @@ impl TroveUiCoordinator {
                         notified.as_mut().enable();
                         {
                             let rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
-                            if rec.in_flight_by_target.get(&instance_id).copied().unwrap_or(0) == 0
+                            if rec
+                                .in_flight_by_target
+                                .get(&instance_id)
+                                .copied()
+                                .unwrap_or(0)
+                                == 0
                             {
                                 return;
                             }
@@ -2006,7 +2019,9 @@ impl TroveUiCoordinator {
                     retirement_errors.push(msg);
                 }
 
-                guard.pending_route_keys.retain(|(_, id)| *id != instance_id);
+                guard
+                    .pending_route_keys
+                    .retain(|(_, id)| *id != instance_id);
                 let closing = match kind {
                     RetireKind::View => self.view_route_group.close_key(&instance_id),
                     RetireKind::Media => self.media_route_group.close_key(&instance_id),
@@ -2216,7 +2231,14 @@ impl TroveUiCoordinator {
                         }
                     }
                 }
-                (auth_gen, enabled, cfg, to_adopt, stale_route_keys, to_enable)
+                (
+                    auth_gen,
+                    enabled,
+                    cfg,
+                    to_adopt,
+                    stale_route_keys,
+                    to_enable,
+                )
             };
 
             for (kind, old_id) in stale_route_keys {
@@ -2551,9 +2573,8 @@ impl TroveUiCoordinator {
                                 if intents.is_empty() {
                                     return Vec::new();
                                 }
-                                tracker_map.begin_mapped(&[ws_instance_id], |_rec, _ti| {
-                                    intents.clone()
-                                })
+                                tracker_map
+                                    .begin_mapped(&[ws_instance_id], |_rec, _ti| intents.clone())
                             },
                         )
                         .start();
@@ -4731,7 +4752,10 @@ mod tests {
             .export_bundle(TapeMeta::default())
             .await
             .expect("late bundle");
-        assert_eq!(late_bundle.manifest.consistency, ConsistencyMode::M1Parallel);
+        assert_eq!(
+            late_bundle.manifest.consistency,
+            ConsistencyMode::M1Parallel
+        );
 
         // Simulate missing Bridge after an earlier cancelled reconcile; next reconcile repairs it
         // and subsequent reconciles keep strictly 1 Bridge handle per instance_id.

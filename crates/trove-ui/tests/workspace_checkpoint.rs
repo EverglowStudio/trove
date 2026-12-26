@@ -129,11 +129,7 @@ fn workspace_session_checkpoint_mid_preview_replays_and_discards_identically() {
             ReplayPlayer::<WorkspaceSession>::from_cloneable(&bytes, ReplayLimits::default())
                 .expect("replay WorkspaceSession RST4 tape");
         assert_eq!(player.summary().integrity, Integrity::Verified, "{label}");
-        assert_eq!(
-            player.summary().continuity,
-            Continuity::Complete,
-            "{label}"
-        );
+        assert_eq!(player.summary().continuity, Continuity::Complete, "{label}");
         assert_eq!(player.len(), expected_len, "{label}");
 
         let restored = player
@@ -360,7 +356,10 @@ fn workspace_session_close_tab_and_reorg_reconcile_active_split_preview() {
             edge: DropEdge::Right,
         },
     );
-    let PaneNode::Split { id: eq_split_id, .. } = &eq_split.tabs[TAB_RECENT_IMPORTS].root else {
+    let PaneNode::Split {
+        id: eq_split_id, ..
+    } = &eq_split.tabs[TAB_RECENT_IMPORTS].root
+    else {
         panic!("expected split");
     };
     let _ = record_send(
@@ -440,9 +439,15 @@ fn close_first_active_and_last_independent_tab_maintains_valid_active_selection(
     assert_eq!(after_last.active_tab_id, TAB_RECENT_IMPORTS);
     assert!(after_last.tabs.contains_key(TAB_RECENT_IMPORTS));
     assert!(
-        after_last.icon_only_tabs.contains(&TAB_RECENT_IMPORTS.to_string())
-            || after_last.normal_tabs.contains(&TAB_RECENT_IMPORTS.to_string())
-            || after_last.unpinned_tabs.contains(&TAB_RECENT_IMPORTS.to_string()),
+        after_last
+            .icon_only_tabs
+            .contains(&TAB_RECENT_IMPORTS.to_string())
+            || after_last
+                .normal_tabs
+                .contains(&TAB_RECENT_IMPORTS.to_string())
+            || after_last
+                .unpinned_tabs
+                .contains(&TAB_RECENT_IMPORTS.to_string()),
         "reopened fallback tab must remain in sidebar sections"
     );
     assert_eq!(store.state().check(), Ok(()));

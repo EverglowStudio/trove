@@ -5,14 +5,9 @@
 //! and A2 synthetic action script export for [`super::TroveUiCoordinator`].
 
 use crate::{
-    action_center::ActionCenter,
-    connection::ConnectionSession,
-    error::PaneId,
-    inspector::InspectorSession,
-    media_stage::MediaStageSession,
-    thumbnails::ThumbnailWindowSession,
-    view_session::ViewSession,
-    workspace::WorkspaceSession,
+    action_center::ActionCenter, connection::ConnectionSession, error::PaneId,
+    inspector::InspectorSession, media_stage::MediaStageSession,
+    thumbnails::ThumbnailWindowSession, view_session::ViewSession, workspace::WorkspaceSession,
 };
 use futures::FutureExt;
 use rust_state::{
@@ -81,7 +76,11 @@ impl CoordinatorEngineRef {
         }
     }
 
-    pub async fn enable(&self, config: &FlightConfig, meta: &SessionMeta) -> Result<(), FlightError> {
+    pub async fn enable(
+        &self,
+        config: &FlightConfig,
+        meta: &SessionMeta,
+    ) -> Result<(), FlightError> {
         match self {
             Self::Connection(e) => enable_engine_recording(e, config, meta).await,
             Self::Workspace(e) => enable_engine_recording(e, config, meta).await,
@@ -459,7 +458,10 @@ impl CoordinatorRecording {
         SessionMeta {
             instance_id: self.next_instance_id.fetch_add(1, Ordering::AcqRel),
             kind,
-            created_global_seq: self.global_sequence.load(Ordering::Acquire).saturating_add(1),
+            created_global_seq: self
+                .global_sequence
+                .load(Ordering::Acquire)
+                .saturating_add(1),
             recorded: false,
             fact_cursor_baseline_zero: false,
         }
@@ -493,7 +495,9 @@ impl CoordinatorRecording {
     }
 
     pub fn is_active_view(&self, instance_id: u64) -> bool {
-        self.active_views.values().any(|m| m.instance_id == instance_id)
+        self.active_views
+            .values()
+            .any(|m| m.instance_id == instance_id)
     }
 
     pub fn is_active_inspector(&self, instance_id: u64) -> bool {
@@ -718,9 +722,7 @@ where
 
     let ended_global_seq = explicit_ended_global_seq
         .map(|seq| seq.max(max_global_event_seq).max(created_global_seq))
-        .or_else(|| {
-            ended_from_tape.then_some(max_global_event_seq.max(created_global_seq))
-        });
+        .or_else(|| ended_from_tape.then_some(max_global_event_seq.max(created_global_seq)));
 
     let tape_len = tape_bytes.len();
     let estimated_bytes = DecodedSessionIndex::compute_estimated_bytes(
@@ -835,8 +837,10 @@ pub(crate) fn assemble_bundle(
                 sessions.push(shared.span.clone());
                 session_tapes.insert(id, (*shared.tape_bytes).clone());
                 global_event_index.extend(shared.global_entries.iter().cloned());
-                fact_to_event_by_instance
-                    .insert(id, (shared.exact_fact_cursors, shared.fact_to_event.clone()));
+                fact_to_event_by_instance.insert(
+                    id,
+                    (shared.exact_fact_cursors, shared.fact_to_event.clone()),
+                );
                 seq_to_event_by_instance.insert(id, shared.seq_to_event.clone());
             }
         }
@@ -847,16 +851,15 @@ pub(crate) fn assemble_bundle(
     let mut all_edges_closed = true;
     let mut causal_links = Vec::with_capacity(causal_edges.len());
     for edge in causal_edges {
-        let source_event_index =
-            fact_to_event_by_instance
-                .get(&edge.source_instance)
-                .and_then(|(exact, map)| {
-                    if *exact {
-                        map.get(&edge.fact_cursor).copied()
-                    } else {
-                        None
-                    }
-                });
+        let source_event_index = fact_to_event_by_instance
+            .get(&edge.source_instance)
+            .and_then(|(exact, map)| {
+                if *exact {
+                    map.get(&edge.fact_cursor).copied()
+                } else {
+                    None
+                }
+            });
         let target_event_index = match (edge.target_instance, edge.target_sequence) {
             (Some(ti), Some(seq)) => seq_to_event_by_instance
                 .get(&ti)
@@ -864,8 +867,7 @@ pub(crate) fn assemble_bundle(
             _ => None,
         };
         let has_target_input = edge.target_sequence.is_some();
-        let requires_closure =
-            edge.outcome == CausalDeliveryOutcome::Applied || has_target_input;
+        let requires_closure = edge.outcome == CausalDeliveryOutcome::Applied || has_target_input;
         let (Some(target_instance), Some(src_ev)) = (edge.target_instance, source_event_index)
         else {
             if requires_closure {
@@ -1008,8 +1010,7 @@ mod tests {
         rec.enabled = true;
         let mut first_meta = rec.alloc_pane("view");
         first_meta.fact_cursor_baseline_zero = true;
-        rec.active_views
-            .insert("p1".to_owned(), first_meta.clone());
+        rec.active_views.insert("p1".to_owned(), first_meta.clone());
 
         let mut store1 = Store::new(WorkspaceSession::new("ws-1"));
         let mut log1 = FlightLog::new_flight(&store1, rec.config.clone(), first_meta.instance_id)
@@ -1141,7 +1142,10 @@ mod tests {
             &ReplayLimits::default(),
         )
         .expect("late bundle");
-        assert_eq!(late_bundle.manifest.consistency, ConsistencyMode::M1Parallel);
+        assert_eq!(
+            late_bundle.manifest.consistency,
+            ConsistencyMode::M1Parallel
+        );
 
         // Even with exact cursors, an unresolved Rejected delivery with target_sequence.is_some()
         // MUST prevent M2CausalClosed certification.
