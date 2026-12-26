@@ -527,3 +527,6 @@ mod files;
 
 #[path = "media/identity.rs"]
 mod identity;
+
+#[path = "media/nfo.rs"]
+mod nfo;

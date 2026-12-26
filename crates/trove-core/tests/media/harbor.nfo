@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>海港 &amp; 灯塔</title>
+  <originaltitle>The Harbor Light</originaltitle>
+  <year>2026</year>
+  <outline>雨夜，守塔人看见一艘小船。</outline>
+  <plot>The keeper spots a boat during the storm.</plot>
+  <uniqueid type="example" default="true">harbor-2026</uniqueid>
+  <thumb aspect="poster">poster.jpg</thumb>
+</movie>

@@ -8,7 +8,10 @@ pub use browse::{ContinuePage, ContinueRow, MediaClip, MediaPerson};
 pub use preferences::PluginReference;
 mod metadata;
 mod playback;
-pub use metadata::{MediaCredits, MediaMetadata, MetadataOrigin, MetadataPriority};
+pub use metadata::{
+    MediaCredits, MediaMetadata, MetadataField, MetadataOrigin, MetadataPriority, MetadataUndo,
+    NFO_PROVIDER,
+};
 pub use playback::{PlaybackSession, PlaybackStart};
 
 use super::{catalog::*, *};
