@@ -1,3 +1,4 @@
+#if !TROVE_LIBERIKA
 import Combine
 import TroveFfiApple
 import UIKit
@@ -246,3 +247,4 @@ final class VideoControlsViewController: UIViewController {
         ])
     }
 }
+#endif

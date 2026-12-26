@@ -1,5 +1,6 @@
 import Foundation
 import TroveFfiApple
+#if !TROVE_LIBERIKA
 import WeftMediaApple
 
 /// Original typed failures, retained before any display-only error projection.
@@ -86,6 +87,8 @@ struct SourceCloseErrors {
         omitted = overflow ? .max : sum
     }
 }
+
+#endif
 
 extension MediaCloseResult {
     /// Existing image/archive UI APIs expose a scalar failure. The media owner

@@ -1,3 +1,4 @@
+#if !TROVE_LIBERIKA
 import Foundation
 import TroveFfiApple
 import WeftMediaApple
@@ -194,3 +195,4 @@ private final class TroveVideoRead: VideoRead {
         return result
     }
 }
+#endif

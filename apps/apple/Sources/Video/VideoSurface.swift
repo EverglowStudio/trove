@@ -1,6 +1,5 @@
 import QuartzCore
 import UIKit
-import WeftMediaApple
 
 enum VideoSurface {
     @MainActor
@@ -31,12 +30,14 @@ enum VideoSurface {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             videoLayer?.frame = bounds
+            #if !TROVE_LIBERIKA
             let scale = window?.screen.scale ?? traitCollection.displayScale
             videoLayer?.contentsScale = max(1, scale)
             videoLayer?.drawableSize = CGSize(
                 width: max(1, bounds.width * max(1, scale)),
                 height: max(1, bounds.height * max(1, scale))
             )
+            #endif
             CATransaction.commit()
         }
     }
