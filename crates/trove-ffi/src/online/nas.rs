@@ -161,7 +161,7 @@ impl TroveMediaBrowser {
             .map_err(|_| LibraryError::InvalidInput)?;
             drop(management_token);
             let service = Arc::new(TroveNasImports {
-                stop: library.media_stop().child_token(),
+                stop: CancellationToken::new(),
                 library,
                 access: Mutex::new(Some(Access {
                     client,
@@ -194,8 +194,10 @@ impl TroveNasImports {
     async fn exchange(&self, selection: Option<(u64, u32)>) -> Result<(), LibraryError> {
         let mut guard = self.access.try_lock().map_err(|_| LibraryError::Busy)?;
         let access = guard.as_mut().ok_or(LibraryError::Closed)?;
+        let closing = self.library.media_stop();
         let result = tokio::select! {
             biased;
+            _ = closing.cancelled() => Err(LibraryError::Closed),
             _ = self.stop.cancelled() => Err(LibraryError::Closed),
             result = tokio::time::timeout(Duration::from_secs(15), self.send(access, selection)) => {
                 result.unwrap_or(Err(LibraryError::Unavailable))
@@ -261,8 +263,10 @@ impl TroveNasImports {
         Box::pin(futures::stream::unfold(
             (rx, stop, library),
             |(mut rx, stop, library)| async move {
+                let closing = library.media_stop();
                 let result = tokio::select! {
                     biased;
+                    _ = closing.cancelled() => return None,
                     _ = stop.cancelled() => return None,
                     value = rx.changed() => {
                         value.ok()?;
