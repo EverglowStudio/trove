@@ -191,6 +191,32 @@ fn management_metadata_requires_one_exact_proof_and_a_direct_request() {
     }
 }
 
+async fn denied_media(client: &Client, proofs: &[&str], workspace: &str, code: ErrorCode) {
+    let api = rpc(client, proofs);
+    assert_eq!(
+        api.list_media_imports(ListMediaImportsRequest {
+            workspace_id: workspace.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err()
+        .code,
+        code
+    );
+    assert_eq!(
+        api.request_media_import(RequestMediaImportRequest {
+            workspace_id: workspace.into(),
+            subscription: uuid::Uuid::now_v7().to_string(),
+            ticket: "unissued".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err()
+        .code,
+        code
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a new empty isolated TROVE_TEST_DATABASE_URL_FILE; central PG/TLS queue only"]
 async fn real_nas_tls_keeps_library_pair_and_management_authority_separate() {
@@ -210,6 +236,13 @@ async fn real_nas_tls_keeps_library_pair_and_management_authority_separate() {
         .await
         .unwrap()
         .unwrap();
+    denied_media(
+        &library,
+        &[MANAGEMENT_TOKEN],
+        WORKSPACE,
+        ErrorCode::Unimplemented,
+    )
+    .await;
     let disabled = rpc(&library, &[MANAGEMENT_TOKEN]);
     assert_eq!(
         disabled
@@ -240,6 +273,7 @@ async fn real_nas_tls_keeps_library_pair_and_management_authority_separate() {
         vec![WRONG_TOKEN],
         vec![MANAGEMENT_TOKEN, MANAGEMENT_TOKEN],
     ] {
+        denied_media(&library, &proofs, WORKSPACE, ErrorCode::PermissionDenied).await;
         let denied = rpc(&library, &proofs);
         assert_eq!(
             denied
@@ -263,6 +297,13 @@ async fn real_nas_tls_keeps_library_pair_and_management_authority_separate() {
             .code,
         ErrorCode::Unauthenticated
     );
+    denied_media(
+        &incorrect_library,
+        &[MANAGEMENT_TOKEN],
+        WORKSPACE,
+        ErrorCode::Unauthenticated,
+    )
+    .await;
     incorrect_library.close().await;
 
     // Saving a real Library Pair does not install management metadata in its client.
@@ -316,9 +357,32 @@ async fn real_nas_tls_keeps_library_pair_and_management_authority_separate() {
                 .code,
             ErrorCode::PermissionDenied
         );
+        denied_media(
+            &forwarded,
+            &[MANAGEMENT_TOKEN],
+            WORKSPACE,
+            ErrorCode::PermissionDenied,
+        )
+        .await;
         forwarded.close().await;
     }
 
+    denied_media(&paired, &[], WORKSPACE, ErrorCode::PermissionDenied).await;
+    denied_media(
+        &paired,
+        &[MANAGEMENT_TOKEN],
+        "other",
+        ErrorCode::PermissionDenied,
+    )
+    .await;
+    // This fixture has no configured video verifier or RSS consumer.
+    denied_media(
+        &paired,
+        &[MANAGEMENT_TOKEN],
+        WORKSPACE,
+        ErrorCode::PermissionDenied,
+    )
+    .await;
     let authorized = rpc(&paired, &[MANAGEMENT_TOKEN]);
     assert!(
         authorized
@@ -379,6 +443,17 @@ async fn real_nas_tls_keeps_library_pair_and_management_authority_separate() {
     let local_rpc = management_rpc::connect(&nas.endpoints().unwrap().management_socket)
         .await
         .unwrap();
+    assert_eq!(
+        local_rpc
+            .list_media_imports(ListMediaImportsRequest {
+                workspace_id: WORKSPACE.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
     local_rpc
         .get_browser_watch_live_status(Empty::default())
         .await

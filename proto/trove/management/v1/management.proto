@@ -1468,7 +1468,26 @@ message ReplicaReclamationRequest {
 }
 message ReplicaReclamationPage { bytes json = 1; }
 
+message ListMediaImportsRequest { string workspace_id = 1; }
+message MediaImports { repeated MediaImport candidates = 1; }
+message RequestMediaImportRequest {
+  string workspace_id = 1;
+  string subscription = 2;
+  string ticket = 3;
+}
+message MediaImport {
+  string subscription = 1;
+  string title = 2;
+  uint32 season = 3;
+  uint32 number = 4;
+  string ticket = 5;
+  string state = 6; // available, pending, published, failed
+}
+
 service ManagementService {
+  // Direct, independently authorized NAS requests for existing calendar entries.
+  rpc ListMediaImports(ListMediaImportsRequest) returns (MediaImports);
+  rpc RequestMediaImport(RequestMediaImportRequest) returns (MediaImport);
   rpc Maintenance(MaintenanceInput) returns (MaintenanceOutput);
   rpc SimilarMedia(SimilarMediaInput) returns (SimilarMediaOutput);
   rpc ReplicaReclamation(ReplicaReclamationRequest) returns (ReplicaReclamationPage);
