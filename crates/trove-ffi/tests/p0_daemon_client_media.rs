@@ -8420,7 +8420,7 @@ async fn spawn_fault_injecting_loopback_rpc(
     .await
 }
 
-/// Launch a fault-injecting Unix socket proxy in front of `target_sock` (`management.sock`).
+/// Launch a fault-injecting Unix socket proxy in front of a daemon socket.
 /// Supports pass-through, connection drop (`ConnectError::unavailable`), and Connect HTTP
 /// `ErrorCode::Unknown` responses during pairing pre-checks.
 async fn spawn_fault_injecting_uds_proxy(
@@ -10881,6 +10881,83 @@ async fn daemon_session_grants_are_owned_by_one_library_and_drained_on_failure()
     assert_eq!(fresh.close().await.first_error, None);
     assert_eq!(restarted.revoke_file_workspace(WS_P0), 0);
     restarted.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn daemon_session_grants_drain_after_established_platform_watch_disconnects() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let host = TroveHost::initialize(host_config(dir.path().join("daemon")))
+        .await
+        .unwrap();
+    let endpoints = host.listen().unwrap();
+    let local = Library::local(host.files().owner(), WS_P0);
+    local.catalog().initialize().await.unwrap();
+    local.view_store().initialize().await.unwrap();
+
+    let proxy = dir.path().join("watch.sock");
+    let (stop, task) = spawn_fault_injecting_uds_proxy(
+        proxy.clone(),
+        endpoints.platform.clone(),
+        Arc::new(std::sync::atomic::AtomicU8::new(UDS_FAULT_PASS_THROUGH)),
+    )
+    .await;
+    let library = TroveLibrary::connect_daemon(
+        proxy.to_str().unwrap().into(),
+        Some(endpoints.management.to_str().unwrap().into()),
+        WS_P0.into(),
+        None,
+        dir.path().join("cache").to_str().unwrap().into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .unwrap();
+    let mut states = library.states();
+
+    // The initial page is a unary read. Only a live watch can deliver this later change.
+    local
+        .apply(
+            "p0:watch".into(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "marker".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![DIRECTORY_TYPE.into()],
+                title: "marker".into(),
+                properties: ItemProperties::new(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
+    drop(local);
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let view = states.next().await.unwrap().unwrap();
+            assert!(!view.closing && view.error.is_none());
+            if !view.loading && view.entries.iter().any(|row| row.display_name == "marker") {
+                break;
+            }
+        }
+        stop.cancel();
+        task.await.unwrap();
+        loop {
+            let view = states.next().await.unwrap().unwrap();
+            if view.closed {
+                assert_eq!(view.error, Some(LibraryError::Unavailable));
+                break;
+            }
+        }
+        assert!(states.next().await.is_none());
+    })
+    .await
+    .expect("the platform watch must deliver the change and terminate on disconnect");
+    let report = library.close().await;
+    assert!(report.cache_closed && report.client_local_drained);
+    assert_eq!(report.first_error, None);
+    assert!(report.cleanup_errors.is_empty());
+    assert_eq!(library.close().await, report);
+    assert_eq!(host.revoke_file_workspace(WS_P0), 0);
+    host.close().await.unwrap();
 }
 
 #[tokio::test]

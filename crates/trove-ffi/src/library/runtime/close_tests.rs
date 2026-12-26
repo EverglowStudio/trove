@@ -210,3 +210,59 @@ async fn a_second_source_change_wakes_active_consumers_even_when_the_view_stays_
     }
     shared.jobs.owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn only_local_daemon_watch_disconnects_are_excluded_from_close_failures() {
+    use crate::library::LibraryLocation;
+    use LibraryError::{PermissionDenied, Storage, Unavailable};
+    use weft_core::{ConnectError, ErrorCode};
+
+    let local = Some(&LibraryLocation::Local);
+    let pair = LibraryLocation::Pair {
+        pairing_id: "pair".into(),
+    };
+    let prefix = "failed to read response body: unavailable: HTTP response body failed: ";
+    let body = format!("{prefix}connection reset");
+    let truncated = "Connect streaming response ended without END_STREAM envelope";
+    let database = "item database operation failed";
+    let corrupt = "failed to read response body: corrupt";
+    let internal = |message: &str| Some(ConnectError::internal(message));
+    let transport = ConnectError::unavailable_from_transport(
+        "HTTP response body failed",
+        std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+    );
+    let revoked = ConnectError::permission_denied("revoked");
+    let conflict = ConnectError::new(ErrorCode::Aborted, &body);
+    let precondition = ConnectError::new(ErrorCode::FailedPrecondition, &body);
+    for (location, error, expected) in [
+        (local, internal(&body), Ok(Unavailable)),
+        (local, Some(transport), Ok(Unavailable)),
+        (local, None, Ok(Unavailable)),
+        (local, Some(revoked), Ok(PermissionDenied)),
+        (
+            local,
+            Some(ConnectError::unavailable(database)),
+            Err(Unavailable),
+        ),
+        (local, internal(prefix), Err(Storage)),
+        (local, internal(truncated), Err(Storage)),
+        (local, internal(corrupt), Err(Storage)),
+        (local, Some(conflict), Err(Storage)),
+        (local, Some(precondition), Err(Storage)),
+        (Some(&pair), internal(&body), Err(Storage)),
+        (None, internal(&body), Err(Storage)),
+    ] {
+        let shared = Shared::new(ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: "watch".into(),
+        });
+        let code = error.as_ref().map(|err| err.code);
+        shared.fail_watch(location, error);
+        {
+            let state = shared.lock();
+            assert_eq!(state.disconnect, expected.ok(), "{location:?} {code:?}");
+            assert_eq!(state.failure, expected.err(), "{location:?} {code:?}");
+        }
+        shared.jobs.owner.close().await.unwrap();
+    }
+}

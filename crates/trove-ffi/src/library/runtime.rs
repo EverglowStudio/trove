@@ -1208,25 +1208,51 @@ impl Shared {
             }
         }
     }
-    fn fail_watch(&self, _backing: &Backing, error: LibraryError) {
-        // A local daemon restart ends the old watch. Publish the session error, but
-        // keep the close report available for failures of the actual resource drain.
-        #[cfg(unix)]
-        if let Backing::Daemon(daemon) = _backing
-            && matches!(daemon.location, super::LibraryLocation::Local)
-            && matches!(
-                error,
-                LibraryError::PermissionDenied
-                    | LibraryError::Unavailable
-                    | LibraryError::Cancelled
-            )
-        {
-            let mut state = self.lock();
-            state.disconnect = Some(error);
-            self.stop_with_error(&mut state, error);
+    fn fail_watch(
+        &self,
+        daemon_location: Option<&super::LibraryLocation>,
+        error: Option<weft_core::ConnectError>,
+    ) {
+        use weft_core::ErrorCode;
+
+        // connect-rust 59f5f8d classify_body_read_error flattens Weft's Unix
+        // transport error into Internal and discards its source.
+        const BODY_FAILURE: &str =
+            "failed to read response body: unavailable: HTTP response body failed: ";
+
+        if !matches!(daemon_location, Some(super::LibraryLocation::Local)) {
+            self.fail(error.map_or(LibraryError::Unavailable, LibraryError::from));
             return;
         }
-        self.fail(error);
+
+        // Keep the session error separate from failures of the resource drain.
+        let disconnect = match error {
+            None => LibraryError::Unavailable,
+            Some(err) => match err.code {
+                ErrorCode::PermissionDenied | ErrorCode::Unauthenticated => {
+                    LibraryError::PermissionDenied
+                }
+                ErrorCode::Canceled => LibraryError::Cancelled,
+                ErrorCode::DeadlineExceeded => LibraryError::Unavailable,
+                // Item database failures are also Unavailable, but lack the source
+                // retained by Weft's unavailable_from_transport.
+                ErrorCode::Unavailable if err.source_arc().is_some() => LibraryError::Unavailable,
+                ErrorCode::Internal
+                    if err.source_arc().is_none()
+                        && err
+                            .message
+                            .as_deref()
+                            .and_then(|m| m.strip_prefix(BODY_FAILURE))
+                            .is_some_and(|cause| !cause.trim().is_empty()) =>
+                {
+                    LibraryError::Unavailable
+                }
+                _ => return self.fail(err.into()),
+            },
+        };
+        let mut state = self.lock();
+        state.disconnect = Some(disconnect);
+        self.stop_with_error(&mut state, disconnect);
     }
 
     fn fail(&self, error: LibraryError) {

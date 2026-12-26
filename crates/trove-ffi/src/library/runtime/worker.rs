@@ -12,6 +12,11 @@ pub(super) async fn run(
 ) -> LibraryCloseReport {
     let library = Arc::new(library);
     let mut changes = library.watch();
+    let daemon_location = match backing.as_ref() {
+        #[cfg(unix)]
+        Backing::Daemon(daemon) => Some(&daemon.location),
+        _ => None,
+    };
     let mut command: Option<BoxFuture<'static, ()>> = None;
     let mut thumbnail: Option<BoxFuture<'static, ()>> = None;
     let mut stopping = false;
@@ -54,8 +59,8 @@ pub(super) async fn run(
                             let _ = shared.dispatch(&mut shared.lock(), Input::Send(Intent::Changed(value)));
                         }
                     }
-                    Some(Err(error)) => { shared.fail_watch(&backing, error.into()); },
-                    None => { shared.fail_watch(&backing, LibraryError::Unavailable); },
+                    Some(Err(error)) => shared.fail_watch(daemon_location, Some(error)),
+                    None => shared.fail_watch(daemon_location, None),
                 }
             },
             _ = poll(&mut command), if command.is_some() => { command = None; },
