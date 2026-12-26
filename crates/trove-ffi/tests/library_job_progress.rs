@@ -358,6 +358,8 @@ async fn write_to_native_progress_stream_latency() {
 }
 
 struct Pair {
+    origin: String,
+    cert: String,
     rejected_watches: Arc<AtomicUsize>,
     mac: Arc<trove_host::TroveHost>,
     revoke: weft_core::CancellationToken,
@@ -391,6 +393,15 @@ async fn pair_with_consumer(
     authority: &Arc<trove_host::TroveHost>,
     root: &std::path::Path,
     media_enabled: bool,
+) -> Pair {
+    serve_peer(authority, root, media_enabled, true).await
+}
+
+async fn serve_peer(
+    authority: &Arc<trove_host::TroveHost>,
+    root: &std::path::Path,
+    media_enabled: bool,
+    preconfigured: bool,
 ) -> Pair {
     use trove_management::api::ManagementServiceExt;
     use weft_core::{
@@ -503,7 +514,10 @@ async fn pair_with_consumer(
     })
     .await
     .unwrap();
-    for space in ["other-workspace", WORKSPACE] {
+    for space in ["other-workspace", WORKSPACE]
+        .into_iter()
+        .filter(|_| preconfigured)
+    {
         mac.files()
             .owner()
             .item_pair(PairRequest {
@@ -524,6 +538,8 @@ async fn pair_with_consumer(
             .unwrap();
     }
     Pair {
+        origin,
+        cert,
         rejected_watches,
         mac,
         revoke,

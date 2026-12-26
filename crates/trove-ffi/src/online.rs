@@ -8,6 +8,8 @@ pub use metadata::*;
 #[cfg(target_vendor = "apple")]
 pub use metal::*;
 pub mod offline;
+mod pairing;
+pub use pairing::TroveMediaPairing;
 mod saved;
 pub mod scraping;
 pub use scraping::*;
@@ -384,6 +386,7 @@ impl Browser {
 #[derive(Clone)]
 #[cfg_attr(feature = "apple-bindings", derive(uniffi::Object))]
 pub struct TroveMediaBrowser {
+    pairing_stop: weft_core::CancellationToken,
     management: std::sync::Weak<crate::ui::AppCoordinator>,
     peers: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<TroveLibrary>>>>,
     shutdown: Arc<std::sync::OnceLock<weft_core::task::Owned<bool>>>,
@@ -432,6 +435,7 @@ impl TroveMediaBrowser {
         management: std::sync::Weak<crate::ui::AppCoordinator>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            pairing_stop: weft_core::CancellationToken::new(),
             management,
             peers: Arc::default(),
             shutdown: Arc::default(),
@@ -896,6 +900,7 @@ impl TroveMediaBrowser {
                 {
                     let mut state = self.lock();
                     state.closed = true;
+                    self.pairing_stop.cancel();
                     for stop in state.trials.values() {
                         stop.cancel();
                     }

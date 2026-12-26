@@ -1,4 +1,4 @@
-use super::{WORKSPACE, open_pair};
+use super::{LIBRARY, MANAGEMENT, WORKSPACE, serve_peer};
 use trove_core::library::{
     ItemContentKind, ItemMutation, Library,
     catalog::FILE_TYPE,
@@ -58,6 +58,117 @@ async fn seed_clip(h: &support::Harness, library: &Library, fixtures: &std::path
     clip
 }
 
+async fn first_pair(
+    browser: &TroveMediaBrowser,
+    pair: &super::Pair,
+    local: &std::sync::Arc<TroveLibrary>,
+) {
+    use sha2::{Digest, Sha256};
+    let owner = pair.mac.files().owner();
+    let invite = serde_json::json!({
+        "workspace_id": WORKSPACE, "pairing_id": "authority",
+        "base_url": pair.origin, "trusted_cert_pem": pair.cert
+    });
+    let preview = || browser.preview_pairing(invite.to_string()).unwrap();
+    for (key, bad_value) in [
+        ("workspace_id", "other-workspace".to_string()),
+        ("base_url", "http://localhost".to_string()),
+        ("base_url", "https://localhost/path".to_string()),
+        ("trusted_cert_pem", String::new()),
+        ("trusted_cert_pem", pair.cert.repeat(2)),
+        ("bearer_token", "not-in-public-invitations".to_string()),
+    ] {
+        let mut invalid = invite.clone();
+        invalid[key] = bad_value.into();
+        assert!(
+            browser.preview_pairing(invalid.to_string()).is_err(),
+            "{key}"
+        );
+    }
+    let approval = preview();
+    assert_eq!(approval.workspace(), WORKSPACE);
+    assert_eq!(approval.pairing_id(), "authority");
+    assert_eq!(approval.origin(), pair.origin);
+    assert_eq!(
+        approval.fingerprint(),
+        format!(
+            "{:X}",
+            Sha256::digest(weft_core::lan::single_certificate_der(pair.cert.as_bytes()).unwrap())
+        )
+    );
+    assert!(approval.confirm(MANAGEMENT.into()).await.is_err());
+    assert_eq!(
+        approval.confirm(LIBRARY.into()).await,
+        Err(LibraryError::Cancelled)
+    );
+    let mut untrusted = invite.clone();
+    untrusted["trusted_cert_pem"] = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])
+        .unwrap()
+        .cert
+        .pem()
+        .into();
+    assert!(
+        browser
+            .preview_pairing(untrusted.to_string())
+            .unwrap()
+            .confirm(LIBRARY.into())
+            .await
+            .is_err()
+    );
+    // Suspend TLS before the peer can answer and revoke the local browser.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut slow = invite.clone();
+    slow["base_url"] = format!("https://{}", listener.local_addr().unwrap()).into();
+    let closing = TroveMediaBrowser::new(local.clone());
+    let waiting = closing.preview_pairing(slow.to_string()).unwrap();
+    let work = tokio::spawn(async move { waiting.confirm(LIBRARY.into()).await });
+    let (_socket, _) = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), closing.close())
+        .await
+        .unwrap();
+    assert_eq!(work.await.unwrap(), Err(LibraryError::Cancelled));
+    let other = TroveMediaBrowser::new(local.clone());
+    let stale = other.preview_pairing(invite.to_string()).unwrap();
+    other.close().await;
+    assert_eq!(
+        stale.confirm(LIBRARY.into()).await,
+        Err(LibraryError::Closed)
+    );
+    assert_eq!(
+        owner
+            .paired_record("trove", WORKSPACE, "authority")
+            .await
+            .unwrap_err()
+            .code,
+        weft_core::ErrorCode::NotFound
+    );
+    let (a, b) = (preview(), preview());
+    let (one, two) = tokio::join!(a.confirm(LIBRARY.into()), b.confirm(LIBRARY.into()));
+    assert!(
+        matches!(
+            (one, two),
+            (Ok(()), Err(LibraryError::VersionChanged))
+                | (Err(LibraryError::VersionChanged), Ok(()))
+        ),
+        "{one:?} {two:?}"
+    );
+    assert_eq!(
+        preview().confirm(MANAGEMENT.into()).await,
+        Err(LibraryError::VersionChanged)
+    );
+    let remote = pair.library(WORKSPACE).await;
+    let remote_browser = TroveMediaBrowser::new(remote.clone());
+    assert!(matches!(
+        remote_browser.preview_pairing(invite.to_string()),
+        Err(LibraryError::PermissionDenied)
+    ));
+    remote_browser.close().await;
+    remote.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the generated media fixtures"]
 async fn paired_clip_resume_and_revocation() {
@@ -66,11 +177,12 @@ async fn paired_clip_resume_and_revocation() {
     let h = support::Harness::open().await;
     let authority = Library::local(h.host.files().owner(), WORKSPACE);
     let clip = seed_clip(&h, &authority, &fixtures).await;
-    let pair = open_pair(&h.host, h.temporary.path()).await;
+    let pair = serve_peer(&h.host, h.temporary.path(), false, false).await;
     let local = TroveLibrary::from_host(pair.mac.clone(), WORKSPACE.into(), LibraryLocation::Local)
         .await
         .unwrap();
     let browser = TroveMediaBrowser::new(local.clone());
+    Box::pin(first_pair(&browser, &pair, &local)).await;
     browser
         .paired_files("authority".into(), true)
         .await

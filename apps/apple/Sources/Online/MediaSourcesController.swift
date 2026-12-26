@@ -74,9 +74,9 @@ final class MediaSourcesController: UITableViewController {
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         switch section {
         #if os(tvOS)
-        case 0: 4
+        case 0: 5
         #else
-        case 0: 7
+        case 0: 8
         #endif
         case 1: projection.plugins.count + projection.inactive.count
         default: projection.entries.count + (projection.hasNext ? 1 : 0) + (projection.hasParent ? 1 : 0)
@@ -96,8 +96,8 @@ final class MediaSourcesController: UITableViewController {
         var config = cell.defaultContentConfiguration()
         switch indexPath.section {
         case 0:
-            config.text = ["Plugin repository", "Manifest URL", "WebDAV folder", "Paired library", "Continue offline", "Subscriptions", "Downloads"][indexPath.row]
-            let symbol = ["plus.circle", "plus.circle", "plus.circle", "externaldrive.connected.to.line.below", "play.circle", "calendar", "arrow.down.circle"][indexPath.row]
+            config.text = ["Plugin repository", "Manifest URL", "WebDAV folder", "Paired library", "Pair a new library", "Continue offline", "Subscriptions", "Downloads"][indexPath.row]
+            let symbol = ["plus.circle", "plus.circle", "plus.circle", "externaldrive.connected.to.line.below", "link.badge.plus", "play.circle", "calendar", "arrow.down.circle"][indexPath.row]
             config.image = UIImage(systemName: symbol)
         case 1:
             let plugin = (projection.plugins + projection.inactive)[indexPath.row]
@@ -132,17 +132,21 @@ final class MediaSourcesController: UITableViewController {
                 pairedLibrary()
                 return
             }
-            #if !os(tvOS)
             if indexPath.row == 4 {
+                previewInvitation()
+                return
+            }
+            #if !os(tvOS)
+            if indexPath.row == 5 {
                 perform { [browser] in try await browser.continueOffline() }
                 return
             }
-            if indexPath.row == 5 {
+            if indexPath.row == 6 {
                 let feeds = MediaSubscriptionsController(service: browser.subscriptions())
                 navigationController?.pushViewController(feeds, animated: true)
                 return
             }
-            if indexPath.row == 6 {
+            if indexPath.row == 7 {
                 perform { [browser] in try await browser.downloads() }
                 return
             }
@@ -172,6 +176,66 @@ final class MediaSourcesController: UITableViewController {
                 }
             }
         }
+    }
+
+    private func previewInvitation() {
+        let panel = UIAlertController(title: "Pair a new library",
+            message: "Paste the public invitation from your NAS. Keep the Library token separate.",
+            preferredStyle: .alert)
+        panel.addTextField {
+            $0.placeholder = "Invitation JSON"
+            $0.autocapitalizationType = .none
+            $0.autocorrectionType = .no
+            $0.smartQuotesType = .no
+            $0.smartDashesType = .no
+            $0.accessibilityIdentifier = "trove.media.invitation"
+        }
+        panel.addAction(UIAlertAction(title: "Review", style: .default) { [weak self, weak panel] _ in
+            guard let self, let field = panel?.textFields?.first, let input = field.text else { return }
+            field.text = nil
+            do { confirmPairing(try browser.previewPairing(invitation: input)) }
+            catch { showPairingResult("Invalid invitation", "Check the workspace, HTTPS address and certificate.") }
+        })
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func confirmPairing(_ pairing: TroveMediaPairing) {
+        let prefix = "Check the SHA-256 fingerprint on your NAS before entering the Library token."
+        let scope = "Saves access on this device and syncs workspace items both ways. No NAS management access."
+        let panel = UIAlertController(title: "Trust \(pairing.pairingId())?",
+            message: "\(pairing.origin())\nWorkspace \(pairing.workspace())\n\(prefix)\n\(pairing.fingerprint())\n\(scope)",
+            preferredStyle: .alert)
+        panel.addTextField {
+            $0.placeholder = "Library token"
+            $0.isSecureTextEntry = true
+            $0.autocapitalizationType = .none
+            $0.autocorrectionType = .no
+            $0.accessibilityIdentifier = "trove.media.libraryToken"
+        }
+        panel.addAction(UIAlertAction(title: "Verify and pair", style: .default) { [weak self, weak panel] _ in
+            guard let self, let field = panel?.textFields?.first, let token = field.text else { return }
+            field.text = nil
+            perform { [weak self] in
+                do {
+                    try await pairing.confirm(libraryToken: token)
+                    self?.showPairingResult("Library paired", "Use \(pairing.pairingId()) in Paired library to browse episodes.")
+                } catch LibraryError.VersionChanged {
+                    self?.showPairingResult("Pairing ID in use", "Choose another ID. The existing pairing has been kept.")
+                } catch {
+                    self?.showPairingResult("Could not confirm pairing", "Check the Library permission, certificate and network. Check existing IDs before retrying.")
+                }
+            }
+        })
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func showPairingResult(_ title: String, _ message: String) {
+        guard !Task.isCancelled, viewIfLoaded?.window != nil else { return }
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        present(alert, animated: true)
     }
 
     private func pairedLibrary() {

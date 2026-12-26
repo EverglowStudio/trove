@@ -13,6 +13,28 @@ The app's `NSLocalNetworkUsageDescription` explains access to an existing paired
 Library on the local network. Pairing and operating-system permission remain
 separate; rebuilding the app does not reset or grant that permission.
 
+## Pair a new library
+
+Use a single trusted TLS root or self-signed server certificate from the NAS.
+From a trusted terminal, print the public invitation and verify its fingerprint
+independently on the server. Use the device's workspace and an unused pairing ID.
+The Apple TV workspace is `default`.
+
+```sh
+openssl x509 -in library-public.pem -outform PEM |
+  jq -cRs --arg url 'https://nas.example:8443' --arg workspace 'default' --arg id 'home' \
+    '{workspace_id:$workspace, pairing_id:$id, base_url:$url, trusted_cert_pem:.}'
+openssl x509 -in library-public.pem -noout -fingerprint -sha256
+```
+
+Choose **Media → Pair a new library**, paste the single JSON line and review
+the origin, workspace and all 64 fingerprint digits. Enter the Library token
+in the secure field only after verifying those details. **Verify and pair**
+checks the workspace over TLS before saving access and enabling two-way Item
+sync. Existing and disabled IDs cannot be overwritten. Select **Paired library**
+and enter the ID to browse or resume. Management uses a separate permission.
+If tvOS reclaims the local cache, repeat enrollment from a trusted invitation.
+
 ## Browser Capture
 
 The Capture controls are available only for an existing paired Library. The NAS
