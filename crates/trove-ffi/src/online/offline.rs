@@ -324,7 +324,7 @@ impl Save {
 }
 
 async fn copy(
-    mut staged: Staged,
+    staged: Staged,
     session: &MediaSession,
     generation: u64,
     size: u64,
@@ -336,22 +336,31 @@ async fn copy(
     };
     check_stop(stop)?;
     let mut buffer = fetch(0)?.wait_drained(stop).await?;
+    // Keep the recovery name alive through both halves of join!, even
+    // when the disk writer returns an error before the source drains.
+    let Staged {
+        mut writer,
+        scratch,
+        ..
+    } = staged;
+    let media_type = container(buffer.bytes()?);
     let mut offset = 0;
     loop {
         check_stop(stop)?;
-        let first = offset == 0;
         offset += buffer.len() as u64;
         let writing = stop.clone();
         let write = blocking(move || {
-            let bytes = buffer.bytes()?;
-            if first {
-                staged.media_type = container(bytes);
-            }
-            staged.write(bytes, &writing)?;
-            Ok(staged)
+            writer
+                .write(buffer.bytes()?, &writing)
+                .map_err(|e| storage(e.into()))?;
+            Ok(writer)
         });
         if offset == size {
-            return write.await;
+            return Ok(Staged {
+                writer: write.await?,
+                media_type,
+                scratch,
+            });
         }
         // One outstanding request. The previous window stays charged until
         // its writer finishes, including on a failed or withdrawn next read.
@@ -364,7 +373,7 @@ async fn copy(
             result
         };
         let (written, fetched) = tokio::join!(persist, next.wait_drained(stop));
-        staged = written?;
+        writer = written?;
         buffer = fetched?;
     }
 }
@@ -586,6 +595,7 @@ mod tests {
     }
 
     struct Pending {
+        ready_bytes: u64,
         entered: CancellationToken,
         stopping: CancellationToken,
         release: CancellationToken,
@@ -598,7 +608,7 @@ mod tests {
                     source_id: "example".into(),
                     version: "one".into(),
                 },
-                size: 16,
+                size: self.ready_bytes + 16,
                 representation: Representation::Original,
                 channel: ReadChannel::Pinned,
             }
@@ -606,11 +616,17 @@ mod tests {
 
         fn read_at(
             &self,
-            _: u64,
-            _: usize,
+            offset: u64,
+            count: usize,
             stop: CancellationToken,
         ) -> BoxFuture<'_, MediaResult<SourceRead>> {
             Box::pin(async move {
+                if offset < self.ready_bytes {
+                    return Ok(SourceRead {
+                        source: self.descriptor(),
+                        bytes: vec![0; count].into(),
+                    });
+                }
                 self.entered.cancel();
                 stop.cancelled().await;
                 self.stopping.cancel();
@@ -624,10 +640,22 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn cancelled_copy_waits_for_actual_source_drain_before_cleanup() {
+    #[test]
+    fn cancelled_copy_waits_for_actual_source_drain_before_cleanup() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        for ready_bytes in [0, DOWNLOAD_WINDOW_BYTES as u64] {
+            runtime.block_on(cancel_during_read(ready_bytes));
+        }
+    }
+
+    async fn cancel_during_read(ready_bytes: u64) {
         let root = tempfile::tempdir().unwrap();
         let pending = Arc::new(Pending {
+            ready_bytes,
             entered: CancellationToken::new(),
             stopping: CancellationToken::new(),
             release: CancellationToken::new(),
@@ -635,14 +663,22 @@ mod tests {
         let session = MediaSession::open(pending.clone()).unwrap();
         let cas = root.path().join("cas");
         let files = ManagedFiles::new(weft_core::files::FileStore::open(&cas).unwrap());
-        let staged = Staged::create(root.path(), &cas, 16, &files).unwrap();
+        let size = pending.descriptor().size;
+        let staged = Staged::create(root.path(), &cas, size, &files).unwrap();
         let path = staged.scratch.0.clone();
         let stop = CancellationToken::new();
-        let work = copy(staged, &session, session.snapshot().generation, 16, &stop);
+        // Keep the previous window's write queued until cancellation, then
+        // let the writer finish while the next read is still draining.
+        let (release, wait) = std::sync::mpsc::channel();
+        let held = tokio::task::spawn_blocking(move || wait.recv());
+        let work = copy(staged, &session, session.snapshot().generation, size, &stop);
         let observer = async {
             pending.entered.cancelled().await;
             stop.cancel();
             pending.stopping.cancelled().await;
+            release.send(()).unwrap();
+            held.await.unwrap().unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
             assert!(path.exists());
             assert_eq!(session.snapshot().budget.in_flight, 1);
             pending.release.cancel();

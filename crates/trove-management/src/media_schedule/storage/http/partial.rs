@@ -77,14 +77,18 @@ impl Partial {
         {
             return Err(Error::Conflict);
         }
-        reserve(parent, size)?;
-        reserve(store.root(), size)?;
         // The old writer cannot survive a restart. Remove only its private
         // working names, retaining the read-only source until replay finishes.
         files.discard_owned_file(&path).map_err(stream_error)?;
         if self.previous.is_some() {
+            // A cancelled replay left a second, superseded copy. Reclaim
+            // its allocation before requiring space for the new writer.
             remove(&path)?;
-        } else if let Some(file) = self.data.take() {
+            drop(self.data.take());
+        }
+        reserve(parent, size)?;
+        reserve(store.root(), size)?;
+        if let Some(file) = self.data.take() {
             fs::rename(&path, path.with_extension("previous"))?;
             self.previous = Some(file);
         }
@@ -238,6 +242,18 @@ mod tests {
         cancelled.cancel();
         assert!(matches!(replay.replay(&cancelled), Err(Error::Closed)));
         drop(replay);
+        // The old replay copy must be released even when a fresh allocation
+        // is denied. Preserve the read-only source, journal and CAS alias.
+        assert!(path.exists() && path.with_extension("previous").exists());
+        assert!(matches!(
+            Partial::lock(&path)
+                .unwrap()
+                .start(&files, path.clone(), u64::MAX),
+            Err(Error::Capacity)
+        ));
+        assert!(!path.exists());
+        assert!(path.with_extension("previous").exists());
+        assert_eq!(files.ready_path(&manifest.hash).await.unwrap(), cas);
         let mut replay = start();
         while replay.recovering() {
             replay.replay(&stop).unwrap();
