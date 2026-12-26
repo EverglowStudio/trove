@@ -354,7 +354,7 @@ async fn accepted_episode_blocks_seal_between_nas_scans_until_revoked() {
     let schedule = MediaSchedule::open(&m.store, "media", &subscription)
         .await
         .unwrap();
-    let stop = CancellationToken::new();
+    let stop = weft_core::CancellationToken::new();
     let respond = async {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = vec![];
@@ -394,7 +394,7 @@ async fn accepted_episode_blocks_seal_between_nas_scans_until_revoked() {
         .with_workspace_scope("media")
         .with_nas_media_imports(
             Arc::new(|_| Ok(())),
-            Arc::new(std::sync::OnceLock::from(stop)),
+            Arc::new(std::sync::OnceLock::from(CancellationToken::new())),
         );
     let body = Bytes::from(
         RequestMediaImportRequest {
