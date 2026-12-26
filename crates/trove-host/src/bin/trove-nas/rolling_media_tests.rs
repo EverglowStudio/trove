@@ -567,10 +567,19 @@ async fn scan_failure(explicit_demote: bool) {
         assert!(!controller.health_state.is_active.load(Ordering::Acquire));
     } else {
         // Model a partial teardown that retained the local lease. It must
-        // not count as a fresh acquisition during resume.
+        // not count as a fresh acquisition during resume or promotion.
         controller.layout.acquire_exclusive().unwrap();
         assert!(controller.resume().await.is_err());
         assert!(controller.layout.holds_exclusive());
+        for holder in ["wrong-holder", controller.instance_id.as_str()] {
+            let error = controller
+                .promote(epoch as u64, holder.into())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::FailedPrecondition);
+            assert!(controller.layout.holds_exclusive());
+            assert!(green.acquire_exclusive().is_err());
+        }
         assert!(consumer.borrow().is_none());
         assert!(matches!(platform.writer_fence(), WriterFence::ReadOnly));
         controller.layout.release_exclusive().unwrap();
