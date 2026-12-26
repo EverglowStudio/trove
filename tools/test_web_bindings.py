@@ -37,13 +37,99 @@ class WebBindings(unittest.TestCase):
         self.enterContext(patch.object(web, "sources", side_effect=lambda offline: deepcopy(self.origin)))
         self.metadata = self.enterContext(patch.object(web, "metadata"))
         self.build_generator = self.enterContext(patch.object(web, "build_generator", return_value="weft-bindgen"))
+        self.real_artifacts = web.artifacts
         self.enterContext(patch.object(web, "artifacts", return_value={}))
         self.generator = self.enterContext(patch.object(web, "run", return_value={}))
-        self.cargo = self.enterContext(patch.object(web, "output"))
+        self.cargo = self.enterContext(patch.object(web, "output", return_value=json.dumps(self.message)))
 
     def build(self):
         web.build(argparse.Namespace(target_dir=None, offline=True))
         return self.generator.call_args.args[0]
+
+    def test_check_reuses_only_revision_change_without_rewriting_receipt(self):
+        for smoke in (True, False):
+            with self.subTest(smoke=smoke), patch.object(web, "SMOKE", smoke):
+                self.origin["trove"]["revision"] = "a" * 40
+                self.build()
+                before = web.RECEIPT.read_bytes()
+                self.assertEqual(json.loads(before)["sources"]["trove"]["revision"], "a" * 40)
+                self.origin["trove"]["revision"] = "b" * 40
+                with patch.object(sys, "argv", ["web-bindings.py", "--offline", "check"]):
+                    web.main()
+                self.assertEqual(web.RECEIPT.read_bytes(), before)
+        self.assertEqual(self.generator.call_count, 2)
+
+    def test_check_rejects_other_source_changes_and_invalid_revisions(self):
+        self.build()
+        before = web.RECEIPT.read_bytes()
+        for change in ({"trove": {"root": "/other", "revision": "b" * 40}},
+                       {"platform": {"revision": "d" * 40}}, {"trove_inputs": {"Cargo.lock": "changed"}},
+                       {"cargo_target_directory": "/other"}, {"extra": True}):
+            with self.subTest(change=change), patch.dict(self.origin, change), self.assertRaises(RuntimeError):
+                web.check(True)
+        for revision in (None, "abcd", "z" * 40, "a" * 41):
+            with self.subTest(revision=revision):
+                receipt = json.loads(before)
+                receipt["sources"]["trove"]["revision"] = revision
+                web.write(web.RECEIPT, receipt)
+                with self.assertRaises(RuntimeError):
+                    web.check(True)
+        web.RECEIPT.write_bytes(before)
+        self.origin["trove"]["revision"] = "bad"
+        with self.assertRaises(RuntimeError):
+            web.check(True)
+
+    def test_script_inputs_required_and_checked(self):
+        self.build()
+        before = web.RECEIPT.read_bytes()
+        for name in ("tools/web-bindings.py", "tools/apple_sources.py"):
+            with self.subTest(name=name):
+                receipt = json.loads(before)
+                del receipt["sources"]["trove_inputs"][name]
+                web.write(web.RECEIPT, receipt)
+                with self.assertRaises(RuntimeError):
+                    web.check(True)
+                web.RECEIPT.write_bytes(before)
+                script = web.ROOT / name
+                script.write_text("changed")
+                with self.assertRaises(RuntimeError):
+                    web.check(True)
+                script.unlink()
+                with self.assertRaises(RuntimeError):
+                    web.check(True)
+                script.write_text(script.name)
+                self.assertEqual(web.RECEIPT.read_bytes(), before)
+
+    def test_check_still_validates_artifacts_after_revision_change(self):
+        self.build()
+        self.origin["trove"]["revision"] = "b" * 40
+        web.artifacts.return_value = {"files": {"index.js": "changed"}}
+        with self.assertRaises(RuntimeError):
+            web.check(True)
+        self.assertEqual(web.artifacts.call_count, 2)
+
+    def test_check_rejects_other_mode_after_revision_change(self):
+        self.generator.return_value = {
+            "schema_version": 1, "target": "wasm", "rust_target": web.TARGET, "profile": "release",
+            "crate": "trove_ffi", "package_dir": str(web.PACKAGE), "manifest_path": str(self.manifest),
+            "config": None, "metadata_no_deps": False, "javascript_support_dir": None,
+            "wasm_platform_exports": [], "host_manifest_path": str(web.HOST), "cargo_features": ["ui-smoke"],
+        }
+        self.build()
+        self.origin["trove"]["revision"] = "b" * 40
+        with patch.multiple(web, SMOKE=False, HOST_FEATURES=[], artifacts=self.real_artifacts):
+            with self.assertRaisesRegex(RuntimeError, "cargo_features"):
+                web.check(True)
+
+    def test_build_rejects_revision_change_during_generation(self):
+        def advance_head(*args):
+            self.origin["trove"]["revision"] = "b" * 40
+            return {}
+
+        self.generator.side_effect = advance_head
+        with self.assertRaisesRegex(RuntimeError, "生成期间"):
+            self.build()
+        self.assertFalse(web.RECEIPT.exists())
 
     def test_missing_optional_dependency_stops_before_generator_build(self):
         self.metadata.side_effect = RuntimeError("optional dependency missing")
