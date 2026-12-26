@@ -1,0 +1,473 @@
+//! Save the selected revision through its existing media session. No second
+//! resolver, transport or credential path is involved.
+#![cfg(not(target_os = "tvos"))]
+
+use super::TroveOnlinePlayback;
+use crate::{LibraryError, LibraryMediaOpenTarget, TroveLibrary};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use trove_core::library::{ItemContentKind, ItemFile, ItemMutation, catalog::FILE_TYPE};
+use trove_management::scratch::{DEFAULT_SAFETY_MARGIN_BYTES, probe_verified_volume};
+use weft_core::{
+    files::{FileError, MAX_FILE_SIZE},
+    items::LocalFileStatus,
+    managed_files::ManagedFileError,
+    task::Owned,
+};
+use weft_media::{
+    CancellationToken, MediaSession, READ_BLOCK_BYTES, ResourceKind, ResourceLease, WorkPriority,
+};
+
+type Outcome = Result<LibraryMediaOpenTarget, LibraryError>;
+
+#[derive(uniffi::Object)]
+pub struct TroveOfflineDownload {
+    job: Owned<Outcome>,
+}
+
+#[uniffi::export]
+impl TroveOfflineDownload {
+    /// Cooperative until Item publication begins. Always await wait() for the
+    /// actual outcome, including when cancellation races the commit.
+    pub fn cancel(&self) {
+        self.job.shutdown();
+    }
+
+    /// Multiple observers see the same immutable target after cleanup.
+    pub async fn wait(&self) -> Result<LibraryMediaOpenTarget, LibraryError> {
+        self.job.wait().await
+    }
+}
+
+impl Drop for TroveOfflineDownload {
+    fn drop(&mut self) {
+        self.job.shutdown();
+    }
+}
+
+#[uniffi::export]
+impl TroveOnlinePlayback {
+    /// Pass the returned target from wait() to TroveLibrary::open_media_target.
+    pub fn download_offline(
+        &self,
+        title: String,
+        media_type: String,
+    ) -> Result<Arc<TroveOfflineDownload>, LibraryError> {
+        if self.library.is_closed() {
+            return Err(LibraryError::Closed);
+        }
+        if self.library.is_remote_media() || self.library.native_host().is_none() {
+            return Err(LibraryError::Unsupported);
+        }
+        if title.trim().is_empty()
+            || title.len() > 1024
+            || title.chars().any(char::is_control)
+            || media_type.len() > 255
+            || !media_type.split_once('/').is_some_and(|(kind, subtype)| {
+                [kind, subtype].iter().all(|s| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+                })
+            })
+        {
+            return Err(LibraryError::InvalidInput);
+        }
+        let session = self.media.inner.clone();
+        let state = session.snapshot();
+        if state.source.size == 0 || state.source.size > MAX_FILE_SIZE {
+            return Err(LibraryError::InvalidInput);
+        }
+        // Hold an operation slot across disk writes and publication, even in
+        // the gaps between reads. Closing the session must drain this worker.
+        let lease = session.reserve_resource(
+            state.generation,
+            ResourceKind::Compressed,
+            1,
+            WorkPriority::AdjacentPrefetch,
+        )?;
+        let withdrawn = lease.cancellation();
+        let closing = self.library.media_stop();
+        let stop = CancellationToken::new();
+        let save = Save {
+            library: self.library.clone(),
+            session,
+            clip: self.progress.clip_id.clone(),
+            size: state.source.size,
+            title,
+            media_type,
+            stop: stop.clone(),
+            lease,
+        };
+        let job = Owned::spawn(
+            stop.clone(),
+            async move {
+                let work = save.run();
+                tokio::pin!(work);
+                tokio::select! {
+                    biased;
+                    _ = closing.cancelled() => {
+                        stop.cancel();
+                        work.await
+                    }
+                    _ = withdrawn.cancelled() => {
+                        stop.cancel();
+                        work.await
+                    }
+                    result = &mut work => result,
+                }
+            },
+            || Err(LibraryError::Worker),
+        );
+        Ok(Arc::new(TroveOfflineDownload { job }))
+    }
+}
+
+struct Save {
+    library: Arc<TroveLibrary>,
+    session: Arc<MediaSession>,
+    clip: String,
+    size: u64,
+    title: String,
+    media_type: String,
+    stop: CancellationToken,
+    lease: ResourceLease,
+}
+
+impl Save {
+    async fn run(self) -> Outcome {
+        check_stop(&self.stop)?;
+        let host = self
+            .library
+            .native_host()
+            .ok_or(LibraryError::Unsupported)?
+            .files();
+        let root = host.root().to_owned();
+        let cas = host.cas_root().to_owned();
+        let bytes = self.size;
+        let staged = blocking(move || Staged::create(&root, &cas, bytes)).await?;
+        let staged = copy(
+            staged,
+            &self.session,
+            self.lease.generation(),
+            self.size,
+            &self.stop,
+        )
+        .await?;
+        self.lease.ensure_current()?;
+        check_stop(&self.stop)?;
+
+        let cas = host.cas_root().to_owned();
+        blocking(move || require_space(&cas, bytes)).await?;
+        check_stop(&self.stop)?;
+        let files = host.files();
+        // Keep reclamation excluded until the verified hash has a durable owner.
+        let _file_use = files.acquire_use().await.map_err(storage)?;
+        let result = files
+            .import_file_cancellable(&staged.path, self.stop.clone())
+            .await;
+        let removed = blocking(move || staged.remove()).await;
+        let manifest = result.map_err(storage)?;
+        removed?;
+        if manifest.size != self.size {
+            return Err(LibraryError::Integrity);
+        }
+        self.lease.ensure_current()?;
+        check_stop(&self.stop)?;
+
+        // Commit boundary. Do not abandon a durable Item midway through
+        // marking its local bytes Ready or attaching it to the clip.
+        let library = self.library.core_library().0;
+        let file = ItemFile {
+            hash: manifest.hash.clone(),
+            size: manifest.size,
+            media_type: self.media_type.clone(),
+        };
+        let created = library
+            .apply(
+                format!("offline-{}-{}", self.clip, manifest.hash),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "file".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: self.title.clone(),
+                    properties: Default::default(),
+                    file: Some(file),
+                }],
+            )
+            .await?;
+        if !created.receipt.applied || !created.receipt.durable {
+            return Err(LibraryError::Storage);
+        }
+        let item_id = created
+            .created_items
+            .get("file")
+            .cloned()
+            .ok_or(LibraryError::Integrity)?;
+        let ready = host
+            .owner()
+            .item_mark_local_ready(library.space(), item_id.clone())
+            .await?;
+        if ready.item_id != item_id
+            || ready.status != LocalFileStatus::Ready
+            || ready.hash != manifest.hash
+            || ready.verified_bytes != self.size
+        {
+            return Err(LibraryError::Integrity);
+        }
+        library.media().bind_file(&self.clip, &item_id).await?;
+        Ok(LibraryMediaOpenTarget {
+            item_id,
+            entry_id: String::new(),
+            display_name: self.title,
+            expected_hash: manifest.hash,
+            expected_size: manifest.size,
+            media_type: self.media_type,
+        })
+    }
+}
+
+async fn copy(
+    mut staged: Staged,
+    session: &MediaSession,
+    generation: u64,
+    size: u64,
+    stop: &CancellationToken,
+) -> Result<Staged, LibraryError> {
+    let mut offset = 0;
+    while offset < size {
+        check_stop(stop)?;
+        let count = (size - offset).min(READ_BLOCK_BYTES as u64) as usize;
+        let task = session.read_at(generation, offset, count, WorkPriority::AdjacentPrefetch)?;
+        let buffer = task.wait_drained(stop).await?;
+        check_stop(stop)?;
+        staged = blocking(move || {
+            let bytes = buffer.bytes()?;
+            if bytes.len() != count {
+                return Err(LibraryError::Integrity);
+            }
+            staged.file.write_all(bytes).map_err(io_error)?;
+            Ok(staged)
+        })
+        .await?;
+        offset += count as u64;
+    }
+    Ok(staged)
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, LibraryError> + Send + 'static,
+) -> Result<T, LibraryError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| LibraryError::Worker)?
+}
+
+struct Staged {
+    file: File,
+    path: PathBuf,
+}
+
+impl Staged {
+    fn create(root: &Path, cas: &Path, size: u64) -> Result<Self, LibraryError> {
+        let same =
+            root.metadata().map_err(io_error)?.dev() == cas.metadata().map_err(io_error)?.dev();
+        require_space(
+            root,
+            if same {
+                size.checked_mul(2).ok_or(LibraryError::Busy)?
+            } else {
+                size
+            },
+        )?;
+        if !same {
+            require_space(cas, size)?;
+        }
+        let path = root.join(format!(".offline-{}.part", uuid::Uuid::now_v7()));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(io_error)?;
+        Ok(Self { file, path })
+    }
+
+    fn remove(mut self) -> Result<(), LibraryError> {
+        fs::remove_file(&self.path).map_err(io_error)?;
+        self.path.clear();
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn require_space(path: &Path, bytes: u64) -> Result<(), LibraryError> {
+    let (available, _) = probe_verified_volume(path).ok_or(LibraryError::Storage)?;
+    if available.saturating_sub(DEFAULT_SAFETY_MARGIN_BYTES) < bytes {
+        return Err(LibraryError::Busy);
+    }
+    Ok(())
+}
+
+fn check_stop(stop: &CancellationToken) -> Result<(), LibraryError> {
+    if stop.is_cancelled() {
+        Err(LibraryError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn storage(error: ManagedFileError) -> LibraryError {
+    match error {
+        ManagedFileError::Closed => LibraryError::Closed,
+        ManagedFileError::Capacity | ManagedFileError::File(FileError::Busy) => LibraryError::Busy,
+        ManagedFileError::File(FileError::Cancelled) => LibraryError::Cancelled,
+        ManagedFileError::File(FileError::Integrity(_)) => LibraryError::Integrity,
+        ManagedFileError::File(FileError::Io(e)) => io_error(e),
+        ManagedFileError::Worker(_) => LibraryError::Worker,
+        _ => LibraryError::Storage,
+    }
+}
+
+fn io_error(error: io::Error) -> LibraryError {
+    match error.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => LibraryError::Busy,
+        _ => LibraryError::Storage,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weft_media::{
+        BoxFuture, LocalFileSource, MediaError, MediaResult, MediaSource, ReadChannel,
+        Representation, SourceDescriptor, SourceIdentity, SourceRead,
+    };
+
+    #[test]
+    fn space_failure_never_creates_a_candidate() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            Staged::create(root.path(), root.path(), u64::MAX),
+            Err(LibraryError::Busy)
+        ));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        assert_eq!(
+            io_error(io::ErrorKind::StorageFull.into()),
+            LibraryError::Busy
+        );
+    }
+
+    #[tokio::test]
+    async fn full_blocks_and_short_tail_are_written_in_order() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("input");
+        let bytes: Vec<_> = (0..READ_BLOCK_BYTES * 2 + 17)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        fs::write(&source, &bytes).unwrap();
+        let session = MediaSession::open(Arc::new(LocalFileSource::open(source).unwrap())).unwrap();
+        let snapshot = session.snapshot();
+        let size = snapshot.source.size;
+        let staged = Staged::create(root.path(), root.path(), size).unwrap();
+        let path = staged.path.clone();
+        let done = copy(
+            staged,
+            &session,
+            snapshot.generation,
+            size,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        done.remove().unwrap();
+        assert!(!path.exists());
+        assert_eq!(session.snapshot().budget.resources, 0);
+        assert!(session.close().await.unwrap().first_error.is_none());
+    }
+
+    struct Pending {
+        entered: CancellationToken,
+        stopping: CancellationToken,
+        release: CancellationToken,
+    }
+
+    impl MediaSource for Pending {
+        fn descriptor(&self) -> SourceDescriptor {
+            SourceDescriptor {
+                identity: SourceIdentity::Versioned {
+                    source_id: "example".into(),
+                    version: "one".into(),
+                },
+                size: 16,
+                representation: Representation::Original,
+                channel: ReadChannel::Pinned,
+            }
+        }
+
+        fn read_at(
+            &self,
+            _: u64,
+            _: usize,
+            stop: CancellationToken,
+        ) -> BoxFuture<'_, MediaResult<SourceRead>> {
+            Box::pin(async move {
+                self.entered.cancel();
+                stop.cancelled().await;
+                self.stopping.cancel();
+                self.release.cancelled().await;
+                Err(MediaError::Cancelled)
+            })
+        }
+
+        fn close(&self) -> BoxFuture<'_, MediaResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_copy_waits_for_actual_source_drain_before_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let pending = Arc::new(Pending {
+            entered: CancellationToken::new(),
+            stopping: CancellationToken::new(),
+            release: CancellationToken::new(),
+        });
+        let session = MediaSession::open(pending.clone()).unwrap();
+        let staged = Staged::create(root.path(), root.path(), 16).unwrap();
+        let path = staged.path.clone();
+        let stop = CancellationToken::new();
+        let work = copy(staged, &session, session.snapshot().generation, 16, &stop);
+        let observer = async {
+            pending.entered.cancelled().await;
+            stop.cancel();
+            pending.stopping.cancelled().await;
+            assert!(path.exists());
+            assert_eq!(session.snapshot().budget.in_flight, 1);
+            pending.release.cancel();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(work, observer)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(LibraryError::Cancelled)));
+        assert!(!path.exists());
+        assert_eq!(session.snapshot().budget.resources, 0);
+        assert!(session.close().await.unwrap().first_error.is_none());
+    }
+}
