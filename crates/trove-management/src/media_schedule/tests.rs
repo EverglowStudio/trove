@@ -917,7 +917,13 @@ async fn rss_resume_import_and_replay() {
     assert_eq!(hits.lock().unwrap().len(), count);
     drop(local);
     drop((library, s));
-    Box::pin(verify_manual_import(f, root, &origin, probe, &hits)).await;
+    // The manual consumer runs as its own job after the automatic writer drains.
+    // Keep its catalog and transfer polls off the automatic replay's stack.
+    tokio::spawn(async move {
+        verify_manual_import(f, dir.path(), &origin, probe, &hits).await;
+    })
+    .await
+    .unwrap();
     server.abort();
     let _ = server.await;
 }
