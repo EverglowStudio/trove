@@ -393,7 +393,10 @@ def shareable_cache_identity(
     generator_dir = Path(facts["generator_manifest"]).resolve().parent
     build_env = {
         key: value for key, value in sorted(env.items())
-        if key not in _CACHE_ENV_EXCLUDE and (key in _CACHE_ENV_EXACT or key.startswith(_CACHE_ENV_PREFIXES))
+        if key not in _CACHE_ENV_EXCLUDE and (
+            key in _CACHE_ENV_EXACT or key.startswith(_CACHE_ENV_PREFIXES)
+            or (profile == "debug" and key.startswith("CARGO_PROFILE_DEV_"))
+        )
     }
     return {
         "schema": 1,

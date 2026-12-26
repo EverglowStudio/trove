@@ -209,6 +209,17 @@ class AppleBindingsCacheTests(unittest.TestCase):
                 build_counter.append(1)
             pkg_dir = Path(argv[argv.index("--package-dir") + 1])
             _write_fake_apple_bundle(pkg_dir, payload=payload)
+            self.assertEqual("--release" in argv, not apple.SMOKE)
+            self.assertEqual(argv[argv.index("--cargo-feature") + 1],
+                             "native-file-bindings,ui-smoke" if apple.SMOKE else "native-file-bindings")
+            if apple.SMOKE:
+                package = pkg_dir / "artifacts/apple"
+                symbols = "uiSmokeObserveJson seedUiSmokeOpfs startUiSmokeRecording finishUiSmokeRecording"
+                (package / "Sources/TroveFfiApple/Test.swift").write_text("// " + symbols)
+                plist = package / "trove_ffi.xcframework/Info.plist"
+                metadata = plistlib.loads(plist.read_bytes())
+                metadata["AvailableLibraries"] = metadata["AvailableLibraries"][1:]
+                plist.write_bytes(plistlib.dumps(metadata))
             return "ok"
 
         with (
@@ -228,6 +239,27 @@ class AppleBindingsCacheTests(unittest.TestCase):
         ):
             apple.bindings(args, evidence, env)
         return json.loads(report.read_text()), evidence, mock_gen.call_count, stderr.getvalue()
+
+    def test_smoke_uses_debug_and_checks_profile_inputs_separately(self):
+        root, facts = self._make_worktree("smoke", revision="a" * 40)
+        prod, _, _, _ = self._run_bindings(root, facts)
+        with patch.object(apple, "SMOKE", True):
+            args = {"extra_env": {"CARGO_PROFILE_DEV_DEBUG": "0"}}
+            first, evidence, calls, _ = self._run_bindings(root, facts, **args)
+            self.assertEqual(calls, 1)
+            record = json.loads((evidence / "cache-identity.json").read_text())["identity"]
+            self.assertEqual(record["profile"], "debug")
+            self.assertEqual(record["cargo_features"], ["native-file-bindings", "ui-smoke"])
+            self.assertNotEqual(prod["cache_key"], first["cache_key"])
+            hot, _, calls, _ = self._run_bindings(root, facts, **args)
+            self.assertEqual(calls, 0)
+            self.assertTrue(hot["cache_hit"])
+            changed, _, calls, _ = self._run_bindings(root, facts, extra_env={"CARGO_PROFILE_DEV_DEBUG": "1"})
+            self.assertEqual(calls, 1)
+            self.assertNotEqual(changed["cache_key"], first["cache_key"])
+        regular, _, calls, _ = self._run_bindings(root, facts)
+        self.assertEqual(calls, 0)
+        self.assertEqual(regular["cache_key"], prod["cache_key"])
 
     def test_cross_worktree_cache_hit_preserves_target_contract_and_skips_rust_build(self):
         root_a, facts_a = self._make_worktree("wt-a", revision="a" * 40, swift_text="struct A {}")
@@ -756,6 +788,58 @@ class AppleBindingsCacheTests(unittest.TestCase):
             (root / ".DS_Store").symlink_to(root / "src/lib.rs")
             with self.assertRaisesRegex(RuntimeError, "Symlinked source input"):
                 apple_sources.hashes_excluding_target(root)
+
+
+
+
+class AppleSmokeTargetsTests(unittest.TestCase):
+    def test_smoke_and_tvos_binding_target_sets_are_disjoint(self):
+        ordinary = argparse.Namespace(device_slice=False, tvos=False)
+        with patch.object(apple, "SMOKE", True):
+            self.assertEqual(apple.binding_targets(ordinary), [apple.TARGETS[1]])
+            for args in (argparse.Namespace(device_slice=True, tvos=False),
+                         argparse.Namespace(device_slice=False, tvos=True)):
+                with self.assertRaises(ValueError):
+                    apple.binding_targets(args)
+        with patch.object(apple, "SMOKE", False):
+            self.assertEqual(apple.binding_targets(ordinary), list(apple.TARGETS))
+            self.assertEqual(apple.binding_targets(argparse.Namespace(device_slice=True, tvos=True)),
+                             [*apple.TARGETS, "aarch64-apple-ios", *apple.TV_TARGETS])
+
+    def test_smoke_project_has_a_catalyst_destination(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(apple, "OUT", Path(folder)), \
+                patch.object(apple, "SMOKE", True), patch.object(apple, "build") as build, \
+                patch.object(sys, "argv", ["apple.py", "--offline", "smoke-project"]):
+            apple.main()
+            self.assertEqual(build.call_args.args[0].platform, "catalyst")
+
+    def test_smoke_project_does_not_offer_a_shipping_scheme(self):
+        with patch.object(apple, "SMOKE", True), patch.object(apple, "build") as build, \
+                patch.object(sys, "argv", ["apple.py", "build", "--platform", "catalyst"]), \
+                patch.object(sys, "stderr"), self.assertRaises(SystemExit) as error:
+            apple.main()
+        self.assertEqual(error.exception.code, 2)
+        build.assert_not_called()
+
+    def test_smoke_package_cannot_be_substituted_for_a_shipping_build(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(apple, "output", _fake_vtool):
+            root = Path(folder) / "bindings"
+            _write_fake_apple_bundle(root)
+            package = root / "artifacts/apple"
+            plist = package / "trove_ffi.xcframework/Info.plist"
+            metadata = plistlib.loads(plist.read_bytes())
+            with patch.object(apple, "SMOKE", True):
+                with self.assertRaises(RuntimeError):
+                    apple.check_package(package)
+                symbols = "uiSmokeObserveJson seedUiSmokeOpfs startUiSmokeRecording finishUiSmokeRecording"
+                (package / "Sources/TroveFfiApple/Test.swift").write_text("// " + symbols)
+                with self.assertRaises(RuntimeError):
+                    apple.check_package(package)
+                metadata["AvailableLibraries"] = metadata["AvailableLibraries"][1:]
+                plist.write_bytes(plistlib.dumps(metadata))
+                apple.check_package(package, [apple.TARGETS[1]])
+            with patch.object(apple, "SMOKE", False), self.assertRaises(RuntimeError):
+                apple.check_package(package)
 
 
 if __name__ == "__main__":

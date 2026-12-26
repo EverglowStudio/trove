@@ -34,7 +34,7 @@ class AppleBuildTests(unittest.TestCase):
                     apple_inputs=Mock(return_value=inputs), hashes=Mock(return_value={}),
                     run=run, check_binary=check,
                 ):
-                    apple.build(argparse.Namespace(platform=platform, offline=True), root, env)
+                    apple.build(argparse.Namespace(command="build", platform=platform, offline=True), root, env)
                 self.assertEqual(env["TUIST_TROVE_LIBERIKA"], "1")
                 commands = {call.args[2]: call.args[0] for call in run.call_args_list}
                 command = commands["xcodebuild"]
@@ -51,5 +51,5 @@ class AppleBuildTests(unittest.TestCase):
                 env = {"TUIST_TROVE_LIBERIKA": "1"}
                 with patch.multiple(apple, OUT=root, REPORT=root / "missing.json"):
                     with self.assertRaisesRegex(RuntimeError, "TroveTV.*TROVE_LIBERIKA=1"):
-                        apple.build(argparse.Namespace(platform=platform, offline=True), root, env)
+                        apple.build(argparse.Namespace(command="build", platform=platform, offline=True), root, env)
                 self.assertEqual(env["TUIST_TROVE_LIBERIKA"], "0")
