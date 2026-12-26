@@ -158,6 +158,20 @@ impl NasImportSession {
     }
 }
 
+struct Opening {
+    management_token: String,
+    session: Arc<NasImportSession>,
+}
+
+impl Opening {
+    fn new(management_token: String) -> Self {
+        Self {
+            management_token,
+            session: Arc::new(NasImportSession::default()),
+        }
+    }
+}
+
 #[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
 pub struct TroveNasImports {
     library: Arc<TroveLibrary>,
@@ -174,7 +188,7 @@ impl TroveMediaBrowser {
         pairing_id: String,
         management_token: String,
     ) -> Result<Arc<TroveNasImports>, LibraryError> {
-        let session = Arc::new(NasImportSession::default());
+        let opening = Opening::new(management_token);
         {
             let mut state = self.lock();
             if state.closed {
@@ -183,42 +197,49 @@ impl TroveMediaBrowser {
             self.management
                 .upgrade()
                 .ok_or(LibraryError::PermissionDenied)?
-                .register_imports(&session)?;
-            state.imports = Arc::downgrade(&session);
+                .register_imports(&opening.session)?;
+            state.imports = Arc::downgrade(&opening.session);
         }
         let library = self.library.clone();
-        catalog_task(move || async move {
-            let closing = library.media_stop();
-            let (peer, pairing) = tokio::select! {
-                biased;
-                _ = session.stop.cancelled() => return Err(LibraryError::Closed),
-                _ = closing.cancelled() => return Err(LibraryError::Closed),
-                result = library.paired_control(&pairing_id) => result?,
-            };
-            let client =
-                trove_host::browser_capture::paired_management_client(&peer, &management_token);
-            drop(management_token);
-            peer.close().await;
-            {
-                let mut access = session.access.lock().await;
-                if session.is_closed() || closing.is_cancelled() {
-                    return Err(LibraryError::Closed);
-                }
-                *access = Some(Access {
-                    client: client.map_err(|_| LibraryError::InvalidInput)?,
-                    page: Page::default(),
-                });
+        catalog_task(move || opening.connect(library, pairing_id)).await
+    }
+}
+
+impl Opening {
+    async fn connect(
+        self,
+        library: Arc<TroveLibrary>,
+        pairing_id: String,
+    ) -> Result<Arc<TroveNasImports>, LibraryError> {
+        let closing = library.media_stop();
+        let (peer, pairing) = tokio::select! {
+            biased;
+            _ = self.session.stop.cancelled() => return Err(LibraryError::Closed),
+            _ = closing.cancelled() => return Err(LibraryError::Closed),
+            result = library.paired_control(&pairing_id) => result?,
+        };
+        let client =
+            trove_host::browser_capture::paired_management_client(&peer, &self.management_token);
+        drop(self.management_token);
+        peer.close().await;
+        {
+            let mut access = self.session.access.lock().await;
+            if self.session.is_closed() || closing.is_cancelled() {
+                return Err(LibraryError::Closed);
             }
-            let service = Arc::new(TroveNasImports {
-                session,
-                library,
-                pairing: Arc::new(pairing),
-                tx: watch::channel(NasImportPage::default()).0,
+            *access = Some(Access {
+                client: client.map_err(|_| LibraryError::InvalidInput)?,
+                page: Page::default(),
             });
-            service.exchange(None).await?;
-            Ok(service)
-        })
-        .await
+        }
+        let service = Arc::new(TroveNasImports {
+            session: self.session,
+            library,
+            pairing: Arc::new(pairing),
+            tx: watch::channel(NasImportPage::default()).0,
+        });
+        service.exchange(None).await?;
+        Ok(service)
     }
 }
 
@@ -334,5 +355,23 @@ impl TroveNasImports {
 
     pub async fn close(&self) {
         self.session.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn close_waits_for_cancelled_nas_import_opening() {
+        let opening = Opening::new("test-token".into());
+        let session = opening.session.clone();
+        // Cancellation has been requested, but the worker still owns the
+        // token and has not yet published a client to the session.
+        session.revoke();
+        let mut close = std::pin::pin!(session.close());
+        assert!(futures::poll!(&mut close).is_pending());
+        drop(opening);
+        assert!(futures::poll!(&mut close).is_ready());
     }
 }
