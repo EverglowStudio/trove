@@ -331,3 +331,104 @@ async fn shutdown_requires_a_new_failed_attempt_and_keeps_later_sql_failure() {
     f.files.close().await.unwrap();
     m.logging.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn accepted_episode_blocks_seal_between_nas_scans_until_revoked() {
+    use crate::{
+        api::{ManagementService, RequestMediaImportRequest},
+        media_schedule::{ImportState, LocalRss, MediaSchedule},
+        rpc::Rpc,
+    };
+    use buffa::Message;
+    use connectrpc::{HasMessageView, RequestContext, ServiceRequest};
+    use tokio_util::{bytes::Bytes, sync::CancellationToken};
+
+    let f = Fixture::local().await;
+    let m = &f.manager;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let subscription =
+        LocalRss::approve_imports(&m.store, "media", "Series".into(), format!("{origin}/feed"))
+            .await
+            .unwrap();
+    let schedule = MediaSchedule::open(&m.store, "media", &subscription)
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let respond = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = vec![];
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        assert!(request.starts_with(b"GET /feed "));
+        let body = format!(
+            r#"<rss><channel><item><guid>release</guid><title>Series S01E01 [1080p]</title><enclosure type="video/mp4" length="5000" url="{origin}/file.mp4"/></item></channel></rss>"#
+        );
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    };
+    tokio::time::timeout(WAIT, async {
+        let (refresh, ()) = tokio::join!(schedule.refresh_rss_calendar(&stop), respond);
+        refresh.unwrap();
+    })
+    .await
+    .unwrap();
+    let candidates = || LocalRss::import_candidates(&m.store, "media");
+    let candidate = candidates().await.unwrap().pop().unwrap();
+    assert_eq!(candidate.state, ImportState::Available);
+    let idle = m.begin_drain(30_000).await.unwrap();
+    assert!(idle.ready);
+    m.resume_drain(idle.token).await.unwrap();
+
+    // Keep the consumer live but do not run its next scan before the drain.
+    let rpc = Rpc::new(m.clone(), Arc::new(|_| Ok(())))
+        .with_workspace_scope("media")
+        .with_nas_media_imports(
+            Arc::new(|_| Ok(())),
+            Arc::new(std::sync::OnceLock::from(stop)),
+        );
+    let body = Bytes::from(
+        RequestMediaImportRequest {
+            workspace_id: "media".into(),
+            subscription,
+            ticket: candidate.ticket.clone(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    let view = RequestMediaImportRequest::decode_view(&body).unwrap();
+    rpc.request_media_import(
+        RequestContext::new(Default::default()),
+        ServiceRequest::from_parts(&view, &body),
+    )
+    .await
+    .unwrap();
+    drop(rpc);
+    let drain = m.begin_drain(30_000).await.unwrap();
+    assert_eq!((drain.active, drain.queued, drain.ready), (0, 1, false));
+    assert!(matches!(
+        m.seal_drain(drain.token.clone()).await,
+        Err(Error::Conflict)
+    ));
+    m.resume_drain(drain.token).await.unwrap();
+    assert_eq!(candidates().await.unwrap()[0].state, ImportState::Pending);
+    schedule.set_rss_imports(false).await.unwrap();
+    schedule.set_rss_imports(true).await.unwrap();
+    assert!(matches!(
+        schedule.request_episode(&candidate.ticket).await,
+        Err(Error::Disabled)
+    ));
+    let idle = m.begin_drain(30_000).await.unwrap();
+    assert_eq!((idle.queued, idle.ready), (0, true));
+    assert!(m.seal_drain(idle.token).await.unwrap().ready);
+    f.close().await;
+}
