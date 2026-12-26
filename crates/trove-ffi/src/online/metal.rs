@@ -20,6 +20,8 @@ pub struct MediaRenderReport {
     pub software_frames: u64,
     pub extended_linear_frames: u64,
     pub output_channels: u32,
+    pub danmaku_frames: u64,
+    pub subtitle_frames: u64,
 }
 
 #[cfg_attr(
@@ -111,6 +113,8 @@ impl TroveMetalPresenter {
             software_frames: tick.software_frames,
             extended_linear_frames: tick.extended_linear_frames,
             output_channels: tick.output_channels,
+            danmaku_frames: tick.danmaku_frames,
+            subtitle_frames: tick.subtitle_frames,
         }
     }
 
@@ -135,17 +139,13 @@ impl TroveOnlinePlayback {
         scale: f64,
         output_channels: u32,
     ) -> Result<Arc<TroveMetalPresenter>, LibraryError> {
-        let sidecars = Sidecars {
-            subtitle: self.tracks.subtitle.clone(),
-            comments_xml: self.tracks.xml().await?,
-        };
-        let player = Player::attach_with_output_channels(
-            self.media.inner.clone(),
+        let presenter = self.media.attach(
             width,
             height,
             scale,
-            sidecars,
             output_channels,
+            Some(self.tracks.clone()),
+            self.tracks.xml().await?,
         )?;
         if self.progress.position_ms > 0 {
             self.media.inner.command(MediaCommand::Seek {
@@ -153,10 +153,7 @@ impl TroveOnlinePlayback {
             })?;
         }
         self.media.inner.command(MediaCommand::Play)?;
-        Ok(Arc::new(TroveMetalPresenter {
-            player,
-            tracks: Some(self.tracks.clone()),
-        }))
+        Ok(presenter)
     }
 }
 
@@ -181,17 +178,33 @@ impl TroveMediaSession {
         scale: f64,
         output_channels: u32,
     ) -> Result<Arc<TroveMetalPresenter>, MediaError> {
+        self.attach(width, height, scale, output_channels, None, None)
+            .map_err(Into::into)
+    }
+}
+
+impl TroveMediaSession {
+    fn attach(
+        &self,
+        width: u32,
+        height: u32,
+        scale: f64,
+        output_channels: u32,
+        tracks: Option<Arc<super::Tracks>>,
+        comments_xml: Option<String>,
+    ) -> Result<Arc<TroveMetalPresenter>, weft_media::MediaError> {
+        let sidecars = Sidecars {
+            subtitle: tracks.as_ref().and_then(|tracks| tracks.subtitle.clone()),
+            comments_xml,
+        };
         let player = Player::attach_with_output_channels(
             self.inner.clone(),
             width,
             height,
             scale,
-            Sidecars::default(),
+            sidecars,
             output_channels,
         )?;
-        Ok(Arc::new(TroveMetalPresenter {
-            player,
-            tracks: None,
-        }))
+        Ok(Arc::new(TroveMetalPresenter { player, tracks }))
     }
 }

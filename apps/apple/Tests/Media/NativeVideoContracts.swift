@@ -6,6 +6,11 @@ import XCTest
 
 @MainActor
 final class NativeVideoContracts: XCTestCase {
+    func testOmittedCleanupErrorsBlockTransition() {
+        let incomplete = MediaCloseResult(firstError: nil, cleanupErrors: [], omittedCleanupErrors: 1)
+        XCTAssertThrowsError(try incomplete.requireSuccess())
+    }
+
     func testLocalFilesPresentAndDrainOnOnePaneSurface() async throws {
         guard let directory = ProcessInfo.processInfo.environment["TROVE_MEDIA_FIXTURES"] else {
             throw XCTSkip("Requires the two generated media fixtures in TROVE_MEDIA_FIXTURES")
@@ -33,7 +38,7 @@ final class NativeVideoContracts: XCTestCase {
                 await backend.setAudio(muted: true, volume: 0.5)
                 backend.mount()
                 XCTAssertTrue(surface.videoLayer === backend.layer)
-                _ = try session.command(command: .play)
+                try backend.command(.play)
                 let deadline = ContinuousClock.now + .seconds(10)
                 while session.snapshot().presentedReports == 0 {
                     if let error = session.snapshot().error { throw error }
@@ -41,9 +46,16 @@ final class NativeVideoContracts: XCTestCase {
                     try await Task.sleep(for: .milliseconds(20))
                 }
                 XCTAssertEqual(session.snapshot().capabilities?.backend, "liberika")
-                _ = try session.command(command: .pause)
-                _ = try session.command(command: .seek(positionUs: 100_000))
-                try await backend.close().requireSuccess()
+                try backend.command(.pause)
+                try backend.command(.seek(positionUs: 100_000))
+                let report = try await backend.close()
+                try report.requireSuccess()
+                let repeated = try await backend.close()
+                XCTAssertEqual(repeated, report)
+                XCTAssertThrowsError(try backend.command(.play))
+                let changed = await backend.setAudio(muted: false, volume: 1)
+                XCTAssertFalse(changed)
+                backend.mount()
                 XCTAssertNil(surface.videoLayer)
                 let final = session.snapshot()
                 XCTAssertEqual(final.phase, .closed)

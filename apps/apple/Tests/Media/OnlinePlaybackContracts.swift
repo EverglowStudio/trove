@@ -54,11 +54,43 @@ final class OnlinePlaybackContracts: XCTestCase {
         window.rootViewController = root
         window.isHidden = false
         defer { window.isHidden = true; window.rootViewController = nil }
+        let url = try NativePlaybackFixture.episode()
+        let file = try await TroveMediaSession.openFile(path: url.path)
+        do {
+            let route = try await file.selectReader(
+                hint: MediaFileHint(name: url.lastPathComponent, mediaType: nil), explicitVideo: nil)
+            XCTAssertEqual(route, .video)
+            let surface = VideoSurface.SurfaceView()
+            surface.frame = root.view.bounds
+            root.view.addSubview(surface)
+            let pane = try await NativeVideoBackend.open(session: file, surface: surface) {
+                XCTFail("Unexpected pane error: \($0)")
+            }
+            await pane.setAudio(muted: false, volume: 0.25)
+            XCTAssertEqual(pane.acknowledgedAudio?.muted, false)
+            pane.mount()
+            try pane.command(.play)
+            try await NativePlaybackFixture.wait(file) { $0.presentedReports > 0 }
+            try await switchEpisodes(first, browser, root, pane)
+            let report = try await pane.close()
+            NativePlaybackFixture.assertDrained(file, report)
+        } catch {
+            _ = try? await file.close()
+            throw error
+        }
+    }
+
+    private func switchEpisodes(_ first: TroveOnlinePlayback, _ browser: TroveMediaBrowser,
+                                _ root: UIViewController, _ pane: NativeVideoBackend) async throws {
         let player = OnlinePlayerController(playback: first, browser: browser)
         player.modalPresentationStyle = .fullScreen
         root.present(player, animated: false)
-        try await verify(first)
-        _ = try first.media().command(command: .seek(positionUs: 6_000_000))
+        try await verify(player)
+        XCTAssertEqual(pane.acknowledgedAudio?.muted, true)
+        await pane.setAudio(muted: false, volume: 0.5)
+        XCTAssertEqual(pane.acknowledgedAudio?.muted, true)
+        let original = try XCTUnwrap(player.backend)
+        try original.command(.seek(positionUs: 6_000_000))
         try press("Next", on: player)
         try await NativePlaybackFixture.wait(first.media()) { $0.phase == .closed }
         let deadline = ContinuousClock.now + .seconds(15)
@@ -69,22 +101,40 @@ final class OnlinePlaybackContracts: XCTestCase {
         let next = try XCTUnwrap(root.presentedViewController as? OnlinePlayerController)
         XCTAssertEqual(next.playback.title(), "Next")
         XCTAssertNotEqual(next.playback.clipId(), first.clipId())
-        try await verify(next.playback)
+        XCTAssertNil(original.layer.superlayer)
+        XCTAssertThrowsError(try original.command(.play))
+        try await verify(next)
+        XCTAssertEqual(pane.acknowledgedAudio?.muted, true)
         try press("Close", on: next)
         try await NativePlaybackFixture.wait(next.playback.media()) { $0.phase == .closed }
+        try await NativePlaybackFixture.wait(next.playback.media()) { _ in
+            pane.acknowledgedAudio?.muted == false
+        }
+        XCTAssertEqual(pane.acknowledgedAudio?.volume, 0.5)
         for item in [first, next.playback] {
-            let final = item.media().snapshot()
-            XCTAssertEqual(final.budget.resources, 0)
-            XCTAssertEqual(final.budget.inFlight, 0)
-            XCTAssertNil(final.error)
+            let result = try XCTUnwrap(item.media().snapshot().closeResult)
+            NativePlaybackFixture.assertDrained(item.media(), result)
+            XCTAssertNil(item.media().snapshot().error)
         }
     }
 
-    private func verify(_ playback: TroveOnlinePlayback) async throws {
+    private func verify(_ player: OnlinePlayerController) async throws {
+        let playback = player.playback
         XCTAssertTrue(playback.hasSubtitle())
         let count = try await playback.commentCount()
         XCTAssertEqual(count, 4)
-        try await NativePlaybackFixture.wait(playback.media()) { $0.presentedReports > 0 }
+        try await NativePlaybackFixture.wait(playback.media()) { state in
+            guard state.presentedReports > 0, let report = player.backend?.renderReport() else { return false }
+            return report.danmakuFrames > 0 && report.subtitleFrames > 0
+        }
+        let backend = try XCTUnwrap(player.backend)
+        XCTAssertNotNil(backend.layer.superlayer)
+        XCTAssertEqual(backend.acknowledgedAudio?.muted, false)
+        try await playback.filterComments(blockedWords: [], hidden: true)
+        try await backend.refreshComments()
+        try await playback.filterComments(blockedWords: [], hidden: false)
+        try await backend.refreshComments()
+        try backend.command(.selectTrack(kind: .subtitle, id: nil))
         XCTAssertEqual(playback.media().snapshot().capabilities?.backend, "liberika")
     }
 

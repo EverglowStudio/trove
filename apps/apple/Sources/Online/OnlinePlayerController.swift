@@ -5,26 +5,20 @@ import AVKit
 import TroveFfiApple
 
 @MainActor
-private final class FrameDriver: NSObject {
-    weak var owner: OnlinePlayerController?
-    @objc func draw(_ link: CADisplayLink) { owner?.display(link) }
-}
-
-@MainActor
 final class OnlinePlayerController: UIViewController {
     let playback: TroveOnlinePlayback
     let browser: TroveMediaBrowser
     private let session: TroveMediaSession
-    private var renderer: TroveMetalPresenter?
+    private(set) var backend: NativeVideoBackend?
+    private var audio = NativeVideoBackend.FullScreenAudio()
     private var floating: MediaPictureInPicture?
     private var image: AppleImagePipeline?
-    private var surface: CAMetalLayer?
+    private let surface = VideoSurface.SurfaceView()
     #if os(tvOS)
     private weak var matchedWindow: UIWindow?
     private var previousCriteria: AVDisplayCriteria?
     private var appliedCriteria: AVDisplayCriteria?
     #endif
-    private var link: CADisplayLink?
     private var opening: Task<Void, Never>?
     private var states: Task<Void, Never>?
     private var closing: Task<Void, Never>?
@@ -100,7 +94,6 @@ final class OnlinePlayerController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         guard opening == nil, closing == nil else { return }
-        let size = dimensions
         opening = Task { @MainActor [weak self] in
             guard let self, closing == nil else { return }
             do {
@@ -108,6 +101,8 @@ final class OnlinePlayerController: UIViewController {
                 let kind = try await session.selectReader(hint: hint, explicitVideo: nil)
                 guard closing == nil else { return }
                 if kind == .image {
+                    await audio.setActive(false)
+                    guard closing == nil else { return }
                     let pipeline = try AppleImagePipeline(media: session)
                     image = pipeline
                     view.insertSubview(pipeline.imageView, at: 0)
@@ -120,44 +115,34 @@ final class OnlinePlayerController: UIViewController {
                 if #available(tvOS 17, *) { await matchDisplay() }
                 guard closing == nil else { return }
                 #endif
-                let channels = try MediaAudioRoute.activate()
-                let presenter = try await playback.present(width: size.0, height: size.1, scale: size.2,
-                                                           outputChannels: channels)
-                guard closing == nil else { _ = try? await presenter.close(); return }
-                renderer = presenter
-                guard let pointer = UnsafeRawPointer(bitPattern: UInt(presenter.retainedLayer())) else {
-                    finish()
-                    return
+                surface.frame = view.bounds
+                surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                view.insertSubview(surface, at: 0)
+                let video = try await NativeVideoBackend.open(playback: playback, surface: surface) { [weak self] _ in
+                    self?.caption.text = "Playback stopped"
+                    self?.finish()
                 }
-                // The Rust owner transfers one additional +1. UIKit keeps the surface through drain.
-                let layer = Unmanaged<CAMetalLayer>.fromOpaque(pointer).takeRetainedValue()
-                surface = layer
-                view.layer.insertSublayer(layer, at: 0)
-                view.setNeedsLayout()
-                let driver = FrameDriver()
-                driver.owner = self
-                let clock = CADisplayLink(target: driver, selector: #selector(FrameDriver.draw(_:)))
-                link = clock
-                clock.add(to: .main, forMode: .common)
+                guard closing == nil else { try await video.close().requireSuccess(); return }
+                backend = video
+                await audio.setActive(true)
+                guard closing == nil, await video.setAudio(muted: false, volume: 1), closing == nil else { return }
+                video.mount()
                 observe()
             } catch {
+                guard closing == nil else { return }
                 #if os(tvOS)
                 restoreDisplay()
                 #endif
                 caption.text = "Unable to open this version"
                 try? await image?.close()
                 _ = try? await session.close()
+                await audio.setActive(false)
             }
         }
     }
 
-    private var dimensions: (UInt32, UInt32, Double) {
-        let scale = view.traitCollection.displayScale
-        return (UInt32(max(1, view.bounds.width * scale)), UInt32(max(1, view.bounds.height * scale)), Double(scale))
-    }
-
     private var viewport: ImageViewport {
-        let (width, height, _) = dimensions
+        let (width, height, _) = view.pixelDimensions
         return ImageViewport(width: min(4096, width), height: min(4096, height), zoom: 1,
                              centerX: 0.5, centerY: 0.5)
     }
@@ -168,23 +153,6 @@ final class OnlinePlayerController: UIViewController {
             image.imageView.frame = view.bounds
             let request = try? image.requestView(viewport)
             Task { _ = await request?.result }
-        }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        surface?.frame = view.bounds
-        CATransaction.commit()
-    }
-
-    fileprivate func display(_ link: CADisplayLink) {
-        guard let renderer, closing == nil else { return }
-        let (width, height, scale) = dimensions
-        do {
-            try renderer.draw(width: width, height: height, scale: scale,
-                              delay: min(1, max(0, link.targetTimestamp - CACurrentMediaTime())),
-                              headroom: Float(view.window?.windowScene?.screen.potentialEDRHeadroom ?? 0))
-        } catch {
-            self.link?.invalidate()
-            caption.text = "Playback stopped"
         }
     }
 
@@ -217,29 +185,27 @@ final class OnlinePlayerController: UIViewController {
 
     @objc private func toggleFloating() {
         if let floating { floating.stop(); return }
-        guard let renderer, closing == nil else { return }
+        guard let backend, closing == nil else { return }
         do {
-            guard let pointer = UnsafeRawPointer(bitPattern: UInt(try renderer.retainedPipLayer())) else { return }
-            let layer = Unmanaged<AVSampleBufferDisplayLayer>.fromOpaque(pointer).takeRetainedValue()
+            let layer = try backend.pictureLayer()
             guard let pip = MediaPictureInPicture(layer: layer, play: { [weak self] play in
                 guard let self else { return }
-                if play { _ = try? self.session.command(command: .play) }
+                if play { try? self.backend?.command(.play) }
                 else { self.pause() }
             }, skip: { [weak self] seconds in self?.jump(seconds) }, end: { [weak self] failed in
                 guard let self else { return }
                 self.floating = nil
-                try? self.renderer?.setPipEnabled(enabled: false)
-                self.link?.isPaused = false
+                do { try self.backend?.setPictureInPicture(false) }
+                catch { self.finish(); return }
                 if UIApplication.shared.applicationState == .background { self.pause() }
                 if failed { self.message("Picture in Picture could not start") }
             }) else { message("Picture in Picture unavailable"); return }
-            try renderer.setPipEnabled(enabled: true)
-            link?.isPaused = true
+            try backend.setPictureInPicture(true)
             floating = pip
             let state = session.snapshot()
             pip.update(positionUs: state.observedPositionUs, durationUs: state.capabilities?.durationUs,
                        playing: state.desired.intent == .playing)
-            pip.start(on: view.layer)
+            pip.start(on: surface.layer)
         } catch { message("Picture in Picture unavailable") }
     }
 
@@ -257,39 +223,47 @@ final class OnlinePlayerController: UIViewController {
         #endif
         floating?.close()
         floating = nil
-        link?.invalidate()
+        backend?.stopDrawing()
         states?.cancel()
         closing = Task { @MainActor [self] in
             _ = try? await playback.checkpoint()
-            try? await image?.close()
-            let result = try? await session.close()
+            var drained = true
+            do { try await image?.close() } catch { drained = false }
+            do {
+                if let backend { try await backend.close().requireSuccess() }
+                else { try await session.close().requireSuccess() }
+            } catch { drained = false }
             await opening?.value
             await states?.value
-            surface?.removeFromSuperlayer()
-            surface = nil
-            renderer = nil
-            // Other workspace panes may still own audio after this session drains.
-            guard let host = presentingViewController else { return }
-            guard let direction, let result, result.firstError == nil, result.cleanupErrors.isEmpty else {
-                dismiss(animated: true)
+            backend = nil
+            guard let host = presentingViewController, let direction, drained else {
+                await audio.setActive(false)
+                if presentingViewController != nil { dismiss(animated: true) }
                 return
             }
             let device = UIDevice.current.identifierForVendor?.uuidString ?? "local"
             do {
                 guard let next = try await browser.adjacent(current: playback, forward: direction, device: device) else {
+                    await audio.setActive(false)
                     dismiss(animated: true)
                     return
                 }
-                dismiss(animated: false) { [weak host, browser] in
+                // Hold focus through the transition so the pane cannot leak audio between episodes.
+                dismiss(animated: false) { [weak host, browser, audio] in
                     guard let host, host.viewIfLoaded?.window != nil else {
-                        Task { _ = try? await next.media().close() }
+                        Task {
+                            _ = try? await next.media().close()
+                            await audio.setActive(false)
+                        }
                         return
                     }
                     let controller = OnlinePlayerController(playback: next, browser: browser)
+                    controller.audio = audio
                     controller.modalPresentationStyle = .fullScreen
                     host.present(controller, animated: false)
                 }
             } catch {
+                await audio.setActive(false)
                 dismiss(animated: true) { [weak host] in
                     let panel = UIAlertController(title: "Cannot open the selected item", message: nil, preferredStyle: .alert)
                     panel.addAction(UIAlertAction(title: "OK", style: .cancel))
@@ -306,12 +280,12 @@ final class OnlinePlayerController: UIViewController {
 
     @objc private func pause() {
         guard closing == nil, image == nil else { return }
-        _ = try? session.command(command: .pause)
+        try? backend?.command(.pause)
         Task { _ = try? await playback.checkpoint() }
     }
     @objc private func toggle() {
         if session.snapshot().desired.intent == .playing { pause() }
-        else { _ = try? session.command(command: .play) }
+        else { try? backend?.command(.play) }
     }
     @objc private func back() { jump(-10) }
     @objc private func forward() { jump(10) }
@@ -319,7 +293,7 @@ final class OnlinePlayerController: UIViewController {
         let state = session.snapshot()
         let target = max(0, Int64(clamping: state.observedPositionUs ?? 0) + seconds * 1_000_000)
         let bounded = min(state.capabilities?.durationUs ?? UInt64.max, UInt64(target))
-        _ = try? session.command(command: .seek(positionUs: bounded))
+        try? backend?.command(.seek(positionUs: bounded))
     }
 
     #if os(tvOS)
@@ -372,10 +346,10 @@ final class OnlinePlayerController: UIViewController {
 
     private func updateComments(_ change: @escaping @MainActor () async throws -> Void) {
         Task { @MainActor [weak self] in
-            guard let self, let renderer, closing == nil else { return }
+            guard let self, let backend, closing == nil else { return }
             do {
                 try await change()
-                try await renderer.refreshComments()
+                try await backend.refreshComments()
             } catch { message("Could not apply the selected comments") }
         }
     }
@@ -475,7 +449,7 @@ final class OnlinePlayerController: UIViewController {
                 if let self, self.closing == nil { action(self) }
             })
         }
-        if renderer != nil {
+        if backend != nil {
             #if !os(tvOS)
             item("Back 10 seconds") { $0.back() }
             item("Forward 10 seconds") { $0.forward() }
@@ -504,7 +478,7 @@ final class OnlinePlayerController: UIViewController {
         @MainActor func command(_ name: String, _ command: MediaCommand) {
             panel.addAction(UIAlertAction(title: name, style: .default) { [weak self] _ in
                 guard let self, self.closing == nil else { return }
-                do { _ = try self.session.command(command: command) }
+                do { try self.backend?.command(command) }
                 catch { self.message("This setting is unavailable") }
             })
         }
@@ -523,7 +497,7 @@ final class OnlinePlayerController: UIViewController {
     }
 
     private func showRenderReport() {
-        guard let report = renderer?.renderReport() else { return }
+        guard let report = backend?.renderReport() else { return }
         var lines = [
             "Hardware frames  \(report.hardwareFrames)",
             "Software frames  \(report.softwareFrames)",
