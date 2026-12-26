@@ -1489,10 +1489,13 @@ async fn base_schema_indexes_presentation_names_on_items_and_binding_edges() {
     owner.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn rejects_incompatible_presentation_definition_or_seed_digest_without_writes() {
-    let owner = Owner::open("sqlite::memory:").await.unwrap();
-    let library = Library::local(owner.clone(), "incompatible-presentation");
+async fn install_unindexed_base(
+    library: &Library,
+) -> (
+    trove_core::library::ItemMutationResult,
+    String,
+    serde_json::Value,
+) {
     let mut command = schema().command(library.space()).unwrap();
     let (temp_id, indexed, unindexed) = command
         .mutations
@@ -1553,6 +1556,56 @@ async fn rejects_incompatible_presentation_definition_or_seed_digest_without_wri
         library.get(id.clone()).await.unwrap().properties[SCHEMA_DEFINITION_PROPERTY],
         unindexed
     );
+    (installed, id, indexed)
+}
+
+#[tokio::test]
+async fn deleted_base_with_incompatible_seed_receipt_rejects_before_any_write() {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    for verified in [false, true] {
+        let library = Library::local(owner.clone(), format!("deleted-base-{verified}"));
+        let (installed, _, _) = install_unindexed_base(&library).await;
+        assert_eq!(installed.created_items.len(), 82);
+        let deletes = installed
+            .created_items
+            .into_values()
+            .map(|id| ItemMutation::Delete {
+                item: ItemRef::Id(id),
+            })
+            .collect();
+        library
+            .apply("fixture:delete-base".into(), None, deletes)
+            .await
+            .unwrap();
+        let before = library.state().await.unwrap();
+        for kind in [
+            TYPE_SCHEMA_TYPE,
+            PROPERTY_SCHEMA_TYPE,
+            weft_core::items::RELATION_SCHEMA_TYPE,
+        ] {
+            let page = library
+                .query(query(ItemQueryScope::All, kind), String::new(), 1)
+                .await
+                .unwrap();
+            assert!(page.entries.is_empty());
+        }
+        let catalog = library.catalog();
+        let error = if verified {
+            catalog.initialize_verified().await.unwrap_err()
+        } else {
+            catalog.initialize().await.unwrap_err()
+        };
+        assert_eq!(error.code, ErrorCode::Aborted);
+        assert_eq!(library.state().await.unwrap(), before);
+    }
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_incompatible_presentation_definition_or_seed_digest_without_writes() {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let library = Library::local(owner.clone(), "incompatible-presentation");
+    let (_, id, indexed) = install_unindexed_base(&library).await;
     let before = library.state().await.unwrap();
     let catalog = library.catalog();
     assert_eq!(
