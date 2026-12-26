@@ -36,6 +36,10 @@ fn primary(edge: &ItemEdge) -> bool {
         .is_none_or(|v| v.as_str() == Some("primary"))
 }
 
+fn offline_selection(peer: u64) -> String {
+    format!("offline:{peer}")
+}
+
 impl MediaLibrary<'_> {
     pub(super) async fn initialize_files(&self) -> Result<(), ConnectError> {
         let mut schema = SchemaSet::new("trove:media:sidecars:v1");
@@ -70,16 +74,7 @@ impl MediaLibrary<'_> {
     ) -> Result<(), ConnectError> {
         let state = self.0.state().await?;
         self.clip_key(clip_id).await?;
-        let file = self.0.get(file_id.into()).await?;
-        if !file.summary.alive
-            || file.summary.kind != ItemContentKind::File
-            || file.summary.file.is_none()
-            || !file.summary.types.iter().any(|t| t == FILE_TYPE)
-        {
-            return Err(ConnectError::invalid_argument(
-                "expected a live catalog file",
-            ));
-        }
+        self.validate_file(file_id).await?;
         let relation = role.relation();
         if self
             .edges(clip_id, relation, file_id)
@@ -110,8 +105,125 @@ impl MediaLibrary<'_> {
         Ok(())
     }
 
+    async fn validate_file(&self, file_id: &str) -> Result<(), ConnectError> {
+        let file = self.0.get(file_id.into()).await?;
+        if !file.summary.alive
+            || file.summary.kind != ItemContentKind::File
+            || file.summary.file.is_none()
+            || !file.summary.types.iter().any(|t| t == FILE_TYPE)
+        {
+            return Err(ConnectError::invalid_argument(
+                "expected a live catalog file",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn file_entries(
+        &self,
+        clip_id: &str,
+        role: MediaFileRole,
+    ) -> Result<Vec<ItemEntry>, ConnectError> {
+        self.entries(
+            ItemQueryScope::Children {
+                parent: clip_id.into(),
+                relation: role.relation().into(),
+            },
+            ItemFilter {
+                types: vec![FILE_TYPE.into()],
+                properties: vec![],
+            }
+            .into(),
+        )
+        .await
+    }
+
+    /// Publish a verified download in one version-checked graph mutation. Each
+    /// peer owns its selection, never another peer's edges or the old files.
+    pub async fn bind_offline_files(
+        &self,
+        clip_id: &str,
+        video: &str,
+        subtitle: Option<&str>,
+        timeline: Option<&str>,
+    ) -> Result<(), ConnectError> {
+        let state = self.0.state().await?;
+        self.clip_key(clip_id).await?;
+        self.validate_file(video).await?;
+        let selection = offline_selection(state.peer_id);
+        let mut batch = Vec::new();
+        for (role, id, temp_id) in [
+            (MediaFileRole::Subtitle, subtitle, "subtitle"),
+            (MediaFileRole::Timeline, timeline, "timeline"),
+        ] {
+            let Some(id) = id else { continue };
+            self.validate_file(id).await?;
+            let mut linked = false;
+            for edge in self
+                .file_entries(clip_id, role)
+                .await?
+                .into_iter()
+                .filter_map(|e| e.edge)
+            {
+                if edge.name != selection {
+                    continue;
+                }
+                if edge.child == id && !linked {
+                    linked = true;
+                } else {
+                    batch.push(ItemMutation::Unlink { edge_id: edge.id });
+                }
+            }
+            if !linked {
+                batch.push(ItemMutation::Link {
+                    temp_id: temp_id.into(),
+                    parent: ItemRef::Id(clip_id.into()),
+                    child: ItemRef::Id(id.into()),
+                    relation: role.relation().into(),
+                    types: vec![],
+                    name: selection.clone(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                });
+            }
+        }
+        if !self
+            .edges(clip_id, ARTIFACT_FILE_RELATION, video)
+            .await?
+            .iter()
+            .filter_map(|e| e.edge.as_ref())
+            .any(primary)
+        {
+            batch.push(link(
+                "primary",
+                ARTIFACT_FILE_RELATION,
+                ItemRef::Id(clip_id.into()),
+                ItemRef::Id(video.into()),
+            )?);
+        }
+        if !batch.is_empty() {
+            self.write(state, batch).await?;
+        }
+        Ok(())
+    }
+
+    /// Prefer the serving peer's explicit selection over ordinary clip attachments.
+    /// Never substitute another peer's download if this peer's bytes are unavailable.
+    pub async fn offline_tracks(&self, clip_id: &str) -> Result<Vec<MediaFile>, ConnectError> {
+        let selection = offline_selection(self.0.state().await?.peer_id);
+        self.files_for_clip(clip_id, Some(&selection)).await
+    }
+
     /// Return every live main and sidecar Item, including remote-only revisions.
     pub async fn clip_files(&self, clip_id: &str) -> Result<Vec<MediaFile>, ConnectError> {
+        self.files_for_clip(clip_id, None).await
+    }
+
+    async fn files_for_clip(
+        &self,
+        clip_id: &str,
+        selection: Option<&str>,
+    ) -> Result<Vec<MediaFile>, ConnectError> {
         self.clip_key(clip_id).await?;
         let mut result = vec![];
         for role in [
@@ -119,19 +231,18 @@ impl MediaLibrary<'_> {
             MediaFileRole::Subtitle,
             MediaFileRole::Timeline,
         ] {
-            let entries = self
-                .entries(
-                    ItemQueryScope::Children {
-                        parent: clip_id.into(),
-                        relation: role.relation().into(),
-                    },
-                    ItemFilter {
-                        types: vec![FILE_TYPE.into()],
-                        properties: vec![],
-                    }
-                    .into(),
-                )
-                .await?;
+            if selection.is_some() && role == MediaFileRole::Primary {
+                continue;
+            }
+            let mut entries = self.file_entries(clip_id, role).await?;
+            if let Some(name) = selection {
+                let selected = entries
+                    .iter()
+                    .filter_map(|entry| entry.edge.as_ref())
+                    .any(|edge| edge.name == name);
+                let wanted = if selected { name } else { "" };
+                entries.retain(|entry| entry.edge.as_ref().is_some_and(|edge| edge.name == wanted));
+            }
             let mut seen = BTreeSet::new();
             for entry in entries {
                 if role == MediaFileRole::Primary && !entry.edge.as_ref().is_some_and(primary) {

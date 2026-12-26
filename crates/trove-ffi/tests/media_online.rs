@@ -4,7 +4,9 @@ use std::{
     io::{Read, Write},
     net::TcpListener,
 };
+use trove_core::library::{Library, media::MediaFileRole};
 use trove_ffi::*;
+use trove_media_library::timeline::Timeline;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the two generated media fixtures"]
@@ -155,6 +157,23 @@ async fn online_listing_selection_and_checkpoint() {
     assert_eq!(offline.expected_size, original.len() as u64);
     assert_eq!(offline.media_type, "video/mp4");
     drop(downloaded);
+    let clip = first.clip_id();
+    let previous = {
+        let core = Library::local(library.native_host().unwrap().files().owner(), "personal");
+        core.media()
+            .clip_files(&clip)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|f| f.role == MediaFileRole::Timeline)
+            .unwrap()
+    };
+    // Move the first one-second cue before zero. The old revision has four
+    // sidecar cues, the new one has three, and both retain the merged source.
+    first.offset_sidecar(-1001).await.unwrap();
+    let updated = first.download_offline("Episode.mp4".into()).unwrap();
+    assert_eq!(updated.wait().await.unwrap().item_id, offline.item_id);
+    drop(updated);
     assert!(first.media().close().await.unwrap().first_error.is_none());
     let second = browser
         .play(browser.snapshot().revision, 0, "tv".into())
@@ -182,7 +201,7 @@ async fn online_listing_selection_and_checkpoint() {
     assert_eq!(saved.position_ms(), 4200);
     assert_eq!(saved.comment_count().await.unwrap(), 1);
     saved.filter_comments(vec![], false).await.unwrap();
-    assert_eq!(saved.comment_count().await.unwrap(), 5);
+    assert_eq!(saved.comment_count().await.unwrap(), 4);
     assert!(saved.save(8, 11_990, true).await.unwrap());
     assert!(saved.media().close().await.unwrap().first_error.is_none());
     drop(saved);
@@ -223,6 +242,68 @@ async fn online_listing_selection_and_checkpoint() {
     restored.close().await;
     drop(restored);
     let report = library.close().await;
+    assert!(report.media_drained && report.first_error.is_none());
+    drop(library);
+
+    let reopened = TroveLibrary::open_existing(
+        dir.path().join("host").display().to_string(),
+        "personal".into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .unwrap();
+    {
+        let files = reopened.native_host().unwrap().files();
+        let core = Library::local(files.owner(), "personal");
+        let media = core.media();
+        let revisions = media.clip_files(&clip).await.unwrap();
+        let mut timelines = revisions
+            .iter()
+            .filter(|f| f.role == MediaFileRole::Timeline);
+        let current = timelines.next().unwrap();
+        assert!(timelines.next().is_none());
+        assert_eq!(current.title, previous.title);
+        assert_ne!(current.file.hash, previous.file.hash);
+        let mut reader = files.files().open_reader(&current.file.hash).await.unwrap();
+        let bytes = reader.read_at(0, current.file.size).unwrap();
+        let timeline = Timeline::from_json(&clip, &bytes).unwrap();
+        let cues = timeline.range(&clip, 0, u64::MAX).unwrap();
+        assert_eq!(
+            cues.iter().map(|c| c.time_us).collect::<Vec<_>>(),
+            [980_000, 2_999_000, 6_999_000, 9_999_000]
+        );
+        let old = core.get(previous.item_id.clone()).await.unwrap();
+        assert!(old.summary.alive);
+        assert_eq!(old.summary.file.unwrap(), previous.file);
+        // A separate, ordinary attachment must not override the download.
+        media
+            .bind_clip_file(&clip, &previous.item_id, MediaFileRole::Timeline)
+            .await
+            .unwrap();
+    }
+    let browser = TroveMediaBrowser::new(reopened.clone());
+    browser.downloads().await.unwrap();
+    let playback = browser
+        .play(browser.snapshot().revision, 0, "tablet".into())
+        .await
+        .unwrap();
+    assert!(playback.is_local() && playback.has_subtitle());
+    assert_eq!(playback.comment_count().await.unwrap(), 1);
+    playback.filter_comments(vec![], false).await.unwrap();
+    assert_eq!(playback.comment_count().await.unwrap(), 4);
+    assert!(
+        playback
+            .media()
+            .close()
+            .await
+            .unwrap()
+            .first_error
+            .is_none()
+    );
+    drop(playback);
+    browser.close().await;
+    drop(browser);
+    let report = reopened.close().await;
     assert!(report.media_drained && report.first_error.is_none());
 }
 

@@ -90,7 +90,12 @@ async fn read(
 }
 
 async fn tracks(library: &TroveLibrary, clip: &str) -> Result<Tracks, LibraryError> {
-    let files = library.core_library().0.media().clip_files(clip).await?;
+    let files = library
+        .core_library()
+        .0
+        .media()
+        .offline_tracks(clip)
+        .await?;
     let mut subtitle = None;
     let mut timeline = Timeline::new(clip).map_err(|_| LibraryError::Integrity)?;
     for role in [MediaFileRole::Subtitle, MediaFileRole::Timeline] {

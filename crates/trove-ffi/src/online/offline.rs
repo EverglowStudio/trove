@@ -230,24 +230,45 @@ impl Save {
         }
         self.lease.ensure_current()?;
         check_stop(&self.stop)?;
-        // No cancellation after the first durable mutation. Publish the playable
-        // file last, after the exact companion revisions have local owners.
+        // No cancellation after the first durable mutation. Keep the old
+        // selection intact until every new file has a verified local owner.
+        let mut subtitle = None;
+        let mut timeline = None;
         for (role, suffix, mime, part) in ready {
-            self.publish(
-                role,
-                part,
-                format!("{}.{}", self.title, suffix),
-                mime.into(),
+            let target = self
+                .publish(
+                    role,
+                    part,
+                    format!("{}.{}", self.title, suffix),
+                    mime.into(),
+                )
+                .await?;
+            match role {
+                MediaFileRole::Subtitle => subtitle = Some(target.item_id),
+                MediaFileRole::Timeline => timeline = Some(target.item_id),
+                MediaFileRole::Primary => return Err(LibraryError::Integrity),
+            }
+        }
+        let video = self
+            .publish(
+                MediaFileRole::Primary,
+                manifest,
+                self.title.clone(),
+                media_type.into(),
             )
             .await?;
-        }
-        self.publish(
-            MediaFileRole::Primary,
-            manifest,
-            self.title.clone(),
-            media_type.into(),
-        )
-        .await
+        self.library
+            .core_library()
+            .0
+            .media()
+            .bind_offline_files(
+                &self.clip,
+                &video.item_id,
+                subtitle.as_deref(),
+                timeline.as_deref(),
+            )
+            .await?;
+        Ok(video)
     }
 
     async fn publish(
@@ -301,10 +322,6 @@ impl Save {
         {
             return Err(LibraryError::Integrity);
         }
-        library
-            .media()
-            .bind_clip_file(&self.clip, &item_id, role)
-            .await?;
         Ok(LibraryMediaOpenTarget {
             item_id,
             entry_id: String::new(),
