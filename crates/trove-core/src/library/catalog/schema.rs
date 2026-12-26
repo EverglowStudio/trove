@@ -465,13 +465,14 @@ pub(super) fn subscriptions() -> SchemaSet {
 }
 
 pub(super) fn enrichment_properties() -> SchemaSet {
-    let mut set = SchemaSet::new("trove:catalog:enrichment-schema:v1");
+    let mut set = SchemaSet::new("trove:catalog:enrichment-schema:v2");
     set.property(
         LOCKED_FIELDS_PROPERTY,
         ItemSchemaValueType::String,
         ItemSchemaCardinality::Many,
         false,
     );
+    crate::library::media::metadata::declare(&mut set);
     set
 }
 

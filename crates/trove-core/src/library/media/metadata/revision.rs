@@ -5,8 +5,7 @@ const REVISION: &str = "trove:media_metadata_revision";
 const COMMAND: &str = "trove:media_metadata_command";
 const CHANGES: &str = "trove:media_metadata_changes";
 
-pub(super) fn schema() -> SchemaSet {
-    let mut schema = SchemaSet::new("trove:media:revisions:v1");
+pub(super) fn declare(schema: &mut SchemaSet) {
     schema
         .item_type(REVISION)
         .property(
@@ -17,11 +16,10 @@ pub(super) fn schema() -> SchemaSet {
         )
         .property(
             CHANGES,
-            ItemSchemaValueType::Object,
+            ItemSchemaValueType::String,
             ItemSchemaCardinality::One,
             false,
         );
-    schema
 }
 
 pub(super) fn atomic(item: ItemRef, key: &str, value: serde_json::Value) -> ItemMutation {
@@ -91,14 +89,15 @@ impl Revision {
             kind: ItemContentKind::Metadata,
             types: vec![REVISION.into()],
             title: "Metadata revision".into(),
-            properties: [(COMMAND.into(), command.into())].into(),
+            // Undo reads one immutable payload by command. Recording it as one
+            // scalar keeps its internal keys out of the projected path budget.
+            properties: [
+                (COMMAND.into(), command.into()),
+                (CHANGES.into(), serde_json::json!(self).to_string().into()),
+            ]
+            .into(),
             file: None,
         });
-        mutations.push(atomic(
-            ItemRef::Temp(format!("revision-{command}")),
-            CHANGES,
-            serde_json::json!(self),
-        ));
     }
 }
 
@@ -137,9 +136,13 @@ impl MediaLibrary<'_> {
             return Err(invalid());
         }
         let item = self.0.get(entry.item.id.clone()).await?;
-        let revision: Revision =
-            serde_json::from_value(item.properties.get(CHANGES).ok_or_else(invalid)?.clone())
-                .map_err(|_| invalid())?;
+        let revision: Revision = serde_json::from_str(
+            item.properties
+                .get(CHANGES)
+                .and_then(|value| value.as_str())
+                .ok_or_else(invalid)?,
+        )
+        .map_err(|_| invalid())?;
         if revision.work_id != work_id {
             return Err(invalid());
         }

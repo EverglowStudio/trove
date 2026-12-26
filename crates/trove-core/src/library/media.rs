@@ -139,7 +139,6 @@ impl MediaLibrary<'_> {
             .client
             .item_apply(schema.command(self.0.space())?)
             .await?;
-        self.initialize_metadata().await?;
         self.initialize_preferences().await?;
         self.initialize_browse().await?;
         self.initialize_files().await

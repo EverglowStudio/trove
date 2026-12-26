@@ -188,16 +188,6 @@ impl EnrichmentEngine {
             }
         }
 
-        if decisions_by_work.values().flatten().any(|d| {
-            d.field_path == "summary"
-                || (!request.pure_meta_only && matches!(d.field_path.as_str(), "title" | "authors"))
-        }) {
-            library
-                .media()
-                .initialize_metadata()
-                .await
-                .map_err(catalog_err)?;
-        }
         // Step 2: Lane A — Pure Metadata Slow Batch packed via ChangeSummaryBudget.
         if !lane_a_work_ids.is_empty() {
             let crashed = Box::pin(self.apply_lane_a_pure_meta(

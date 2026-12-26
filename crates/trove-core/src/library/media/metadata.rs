@@ -114,29 +114,21 @@ impl MediaCredits {
     }
 }
 
-impl MediaLibrary<'_> {
-    /// Install the shared origin and undo schema before the first pinned write.
-    pub async fn initialize_metadata(&self) -> Result<(), ConnectError> {
-        let mut schema = SchemaSet::new("trove:media:origins:v1");
-        for key in [TITLE_ORIGIN, SUMMARY_ORIGIN] {
-            schema.property(
-                key,
-                ItemSchemaValueType::Object,
-                ItemSchemaCardinality::One,
-                false,
-            );
-        }
-        self.0
-            .client
-            .item_apply(schema.command(self.0.space())?)
-            .await?;
-        self.0
-            .client
-            .item_apply(revision::schema().command(self.0.space())?)
-            .await?;
-        Ok(())
+/// Catalog installation owns the declarations. Applying a patch must never
+/// turn a metadata-only change into a workspace-wide schema invalidation.
+pub(crate) fn declare(schema: &mut SchemaSet) {
+    for key in [TITLE_ORIGIN, SUMMARY_ORIGIN] {
+        schema.property(
+            key,
+            ItemSchemaValueType::Object,
+            ItemSchemaCardinality::One,
+            false,
+        );
     }
+    revision::declare(schema);
+}
 
+impl MediaLibrary<'_> {
     pub async fn metadata_credits(&self, work_id: &str) -> Result<MediaCredits, ConnectError> {
         let item = self.0.catalog().get(work_id.into()).await?;
         MediaCredits::from_work(&item)
