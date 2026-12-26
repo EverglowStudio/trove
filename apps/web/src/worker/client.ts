@@ -1148,6 +1148,11 @@ export class TroveUiWorkerClient {
     });
   }
 
+  readonly smokeRequest = import.meta.env.MODE === "ui-smoke"
+    ? (method: "ui_smoke_seed" | "ui_smoke_facts", workspaceId: string) =>
+        this.sendRequest((id) => ({ type: "request", id, method, workspaceId }))
+    : undefined;
+
   connect(config: WorkerConnectConfig): Promise<ConnectionSnapshot> {
     if (this.fatalError === null) this.updateStatus({ lastError: null });
     return this.sendRequest<ConnectionSnapshot>((id) => ({ type: "request", id, method: "connect", config }));

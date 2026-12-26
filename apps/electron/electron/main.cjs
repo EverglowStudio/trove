@@ -93,6 +93,7 @@ function startMain(overrides = {}) {
   ]);
 
   const isPackaged = Boolean(app.isPackaged);
+  const observer = isPackaged ? null : overrides.observer;
   const isHeadless = !isPackaged && env.TROVE_ELECTRON_HEADLESS === "1";
   const rendererTarget = resolveRendererTarget(env, {
     distDir,
@@ -384,6 +385,7 @@ function registerIpcHandlers() {
     if (error) {
       console.error(`Renderer ${event.sender.id} close cleanup reported error: ${error}`);
     }
+    observer?.onCloseAck(error);
     clearTimeout(closing.timer);
     if (!closing.window.isDestroyed()) {
       closing.window.destroy();
@@ -393,9 +395,10 @@ function registerIpcHandlers() {
 
 async function shutdownHost() {
   const errors = [];
+  let report;
   if (rustHost) {
     try {
-      const report = await rustHost.close();
+      report = await rustHost.close();
       if (!report.clean) {
         errors.push(...(report.errors || []));
       }
@@ -423,6 +426,7 @@ async function shutdownHost() {
       bindings = null;
     }
   }
+  observer?.onShutdown(report, errors);
   if (errors.length > 0) {
     console.error(`Main Rust host shutdown completed with errors:\n${errors.join("\n")}`);
   }
@@ -471,6 +475,7 @@ async function shutdownHost() {
         mediaProtocol,
         cacheRoot,
         hostPolicy,
+        observer,
         onSnapshotBatch: (batch) => {
           broadcastToTrustedWindows(ipcContract.IPC_CHANNELS.SNAPSHOT_BATCH, batch);
         },
@@ -554,7 +559,3 @@ async function shutdownHost() {
 }
 
 module.exports = { startMain, resolveMainHostPolicy };
-
-if (process.versions && process.versions.electron) {
-  startMain();
-}

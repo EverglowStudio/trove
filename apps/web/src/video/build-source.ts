@@ -7,9 +7,14 @@ import { fileURLToPath } from "node:url";
 export const repository = fileURLToPath(new URL("../../../..", import.meta.url));
 
 /** Resolve code and declarations from the same checked Cargo source as WASM. */
-export function videoBuildSources() {
-  execFileSync("python3", ["tools/web-bindings.py", "--offline", "check"], { cwd: repository, stdio: "inherit" });
-  const receipt = JSON.parse(readFileSync(join(repository, ".artifacts/web/bindings.json"), "utf8")) as {
+export function videoBuildSources(smoke = false) {
+  execFileSync("python3", ["tools/web-bindings.py", "--offline", "check"], {
+    cwd: repository,
+    stdio: "inherit",
+    env: { ...process.env, TROVE_UI_SMOKE: smoke ? "1" : "0" },
+  });
+  const receiptPath = join(repository, ".artifacts", smoke ? "ui-smoke-wasm" : "web", "bindings.json");
+  const receipt = JSON.parse(readFileSync(receiptPath, "utf8")) as {
     sources: { platform: { root: string } };
   };
   const root = realpathSync(receipt.sources.platform.root);

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "main": "electron/main.cjs",
+  "main": "electron/start.cjs",
   "scripts": {
     "dev:renderer": "vite --host 127.0.0.1 --port 5187",
     "build:renderer": "vite build",

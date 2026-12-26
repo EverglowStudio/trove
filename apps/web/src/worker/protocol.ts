@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 /**
  * Typed RPC & snapshot streaming protocol between the Web main thread and
  * the Dedicated Web Worker hosting WASM + `trove-ui` sessions.
@@ -238,6 +239,7 @@ export interface MediaOpenTargetResult {
 }
 
 export interface WorkerCloseReport {
+  readonly smoke?: { ui_clean: boolean; library_clean: boolean; ack: boolean; bundle: number[]; recording_error?: string };
   readonly clean: boolean;
   readonly errors: readonly string[];
   readonly drainedSessions: readonly string[];
@@ -245,6 +247,7 @@ export interface WorkerCloseReport {
 }
 
 export type WorkerRequest =
+  | { readonly type: "request"; readonly id: number; readonly method: "ui_smoke_seed" | "ui_smoke_facts"; readonly workspaceId: string }
   | {
       readonly type: "request";
       readonly id: number;

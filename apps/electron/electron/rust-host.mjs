@@ -564,6 +564,7 @@ export function createElectronRustHost({
   mediaProtocol,
   cacheRoot,
   hostPolicy: rawHostPolicy = {},
+  observer = null,
   onSnapshotBatch = null,
   onHostError = null,
   coalesceMs = DEFAULT_COALESCE_MS,
@@ -2724,6 +2725,13 @@ export function createElectronRustHost({
     //     coordinator media-stage & thumbnail close-drain consumers alive!
     if (coordinatorHandle) {
       const coord = coordinatorHandle;
+      if (observer) {
+        try {
+          await observer.beforeCoordinatorClose();
+        } catch (error) {
+          errors.push(`Coordinator export: ${error?.message ?? String(error)}`);
+        }
+      }
       coordinatorHandle = null;
       for (const slot of mediaStages.values()) slot.closing = true;
       const thumbSlot = singletons.get("thumbnails");
@@ -2735,6 +2743,7 @@ export function createElectronRustHost({
           for (const slot of mediaStages.values()) triggerMediaStageWorkDrain(slot);
           if (thumbSlot?.isCoordinatorFacade) triggerThumbnailWorkDrain(thumbSlot, { closing: true });
           const report = await closeOp;
+          observer?.onUiClose("coordinator", report);
           if (report && report.clean === false && Array.isArray(report.errors)) {
             for (const msg of report.errors) {
               errors.push(`coordinator: ${msg}`);
@@ -2813,6 +2822,7 @@ export function createElectronRustHost({
       try {
         if (typeof appToClose.close === "function") {
           const report = await appToClose.close();
+          observer?.onUiClose("app", report);
           if (report && report.clean === false && Array.isArray(report.errors)) {
             for (const msg of report.errors) {
               errors.push(`TroveUiApp: ${msg}`);
@@ -2905,6 +2915,7 @@ export function createElectronRustHost({
       }
       // P0-1 & P0-2: validateConnectRequest strictly rejects renderer permission overrides & host file paths.
       const config = validateConnectRequest(rawConfig);
+      observer?.beforeConnect(config);
       if (lifecycleState === "open") {
         await teardownConnection({ flushBeforeTeardown: false, finalClose: false });
       }
@@ -3081,6 +3092,7 @@ export function createElectronRustHost({
           coordinatorHandle = trackHandle(
             openCoordFn(persistedWorkspaceJson, persistencePaths.workspaceStorePath),
           );
+          if (observer) await observer.onCoordinatorOpen(library, coordinatorHandle, currentCapabilities);
           for (const domain of ["workspace", "connection", "actionCenter", "thumbnails"]) {
             const facade = createCoordinatorSingletonFacade(coordinatorHandle, domain);
             if (facade) {

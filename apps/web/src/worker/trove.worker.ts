@@ -53,7 +53,14 @@ const workspaceStateStorage = createBrowserOpaqueLedgerStorage({
 // IndexedDB CAS (`storagePort` + `browserLedgerStorage`) with ZERO volatile
 // memory fallback.
 const runtime = new TroveWorkerRuntime(
-  backend,
+  import.meta.env.MODE === "ui-smoke" ? {
+    ...backend,
+    async seedSmoke(workspaceId: string) {
+      const { api } = await initWebBindings();
+      const bindings = api as unknown as { seedUiSmokeOpfs: (key: string, workspace: string) => Promise<string> };
+      return bindings.seedUiSmokeOpfs(workspaceId, workspaceId);
+    },
+  } : backend,
   (message) => {
     workerScope.postMessage(message);
   },

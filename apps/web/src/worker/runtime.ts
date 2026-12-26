@@ -355,6 +355,8 @@ export interface WorkerUniFfiMediaOpenTarget {
 }
 
 export interface WorkerCoordinatorHandle {
+  readonly startUiSmokeRecording?: () => Promise<void>;
+  readonly finishUiSmokeRecording?: () => Promise<Uint8Array>;
   readonly snapshotJson?: () => string;
   readonly statesJson?: () => WorkerAsyncStream<string>;
   readonly workspaceSnapshotJson?: () => string;
@@ -513,6 +515,10 @@ export interface WorkerUiAppHandle {
 }
 
 export interface WorkerLibraryCloseReport {
+  readonly cleanupErrors?: readonly unknown[];
+  readonly cacheClosed?: boolean;
+  readonly hostClosed?: boolean | null;
+  readonly clientCleanupAcknowledged?: boolean;
   readonly firstError?: unknown;
   readonly clean?: boolean;
   readonly errors?: readonly string[];
@@ -521,6 +527,7 @@ export interface WorkerLibraryCloseReport {
 }
 
 export interface WorkerLibraryHandle {
+  readonly uiSmokeObserveJson?: (view: string, inspector: string, actions: string) => string;
   readonly beginClose: () => void;
   readonly close: () => Promise<WorkerLibraryCloseReport | void>;
 }
@@ -538,6 +545,7 @@ export interface WorkerOpenedBundle {
 }
 
 export interface WorkerWasmBackend {
+  readonly seedSmoke?: (workspaceId: string) => Promise<string>;
   readonly openLibrary: (config: WorkerConnectConfig) => Promise<WorkerOpenedBundle>;
   readonly releaseReference?: (handle: unknown) => void;
   readonly isCancelledError?: (error: unknown) => boolean;
@@ -1756,6 +1764,40 @@ export class TroveWorkerRuntime {
     request: Exclude<WorkerRequest, { method: "close" }>,
     receipt: DispatchReceipt,
   ): Promise<unknown> {
+    if (import.meta.env.MODE === "ui-smoke") {
+      if (request.method === "ui_smoke_seed") {
+        if (this.library || !this.backend.seedSmoke || !/^ui-smoke-[a-zA-Z0-9_-]+$/.test(request.workspaceId)) {
+          throw new Error("Expected an isolated preparation Worker");
+        }
+        return JSON.parse(await this.backend.seedSmoke(request.workspaceId));
+      }
+      if (request.method === "ui_smoke_facts") {
+        const coord = this.coordinatorHandle;
+        if (request.workspaceId !== this.activeWorkspaceId || !this.library?.uiSmokeObserveJson ||
+            !coord?.workspaceSnapshotJson || !coord.viewSnapshotJson || !coord.actionCenterSnapshotJson) {
+          throw new Error("No active smoke coordinator for this workspace");
+        }
+        const ws = JSON.parse(coord.workspaceSnapshotJson()) as WorkspaceSnapshot;
+        const tab = ws.tabs[ws.active_tab_id];
+        const pane = tab && collectWorkspacePanes(tab.root).find(p => p.pane_id === ws.focused_pane_id);
+        if (ws.workspace_id !== request.workspaceId || ws.active_fixed_entry || pane?.kind.kind !== "view") {
+          throw new Error("No focused view in the requested workspace");
+        }
+        const id = pane.pane_id;
+        return JSON.parse(this.library.uiSmokeObserveJson(
+          coord.viewSnapshotJson(id),
+          this.inspectorPumps.has(id) ? coord.inspectorSnapshotJson!(id) : "null",
+          coord.actionCenterSnapshotJson(),
+        ));
+      }
+      if (request.method === "connect") {
+        const config = request.config;
+        if (config.mode !== "opfs_local" || config.create !== false ||
+            config.storageKey !== config.workspaceId || !/^ui-smoke-[a-zA-Z0-9_-]+$/.test(config.workspaceId)) {
+          throw new Error("Smoke runs may only open an existing isolated OPFS library");
+        }
+      }
+    }
     switch (request.method) {
       case "connect":
         return this.connect(request.config);
@@ -3733,7 +3775,8 @@ export class TroveWorkerRuntime {
       })();
       const [rep] = await Promise.all([closeOp, drainLoop]);
       drainedSessions.push("coordinator");
-      if (!rep.clean) errors.push(...rep.errors);
+      if (!rep.clean && !rep.errors.length) errors.push("Unclean coordinator close");
+      errors.push(...rep.errors);
     } catch (error) {
       errors.push(`coordinator close failed: ${String(error)}`);
     } finally {
@@ -3779,6 +3822,7 @@ export class TroveWorkerRuntime {
     detached: DetachedResources,
     errors: string[],
     drainedSessions: string[],
+    smoke?: WorkerCloseReport["smoke"],
   ): Promise<void> {
     // 1. Drain ConnectRPC executors FIRST (aborts controllers, cancels portable statesJson() &
     //    pendingUpdatesJson() streams, awaits all in-flight claims & cancel acks) BEFORE closing Rust sessions!
@@ -3852,9 +3896,8 @@ export class TroveWorkerRuntime {
       try {
         const appReport = await detached.app.close();
         drainedSessions.push("app");
-        if (!appReport.clean) {
-          errors.push(...appReport.errors);
-        }
+        if (!appReport.clean && !appReport.errors.length) errors.push("Unclean app close");
+        errors.push(...appReport.errors);
       } catch (error) {
         errors.push(`app close failed: ${String(error)}`);
       }
@@ -3863,6 +3906,10 @@ export class TroveWorkerRuntime {
       } catch (error) {
         errors.push(`app release failed: ${String(error)}`);
       }
+    }
+
+    if (smoke) {
+      smoke.ui_clean = errors.length === 0 && drainedSessions.includes("coordinator") && drainedSessions.includes("app");
     }
 
     // 4. Close TroveLibrary and verify every field of LibraryCloseReport!
@@ -3876,6 +3923,13 @@ export class TroveWorkerRuntime {
         const libReport = await detached.library.close();
         drainedSessions.push("library");
         if (libReport) {
+          if (smoke) {
+            // Web owns neither a native cache nor a TroveHost.
+            smoke.library_clean = libReport.firstError == null && libReport.cleanupErrors?.length === 0 &&
+              libReport.mediaDrained === true && libReport.clientLocalDrained === true &&
+              libReport.cacheClosed === false && libReport.hostClosed == null;
+            smoke.ack = libReport.clientCleanupAcknowledged === true;
+          }
           if (libReport.firstError != null) {
             errors.push(`library close error: ${String(libReport.firstError)}`);
           }
@@ -4464,6 +4518,13 @@ export class TroveWorkerRuntime {
       if (typeof bundle.app.openCoordinator === "function") {
         const coord = bundle.app.openCoordinator(persistedWorkspaceJson, null);
         this.coordinatorHandle = coord;
+        if (import.meta.env.MODE === "ui-smoke") {
+          if (!coord.startUiSmokeRecording || !coord.finishUiSmokeRecording) {
+            throw new Error("Missing coordinator recording bindings");
+          }
+          await coord.startUiSmokeRecording();
+          if (this.closed || this.connectEpoch !== myConnectEpoch) return this.snapshots.connection;
+        }
 
         const connFacade = this.createCoordinatorConnectionFacade(coord);
         const connPump = this.startSessionPump("connection", "connection", connFacade, undefined, true);
@@ -7683,6 +7744,18 @@ export class TroveWorkerRuntime {
       const prevMediaPaneIds = Array.from(this.mediaStageSnapshots.keys());
       const prevInspectorPaneIds = Array.from(this.inspectorSnapshots.keys());
 
+      let smoke: WorkerCloseReport["smoke"];
+      if (import.meta.env.MODE === "ui-smoke") {
+        smoke = { ui_clean: false, library_clean: false, ack: false, bundle: [] };
+        if (this.coordinatorHandle) {
+          try {
+            smoke.bundle = Array.from(await this.coordinatorHandle.finishUiSmokeRecording!());
+          } catch (error) {
+            smoke.recording_error = String(error);
+          }
+        }
+      }
+
       this.connectEpoch += 1;
       const detached = this.detachActiveResources();
       // P0-4: Enqueue unknown-marking on detached Rust commandJournalHandle + storagePort
@@ -7701,7 +7774,7 @@ export class TroveWorkerRuntime {
       this.flushPendingSnapshots();
 
       if (this.inFlightOpenLibrary) await this.inFlightOpenLibrary.catch(() => {});
-      await this.teardownDetachedResources(detached, errors, drainedSessions);
+      await this.teardownDetachedResources(detached, errors, drainedSessions, smoke);
       while (this.activeTeardowns.size > 0) await Promise.allSettled(Array.from(this.activeTeardowns));
 
       for (const [key, waiter] of Array.from(this.pendingMediaHostAcks.entries())) {
@@ -7719,7 +7792,9 @@ export class TroveWorkerRuntime {
       }
 
       this.publishClearedSnapshots("offline", null, true, prevViewIds, prevMediaPaneIds, prevInspectorPaneIds);
-      return { clean: errors.length === 0 && (wasmClosed || !this.wasmInitialized), errors, drainedSessions, wasmClosed };
+      const clean = errors.length === 0 && (wasmClosed || !this.wasmInitialized);
+      if (smoke) smoke.ack &&= clean && wasmClosed;
+      return { clean, errors, drainedSessions, wasmClosed, ...(smoke ? { smoke } : {}) };
     })();
 
     return this.closingPromise;

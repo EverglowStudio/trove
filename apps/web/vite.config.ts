@@ -13,13 +13,21 @@ const headers = {
 };
 
 export default defineConfig(({ mode }) => {
-  const video = videoBuildSources();
+  const smoke = mode === "ui-smoke";
+  const video = videoBuildSources(smoke);
   return {
     root,
     base: "./",
     publicDir: false,
     plugins: [react(), tailwindcss()],
-    resolve: { alias: { "@weft-media/video": video.entry, mediabunny: video.module }, dedupe: ["mediabunny"] },
+    resolve: {
+      alias: {
+        ...(smoke ? { "../../../target/bindings/wasm": repository + "/target/bindings/ui-smoke-wasm" } : {}),
+        "@weft-media/video": video.entry,
+        mediabunny: video.module,
+      },
+      dedupe: ["mediabunny"],
+    },
     server: { headers, port: 5186, strictPort: true, fs: { allow: [repository, video.platform] } },
     preview: { headers, port: 4186, strictPort: true, proxy: mode === "contract" ? {
       "/__media-contract__/": { target: "http://127.0.0.1:4196" },
@@ -34,6 +42,6 @@ export default defineConfig(({ mode }) => {
     } : {} },
     optimizeDeps: { exclude: ["@trove/media-ui", "@trove/components", "@trove/panels"] },
     worker: { format: "es" },
-    build: { target: "es2022", assetsInlineLimit: 0, outDir: "dist", emptyOutDir: true },
+    build: { target: "es2022", assetsInlineLimit: 0, outDir: smoke ? "dist-ui-smoke" : "dist", emptyOutDir: true },
   };
 });

@@ -27,6 +27,9 @@ function readInitialSurface(): WebAppSurface {
   );
 }
 
+const smokeWorkspace = import.meta.env.MODE === "ui-smoke"
+  ? new URLSearchParams(window.location.search).get("smokeWorkspace")
+  : null;
 const initialBootstrap = takeLibraryBootstrap();
 const thumbnails = new BrowserThumbnails();
 const host = new WebMediaHost({ autoStart: false });
@@ -51,7 +54,7 @@ async function shutdown() {
   const activeWorker = workerClient;
   workerClient = null;
   const mediaWasStarted = mediaHostStarter.isStarted();
-  const [report, mediaDrained] = await Promise.all([
+  const [report, mediaDrained, , workerReport] = await Promise.all([
     library.shutdown(),
     mediaWasStarted ? host.shutdown() : Promise.resolve(true),
     thumbnails.shutdown(),
@@ -59,6 +62,28 @@ async function shutdown() {
   ]);
   const libraryDrained = report ? report.mediaDrained && report.clientLocalDrained : !library.getSnapshot().snapshot;
   if (mediaWasStarted && mediaDrained && libraryDrained) await closeWebBindings();
+  return workerReport;
+}
+
+if (import.meta.env.MODE === "ui-smoke") {
+  if (!smokeWorkspace || !/^ui-smoke-[a-zA-Z0-9_-]+$/.test(smokeWorkspace)) {
+    throw new Error("Expected an isolated smoke workspace");
+  }
+  const client = ensureWorkerClient();
+  Object.assign(window, { troveSmoke: {
+    async seed() {
+      const fixture = await client.smokeRequest!("ui_smoke_seed", smokeWorkspace);
+      const report = await shutdown();
+      if (!report?.clean || !report.wasmClosed) throw new Error("Preparation Worker did not drain");
+      return fixture;
+    },
+    facts: () => client.smokeRequest!("ui_smoke_facts", smokeWorkspace),
+    async close() {
+      const report = await shutdown();
+      if (!report?.smoke) throw new Error(report?.errors.join(", ") || "Missing Worker close report");
+      return report.smoke;
+    },
+  } });
 }
 
 if (import.meta.env.MODE === "contract") {
@@ -219,6 +244,7 @@ function App() {
         activeWorkerClient ? (
           <WebWorkspaceView
             client={activeWorkerClient}
+            smokeWorkspace={smokeWorkspace}
             remoteBootstrap={initialBootstrap}
             onOpenMediaRow={openWorkspaceMediaRow}
             onOpenMember={openWorkspaceMember}

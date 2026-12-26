@@ -126,6 +126,7 @@ function WebThumbnailSlot({
 
 export interface WebWorkspaceViewProps {
   readonly client: TroveUiWorkerClient;
+  readonly smokeWorkspace?: string | null;
   readonly hostClient?: WebTroveHostClient;
   readonly remoteBootstrap?: LibraryBootstrap | null;
   readonly onOpenMediaRow?: (row: ViewRow) => void | Promise<void>;
@@ -140,6 +141,7 @@ export function WebWorkspaceView({
   client,
   hostClient,
   remoteBootstrap = null,
+  smokeWorkspace,
   onOpenMediaRow,
   onSwitchToMediaStage,
   resolveMediaUrl,
@@ -147,7 +149,7 @@ export function WebWorkspaceView({
   const status = useSnapshotStore(client.statusStore);
   const [showRemoteForm, setShowRemoteForm] = useState(false);
   const [remoteWorkspaceId, setRemoteWorkspaceId] = useState(
-    remoteBootstrap?.workspaceId ?? "default",
+    smokeWorkspace ?? remoteBootstrap?.workspaceId ?? "default",
   );
   const [remoteUrl, setRemoteUrl] = useState(remoteBootstrap?.url ?? "https://localhost:8443");
   const [remoteManagementEndpoint, setRemoteManagementEndpoint] = useState("");
@@ -155,7 +157,7 @@ export function WebWorkspaceView({
   const [remoteManagementToken, setRemoteManagementToken] = useState("");
   const [remoteReadOnly, setRemoteReadOnly] = useState(false);
   const [remoteMgmtAuth, setRemoteMgmtAuth] = useState(false);
-  const [opfsStorageKey, setOpfsStorageKey] = useState("trove-web-opfs");
+  const [opfsStorageKey, setOpfsStorageKey] = useState(smokeWorkspace ?? "trove-web-opfs");
   const [localError, setLocalError] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
