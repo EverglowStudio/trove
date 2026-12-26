@@ -57,38 +57,47 @@ PLATFORMS = {
     TV_TARGETS[1]: "TVOSSIMULATOR",
 }
 DESTINATIONS = {
+    "device": ("aarch64-apple-ios", "iOS"),
     "simulator": (TARGETS[0], "iOS Simulator"),
     "catalyst": (TARGETS[1], "macOS,variant=Mac Catalyst"),
     "tvos": (TV_TARGETS[0], "tvOS"),
     "tvos-simulator": (TV_TARGETS[1], "tvOS Simulator"),
 }
+CLANG_TARGETS = {
+    "aarch64-apple-darwin": "arm64-apple-macos",
+    TARGETS[0]: "arm64-apple-ios16.0-simulator",
+    TARGETS[1]: "arm64-apple-ios16.0-macabi",
+    "aarch64-apple-ios": "arm64-apple-ios16.0",
+    TV_TARGETS[0]: "arm64-apple-tvos16.0",
+    TV_TARGETS[1]: "arm64-apple-tvos16.0-simulator",
+}
 
 
-def binding_targets(args) -> list[str]:
-    if SMOKE:
-        if args.device_slice or getattr(args, "tvos", False):
-            raise ValueError("UI smoke bindings support only Mac Catalyst")
-        return [TARGETS[1]]
-    targets = list(TARGETS)
-    if args.device_slice:
-        targets.append("aarch64-apple-ios")
-    if getattr(args, "tvos", False):
-        targets.extend(TV_TARGETS)
-    return targets
+def native_environment() -> dict:
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("ERIKA_", "BINDGEN_EXTRA_CLANG_ARGS")) and k != "SDKROOT"}
+    root = Path(env.get("WEFT_LIBERIKA_NATIVE_DIR", OUT / "native"))
+    if not root.is_absolute():
+        raise RuntimeError("WEFT_LIBERIKA_NATIVE_DIR 必须为绝对路径")
+    env["WEFT_LIBERIKA_NATIVE_DIR"] = str(root.resolve())
+    return env
 
 
 def bindgen_environment(targets: list[str], env: dict) -> None:
-    # A single artifacts invocation runs Cargo for multiple SDKs. Keep clang
-    # flags target-specific so host tools never inherit a mobile sysroot.
     clang = Path(output(["xcrun", "--find", "clang"], env=env))
-    env["LIBCLANG_PATH"] = str(clang.parent.parent / "lib")
-    for target in targets:
-        sdk = TARGET_SDKS[target]
+    env.update(CC=str(clang), CXX=str(clang.parent / "clang++"), LIBCLANG_PATH=str(clang.parent.parent / "lib"))
+    ffmpeg = Path(output(["brew", "--prefix", "ffmpeg"], env=env)).resolve(strict=True)
+    env["PKG_CONFIG_PATH_aarch64-apple-darwin"] = str(ffmpeg / "lib/pkgconfig")
+    # The generator builds the macOS host library before the requested mobile slices.
+    for target in ["aarch64-apple-darwin", *targets]:
+        sdk = "macosx" if target == "aarch64-apple-darwin" else TARGET_SDKS[target]
+        triple = CLANG_TARGETS[target]
         xcrun = ["xcrun", "--sdk", sdk]
         sysroot = output([*xcrun, "--show-sdk-path"], env=env)
         resource = output([*xcrun, "clang", "-print-resource-dir"], env=env)
         env[f"BINDGEN_EXTRA_CLANG_ARGS_{target}"] = shlex.join(
-            ["-isysroot", sysroot, "-resource-dir", resource]
+            ["-target", triple, "-isysroot", sysroot, "-resource-dir", resource,
+             "-isystem", sysroot + "/usr/include/c++/v1"]
         )
 
 
@@ -144,25 +153,25 @@ def orchestration_inputs() -> dict:
     return {name: digest(ROOT / "tools" / name) for name in ("apple.py", "apple_sources.py")}
 
 
-def native_dependencies(facts: dict, action: str = "verify", bundle: Path | None = None) -> dict:
-    shared = Path(facts["platform"]["root"]) / "apple/WeftMedia"
-    tool = shared / "tools/dependencies.py"
+def native_dependencies(facts: dict, targets: list[str], env: dict, offline: bool, action: str = "verify") -> dict:
+    tool = Path(facts["platform"]["root"]) / "apple/Liberika/native.py"
     if not tool.is_file():
-        raise RuntimeError("实际 Cargo Weft 来源缺少固定 MPV 依赖入口；请先发布并固定 libmpv 依赖来源")
-    command = [sys.executable, "-B", str(tool), action]
-    if bundle is not None:
-        command += ["--bundle", str(bundle.absolute())]
-    return json.loads(output(command))
+        raise RuntimeError(f"实际 Cargo Weft 来源缺少原生依赖工具：{tool}")
+    command = [sys.executable, "-B", str(tool), action, "--root", env["WEFT_LIBERIKA_NATIVE_DIR"]]
+    for target in sorted(targets):
+        command += ["--target", target]
+    if offline:
+        command.append("--offline")
+    return json.loads(output(command, env=env))
 
 
-def apple_inputs(facts: dict, artifacts: dict) -> dict:
-    shared = Path(facts["platform"]["root"]) / "apple/WeftMedia"
-    if not (shared / "Package.swift").is_file():
-        raise RuntimeError("实际 Cargo Weft 来源缺少 apple/WeftMedia；请先发布并固定 Apple media 组件来源")
+def apple_inputs(facts: dict, artifacts: dict, *, env: dict | None = None, offline: bool = True) -> dict:
+    if env is None:
+        env = native_environment()
+    targets = [SLICES[lib["SupportedPlatform"], lib.get("SupportedPlatformVariant", "device")]
+               for lib in artifacts["libraries"]]
     return {"rust": rust_inputs(facts), "package": artifacts["sha256"],
-            "platform_apple": {"root": str(shared), "manifest": digest(shared / "Package.swift"),
-                               "sources": hashes(shared / "Sources"),
-                               "native_dependencies": native_dependencies(facts)},
+            "native_dependencies": native_dependencies(facts, targets, env, offline),
             "consumer": hashes(APP / "Sources"),
             "consumer_tests": hashes(APP / "Tests"),
             "manifests": {name: digest(APP / name) for name in ("Project.swift", "Tuist.swift")},
@@ -193,8 +202,6 @@ def check_package(package: Path, targets: list[str] | None = None) -> dict:
     text = manifest.read_text() if manifest.is_file() else ""
     if "TroveFfiApple" not in text:
         raise RuntimeError("需要 trove-ffi 真实生成的 TroveFfiApple Swift package")
-    if ".macCatalyst(" not in text:
-        raise RuntimeError("生成的 Swift package 缺少 macCatalyst 平台声明")
     check_smoke_exports("\n".join(file.read_text() for file in package.rglob("*.swift")), SMOKE)
     frameworks = list(package.glob("*.xcframework"))
     if len(frameworks) != 1:
@@ -214,10 +221,12 @@ def check_package(package: Path, targets: list[str] | None = None) -> dict:
         found.add(target)
     if SMOKE and found != {TARGETS[1]}:
         raise RuntimeError("UI smoke bindings require only the Catalyst slice")
-    if not SMOKE and not found.issuperset(TARGETS):
-        raise RuntimeError("需要真实 simulator 与 macabi 两种 slice")
-    if found.intersection(TV_TARGETS) and (not found.issuperset(TV_TARGETS) or ".tvOS(" not in text):
-        raise RuntimeError("需要 tvOS 平台声明、真机及模拟器 slice")
+    if not found:
+        raise RuntimeError("生成包缺少 Apple slice")
+    for target in found:
+        platform = "tvOS" if target in TV_TARGETS else "macCatalyst" if target == TARGETS[1] else "iOS"
+        if f".{platform}(" not in text:
+            raise RuntimeError(f"生成的 Swift package 缺少 {platform} 平台声明")
     if targets is not None and found != set(targets):
         raise RuntimeError(f"生成包与请求的目标不一致：{sorted(found ^ set(targets))}")
     return {"libraries": libraries, "sha256": hashes(package)}
@@ -231,14 +240,17 @@ def bindings(args, evidence: Path, env: dict) -> None:
         try:
             before = sources(args.offline)
             write(evidence / "sources.json", before)
-            inputs = {"rust": rust_inputs(before), "orchestration": orchestration_inputs()}
+            targets = args.target
+            native = native_dependencies(before, targets, env, args.offline, "prepare")
+            inputs = {"rust": rust_inputs(before), "orchestration": orchestration_inputs(),
+                      "native_dependencies": native}
             write(evidence / "inputs-before.json", inputs)
             target = str(owned_target(before["cargo_target_directory"]))
             env.update(CARGO_TARGET_DIR=target, WEFT_CARGO_CONSUMER_ROOT=str(ROOT), WEFT_CARGO_CONSUMER_TARGET=target)
-            targets = binding_targets(args)
             features = ("native-file-bindings", "ui-smoke") if SMOKE else ("native-file-bindings",)
             profile = "debug" if SMOKE else "release"
             cache_identity = shareable_cache_identity(before, targets, env, profile=profile, cargo_features=features)
+            cache_identity["native_dependencies"] = native
             cache_key = shareable_cache_key(cache_identity)
             cache_dir = default_apple_cache_dir(env)
             provenance_dir = default_apple_provenance_dir(env)
@@ -246,7 +258,7 @@ def bindings(args, evidence: Path, env: dict) -> None:
 
             artifacts = None
             cache_status = "disabled"
-            if not getattr(args, "no_cache", False):
+            if not args.no_cache:
                 artifacts, cache_status = restore_apple_bindings_cache(
                     cache_dir, cache_key, targets, staged_bindings,
                     lambda path: check_package(path, targets), provenance_dir=provenance_dir
@@ -258,13 +270,7 @@ def bindings(args, evidence: Path, env: dict) -> None:
                         flush=True,
                     )
 
-            if artifacts is not None:
-                after = sources(args.offline)
-                write(evidence / "sources-after.json", after)
-                require_unchanged(inputs, {"rust": rust_inputs(after), "orchestration": orchestration_inputs()}, evidence)
-                write(evidence / "cache.json", {"cache_key": cache_key, "status": "hit", "stored": False})
-                print(f"Reused cached Apple bindings ({cache_key[:12]})", file=sys.stderr, flush=True)
-            else:
+            if artifacts is None:
                 installed = output(["rustup", "target", "list", "--installed"]).splitlines()
                 missing = set(targets) - set(installed)
                 if missing:
@@ -279,22 +285,25 @@ def bindings(args, evidence: Path, env: dict) -> None:
                     command += ["--apple-target", apple_target]
                 run(command, evidence, "bindings", env=env)
                 artifacts = check_package(staged_package, targets)
-                after = sources(args.offline)
-                write(evidence / "sources-after.json", after)
-                require_unchanged(inputs, {"rust": rust_inputs(after), "orchestration": orchestration_inputs()}, evidence)
-                stored = False
-                if not getattr(args, "no_cache", False):
-                    store_apple_bindings_cache(
-                        cache_dir, cache_key, cache_identity, targets, staged_bindings, artifacts, digest(generator),
-                        provenance_dir=provenance_dir,
-                    )
-                    stored = True
-                write(evidence / "cache.json", {"cache_key": cache_key, "status": cache_status, "stored": stored})
-
+            after = sources(args.offline)
+            write(evidence / "sources-after.json", after)
+            require_unchanged(inputs, {"rust": rust_inputs(after), "orchestration": orchestration_inputs(),
+                                       "native_dependencies": native_dependencies(after, targets, env, args.offline)}, evidence)
+            stored = False
+            if cache_status == "hit":
+                print(f"Reused cached Apple bindings ({cache_key[:12]})", file=sys.stderr, flush=True)
+            elif not args.no_cache:
+                store_apple_bindings_cache(
+                    cache_dir, cache_key, cache_identity, targets, staged_bindings, artifacts, digest(generator),
+                    provenance_dir=provenance_dir,
+                )
+                stored = True
+            write(evidence / "cache.json", {"cache_key": cache_key, "status": cache_status, "stored": stored})
             # Atomically publish the verified package and receipt while holding the checkout lock.
             atomic_replace_dir(staged_bindings, OUT / "bindings")
             write_atomic(REPORT, {"package": str(PACKAGE), "sources": before, "artifacts": artifacts,
                                   "evidence": str(evidence), "cache_key": cache_key,
+                                  "targets": targets, "native_dependencies": native,
                                   "cache_hit": cache_status == "hit", "build": "passed", "runtime": "not run"})
             print(PACKAGE)
         except Exception:
@@ -307,27 +316,25 @@ def bindings(args, evidence: Path, env: dict) -> None:
 
 
 def build(args, evidence: Path, env: dict) -> None:
-    env["TUIST_TROVE_LIBERIKA"] = "1" if not SMOKE and env.get("TROVE_LIBERIKA") == "1" else "0"
     target, platform = DESTINATIONS[args.platform]
-    tv = target in TV_TARGETS
-    if tv and env["TUIST_TROVE_LIBERIKA"] != "1":
-        raise RuntimeError("The tvOS target TroveTV is unavailable. Set TROVE_LIBERIKA=1 to enable it.")
-    scheme = "TroveTV" if tv else "Trove"
+    scheme = "TroveTV" if target in TV_TARGETS else "Trove"
     with checkout_bindings_lock(OUT, exclusive=False):
         if not REPORT.is_file():
             raise RuntimeError("请先用 bindings 子命令生成并核验正式来源制品")
         receipt = json.loads(REPORT.read_text())
         before = sources(args.offline)
-        artifacts = check_package(PACKAGE)
-        if tv and not any(lib["SupportedPlatform"] == "tvos" for lib in artifacts["libraries"]):
-            raise RuntimeError("请先用 bindings --tvos 生成 tvOS 切片")
+        if target not in receipt["targets"]:
+            raise RuntimeError(f"请先用 bindings --target {target} 生成对应切片")
+        artifacts = check_package(PACKAGE, receipt["targets"])
+        inputs = apple_inputs(before, artifacts, env=env, offline=args.offline)
     write(evidence / "sources.json", before)
-    stale = changes({"rust": rust_inputs(receipt["sources"]), "artifacts": receipt["artifacts"]},
-                    {"rust": rust_inputs(before), "artifacts": artifacts})
+    stale = changes({"rust": rust_inputs(receipt["sources"]), "artifacts": receipt["artifacts"],
+                     "native_dependencies": receipt["native_dependencies"]},
+                    {"rust": rust_inputs(before), "artifacts": artifacts,
+                     "native_dependencies": inputs["native_dependencies"]})
     if stale:
         write(evidence / "stale-bindings.json", {"changed": stale})
-        raise RuntimeError("Rust 来源或生成包已变化；需重新生成 bindings：" + ", ".join(stale))
-    inputs = apple_inputs(before, artifacts)
+        raise RuntimeError("Rust 来源、原生依赖或生成包已变化；需重新生成 bindings：" + ", ".join(stale))
     write(evidence / "inputs-before.json", inputs)
     staged = APP / (".build/SmokeRustPackage" if SMOKE else ".build/RustPackage")
     staged.parent.mkdir(parents=True, exist_ok=True)
@@ -336,17 +343,11 @@ def build(args, evidence: Path, env: dict) -> None:
     elif staged.exists():
         raise RuntimeError(f"不覆盖已有目录：{staged}")
     staged.symlink_to(PACKAGE, target_is_directory=True)
-    shared = APP / ".build/WeftMedia"
-    if shared.is_symlink():
-        shared.unlink()
-    elif shared.exists():
-        raise RuntimeError(f"不覆盖已有目录：{shared}")
-    shared.symlink_to(Path(inputs["platform_apple"]["root"]), target_is_directory=True)
     run(["tuist", "version"], evidence, "tuist-version", env=env)
     run(["xcodebuild", "-version"], evidence, "xcode-version", env=env)
     env["TUIST_TROVE_UI_SMOKE"] = "1" if SMOKE else "0"
     run(["tuist", "generate", "--path", APP, "--no-open"], evidence, "tuist-generate", env=env, cwd=APP)
-    if args.command == "smoke-project":
+    if SMOKE:
         return
     catalyst = args.platform == "catalyst"
     destination = f"generic/platform={platform}"
@@ -371,7 +372,8 @@ def build(args, evidence: Path, env: dict) -> None:
         raise RuntimeError("App 未链接实际生成的 Trove framework")
     after = sources(args.offline)
     write(evidence / "sources-after.json", after)
-    require_unchanged(inputs, apple_inputs(after, {"sha256": hashes(PACKAGE)}), evidence)
+    final = apple_inputs(after, {**artifacts, "sha256": hashes(PACKAGE)}, env=env, offline=args.offline)
+    require_unchanged(inputs, final, evidence)
     write(evidence / "result.json", {"build": "passed", "runtime": "not run", "app": str(product),
         "sources": before, "artifacts": artifacts, "consumer_sha256": inputs["consumer"],
         "app_sha256": hashes(product), "platform": args.platform})
@@ -385,40 +387,48 @@ def main() -> None:
     sub.add_parser("sources", help="核验并输出实际 Cargo/UniFFI/生成器来源")
     dependency = sub.add_parser("dependencies", help="调用实际 Cargo Weft 来源的固定原生依赖入口")
     dependency.add_argument("action", choices=("prepare", "verify"))
-    dependency.add_argument("--bundle", type=Path, help="prepare 必填：完整封存依赖目录；不下载或构建")
-    binding = sub.add_parser("bindings", help="生成 simulator 和 macabi Swift package")
-    binding.add_argument("--device-slice", action="store_true", help="同时生成 iOS 真机 slice")
-    binding.add_argument("--tvos", action="store_true", help="同时生成 Apple TV 真机和模拟器 slice")
+    defaults = [TARGETS[1]] if SMOKE else TARGETS
+    binding = sub.add_parser("bindings", help="生成 Swift package，默认 " + ", ".join(defaults))
+    for command in (dependency, binding):
+        command.add_argument("--target", choices=defaults if SMOKE else TARGET_SDKS, action="extend", nargs="+", help="可重复指定 Rust 目标")
     binding.add_argument("--no-cache", action="store_true", help="Disable shared cross-worktree cache and cold-build")
     if SMOKE:
         sub.add_parser("smoke-project", help="Validate bindings and generate the isolated UI test project").set_defaults(platform="catalyst")
     else:
         app = sub.add_parser("build", help="Tuist 生成工程并编译所选平台；运行必须另行验证")
-        app.add_argument("--platform", choices=DESTINATIONS, required=True)
+        selection = app.add_mutually_exclusive_group(required=True)
+        selection.add_argument("--platform", choices=DESTINATIONS)
+        selection.add_argument("--target", choices=TARGET_SDKS, action="extend", nargs="+", help="依次无签名编译，可重复")
     args = parser.parse_args()
     if args.command == "sources":
         print(json.dumps(sources(args.offline), indent=2, ensure_ascii=False))
         return
+    if args.command != "smoke-project":
+        args.target = list(dict.fromkeys(args.target or defaults))
+    env = native_environment()
     if args.command == "dependencies":
-        if (args.action == "prepare") != (args.bundle is not None):
-            parser.error("仅 dependencies prepare 必须提供 --bundle；verify 核验实际 Weft 安装目录")
         facts = sources(args.offline)
-        print(json.dumps(native_dependencies(facts, args.action, args.bundle), indent=2, ensure_ascii=False))
+        print(json.dumps(native_dependencies(facts, args.target, env, args.offline, args.action), indent=2, ensure_ascii=False))
         return
     evidence = OUT / "evidence" / f"{time.time_ns()}-{args.command}"
     evidence.mkdir(parents=True)
-    env = {**os.environ, "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "2"), "CARGO_INCREMENTAL": "0",
-           "IPHONEOS_DEPLOYMENT_TARGET": "16.0", "IPHONESIMULATOR_DEPLOYMENT_TARGET": "16.0"}
+    env.update(CARGO_BUILD_JOBS=env.get("CARGO_BUILD_JOBS", "2"), CARGO_INCREMENTAL="0",
+               IPHONEOS_DEPLOYMENT_TARGET="16.0", IPHONESIMULATOR_DEPLOYMENT_TARGET="16.0",
+               TVOS_DEPLOYMENT_TARGET="16.0")
     if args.offline:
         env["CARGO_NET_OFFLINE"] = "true"
     try:
         if args.command == "bindings":
-            if args.tvos:
-                env["TVOS_DEPLOYMENT_TARGET"] = "16.0"
-            bindgen_environment(binding_targets(args), env)
+            bindgen_environment(args.target, env)
             bindings(args, evidence, env)
         else:
-            build(args, evidence, env)
+            names = {target: name for name, (target, _) in DESTINATIONS.items()}
+            platforms = [args.platform] if args.platform else [names[target] for target in args.target]
+            for platform in platforms:
+                directory = evidence if len(platforms) == 1 else evidence / platform
+                directory.mkdir(exist_ok=True)
+                args.platform = platform
+                build(args, directory, env)
     except Exception as error:
         write(evidence / "failure.json", {"error": str(error), "build": "failed", "runtime": "not run"})
         raise

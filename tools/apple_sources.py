@@ -26,6 +26,7 @@ _CACHE_ENV_EXACT = frozenset({
     "MACOSX_DEPLOYMENT_TARGET",
     "TVOS_DEPLOYMENT_TARGET",
     "LIBCLANG_PATH",
+    "PKG_CONFIG_PATH_aarch64-apple-darwin",
     "BINDGEN_EXTRA_CLANG_ARGS",
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
@@ -242,6 +243,11 @@ def sources(offline: bool = False) -> dict:
         if (Path(package["manifest_path"]).resolve() != root / "crates" / name / "Cargo.toml"
                 or package["source"] != source):
             raise RuntimeError("Weft crates 必须使用同一实际源码")
+    for name in ("weft-liberika", "erika"):
+        package = unique(data, name)
+        path = Path(package["manifest_path"]).resolve()
+        if package["source"] != source or not path.is_relative_to(root):
+            raise RuntimeError(f"{name} 必须来自实际 Weft 源码")
     runtime = runtime_sources(data, root)
     platform_git = checkout(root)
     if source is None:
@@ -339,7 +345,12 @@ def toolchain_identity(targets: list[str] | tuple[str, ...], env: dict[str, str]
     }
     if sys.platform == "darwin":
         info["swiftc"] = output(["xcrun", "swiftc", "--version"], env=env)
-        sdks = sorted({TARGET_SDKS[target] for target in targets if target in TARGET_SDKS})
+        host = dict(env)
+        if "PKG_CONFIG_PATH_aarch64-apple-darwin" in env:
+            host["PKG_CONFIG_PATH"] = env["PKG_CONFIG_PATH_aarch64-apple-darwin"]
+        info["host_ffmpeg"] = output(["pkg-config", "--modversion", "libavcodec", "libavutil", "libavformat",
+                                      "libavdevice", "libavfilter", "libswresample", "libswscale"], env=host)
+        sdks = sorted({"macosx", *(TARGET_SDKS[target] for target in targets)})
         info["sdks"] = {sdk: output(["xcrun", "--sdk", sdk, "--show-sdk-version"], env=env) for sdk in sdks}
     return info
 

@@ -1,6 +1,9 @@
 """Exercise the Apple build command and product checks without invoking Xcode."""
 import argparse
 import importlib
+import os
+import plistlib
+import shlex
 from pathlib import Path
 import sys
 import tempfile
@@ -16,6 +19,7 @@ class AppleBuildTests(unittest.TestCase):
         for platform, suffix, name, executable in (
             ("tvos", "appletvos", "TroveTV", "TroveTV"),
             ("tvos-simulator", "appletvsimulator", "TroveTV", "TroveTV"),
+            ("device", "iphoneos", "Trove", "Trove"),
             ("simulator", "iphonesimulator", "Trove", "Trove"),
             ("catalyst", "maccatalyst", "Trove", "Contents/MacOS/Trove"),
         ):
@@ -23,33 +27,118 @@ class AppleBuildTests(unittest.TestCase):
                 root = Path(tmp)
                 artifacts = {"libraries": [{"SupportedPlatform": "tvos"}]}
                 report = root / "bindings.json"
-                apple.write(report, {"sources": {}, "artifacts": artifacts})
-                inputs = {"platform_apple": {"root": tmp}, "consumer": {}}
+                apple.write(report, {"sources": {}, "artifacts": artifacts, "targets": [apple.DESTINATIONS[platform][0]],
+                                     "native_dependencies": {"sha": "123"}})
+                inputs = {"native_dependencies": {"sha": "123"}, "consumer": {}}
                 run = Mock(return_value="trove_ffiFFI.framework/trove_ffiFFI")
                 check = Mock()
-                env = {"TROVE_LIBERIKA": "1", "TUIST_TROVE_LIBERIKA": "0"}
+                env = {}
                 with patch.multiple(
                     apple, APP=root, OUT=root, PACKAGE=root / "package", REPORT=report,
                     sources=Mock(return_value={}), check_package=Mock(return_value=artifacts),
                     apple_inputs=Mock(return_value=inputs), hashes=Mock(return_value={}),
                     run=run, check_binary=check,
                 ):
-                    apple.build(argparse.Namespace(command="build", platform=platform, offline=True), root, env)
-                self.assertEqual(env["TUIST_TROVE_LIBERIKA"], "1")
+                    apple.build(argparse.Namespace(platform=platform, offline=True), root, env)
                 commands = {call.args[2]: call.args[0] for call in run.call_args_list}
                 command = commands["xcodebuild"]
                 self.assertEqual(command[command.index("-scheme") + 1], name)
+                self.assertIn("CODE_SIGNING_ALLOWED=NO", command)
+                self.assertIn("CODE_SIGNING_REQUIRED=NO", command)
+                if platform != "catalyst":
+                    self.assertEqual(command[command.index("-sdk") + 1], suffix)
                 derived = root / f".build/DerivedData-{platform}"
                 product = derived / f"Build/Products/Release-{suffix}/{name}.app"
                 check.assert_any_call(product / executable, apple.DESTINATIONS[platform][0])
                 self.assertEqual(commands["linked-libraries"][-1], product / executable)
 
-    def test_tv_requires_enabled_target_before_bindings(self):
-        for platform in ("tvos", "tvos-simulator"):
-            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
+    def test_stale_native_dependency_stops_before_tuist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "bindings.json"
+            artifacts = {"libraries": [{"SupportedPlatform": "tvos"}, {"SupportedPlatform": "ios"}], "sha256": {}}
+            targets = ["aarch64-apple-tvos", "aarch64-apple-ios"]
+            apple.write(report, {"sources": {}, "artifacts": artifacts, "targets": targets,
+                                 "native_dependencies": {"sha": "old"}})
+            with patch.multiple(
+                apple, OUT=root, REPORT=report, sources=Mock(return_value={}),
+                check_package=Mock(return_value=artifacts), native_dependencies=Mock(return_value={"sha": "new"}),
+                run=Mock(),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "native_dependencies"):
+                    apple.build(argparse.Namespace(platform="tvos", offline=True), root, {})
+                apple.run.assert_not_called()
+                apple.native_dependencies.assert_called_once()
+                self.assertEqual(apple.native_dependencies.call_args.args[1], targets)
+
+    def test_native_inputs_use_resolved_source_and_exact_binding_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "apple/Liberika/native.py"
+            script.parent.mkdir(parents=True)
+            script.touch()
+            facts = {"platform": {"root": tmp}}
+            env = {"WEFT_LIBERIKA_NATIVE_DIR": tmp}
+            with patch.object(apple, "output", return_value='{"sha": "abc"}') as out:
+                for action in ("prepare", "verify"):
+                    result = apple.native_dependencies(facts, list(apple.TV_TARGETS), env, True, action)
+                    self.assertEqual(result, {"sha": "abc"})
+                    out.assert_called_with([sys.executable, "-B", str(script), action, "--root", tmp,
+                                            "--target", apple.TV_TARGETS[0], "--target", apple.TV_TARGETS[1],
+                                            "--offline"], env=env)
+
+    def test_target_environment(self):
+        with patch.dict(os.environ, {"ERIKA_NATIVE_TARGET": "bad", "BINDGEN_EXTRA_CLANG_ARGS": "bad",
+                                     "SDKROOT": "bad"}, clear=True):
+            env = apple.native_environment()
+        self.assertEqual(env, {"WEFT_LIBERIKA_NATIVE_DIR": str((apple.OUT / "native").resolve())})
+
+        def xcrun(cmd, **kwargs):
+            if cmd == ["brew", "--prefix", "ffmpeg"]:
+                return str(apple.ROOT)
+            if "--find" in cmd:
+                return "/toolchain/bin/clang"
+            return "/SDK Path/" + cmd[2] if "--show-sdk-path" in cmd else "/clang-resources"
+        with patch.object(apple, "output", side_effect=xcrun):
+            apple.bindgen_environment(list(apple.TARGET_SDKS), env)
+        self.assertEqual(env["PKG_CONFIG_PATH_aarch64-apple-darwin"], str(apple.ROOT / "lib/pkgconfig"))
+        for target, sdk in {**apple.TARGET_SDKS, "aarch64-apple-darwin": "macosx"}.items():
+            flags = shlex.split(env["BINDGEN_EXTRA_CLANG_ARGS_" + target])
+            sysroot = "/SDK Path/" + sdk
+            self.assertEqual(flags, ["-target", apple.CLANG_TARGETS.get(target, "arm64-apple-macos"),
+                                     "-isysroot", sysroot, "-resource-dir", "/clang-resources",
+                                     "-isystem", sysroot + "/usr/include/c++/v1"])
+
+    def test_target_selection(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+            apple, OUT=Path(tmp), bindgen_environment=Mock(), bindings=Mock(), build=Mock()
+        ):
+            with patch.object(sys, "argv", ["apple.py", "bindings"]):
+                apple.main()
+                self.assertEqual(apple.bindings.call_args.args[0].target, list(apple.TARGETS))
+            selected = ["aarch64-apple-ios", *apple.TV_TARGETS]
+            for action in ("bindings", "build"):
+                with patch.object(sys, "argv", ["apple.py", action, "--target", selected[0],
+                                                "--target", *selected[1:]]):
+                    apple.main()
+            self.assertEqual(apple.bindings.call_args.args[0].target, selected)
+            self.assertEqual([c.args[1].name for c in apple.build.call_args_list],
+                             ["device", "tvos", "tvos-simulator"])
+
+    def test_single_slice_packages(self):
+        for (system, variant), target in apple.SLICES.items():
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                env = {"TUIST_TROVE_LIBERIKA": "1"}
-                with patch.multiple(apple, OUT=root, REPORT=root / "missing.json"):
-                    with self.assertRaisesRegex(RuntimeError, "TroveTV.*TROVE_LIBERIKA=1"):
-                        apple.build(argparse.Namespace(command="build", platform=platform, offline=True), root, env)
-                self.assertEqual(env["TUIST_TROVE_LIBERIKA"], "0")
+                framework = root / "ffi.xcframework"
+                framework.mkdir()
+                library = {"LibraryIdentifier": "slice", "LibraryPath": "ffi.framework",
+                           "SupportedArchitectures": ["arm64"], "SupportedPlatform": system}
+                if variant != "device":
+                    library["SupportedPlatformVariant"] = variant
+                (framework / "Info.plist").write_bytes(plistlib.dumps({"AvailableLibraries": [library]}))
+                platform = "macCatalyst" if variant == "maccatalyst" else {"ios": "iOS", "tvos": "tvOS"}[system]
+                (root / "Package.swift").write_text(f'TroveFfiApple .{platform}("16.0")')
+                with patch.object(apple, "check_binary"):
+                    apple.check_package(root, [target])
+                    with self.assertRaisesRegex(RuntimeError, "目标不一致"):
+                        apple.check_package(root, list(apple.TARGETS))

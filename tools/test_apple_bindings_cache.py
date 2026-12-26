@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 TOOLS_DIR = Path(__file__).resolve().parent
 with patch.object(sys, "path", [str(TOOLS_DIR), *sys.path]):
@@ -94,6 +94,8 @@ def _write_fake_apple_bundle(bindings_dir: Path, *, payload: bytes = b"fake-mach
 
 
 def _fake_vtool(argv: list[str], cwd: Path = apple_sources.ROOT, *, env=None) -> str:
+    if argv[:2] == ["pkg-config", "--modversion"]:
+        return "63.1.102"
     if argv[:2] == ["xcrun", "vtool"]:
         path = argv[-1]
         if "maccatalyst" in path:
@@ -181,7 +183,8 @@ class AppleBindingsCacheTests(unittest.TestCase):
         return root, facts
 
     def _run_bindings(self, root: Path, facts: dict, *, no_cache: bool = False, extra_env: dict | None = None,
-                      build_counter: list[int] | None = None, payload: bytes = b"macho-v1"):
+                      build_counter: list[int] | None = None, payload: bytes = b"macho-v1",
+                      native_sha: str = "native", verified_sha: str | None = None):
         out = root / ".artifacts/apple"
         package = out / "bindings/artifacts/apple"
         report = out / "bindings.json"
@@ -198,7 +201,7 @@ class AppleBindingsCacheTests(unittest.TestCase):
             "IPHONESIMULATOR_DEPLOYMENT_TARGET": "16.0",
             **(extra_env or {}),
         }
-        args = argparse.Namespace(offline=True, device_slice=False, no_cache=no_cache)
+        args = argparse.Namespace(offline=True, target=[apple.TARGETS[1]] if apple.SMOKE else list(apple.TARGETS), no_cache=no_cache)
 
         def fake_run(argv, ev, name, *, env, cwd=root):
             self.assertEqual(name, "bindings")
@@ -229,6 +232,8 @@ class AppleBindingsCacheTests(unittest.TestCase):
             patch.object(apple, "PACKAGE", package),
             patch.object(apple, "REPORT", report),
             patch.object(apple, "sources", return_value=facts),
+            patch.object(apple, "native_dependencies", side_effect=[{"sha256": native_sha},
+                                                                  {"sha256": verified_sha or native_sha}]) as native,
             patch.object(apple, "owned_target", side_effect=lambda v: Path(v).resolve()),
             patch.object(apple, "build_generator", return_value=self.gen_bin) as mock_gen,
             patch.object(apple, "run", side_effect=fake_run),
@@ -238,6 +243,8 @@ class AppleBindingsCacheTests(unittest.TestCase):
             patch.object(sys, "stderr", io.StringIO()) as stderr,
         ):
             apple.bindings(args, evidence, env)
+            self.assertEqual([c.args[4] if len(c.args) > 4 else "verify" for c in native.call_args_list],
+                             ["prepare", "verify"])
         return json.loads(report.read_text()), evidence, mock_gen.call_count, stderr.getvalue()
 
     def test_smoke_uses_debug_and_checks_profile_inputs_separately(self):
@@ -260,6 +267,18 @@ class AppleBindingsCacheTests(unittest.TestCase):
         regular, _, calls, _ = self._run_bindings(root, facts)
         self.assertEqual(calls, 0)
         self.assertEqual(regular["cache_key"], prod["cache_key"])
+
+    def test_native_changes_invalidate_cache_and_reject_drift_on_restore(self):
+        root, facts = self._make_worktree("wt-native", revision="a" * 40, swift_text="struct A {}")
+        builds = []
+        first, *_ = self._run_bindings(root, facts, build_counter=builds)
+        second, *_ = self._run_bindings(root, facts, build_counter=builds, native_sha="new")
+        self.assertNotEqual(first["cache_key"], second["cache_key"])
+        self.assertEqual(second["native_dependencies"], {"sha256": "new"})
+        with self.assertRaisesRegex(RuntimeError, "native_dependencies/sha256"):
+            self._run_bindings(root, facts, build_counter=builds, native_sha="new", verified_sha="changed")
+        self.assertEqual(builds, [1, 1])
+        self.assertFalse((root / ".artifacts/apple/bindings.json").exists())
 
     def test_cross_worktree_cache_hit_preserves_target_contract_and_skips_rust_build(self):
         root_a, facts_a = self._make_worktree("wt-a", revision="a" * 40, swift_text="struct A {}")
@@ -501,7 +520,7 @@ class AppleBindingsCacheTests(unittest.TestCase):
         def worker(idx: int):
             ev = out / f"evidence/conc-{idx}"
             ev.mkdir(parents=True, exist_ok=True)
-            args = argparse.Namespace(offline=True, device_slice=False, no_cache=False)
+            args = argparse.Namespace(offline=True, target=list(apple.TARGETS), no_cache=False)
             try:
                 apple.bindings(args, ev, dict(env))
                 results.append(json.loads(report.read_text()))
@@ -515,6 +534,7 @@ class AppleBindingsCacheTests(unittest.TestCase):
             patch.object(apple, "PACKAGE", package),
             patch.object(apple, "REPORT", report),
             patch.object(apple, "sources", return_value=facts),
+            patch.object(apple, "native_dependencies", return_value={"sha256": "native"}),
             patch.object(apple, "owned_target", side_effect=lambda v: Path(v).resolve()),
             patch.object(apple, "build_generator", return_value=self.gen_bin),
             patch.object(apple, "run", side_effect=slow_run),
@@ -705,7 +725,7 @@ class AppleBindingsCacheTests(unittest.TestCase):
             "build_directory": str(target),
             "packages": [
                 {"name": name, "source": src, "id": f"{name}-id", "manifest_path": str(weft / "crates" / name / "Cargo.toml")}
-                for name in ("weft-core", "weft-storage", "weft-ui", "weft-media", "weft-archive")
+                for name in ("weft-core", "weft-storage", "weft-ui", "weft-media", "weft-archive", "weft-liberika", "erika")
             ]
             + [
                 {"name": name, "source": src, "id": f"{name}-id", "manifest_path": str(uniffi / name / "Cargo.toml")}
@@ -751,6 +771,9 @@ class AppleBindingsCacheTests(unittest.TestCase):
             patch.object(apple_sources, "metadata", side_effect=fake_meta),
             patch.object(apple_sources, "output", side_effect=fake_output),
         ):
+            erika = next(pkg for pkg in root_meta["packages"] if pkg["name"] == "erika")
+            with patch.dict(erika, source=None), self.assertRaisesRegex(RuntimeError, "erika"):
+                apple_sources.sources(offline=True)
             origin = apple_sources.sources(offline=True)
             # Contract required by apple.py, node-smoke.py, web-bindings.py, electron-bindings.py:
             for key in (
@@ -793,18 +816,20 @@ class AppleBindingsCacheTests(unittest.TestCase):
 
 
 class AppleSmokeTargetsTests(unittest.TestCase):
-    def test_smoke_and_tvos_binding_target_sets_are_disjoint(self):
-        ordinary = argparse.Namespace(device_slice=False, tvos=False)
-        with patch.object(apple, "SMOKE", True):
-            self.assertEqual(apple.binding_targets(ordinary), [apple.TARGETS[1]])
-            for args in (argparse.Namespace(device_slice=True, tvos=False),
-                         argparse.Namespace(device_slice=False, tvos=True)):
-                with self.assertRaises(ValueError):
-                    apple.binding_targets(args)
-        with patch.object(apple, "SMOKE", False):
-            self.assertEqual(apple.binding_targets(ordinary), list(apple.TARGETS))
-            self.assertEqual(apple.binding_targets(argparse.Namespace(device_slice=True, tvos=True)),
-                             [*apple.TARGETS, "aarch64-apple-ios", *apple.TV_TARGETS])
+    def test_smoke_cli_accepts_only_catalyst_bindings(self):
+        with tempfile.TemporaryDirectory() as folder, patch.multiple(
+            apple, OUT=Path(folder), SMOKE=True, bindgen_environment=Mock(), bindings=Mock()
+        ):
+            with patch.object(sys, "argv", ["apple.py", "bindings"]):
+                apple.main()
+            self.assertEqual(apple.bindings.call_args.args[0].target, [apple.TARGETS[1]])
+            for target in (apple.TARGETS[0], *apple.TV_TARGETS, "aarch64-apple-ios"):
+                with self.subTest(target=target), patch.object(sys, "stderr"), patch.object(
+                    sys, "argv", ["apple.py", "bindings", "--target", target]
+                ), self.assertRaises(SystemExit) as error:
+                    apple.main()
+                self.assertEqual(error.exception.code, 2)
+            apple.bindings.assert_called_once()
 
     def test_smoke_project_has_a_catalyst_destination(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(apple, "OUT", Path(folder)), \
