@@ -1,6 +1,6 @@
 use super::{integrity, invalid};
 use crate::host_support::Result;
-use weft_core::items::{ItemFile, ItemSpaceKey, ItemVersion, MAX_ITEM_FILE_BYTES, MAX_SPACE_PEERS};
+use weft_core::items::{ItemFile, ItemSpaceKey, ItemVersion, MAX_ITEM_FILE_BYTES};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerInstance {
@@ -76,12 +76,7 @@ pub fn uuid(value: &str) -> bool {
 }
 
 pub fn version(value: &ItemVersion) -> Result<()> {
-    if value.len() > MAX_SPACE_PEERS
-        || value
-            .iter()
-            .any(|v| v.counter == 0 || v.counter > i32::MAX as u32)
-        || value.windows(2).any(|v| v[0].peer_id >= v[1].peer_id)
-    {
+    if !weft_storage::items::valid_space_version(value) {
         return Err(invalid());
     }
     Ok(())

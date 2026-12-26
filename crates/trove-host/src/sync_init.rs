@@ -165,33 +165,18 @@ pub fn parse_target_json(
 pub fn canonicalize_version(
     mut version: ItemVersion,
 ) -> std::result::Result<ItemVersion, SyncError> {
-    if version.len() > MAX_SPACE_PEERS
-        || version
-            .iter()
-            .any(|entry| entry.counter == 0 || entry.counter > i32::MAX as u32)
-    {
+    // Bound sorting before checking the two writer classes in canonical order.
+    if version.len() > 2 * MAX_SPACE_PEERS {
         return Err(SyncError::InvalidTargetVersion);
     }
     version.sort_by_key(|entry| entry.peer_id);
-    if version
-        .windows(2)
-        .any(|pair| pair[0].peer_id == pair[1].peer_id)
-    {
-        return Err(SyncError::InvalidTargetVersion);
-    }
+    validate_version(&version)?;
     Ok(version)
 }
 
 /// Validate a strictly canonical version vector as returned by `weft-storage`.
 pub fn validate_version(version: &[ItemPeerVersion]) -> std::result::Result<(), SyncError> {
-    if version.len() > MAX_SPACE_PEERS
-        || version
-            .iter()
-            .any(|entry| entry.counter == 0 || entry.counter > i32::MAX as u32)
-        || version
-            .windows(2)
-            .any(|pair| pair[0].peer_id >= pair[1].peer_id)
-    {
+    if !weft_storage::items::valid_space_version(version) {
         return Err(SyncError::InvalidTargetVersion);
     }
     Ok(())

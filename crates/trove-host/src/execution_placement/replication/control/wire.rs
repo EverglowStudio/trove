@@ -6,7 +6,9 @@ use trove_management::{
     placement::{FixedArtifact, PlacementKey, PublishedFile, retention::*},
 };
 use weft_ingest::jobs::{IncrementalDiscovery, JobKey, SourceTarget, SubmitJob};
-use weft_storage::items::{ItemFile, ItemPeerVersion, ItemSpaceKey, ItemVersion};
+use weft_storage::items::{
+    ItemFile, ItemPeerVersion, ItemSpaceKey, ItemVersion, MAX_SPACE_PEERS, valid_space_version,
+};
 
 mod artifact;
 mod events;
@@ -98,24 +100,22 @@ fn file(v: common::PublicationFile) -> Result<ItemFile, ConnectError> {
     })
 }
 fn version(v: Vec<pb::ItemPeerVersion>) -> Result<ItemVersion, ConnectError> {
-    if v.is_empty()
-        || v.len() > weft_storage::items::MAX_SPACE_PEERS
-        || v.windows(2).any(|p| p[0].peer_id >= p[1].peer_id)
-    {
+    // Bound allocation before converting both writer classes to storage types.
+    if v.is_empty() || v.len() > 2 * MAX_SPACE_PEERS {
         return Err(missing());
     }
-    v.into_iter()
-        .map(|v| {
-            checked(&v)?;
-            if v.counter == 0 || v.counter > i32::MAX as u32 {
-                return Err(missing());
-            }
-            Ok(ItemPeerVersion {
-                peer_id: v.peer_id,
-                counter: v.counter,
-            })
-        })
-        .collect()
+    let mut version = Vec::with_capacity(v.len());
+    for entry in v {
+        checked(&entry)?;
+        version.push(ItemPeerVersion {
+            peer_id: entry.peer_id,
+            counter: entry.counter,
+        });
+    }
+    if !valid_space_version(&version) {
+        return Err(missing());
+    }
+    Ok(version)
 }
 fn version_wire(v: ItemVersion) -> Vec<pb::ItemPeerVersion> {
     v.into_iter()

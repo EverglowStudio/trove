@@ -131,15 +131,7 @@ impl Grant {
             || self.deletion_revision == 0
             || self.expires_at_ms <= 0
             || self.required_version.is_empty()
-            || self.required_version.len() > weft_storage::items::MAX_SPACE_PEERS
-            || self
-                .required_version
-                .iter()
-                .any(|v| v.counter == 0 || v.counter > i32::MAX as u32)
-            || self
-                .required_version
-                .windows(2)
-                .any(|v| v[0].peer_id >= v[1].peer_id)
+            || !weft_storage::items::valid_space_version(&self.required_version)
             || self.files.is_empty()
             || self.files.len() > BOUND as usize
             || self.files.iter().map(|f| f.edges.len()).sum::<usize>() > MAX_ITEM_MUTATIONS

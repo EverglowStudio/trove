@@ -158,12 +158,7 @@ pub fn covers(actual: &ItemVersion, required: &ItemVersion) -> bool {
     })
 }
 pub(super) fn valid_version(value: &ItemVersion) -> bool {
-    !value.is_empty()
-        && value.len() <= weft_storage::items::MAX_SPACE_PEERS
-        && value
-            .iter()
-            .all(|v| v.counter > 0 && v.counter <= i32::MAX as u32)
-        && !value.windows(2).any(|v| v[0].peer_id >= v[1].peer_id)
+    !value.is_empty() && weft_storage::items::valid_space_version(value)
 }
 pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value).map_err(|_| Error::Schema)?;

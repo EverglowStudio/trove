@@ -266,15 +266,7 @@ impl PublishedFile {
             || self.target_key != self.target.key()
             || self.file.size > self.publication.max_file_bytes
             || self.required_applied.is_empty()
-            || self.required_applied.len() > weft_storage::items::MAX_SPACE_PEERS
-            || self
-                .required_applied
-                .iter()
-                .any(|v| v.counter == 0 || v.counter > i32::MAX as u32)
-            || self
-                .required_applied
-                .windows(2)
-                .any(|pair| pair[0].peer_id >= pair[1].peer_id)
+            || !weft_storage::items::valid_space_version(&self.required_applied)
         {
             return Err(Error::Schema);
         }
