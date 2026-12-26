@@ -455,6 +455,7 @@ async fn presenter(rtt: Duration, rounds: usize) {
     for entry in page.items {
         let mut starts = Vec::new();
         let mut seeks = Vec::new();
+        let mut closes = Vec::new();
         for round in 1..=rounds {
             println!(
                 "{} rtt_ms={} round={round}/{rounds}",
@@ -508,10 +509,12 @@ async fn presenter(rtt: Duration, rounds: usize) {
                 );
                 previous = frame;
             }
+            let closing = Instant::now();
             let close = timeout(Duration::from_secs(5), player.close())
                 .await
                 .unwrap()
                 .unwrap();
+            closes.push(closing.elapsed().as_micros());
             assert_eq!(close, Default::default());
             sleep(Duration::from_millis(150)).await;
             let state = session.snapshot();
@@ -525,15 +528,24 @@ async fn presenter(rtt: Duration, rounds: usize) {
                 payload as f64 / size as f64
             );
         }
+        let start = distribution(&mut starts);
+        let seek = distribution(&mut seeks);
+        let close = distribution(&mut closes);
         println!(
-            "{} rtt_ms={} opens={} seeks={} p50_p95_max_us start={:?} seek={:?}",
+            "{} rtt_ms={} opens={} seeks={} p50_p95_max_us start={start:?} seek={seek:?} close={close:?}",
             entry.key,
             rtt.as_millis(),
             starts.len(),
-            seeks.len(),
-            distribution(&mut starts),
-            distribution(&mut seeks)
+            seeks.len()
         );
+        if rounds == 30 {
+            let (first_limit, seek_limit) = match rtt.as_millis() {
+                10 => (1_500_000, 1_500_000),
+                80 => (3_000_000, 2_500_000),
+                _ => unreachable!(),
+            };
+            assert!(start[1] <= first_limit && seek[1] <= seek_limit && close[1] <= 2_000_000);
+        }
     }
     source.disable().await;
 }

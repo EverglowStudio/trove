@@ -12,13 +12,13 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use weft_media::{CancellationToken, MediaSource, READ_BLOCK_BYTES, SourceRead};
+use weft_media::{CancellationToken, MAX_IN_FLIGHT, MediaSource, READ_BLOCK_BYTES, SourceRead};
 
 const MAX_SEGMENTS: usize = 4096;
 
 // The parser tolerates unknown tags and incomplete input. Limit the grammar
 // before parsing so an unsupported directive cannot silently change semantics.
-fn resolve(http: &Transport, playlist: &Url, bytes: &[u8]) -> Result<Vec<Url>> {
+fn resolve(http: &Transport, playlist: &Url, bytes: &[u8]) -> Result<(Vec<Url>, bool)> {
     let text = std::str::from_utf8(bytes).map_err(|_| Error::Invalid)?;
     let mut lines = text.lines().filter(|line| !line.is_empty());
     if lines.next() != Some("#EXTM3U") {
@@ -123,7 +123,7 @@ fn resolve(http: &Transport, playlist: &Url, bytes: &[u8]) -> Result<Vec<Url>> {
         }
         urls.push(url);
     }
-    Ok(urls)
+    Ok((urls, init.is_some()))
 }
 
 struct Part {
@@ -134,6 +134,8 @@ struct Part {
 struct Vod {
     descriptor: SourceDescriptor,
     playlist: Arc<VersionedRangeSource>,
+    requests: tokio::sync::Semaphore,
+    fragmented: bool,
     parts: Vec<Part>,
 }
 
@@ -186,7 +188,7 @@ impl Transport {
             .read_at(0, length as usize, cancel.clone())
             .await
             .map_err(opening)?;
-        let urls = resolve(self, &url, &manifest.bytes)?;
+        let (urls, fragmented) = resolve(self, &url, &manifest.bytes)?;
         // Keep four probes in flight even when one CDN response stalls.
         // Inline workers drop pending requests with the open future.
         let mut pinned = HashMap::new();
@@ -244,6 +246,8 @@ impl Transport {
         MediaSession::open(Arc::new(Vod {
             descriptor,
             playlist,
+            requests: tokio::sync::Semaphore::new(MAX_IN_FLIGHT),
+            fragmented,
             parts,
         }))
         .map_err(|_| Error::Invalid)
@@ -253,6 +257,14 @@ impl Transport {
 impl MediaSource for Vod {
     fn reuse_decoder_blocks(&self) -> bool {
         true
+    }
+
+    fn fragment_starts(&self) -> Vec<u64> {
+        if self.fragmented {
+            self.parts.iter().skip(1).map(|part| part.start).collect()
+        } else {
+            Vec::new()
+        }
     }
 
     fn descriptor(&self) -> SourceDescriptor {
@@ -275,6 +287,40 @@ impl MediaSource for Vod {
             let mut cursor = offset;
             let mut bytes = Vec::new();
             let first = self.parts.partition_point(|part| part.start <= offset) - 1;
+            // A decoder block straddling a fragment boundary otherwise pays
+            // two serial round trips just to inspect the next header. Drain
+            // both bounded, conditional reads before validating the playlist.
+            let pair = self.parts.get(first + 1).filter(|next| {
+                next.start < end && end <= next.start + next.source.descriptor().size
+            });
+            // Count both sides of a split read against the physical limit.
+            // Reserve together so adjacent reads never wait on each other.
+            let permits = if pair.is_some() { 2 } else { 1 };
+            let _slots = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(MediaError::Cancelled),
+                result = self.requests.acquire_many(permits) => result.map_err(|_| MediaError::Cancelled)?,
+            };
+            if let Some(next) = pair {
+                let part = &self.parts[first];
+                let (left, right) = tokio::join!(
+                    part.source.read_at(
+                        offset - part.start,
+                        (next.start - offset) as usize,
+                        cancel.clone()
+                    ),
+                    next.source
+                        .read_at(0, (end - next.start) as usize, cancel.clone())
+                );
+                let (left, right) = (left?, right?);
+                self.playlist.read_at(0, 1, cancel).await?;
+                bytes = left.bytes.into();
+                bytes.extend_from_slice(&right.bytes);
+                return Ok(SourceRead {
+                    source: self.descriptor(),
+                    bytes: bytes.into(),
+                });
+            }
             for part in &self.parts[first..] {
                 if cursor == end {
                     break;
@@ -378,7 +424,8 @@ mod tests {
             assert!(resolve(&t, &root, bad.as_bytes()).is_err());
         }
         let cdn = t.media_address("https://cdn.example/list.m3u8").unwrap();
-        let urls = resolve(&t, &cdn, TS.as_bytes()).unwrap();
+        let (urls, fragmented) = resolve(&t, &cdn, TS.as_bytes()).unwrap();
+        assert!(!fragmented);
         assert!(urls.iter().all(|u| u.origin() == cdn.origin()));
         let bounce = TS.replace("a.ts", "https://media.example/private");
         assert_eq!(resolve(&t, &cdn, bounce.as_bytes()), Err(Error::Denied));
@@ -663,7 +710,7 @@ mod tests {
         let server = Fixture::start(MP4, Fault::Stall).await;
         let session = server.open().await.unwrap();
         let read = session
-            .read_at(session.snapshot().generation, 8, 2, WorkPriority::Visible)
+            .read_at(session.snapshot().generation, 6, 4, WorkPriority::Visible)
             .unwrap();
         timeout(Duration::from_secs(3), async {
             server.started.notified().await;
