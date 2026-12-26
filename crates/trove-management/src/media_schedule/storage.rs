@@ -22,6 +22,9 @@ pub struct MediaSchedule {
     workspace: String,
     subscription: String,
     import_ticket: Option<String>,
+    #[cfg(test)]
+    pub(super) hold_blob_after_commit:
+        Option<std::sync::Arc<std::sync::OnceLock<std::path::PathBuf>>>,
 }
 
 impl MediaSchedule {
@@ -38,6 +41,8 @@ impl MediaSchedule {
             workspace: workspace.to_owned(),
             subscription: subscription.to_owned(),
             import_ticket: None,
+            #[cfg(test)]
+            hold_blob_after_commit: None,
         })
     }
 

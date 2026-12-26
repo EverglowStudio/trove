@@ -365,6 +365,12 @@ impl MediaSchedule {
             .await
             .map_err(catalog)?;
         drop(_gate);
+        #[cfg(test)]
+        if let Some(held) = &self.hold_blob_after_commit {
+            let path = store.ready_path(&manifest.hash).unwrap();
+            std::fs::rename(&path, path.with_extension("held")).unwrap();
+            held.set(path).unwrap();
+        }
         self.complete_publication(claim, path, receipt, Some(&manifest.hash))
             .await
     }

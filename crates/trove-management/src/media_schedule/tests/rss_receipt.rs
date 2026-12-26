@@ -1,0 +1,182 @@
+use super::*;
+use std::path::Path;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use weft_core::CancellationToken;
+
+async fn open(root: &Path) -> Fixture {
+    let mut f = Fixture::open(&format!("sqlite:{}", root.join("media.db").display())).await;
+    let cas = root.join("cas");
+    f.owner
+        .attach_files(weft_core::files::FileStore::open(&cas).unwrap())
+        .unwrap();
+    f.store.attach_host_operations(root.join("logs"), cas);
+    f
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg and ffprobe on PATH and 40 GiB of free space"]
+async fn rss_manual_receipt_survives_calendar_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_, bytes, _) = synthetic_mp4(root);
+    let length = bytes.len();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let entry = format!(
+        r#"<item><guid>a</guid><title>Series S01E01 [1080p]</title><enclosure type="video/mp4" length="{length}" url="{origin}/a.mp4"/></item>"#
+    );
+    let alternate = entry.replace(">a<", ">b<").replace("/a.mp4", "/b.mp4");
+    let server = tokio::spawn(async move {
+        let mut feeds = [
+            entry.clone(),
+            entry.clone(),
+            format!("{entry}{alternate}"),
+            alternate,
+            String::new(),
+        ]
+        .into_iter();
+        let mut ranges = 0;
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![];
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+            if request.starts_with("get /feed ") {
+                let items = feeds.next().unwrap();
+                let body = format!("<rss><channel>{items}</channel></rss>");
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                if items.is_empty() {
+                    assert_eq!(ranges, 3);
+                    return;
+                }
+            } else {
+                assert!(request.starts_with("get /a.mp4 "));
+                ranges += 1;
+                let (start, end) = request
+                    .lines()
+                    .find_map(|l| l.strip_prefix("range: bytes="))
+                    .unwrap()
+                    .split_once('-')
+                    .unwrap();
+                let (start, end) = (
+                    start.parse::<usize>().unwrap(),
+                    end.parse::<usize>().unwrap(),
+                );
+                socket.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{length}\r\nETag: \"r1\"\r\nConnection: close\r\n\r\n",end-start+1).as_bytes()).await.unwrap();
+                socket.write_all(&bytes[start..=end]).await.unwrap();
+            }
+        }
+    });
+    let f = open(root).await;
+    let key =
+        LocalRss::approve_imports(&f.store, "media", "Series".into(), format!("{origin}/feed"))
+            .await
+            .unwrap();
+    let schedule = MediaSchedule::open(&f.store, "media", &key).await.unwrap();
+    let stop = CancellationToken::new();
+    schedule.refresh_rss_calendar(&stop).await.unwrap();
+    let ticket = LocalRss::import_candidates(&f.store, "media")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .ticket;
+    schedule.request_episode(&ticket).await.unwrap();
+    let mut driver = MediaSchedule::open(&f.store, "media", &key).await.unwrap();
+    let held = Arc::new(std::sync::OnceLock::new());
+    driver.hold_blob_after_commit = Some(held.clone());
+    assert!(
+        Box::pin(driver.refresh_requested_rss(
+            ticket.clone(),
+            root.into(),
+            VideoProbe::Portable,
+            &stop
+        ))
+        .await
+        .is_err()
+    );
+    let claim = schedule.pending().await.unwrap().pop().unwrap();
+    let part = root.join(format!("{}.part", claim.command));
+    assert!(part.exists());
+    assert_eq!(
+        schedule.request_episode(&ticket).await.unwrap().state,
+        ImportState::Pending
+    );
+    for _ in 0..3 {
+        schedule.refresh_rss_calendar(&stop).await.unwrap();
+        assert_eq!(
+            schedule.request_episode(&ticket).await.unwrap().state,
+            ImportState::Pending
+        );
+    }
+    server.await.unwrap();
+    drop(schedule);
+    f.close().await;
+
+    let f = open(root).await;
+    let store = &f.store;
+    let schedule = MediaSchedule::open(store, "media", &key).await.unwrap();
+    let driver = MediaSchedule::open(store, "media", &key).await.unwrap();
+    assert!(
+        Box::pin(driver.refresh_requested_rss(
+            ticket.clone(),
+            root.into(),
+            VideoProbe::Portable,
+            &stop
+        ))
+        .await
+        .is_err()
+    );
+    assert_eq!(schedule.pending().await.unwrap(), [claim.clone()]);
+    assert!(part.exists());
+    let path = held.get().unwrap();
+    std::fs::rename(path.with_extension("held"), path).unwrap();
+    let expected = &ticket;
+    let cancel = &stop;
+    let run = LocalRss::run_nas(store, "media", cancel, |subscription, request| async move {
+        assert_eq!(request.as_ref(), Some(expected));
+        let driver = MediaSchedule::open(store, "media", &subscription)
+            .await
+            .unwrap();
+        let report = Box::pin(driver.refresh_requested_rss(
+            request.unwrap(),
+            root.into(),
+            VideoProbe::Portable,
+            cancel,
+        ))
+        .await
+        .unwrap();
+        let [Download::Published { file_id, clip_id }] = report.published.as_slice() else {
+            panic!()
+        };
+        let rows = store
+            .library("media")
+            .unwrap()
+            .media()
+            .clip_files(clip_id)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].local_ready);
+        assert_eq!(&rows[0].item_id, file_id);
+        cancel.cancel();
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(15), Box::pin(run))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!part.exists());
+    schedule
+        .change(|state, _, _| {
+            let slot = &state.slots[&claim.target.key()?];
+            assert!(slot.pending.is_none());
+            assert_eq!(slot.published.as_ref(), Some(&claim.command));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(schedule);
+    f.close().await;
+}

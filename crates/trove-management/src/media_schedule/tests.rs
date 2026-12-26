@@ -1545,3 +1545,5 @@ async fn rss_episode_requests_recheck_consent_and_enclosure_before_transfer() {
     drop((schedule, wrong));
     f.close().await;
 }
+
+mod rss_receipt;
