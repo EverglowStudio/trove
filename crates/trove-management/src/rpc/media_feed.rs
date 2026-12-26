@@ -39,8 +39,11 @@ pub(super) async fn admin(
     }
     let command: Command = serde_json::from_slice(&request.private_json)
         .map_err(|_| Error::Invalid("invalid media feed command"))?;
+    // A failed handoff can reopen the same writer epoch. Keep the exact
+    // generation admitted here until the last store operation has drained.
+    let generation = management.acquire_owner_generation_guard()?;
     let _work = management.admit_work()?;
-    let stop = management.owner_epoch_token();
+    let stop = generation.cancel_token();
     let active = || {
         if stop.is_cancelled() {
             Err(Error::Fenced)
