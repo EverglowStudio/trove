@@ -989,6 +989,9 @@ final class UiHostController {
 
     private var thumbnailStreams: [Task<Void, Never>] = []
     private var coreTasks: [Task<Void, Never>] = []
+    #if TROVE_UI_SMOKE
+    private var smokeRecordingStart: Task<Bool, Never>?
+    #endif
     private var isBackgrounded = false
 
     // Multi-observer registrations.
@@ -5499,6 +5502,11 @@ final class UiHostController {
         errors.append(contentsOf: await closeMediaStages(stageIds))
         isClosed = true
 
+        #if TROVE_UI_SMOKE
+        // Closing the workspace can also drain the action center.
+        await finishSmokeRecording()
+        #endif
+
         // 3. Close workspace, view, inspector, thumbnail, action center, connection drivers.
         do {
             let closeJson = try UiJson.encode(WorkspaceIntent.closeWorkspace)
@@ -5645,6 +5653,14 @@ final class UiHostController {
         if let library {
             do {
                 let libReport = try await library.close()
+                #if TROVE_UI_SMOKE
+                SmokeLaunch.current?.save("library", [
+                    "library_clean": libReport.firstError == nil && libReport.cleanupErrors.isEmpty
+                        && libReport.mediaDrained && libReport.cacheClosed
+                        && libReport.clientLocalDrained && libReport.hostClosed == true,
+                    "ack": libReport.clientCleanupAcknowledged,
+                ])
+                #endif
                 if let first = libReport.firstError {
                     errors.append("library: \(first)")
                 }
@@ -5669,3 +5685,76 @@ final class UiHostController {
         onErrorPresented?(message)
     }
 }
+
+#if TROVE_UI_SMOKE
+extension UiHostController {
+    // Read full snapshots from the drivers behind the visible pane. Stream envelopes can be deltas.
+    func observeSmokeWindow() {
+        guard let launch = SmokeLaunch.current, smokeRecordingStart == nil else { return }
+        guard let workspace = workspaceDriver as? TroveUiWorkspace,
+              let actions = actionCenterDriver as? TroveUiActionCenter,
+              launch.workspace == launchConfiguration?.workspaceId else {
+            launch.save("error", ["reason": "Missing live smoke drivers"])
+            return
+        }
+        let start = Task { @MainActor in
+            do {
+                let fixture = try String(contentsOf: launch.root.appendingPathComponent("fixture.json"), encoding: .utf8)
+                try await actions.startUiSmokeRecording(workspace: workspace, fixtureJson: fixture)
+                return true
+            } catch {
+                launch.save("error", ["reason": "Action recording start failed: \(error)"])
+                return false
+            }
+        }
+        smokeRecordingStart = start
+        coreTasks.append(Task { @MainActor [weak self] in
+            guard await start.value else { return }
+            var previous: String?
+            while let self, !self.isClosed, !Task.isCancelled {
+                do {
+                    let facts = try self.smokeSnapshot()
+                    if let facts, facts != previous {
+                        launch.save("facts", ["rust": try JSONSerialization.jsonObject(with: Data(facts.utf8))])
+                        previous = facts
+                    } else if facts == nil, previous != nil {
+                        launch.save("facts", ["rust": NSNull()])
+                        previous = nil
+                    }
+                } catch {
+                    launch.save("error", ["reason": String(describing: error)])
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(80))
+            }
+        })
+    }
+
+    private func finishSmokeRecording() async {
+        guard let launch = SmokeLaunch.current, let start = smokeRecordingStart,
+              await start.value, let actions = actionCenterDriver as? TroveUiActionCenter else { return }
+        do {
+            let bytes = try await actions.finishUiSmokeRecording()
+            let output = launch.root.appendingPathComponent("launch-\(launch.launch).rst4")
+            try Data(bytes).write(to: output, options: .atomic)
+        } catch {
+            // Keep the first observation failure and the actual close report independent.
+            launch.save("recording-error", ["reason": String(describing: error)])
+        }
+    }
+
+    private func smokeSnapshot() throws -> String? {
+        guard let library, permissionsInitialized, !isReadOnlyEnforced,
+              connectionSnapshot?.phase == .connected, let workspace = workspaceSnapshot,
+              workspace.workspaceId == launchConfiguration?.workspaceId, workspace.activeFixedEntry == nil,
+              let pane = workspace.focusedPaneId,
+              let session = workspace.activeTab?.root.findPane(pane)?.viewState?.sessionId,
+              let view = viewDrivers[session] else { return nil }
+        return try library.uiSmokeObserveJson(
+            viewJson: view.snapshot().json,
+            inspectorJson: inspectorDrivers[pane]?.snapshot().json ?? "null",
+            actionsJson: actionCenterDriver.snapshot().json
+        )
+    }
+}
+#endif

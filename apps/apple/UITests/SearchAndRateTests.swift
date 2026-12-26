@@ -1,0 +1,289 @@
+import XCTest
+
+private typealias Record = [String: Any]
+
+private struct Plan: Decodable {
+    struct Step: Decodable {
+        let step, launch: Int
+        let action: String
+    }
+    let workspace_id, query, target, neighbor: String
+    let stars: Int
+    let titles: [String]
+    let steps: [Step]
+}
+
+private struct Failure: Error, CustomStringConvertible {
+    let description: String
+    init(_ message: String) { description = message }
+}
+
+@MainActor
+final class SearchAndRateTests: XCTestCase {
+    func testSearchAndRate() throws {
+        guard let path = ProcessInfo.processInfo.environment["TROVE_SMOKE_DIR"] else { throw Failure("Missing directory") }
+        let root = URL(fileURLWithPath: path)
+        let plan = try JSONDecoder().decode(Plan.self, from: Data(contentsOf: root.appendingPathComponent("plan.json")))
+        let fixture = try readRecord(root.appendingPathComponent("fixture.json"))
+        guard let works = fixture["works"] as? [String: String] else { throw Failure("Invalid fixture") }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+        var priorPID: Int?
+        for number in 1...2 {
+            let launch = SmokeLaunch(root: root, workspace: plan.workspace_id, launch: number)
+            let driver = Driver(run: launch, plan: plan, works: works, deadline: deadline)
+            guard driver.app.state == .notRunning else { throw Failure("Smoke app already running") }
+            let home = root.appendingPathComponent("home").path
+            driver.app.launchEnvironment = ["HOME": home, "CFFIXED_USER_HOME": home]
+            driver.app.launchArguments = launch.arguments
+            driver.app.launch()
+            do {
+                try driver.start(previous: priorPID)
+                priorPID = driver.pid
+                try driver.exercise()
+            } catch {
+                let firstFailure = root.appendingPathComponent("mac-failure.txt")
+                try? Data(String(describing: error).utf8).write(to: firstFailure, options: .withoutOverwriting)
+                if driver.app.state == .runningForeground {
+                    let shot = XCTAttachment(screenshot: driver.app.screenshot())
+                    shot.lifetime = .keepAlways
+                    add(shot)
+                    try? driver.quit()
+                }
+                throw error
+            }
+            try driver.quit()
+        }
+    }
+}
+
+private func readRecord(_ file: URL) throws -> Record {
+    guard let value = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? Record
+    else { throw Failure("Invalid \(file.lastPathComponent)") }
+    return value
+}
+
+@MainActor
+private final class Driver {
+    let app = XCUIApplication()
+    let run: SmokeLaunch
+    let plan: Plan
+    let works: [String: String]
+    let deadline: ContinuousClock.Instant
+    var pid = 0
+    private var until: ContinuousClock.Instant = .now
+    private var last: Record = [:]
+    private var commandID: String?
+
+    init(run: SmokeLaunch, plan: Plan, works: [String: String], deadline: ContinuousClock.Instant) {
+        self.run = run
+        self.plan = plan
+        self.works = works
+        self.deadline = deadline
+    }
+
+    private func begin() {
+        until = min(.now.advanced(by: .seconds(10)), deadline)
+    }
+
+    private func wait<T>(_ message: String, _ check: () throws -> T?) throws -> T {
+        while ContinuousClock.now < until {
+            if FileManager.default.fileExists(atPath: run.file("error").path) {
+                throw Failure("Observation failed: \(try readRecord(run.file("error")))")
+            }
+            if let result = try check() { return result }
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.08))
+        }
+        throw Failure("Timed out waiting for \(message), last facts \(last)")
+    }
+
+    private func element(_ id: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: id).firstMatch
+    }
+
+    private func usable(_ item: XCUIElement) -> Bool {
+        item.exists && item.isHittable && item.isEnabled
+    }
+
+    private func text(_ item: XCUIElement) -> String {
+        ((item.value as? String) ?? item.label).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func read(_ name: String) throws -> Record? {
+        guard FileManager.default.fileExists(atPath: run.file(name).path) else { return nil }
+        let data = try readRecord(run.file(name))
+        guard data["pid"] as? Int == pid else { throw Failure("Mismatched \(name) process") }
+        return data
+    }
+
+    private func facts(_ query: String? = nil) throws -> Record? {
+        guard let value = try read("facts")?["rust"] as? Record else { return nil }
+        last = value
+        if let commands = value["commands"] as? [Record],
+           commands.count > 1 || commands.contains(where: { $0["status"] as? String == "failed" }) {
+            throw Failure("Unexpected commands: \(commands)")
+        }
+        if let command = (value["commands"] as? [Record])?.first {
+            guard let id = command["id"] as? String, !id.isEmpty,
+                  commandID == nil || commandID == id else { throw Failure("Rating command changed") }
+            commandID = id
+        }
+        guard value["ready"] as? Bool == true else { return nil }
+        if let query, value["query"] as? String != query { return nil }
+        return value
+    }
+
+    private func save(_ action: String, _ evidence: Record) throws {
+        guard let step = plan.steps.first(where: { $0.launch == run.launch && $0.action == action })
+        else { throw Failure("Missing \(action) step") }
+        var result = evidence
+        result["step"] = step.step
+        result["action"] = action
+        result["launch"] = run.launch
+        result["pid"] = pid
+        let file = run.root.appendingPathComponent("step-\(step.step).json")
+        try JSONSerialization.data(withJSONObject: result).write(to: file, options: .atomic)
+    }
+
+    func start(previous: Int?) throws {
+        begin()
+        pid = try wait("new process") {
+            guard FileManager.default.fileExists(atPath: run.file("started").path),
+                  let id = try readRecord(run.file("started"))["pid"] as? Int, id > 0, id != previous
+            else { return nil }
+            return id
+        }
+        let exit = element("trove.view.search-exit")
+        let toggle = element("trove.view.search-button")
+        let _: Record = try wait("workspace") {
+            guard let state = try facts(), usable(exit) || usable(toggle) else { return nil }
+            return state
+        }
+        if usable(exit) { exit.click() }
+        let button: XCUIElement = try wait("collapsed search") {
+            try facts("") != nil && usable(toggle) ? toggle : nil
+        }
+        button.click()
+        let field = element("trove.view.search-input")
+        let initial: Record = try wait("editable search") {
+            guard usable(field), app.alerts.count == 0 else { return nil }
+            return try facts("")
+        }
+        if run.launch == 1 {
+            guard let rows = initial["rows"] as? [Record],
+                  Set(rows.compactMap { $0["work_id"] as? String }).count == rows.count,
+                  rows.allSatisfy({ row in
+                      guard let title = row["title"] as? String, let work = works[title] else { return false }
+                      return row["work_id"] as? String == work && row["rating100"] is NSNull
+                  }), (initial["commands"] as? [Record])?.isEmpty == true
+            else { throw Failure("Unexpected initial library") }
+            try save("open", ["rust": initial, "ui": ["opened": usable(field)]])
+        }
+    }
+
+    private var rows: [XCUIElement] {
+        app.descendants(matching: .any).matching(identifier: "trove.smoke.row-title")
+            .allElementsBoundByIndex.filter { $0.isHittable }
+    }
+
+    private func matches(_ state: Record, rated: Bool) -> Bool {
+        guard let hits = state["rows"] as? [Record], hits.count == plan.titles.count,
+              hits.compactMap({ $0["title"] as? String }).sorted() == plan.titles.sorted() else { return false }
+        return hits.allSatisfy { row in
+            guard let title = row["title"] as? String, let id = works[title],
+                  row["work_id"] as? String == id else { return false }
+            if rated && title == plan.target { return row["rating100"] as? Int == plan.stars * 20 }
+            return row["rating100"] is NSNull
+        }
+    }
+
+    private var star: XCUIElement { element("trove.inspector.star.\(plan.stars)") }
+
+    private func select(_ name: String) throws {
+        let row: XCUIElement = try wait("row \(name)") { rows.first { text($0) == name } }
+        row.click()
+        let toggle = element("trove.view.inspector-toggle")
+        if toggle.exists && toggle.value as? String == "Hidden" { toggle.click() }
+    }
+
+    private func detail(_ name: String, rated: Bool, after id: String? = nil) throws -> (Record, Record) {
+        let title = element("trove.inspector.title")
+        let rating = element("trove.inspector.rating-value")
+        return try wait("detail \(name)") {
+            guard let state = try facts(plan.query), matches(state, rated: rated),
+                  let work = works[name], state["selected"] as? String == work,
+                  state["inspected"] as? String == work,
+                  let commands = state["commands"] as? [Record] else { return nil }
+            if let id {
+                guard commands.count == 1, let command = commands.first,
+                      command["id"] as? String == commandID,
+                      command["work_id"] as? String == id, command["confirmed"] as? Bool == true,
+                      command["status"] as? String == "succeeded",
+                      command["rating100"] as? Int == plan.stars * 20 else { return nil }
+            } else if !commands.isEmpty { throw Failure("Unexpected rating command") }
+            guard title.exists, rating.exists, title.isHittable, rating.isHittable, usable(star) else { return nil }
+            let shown = text(title)
+            let value = text(rating)
+            guard shown == name else { return nil }
+            var ui: Record = ["title": shown]
+            if rated && name == plan.target {
+                guard let stars = Int(value.prefix(while: { $0.isNumber })), stars == plan.stars,
+                      value == "\(stars) ★ (\(stars * 20)/100)" else { return nil }
+                ui["stars"] = stars
+            } else {
+                guard value == "Unrated" else { return nil }
+                ui["stars"] = NSNull()
+            }
+            return (state, ui)
+        }
+    }
+
+    func exercise() throws {
+        if run.launch == 1 { begin() }
+        let input = element("trove.view.search-input")
+        input.click()
+        input.typeText(plan.query)
+        let (search, titles): (Record, [String]) = try wait("search results") {
+            guard let state = try facts(plan.query), matches(state, rated: run.launch == 2) else { return nil }
+            guard (state["commands"] as? [Record])?.isEmpty == true else {
+                throw Failure("Unexpected command before selection")
+            }
+            let visible = rows.map { text($0) }
+            return visible.sorted() == plan.titles.sorted() ? (state, visible) : nil
+        }
+        if run.launch == 1 {
+            try save("search", ["rust": search, "ui": ["titles": titles]])
+            begin()
+            try select(plan.target)
+            let (before, initial) = try detail(plan.target, rated: false)
+            var ui = initial
+            ui["enabled"] = star.isEnabled
+            try save("select", ["rust": before, "ui": ui])
+            begin()
+            star.click()
+            let (after, updated) = try detail(plan.target, rated: true, after: works[plan.target])
+            try save("rate", ["rust": after, "ui": updated])
+        } else {
+            try select(plan.target)
+            let (state, restored) = try detail(plan.target, rated: true)
+            var ui = restored
+            try select(plan.neighbor)
+            let (_, adjacent) = try detail(plan.neighbor, rated: true)
+            ui["titles"] = titles
+            ui["neighbor_title"] = adjacent["title"]
+            ui["neighbor_stars"] = adjacent["stars"]
+            try save("reopen", ["rust": state, "ui": ui])
+        }
+    }
+
+    func quit() throws {
+        guard app.state == .runningForeground else { throw Failure("Smoke app lost foreground before quit") }
+        app.typeKey("q", modifierFlags: .command)
+        let exited = app.wait(for: .notRunning, timeout: 10)
+        let ui = try read("quit")?["ui_clean"] as? Bool == true
+        let library = try read("library")
+        let clean = library?["library_clean"] as? Bool == true
+        let ack = library?["ack"] as? Bool == true
+        try save("quit", ["close": ["ui_clean": ui, "library_clean": clean, "ack": ack, "exited": exited]])
+        guard ui, clean, ack, exited else { throw Failure("Incomplete cooperative quit \(run.launch)") }
+    }
+}

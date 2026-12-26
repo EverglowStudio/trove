@@ -3583,6 +3583,9 @@ final class CompactListRowCell: UICollectionViewCell {
             prepareLabels(Geometry(compact: true, widths: widths, actions: actionButtons.count))
             let title = labels[0]
             title.text = row.title
+            #if TROVE_UI_SMOKE
+            title.accessibilityIdentifier = "trove.smoke.row-title"
+            #endif
             title.font = .systemFont(ofSize: 13, weight: .medium)
             title.textColor = .label
             title.lineBreakMode = .byTruncatingTail
@@ -3656,6 +3659,9 @@ final class CompactListRowCell: UICollectionViewCell {
                 } else {
                     label.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
                 }
+                #if TROVE_UI_SMOKE
+                label.accessibilityIdentifier = "trove.smoke.row-title"
+                #endif
             } else if let fv = row.fieldValue(for: col.fieldKey) {
                 label.text = "  " + fv.value.formattedShort
                 label.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
@@ -3872,6 +3878,9 @@ final class GalleryTileCell: UICollectionViewCell {
     ) {
         currentThumbnailKey = thumbnailKey
         titleLabel.text = row.title
+        #if TROVE_UI_SMOKE
+        titleLabel.accessibilityIdentifier = "trove.smoke.row-title"
+        #endif
         badgeLabel.text = row.mediaRef?.mediaKind.rawValue.uppercased() ?? "ITEM"
         applyThumbnailImage(thumbnailImage)
         if !row.highlightedMemberIds.isEmpty {

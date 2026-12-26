@@ -48,6 +48,12 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     private func launchWorkspace() {
+        #if TROVE_UI_SMOKE
+        guard let launch = SmokeLaunch.current else { return }
+        startLaunch(configuration: .fromProcessArguments(
+            launch.arguments, savedProfile: nil, secretStore: InMemorySecretStore()
+        ))
+        #else
         let arguments = ProcessInfo.processInfo.arguments
         let saved = TroveTargetProfile.load()
         #if targetEnvironment(macCatalyst)
@@ -72,6 +78,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
         let profile = saved
         #endif
         startLaunch(configuration: .fromProcessArguments(arguments, savedProfile: profile))
+        #endif
     }
 
     /// Launches the unified Trove workspace directly for BOTH regular no-argument launches
@@ -145,6 +152,9 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
     /// Mounts a live `UiHostController` and its `WorkspaceRootViewController` into this scene's window.
     func attachHostController(_ host: UiHostController) {
         self.hostController = host
+        #if TROVE_UI_SMOKE
+        host.observeSmokeWindow()
+        #endif
         host.onErrorPresented = { [weak self] message in
             self?.presentErrorAlert(title: "Trove Error", message: message)
         }

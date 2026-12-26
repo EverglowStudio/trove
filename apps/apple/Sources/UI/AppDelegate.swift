@@ -75,6 +75,9 @@ final class TroveAppDelegate: UIResponder, UIApplicationDelegate {
             }
 
             let combined = UiCloseReport(clean: allErrors.isEmpty, errors: allErrors)
+            #if TROVE_UI_SMOKE
+            SmokeLaunch.current?.save("quit", ["ui_clean": delegates.count == 1 && combined.clean && combined.errors.isEmpty])
+            #endif
             if combined.clean {
                 #if targetEnvironment(macCatalyst)
                 if exitOnSuccess {
