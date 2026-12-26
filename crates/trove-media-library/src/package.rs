@@ -126,10 +126,9 @@ impl Package {
             let mut fields = m.map.ok_or(Error::Invalid)?;
             if cap == "lookupMetadata"
                 && let Some(key) = fields.remove("key")
+                && fields.insert("id".into(), key).is_some()
             {
-                if fields.insert("id".into(), key).is_some() {
-                    return Err(Error::Invalid);
-                }
+                return Err(Error::Invalid);
             }
             let rows = m.rows.ok_or(Error::Invalid)?;
             let required = if cap == "catalog" { "key" } else { "id" };

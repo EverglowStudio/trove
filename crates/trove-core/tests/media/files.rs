@@ -163,7 +163,7 @@ async fn handoff() {
         assert_eq!(read(&a, item, 0, item.file.size).await, bytes);
         let reverse = la.media().clips_for_file(&item.item_id).await.unwrap();
         if role == Primary {
-            assert_eq!(reverse, [clip.clone()]);
+            assert_eq!(reverse, std::slice::from_ref(clip));
         } else {
             assert!(reverse.is_empty());
         }
@@ -221,7 +221,7 @@ async fn handoff() {
         .clips_for_file(&available[0].item_id)
         .await
         .unwrap();
-    assert_eq!(ids, [clip.clone()]);
+    assert_eq!(ids, std::slice::from_ref(clip));
     let resumed = lb
         .media()
         .start(&ids[0], "tv", PlaybackStart::Resume)
@@ -250,7 +250,10 @@ async fn handoff() {
             .apply_metadata(&binding.work_id, &[candidate], &priority)
             .await
             .unwrap();
-        assert_eq!(lb.media().resume(clip).await.unwrap(), [resumed.clone()]);
+        assert_eq!(
+            lb.media().resume(clip).await.unwrap(),
+            std::slice::from_ref(&resumed)
+        );
     }
     assert_eq!(
         lb.get(binding.work_id.clone()).await.unwrap().summary.title,
@@ -288,7 +291,7 @@ async fn handoff() {
     );
     assert_eq!(
         lb.media().clip_files(&other.clip_id).await.unwrap(),
-        [main.clone()]
+        std::slice::from_ref(main)
     );
     drop(lb);
     b.close().await.unwrap();

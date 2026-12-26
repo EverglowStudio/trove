@@ -460,7 +460,7 @@ async fn sync_catalog(
     let actual = lib_b.get(work.clone()).await.unwrap();
     assert_eq!(actual.summary.title, "Original");
     assert_eq!(actual.properties[SUMMARY_PROPERTY], "Second summary");
-    assert_eq!(b.plugins().await.unwrap(), [reference.clone()]);
+    assert_eq!(b.plugins().await.unwrap(), std::slice::from_ref(&reference));
     assert_eq!(b.metadata_priority().await.unwrap(), priority);
     assert_eq!(b.season(work, "s1").await.unwrap().len(), 2);
     assert!(b.season(work, "s2").await.unwrap().is_empty());
@@ -484,7 +484,7 @@ async fn sync_catalog(
     };
     b.put_plugin(&updated).await.unwrap();
     converge(lib_a, lib_b).await;
-    assert_eq!(a.plugins().await.unwrap(), [updated.clone()]);
+    assert_eq!(a.plugins().await.unwrap(), std::slice::from_ref(&updated));
     a.remove_plugin(&updated.id).await.unwrap();
     converge(lib_a, lib_b).await;
     assert!(b.plugins().await.unwrap().is_empty());

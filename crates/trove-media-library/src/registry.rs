@@ -105,10 +105,10 @@ impl Slot {
 
     pub async fn install(&self, next: Arc<Source>, trial: Trial) -> Result<()> {
         let _exclusive = self.change.lock().await;
-        if let Some(old) = self.active.read().await.as_ref() {
-            if old.id() != next.id() || old.instance != next.instance || Arc::ptr_eq(old, &next) {
-                return Err(Error::Denied);
-            }
+        if let Some(old) = self.active.read().await.as_ref()
+            && (old.id() != next.id() || old.instance != next.instance || Arc::ptr_eq(old, &next))
+        {
+            return Err(Error::Denied);
         }
         let result = match trial {
             Trial::Catalog => next.catalog("", None).await.map(drop),

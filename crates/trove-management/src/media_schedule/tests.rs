@@ -250,7 +250,7 @@ async fn restart_racing_claims_and_duplicate_publication() {
     let s = MediaSchedule::open(&f.store, "media", &item.item_id)
         .await
         .unwrap();
-    assert_eq!(s.pending().await.unwrap(), [claim.clone()]);
+    assert_eq!(s.pending().await.unwrap(), std::slice::from_ref(&claim));
     assert_eq!(
         s.observe(&observation).await.unwrap(),
         Decision::Pending(claim.clone())
@@ -833,7 +833,7 @@ async fn rss_resume_import_and_replay() {
     low.store(true, Ordering::SeqCst);
     local.set_rss_filters(Some(720), None, false).await.unwrap();
     assert!(matches!(refresh().await, Err(Error::Conflict)));
-    assert_eq!(local.pending().await.unwrap(), [old.clone()]);
+    assert_eq!(local.pending().await.unwrap(), std::slice::from_ref(&old));
     drop(busy);
     local.set_rss_scope(RssScope::Paused).await.unwrap();
     assert!(matches!(refresh().await, Err(Error::Disabled)));
