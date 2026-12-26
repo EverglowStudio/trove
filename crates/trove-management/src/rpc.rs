@@ -1,5 +1,7 @@
 //! The typed service plugs into the host's existing authenticated Connect router.
 //! The private Unix helper admits local callers only and owns no product workers.
+mod media;
+
 use crate::{Error, Failure, Management, Result, api::*, recently_deleted::TrashScope};
 use connectrpc::{
     ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
@@ -20,6 +22,7 @@ pub struct Rpc {
     allow_lock_override: bool,
     trash_scope: Option<TrashScope>,
     workspace_scope: Option<String>,
+    media_imports: Option<media::NasImports>,
 }
 impl Rpc {
     pub fn new(management: Arc<Management>, authorize: Authorizer) -> Self {
@@ -30,6 +33,7 @@ impl Rpc {
             allow_lock_override: false,
             trash_scope: None,
             workspace_scope: None,
+            media_imports: None,
         }
     }
     pub fn with_trash_scope(mut self, scope: TrashScope) -> Self {
@@ -62,6 +66,7 @@ impl Rpc {
             allow_lock_override: true,
             trash_scope: None,
             workspace_scope: None,
+            media_imports: None,
         }
     }
 
@@ -339,6 +344,34 @@ macro_rules! external_unary {
     };
 }
 impl ManagementService for Rpc {
+    async fn list_media_imports<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, ListMediaImportsRequest>,
+    ) -> ServiceResult<impl Encodable<MediaImports> + Send + use<'a>> {
+        let request = request.to_owned_message();
+        let imports = self.authorize_import(&context, &request.workspace_id)?;
+        self.finish(
+            "list_media_imports",
+            imports.list(&self.management, request),
+        )
+        .await
+    }
+
+    async fn request_media_import<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, RequestMediaImportRequest>,
+    ) -> ServiceResult<impl Encodable<MediaImport> + Send + use<'a>> {
+        let request = request.to_owned_message();
+        let imports = self.authorize_import(&context, &request.workspace_id)?;
+        self.finish(
+            "request_media_import",
+            imports.request(&self.management, request),
+        )
+        .await
+    }
+
     async fn replica_reclamation<'a>(
         &'a self,
         context: RequestContext,
