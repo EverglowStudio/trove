@@ -355,7 +355,7 @@ impl ManagementService for Rpc {
         let imports = self.authorize_import(&context, &request.workspace_id)?;
         self.finish(
             "list_media_imports",
-            imports.list(&self.management, request),
+            Box::pin(imports.list(&self.management, request)),
         )
         .await
     }
@@ -369,7 +369,7 @@ impl ManagementService for Rpc {
         let imports = self.authorize_import(&context, &request.workspace_id)?;
         self.finish(
             "request_media_import",
-            imports.request(&self.management, request),
+            Box::pin(imports.request(&self.management, request)),
         )
         .await
     }
@@ -403,7 +403,7 @@ impl ManagementService for Rpc {
         media_feed_admin,
         MediaFeedAdminInput,
         MediaFeedAdminReceipt,
-        media_feed::admin
+        |management, request| Box::pin(media_feed::admin(management, request))
     );
 
     local_admin_unary!(
