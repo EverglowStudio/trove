@@ -7,7 +7,8 @@ use tokio::{
     time::timeout,
 };
 use trove_ffi::{
-    LibraryError, LibraryLocation, NasImportPhase, TroveLibrary, TroveMediaBrowser, WorkPriority,
+    LibraryError, LibraryLocation, NasImportPhase, TroveLibrary, TroveMediaBrowser, TroveUiApp,
+    WorkPriority,
 };
 use trove_management::media_schedule::{ImportState, LocalRss, MediaSchedule, RssScope};
 use weft_core::CancellationToken;
@@ -16,7 +17,7 @@ use weft_core::CancellationToken;
 #[path = "../library_media_support/mod.rs"]
 mod support;
 
-async fn serve(listener: TcpListener, data: Vec<u8>) {
+async fn serve(listener: TcpListener, data: Vec<u8>, discovery_only: bool) {
     let addr = listener.local_addr().unwrap();
     let len = data.len();
     let mut body = "<rss><channel>".to_string();
@@ -45,6 +46,9 @@ async fn serve(listener: TcpListener, data: Vec<u8>) {
                 )
                 .await
                 .unwrap();
+            if discovery_only {
+                return;
+            }
         } else {
             assert!(request.starts_with("get /e2 "));
             let end = size - 1;
@@ -53,6 +57,105 @@ async fn serve(listener: TcpListener, data: Vec<u8>) {
             connection.write_all(&data[..size]).await.unwrap();
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_management_revocation_blocks_nas_imports_but_keeps_browsing() {
+    let h = support::Harness::open().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/feed", listener.local_addr().unwrap());
+    let server = tokio::spawn(timeout(super::WAIT, serve(listener, vec![0; 8192], true)));
+    let store = &h.host.management().store;
+    let sub = LocalRss::approve(store, WORKSPACE, "Series".into(), url, RssScope::All)
+        .await
+        .unwrap();
+    let feed = MediaSchedule::open(store, WORKSPACE, &sub).await.unwrap();
+    let stop = CancellationToken::new();
+    feed.set_rss_imports(true).await.unwrap();
+    feed.refresh_rss_calendar(&stop).await.unwrap();
+    server.await.unwrap().unwrap();
+    trove_core::library::Library::local(h.host.files().owner(), WORKSPACE)
+        .media()
+        .initialize()
+        .await
+        .unwrap();
+    let pair = pair_with_consumer(&h.host, h.temporary.path(), Some(stop.clone())).await;
+    let local = TroveLibrary::from_host(pair.mac.clone(), WORKSPACE.into(), LibraryLocation::Local)
+        .await
+        .unwrap();
+    let app = TroveUiApp::from_library(local.clone(), "local".into(), None).unwrap();
+    app.set_management_authorization(true, true, None)
+        .await
+        .unwrap();
+    let browser = app.online_media().await.unwrap().unwrap();
+    let panel = browser
+        .paired_imports("authority".into(), MANAGEMENT.into())
+        .await
+        .unwrap();
+    let mut stream = panel.states();
+    let page = stream.next().await.unwrap().unwrap();
+    assert_eq!(page.episodes.len(), 2);
+    assert_eq!(page.episodes[0].phase, NasImportPhase::Available);
+
+    app.set_management_authorization(true, false, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        panel.clone().request(page.revision, 0).await,
+        Err(LibraryError::Closed)
+    );
+    assert_eq!(panel.clone().reload().await, Err(LibraryError::Closed));
+    assert!(timeout(super::WAIT, stream.next()).await.unwrap().is_none());
+    let candidates = LocalRss::import_candidates(store, WORKSPACE).await.unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert!(
+        candidates
+            .iter()
+            .all(|row| row.state == ImportState::Available)
+    );
+    browser
+        .paired_files("authority".into(), true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        browser
+            .paired_imports("authority".into(), MANAGEMENT.into())
+            .await,
+        Err(LibraryError::PermissionDenied)
+    ));
+    app.revoke_online_media().await.unwrap();
+    let fresh = app.online_media().await.unwrap().unwrap();
+    assert!(matches!(
+        fresh
+            .paired_imports("authority".into(), MANAGEMENT.into())
+            .await,
+        Err(LibraryError::PermissionDenied)
+    ));
+    let standalone = TroveMediaBrowser::new(local.clone());
+    assert!(matches!(
+        standalone
+            .paired_imports("authority".into(), MANAGEMENT.into())
+            .await,
+        Err(LibraryError::PermissionDenied)
+    ));
+    standalone.close().await;
+
+    app.set_management_authorization(true, true, None)
+        .await
+        .unwrap();
+    let reopened = fresh
+        .paired_imports("authority".into(), MANAGEMENT.into())
+        .await
+        .unwrap();
+    reopened.close().await;
+    fresh.paired_files("authority".into(), true).await.unwrap();
+    assert!(app.close().await.clean);
+    drop((stream, panel, browser, standalone, reopened, fresh, app));
+    support::drained(&local.close().await, false);
+    drop(local);
+    stop.cancel();
+    pair.close().await;
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -68,7 +171,10 @@ async fn nas_download_is_scoped_and_reopens_from_the_authority() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/feed", listener.local_addr().unwrap());
     let data = bytes.clone();
-    let server = tokio::spawn(timeout(Duration::from_secs(55), serve(listener, data)));
+    let server = tokio::spawn(timeout(
+        Duration::from_secs(55),
+        serve(listener, data, false),
+    ));
     let store = &h.host.management().store;
     let sub = LocalRss::approve(store, WORKSPACE, "Series".into(), url, RssScope::All)
         .await
@@ -82,7 +188,11 @@ async fn nas_download_is_scoped_and_reopens_from_the_authority() {
     let local = TroveLibrary::from_host(pair.mac.clone(), WORKSPACE.into(), LibraryLocation::Local)
         .await
         .unwrap();
-    let browser = TroveMediaBrowser::new(local.clone());
+    let app = TroveUiApp::from_library(local.clone(), "local".into(), None).unwrap();
+    app.set_management_authorization(true, true, None)
+        .await
+        .unwrap();
+    let browser = app.online_media().await.unwrap().unwrap();
     assert!(matches!(
         browser
             .paired_imports(
@@ -174,7 +284,8 @@ async fn nas_download_is_scoped_and_reopens_from_the_authority() {
     assert!(stream.next().await.is_none());
     service.close().await;
     browser.close().await;
-    drop((stream, service, play, media, browser));
+    assert!(app.close().await.clean);
+    drop((stream, service, play, media, browser, app));
     support::drained(&local.close().await, false);
     drop(local);
     stop.cancel();
