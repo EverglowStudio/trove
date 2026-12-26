@@ -1,5 +1,5 @@
 use super::*;
-use crate::media_schedule::{LocalRss, MediaSchedule, RssScope};
+use crate::media_schedule::{LocalRss, MediaSchedule};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -29,26 +29,6 @@ enum Command {
     },
 }
 
-fn preview(title: &str, raw: &str) -> Result<String> {
-    let invalid = Error::Invalid("invalid RSS source");
-    let url = reqwest::Url::parse(raw).map_err(|_| invalid.clone())?;
-    if title.trim().is_empty()
-        || title.len() > 256
-        || title.chars().any(char::is_control)
-        || raw.len() > 2048
-        || raw.chars().any(char::is_control)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-        || url.query().is_some()
-        || !(url.scheme() == "https"
-            || (url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))))
-    {
-        return Err(invalid);
-    }
-    Ok(url.origin().ascii_serialization())
-}
-
 pub(super) async fn admin(
     management: Arc<Management>,
     request: MediaFeedAdminInput,
@@ -70,17 +50,6 @@ pub(super) async fn admin(
     };
     active()?;
     let store = &management.store;
-    // Serialize local grant edits across socket connections. Refresh rechecks
-    // its grant after I/O and must allow revocation while the feed is pending.
-    static EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _edit = match command {
-        Command::Preview { .. } | Command::Refresh { .. } => None,
-        _ => tokio::select! {
-            biased;
-            _ = stop.cancelled() => return Err(Error::Fenced),
-            guard = EDIT.lock() => Some(guard),
-        },
-    };
     let mut reply = MediaFeedAdminReceipt::default();
     match command {
         Command::Preview {
@@ -90,7 +59,7 @@ pub(super) async fn admin(
         } => {
             crate::store::text(&workspace_id, 256)?;
             reply.action = "preview".into();
-            reply.origin = preview(&title, &url)?;
+            reply.origin = LocalRss::preview(&title, &url)?;
             reply.scope = "all_episodes_on_request".into();
         }
         Command::Approve {
@@ -98,18 +67,9 @@ pub(super) async fn admin(
             title,
             url,
         } => {
-            reply.origin = preview(&title, &url)?;
+            reply.origin = LocalRss::preview(&title, &url)?;
             active()?;
-            let existing = LocalRss::list(store, &workspace_id).await?;
-            active()?;
-            let subscription =
-                LocalRss::approve(store, &workspace_id, title, url, RssScope::All).await?;
-            if existing.iter().any(|source| source.id == subscription) {
-                return Err(Error::Conflict);
-            }
-            let schedule = MediaSchedule::open(store, &workspace_id, &subscription).await?;
-            active()?;
-            schedule.set_rss_imports(true).await?;
+            let subscription = LocalRss::approve_imports(store, &workspace_id, title, url).await?;
             reply.action = "approve".into();
             reply.subscription = subscription;
             reply.scope = "all_episodes_on_request".into();

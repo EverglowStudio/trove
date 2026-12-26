@@ -157,6 +157,13 @@ impl RssScope {
 }
 
 impl LocalRss {
+    pub(crate) fn preview(title: &str, url: &str) -> Result<String> {
+        if title.trim().is_empty() || title.len() > 256 || title.chars().any(char::is_control) {
+            return Err(Error::Invalid("invalid series title"));
+        }
+        Ok(endpoint(url)?.origin().ascii_serialization())
+    }
+
     /// Explicit local action. Repeating approval never resumes a paused feed.
     pub async fn approve(
         store: &ManagementStore,
@@ -165,13 +172,33 @@ impl LocalRss {
         url: String,
         scope: RssScope,
     ) -> Result<String> {
+        Self::install(store, workspace, title, url, scope, false).await
+    }
+
+    /// This grant is created once. Reapproving a disabled grant must never
+    /// reinstate its manual authority, even across concurrent socket calls.
+    pub(crate) async fn approve_imports(
+        store: &ManagementStore,
+        workspace: &str,
+        title: String,
+        url: String,
+    ) -> Result<String> {
+        Self::install(store, workspace, title, url, RssScope::All, true).await
+    }
+
+    async fn install(
+        store: &ManagementStore,
+        workspace: &str,
+        title: String,
+        url: String,
+        scope: RssScope,
+        manual: bool,
+    ) -> Result<String> {
         if cfg!(target_os = "tvos") {
             return Err(Error::Disabled);
         }
+        Self::preview(&title, &url)?;
         let title = title.trim().to_owned();
-        if title.is_empty() || title.len() > 256 || title.chars().any(char::is_control) {
-            return Err(Error::Invalid("invalid series title"));
-        }
         let url = endpoint(&url)?.to_string();
         let mut prefs = Preferences::online_only();
         scope.apply(&mut prefs, &[])?;
@@ -207,6 +234,9 @@ impl LocalRss {
             }
             if state.rss.is_some() {
                 binding(state, item)?;
+                if manual {
+                    return Err(Error::Conflict);
+                }
             } else {
                 state.revision = item.revision;
                 state.rss = Some(Grant {
@@ -216,7 +246,7 @@ impl LocalRss {
                     next_poll_ms: None,
                     highest: Default::default(),
                     calendar: vec![],
-                    manual_imports: None,
+                    manual_imports: manual.then(id),
                     imports: vec![],
                 });
                 state.preferences = Some(prefs);
