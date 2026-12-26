@@ -4,7 +4,6 @@ import Darwin
 import Foundation
 import TroveFfiApple
 import UIKit
-import WeftMediaApple
 import XCTest
 @testable import Trove
 
@@ -150,7 +149,7 @@ final class DualPlaybackSoak: XCTestCase {
         }
         let elapsed = ProcessInfo.processInfo.systemUptime - closing
         let released = stages.allSatisfy {
-            $0.videoBackend == nil && $0.videoBridge == nil && $0.mediaSession == nil
+            $0.videoBackend == nil && $0.mediaSession == nil
                 && $0.videoSurfaceView.videoLayer == nil && $0.unacknowledgedRetainedResources.isEmpty
                 && host.pendingMediaStageWork(paneId: $0.paneId).isEmpty && !host.hasMediaStageDriver(paneId: $0.paneId)
         } && left == nil && right == nil
@@ -199,11 +198,11 @@ final class DualPlaybackSoak: XCTestCase {
 
     private func bind(_ stage: MediaStageViewController, host: UiHostController) async throws {
         let session = try XCTUnwrap(stage.mediaSession)
-        try await waitFor("Missing real libmpv playback or selected audio in \(stage.paneId)") {
+        try await waitFor("Missing real liberika playback or selected audio in \(stage.paneId)") {
             let state = session.snapshot()
             guard let audio = state.observedAudioTrack, let caps = state.capabilities else { return false }
             return state.phase == .playing && state.presentedReports > 0 && (state.observedPositionUs ?? 0) > 0
-                && caps.backend == "libmpv" && caps.output == "CAMetalLayer (ANGLE Metal)"
+                && caps.backend == "liberika" && caps.output == "Metal"
                 && caps.tracks.contains { $0.kind == .audio && $0.id == audio }
         }
         let state = session.snapshot()
@@ -264,7 +263,10 @@ final class DualPlaybackSoak: XCTestCase {
                 host.clearAudioEventLog()
                 await host.dispatchWorkspace(.focusPane(tabId: tab, paneId: panes[next]))
                 await host.dispatchWorkspace(.activateAudioPane(tabId: tab, paneId: panes[next]))
-                try await waitFor("Audio transfer timed out at \(tick)s") { host.audioEventLog.count >= 2 }
+                try await waitFor("Audio transfer timed out at \(tick)s") {
+                    host.audioEventLog.count >= 2 && backends[owner].acknowledgedAudio?.muted == true
+                        && backends[next].acknowledgedAudio?.muted == false
+                }
                 let expected: [AudioDirectiveEvent] = [
                     .muteAudioPane(paneId: panes[owner]),
                     .applyAudioState(paneId: panes[next], volume: volume, effectiveMuted: false)
@@ -273,8 +275,8 @@ final class DualPlaybackSoak: XCTestCase {
                             "Incorrect focus or mute/apply order at \(tick)s")
                 owner = next
             }
-            let a = await backends[0].nativeAudioState()
-            let b = await backends[1].nativeAudioState()
+            let a = try XCTUnwrap(backends[0].acknowledgedAudio)
+            let b = try XCTUnwrap(backends[1].acknowledgedAudio)
             let states = sessions.map { $0.snapshot() }
             let resident = try rss()
             let elapsed = ProcessInfo.processInfo.systemUptime - start

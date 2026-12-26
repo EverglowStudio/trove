@@ -758,7 +758,6 @@ enum UiHostError: Error, LocalizedError, Sendable {
 final class UiHostController {
     let appDriver: any UiAppDriver
     let library: TroveLibrary?
-    #if TROVE_LIBERIKA
     private(set) var onlineMedia: TroveMediaBrowser?
 
     private func bindOnlineMedia() async {
@@ -770,7 +769,6 @@ final class UiHostController {
             if !isBackgrounded { try await available?.subscriptions().startScheduler() }
         } catch { recordError(error) }
     }
-    #endif
     let uiApp: TroveUiApp?
     let launchConfiguration: TroveLaunchConfiguration?
 
@@ -1138,9 +1136,7 @@ final class UiHostController {
         }
         permissionsInitialized = true
         startCoreStreamsOnce()
-        #if TROVE_LIBERIKA
         await bindOnlineMedia()
-        #endif
         await verifyInitialConnectionIfNeeded()
         if reloadCatalog {
             await reloadViewsCatalog()
@@ -4051,9 +4047,7 @@ final class UiHostController {
             )
             let decoded = try UiJson.decode(TargetStatusSnapshot.self, from: json)
             applyTargetStatus(decoded)
-            #if TROVE_LIBERIKA
             await bindOnlineMedia()
-            #endif
 
             // P0-2: Immediately detach & close any live management handle that is no longer authorized!
             let mustDetach: Bool
@@ -4082,9 +4076,7 @@ final class UiHostController {
             let json = try await appDriver.setReadOnlyCeiling(readOnly: readOnly)
             let decoded = try UiJson.decode(TargetStatusSnapshot.self, from: json)
             applyTargetStatus(decoded)
-            #if TROVE_LIBERIKA
             await bindOnlineMedia()
-            #endif
             for (sessionId, driver) in viewDrivers {
                 if let env = try? await driver.setReadOnlyCeiling(readOnly: readOnly) {
                     applyViewEnvelope(sessionId: sessionId, envelope: env)
@@ -4103,9 +4095,7 @@ final class UiHostController {
             let json = try await appDriver.setWriteAuthorization(canWriteViews: canWriteViews)
             let decoded = try UiJson.decode(TargetStatusSnapshot.self, from: json)
             applyTargetStatus(decoded)
-            #if TROVE_LIBERIKA
             await bindOnlineMedia()
-            #endif
             for (sessionId, driver) in viewDrivers {
                 if let env = try? await driver.setWriteAuthorization(canWriteViews: canWriteViews) {
                     applyViewEnvelope(sessionId: sessionId, envelope: env)
@@ -4803,7 +4793,7 @@ final class UiHostController {
     private func executeWorkspaceWorkDirective(_ directive: WorkspaceWorkDirective) async throws {
         switch directive {
         case let .muteAudioPane(paneId):
-            // 3A-P1-3: Strictly await native libmpv mute completion BEFORE any subsequent apply_audio_state directive!
+            // 3A-P1-3: Strictly await native liberika mute completion BEFORE any subsequent apply_audio_state directive!
             audioEventLog.append(.muteAudioPane(paneId: paneId))
             if let participant = mediaParticipants[paneId]?.value {
                 await participant.applyMuteAudioImmediately()
@@ -5124,9 +5114,7 @@ final class UiHostController {
     /// thumbnails, and detaches/drains all protected media surfaces on authorization revocation.
     func handleAuthorizationRevoked(reason: String) async {
         isAuthorizationRevoked = true
-        #if TROVE_LIBERIKA
         onlineMedia = nil
-        #endif
         discardAdjacentImages()
         mediaStageSnapshots.removeAll()
         // A concurrent close can unregister a pane at the first suspension point.
@@ -5179,9 +5167,7 @@ final class UiHostController {
         for participant in participantsToDetach.values {
             await participant.stopAudioTrackImmediately()
         }
-        #if TROVE_LIBERIKA
         do { try await uiApp?.revokeOnlineMedia() } catch { recordError(error) }
-        #endif
         for (_, driver) in oldViewDrivers {
             _ = try? await driver.close()
         }
@@ -5304,9 +5290,7 @@ final class UiHostController {
     /// Called on `sceneDidEnterBackground`: pauses all mounted media stages and withdraws active audio.
     func pauseAllMediaForBackground() async {
         isBackgrounded = true
-        #if TROVE_LIBERIKA
         do { try await onlineMedia?.subscriptions().stopScheduler() } catch { recordError(error) }
-        #endif
         for participant in mediaParticipants.values {
             if let p = participant.value {
                 p.pauseMediaFromWorkspace()
@@ -5323,9 +5307,7 @@ final class UiHostController {
     func restoreFromBackgroundPaused() async {
         guard !Task.isCancelled, !isClosed, closeTask == nil, !isAuthorizationRevoked else { return }
         isBackgrounded = false
-        #if TROVE_LIBERIKA
         await bindOnlineMedia()
-        #endif
         for participant in mediaParticipants.values {
             participant.value?.pauseMediaFromWorkspace()
         }

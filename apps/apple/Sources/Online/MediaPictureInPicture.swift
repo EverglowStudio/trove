@@ -1,4 +1,3 @@
-#if TROVE_LIBERIKA
 import AVKit
 import UIKit
 
@@ -127,4 +126,3 @@ final class MediaPictureInPicture: NSObject, @MainActor AVPictureInPictureContro
         completion()
     }
 }
-#endif

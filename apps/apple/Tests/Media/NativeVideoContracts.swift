@@ -1,4 +1,4 @@
-#if TROVE_LIBERIKA && !os(tvOS)
+#if !os(tvOS)
 import TroveFfiApple
 import UIKit
 import XCTest

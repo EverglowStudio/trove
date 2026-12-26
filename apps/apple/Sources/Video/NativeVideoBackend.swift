@@ -1,4 +1,3 @@
-#if TROVE_LIBERIKA
 import AVFAudio
 import TroveFfiApple
 import UIKit
@@ -22,6 +21,7 @@ final class NativeVideoBackend {
     private var link: CADisplayLink?
     private var audioUpdate: Task<Bool, Never>?
     private var drain: Task<MediaCloseResult, Error>?
+    private(set) var acknowledgedAudio: (muted: Bool, volume: Double)?
     let layer: CAMetalLayer
 
     private init(presenter: TroveMetalPresenter, layer: CAMetalLayer,
@@ -85,6 +85,7 @@ final class NativeVideoBackend {
             }
             do {
                 try await presenter.setAudio(muted: muted, volume: volume)
+                acknowledgedAudio = (muted, volume)
                 return true
             } catch {
                 if drain == nil { onError(error) }
@@ -118,4 +119,3 @@ private extension VideoSurface.SurfaceView {
         return (UInt32(max(1, bounds.width * scale)), UInt32(max(1, bounds.height * scale)), Double(scale))
     }
 }
-#endif

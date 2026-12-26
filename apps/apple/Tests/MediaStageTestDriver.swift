@@ -3,7 +3,6 @@ import CryptoKit
 import Foundation
 import TroveFfiApple
 import UIKit
-import WeftMediaApple
 @testable import Trove
 
 /// Test-only held byte lease ensuring allocated data outlives its work slot and frees before accounting.
@@ -81,7 +80,7 @@ private struct StageTestExplicitVideoIntent {
     let source: SourceDescriptor
 }
 
-/// Test-only media stage driver wrapping real Rust `TroveMediaSession`, `MPVVideoBackend`,
+/// Test-only media stage driver wrapping real Rust `TroveMediaSession`, `NativeVideoBackend`,
 /// `ImagePresentation`, `LibraryImagePresentation`, `ComicPresentation`, `LibraryPresentation`,
 /// and `TroveLibraryVideoProbe` for fixture-driven integration & measurement contract tests.
 @MainActor
@@ -93,7 +92,7 @@ final class MediaStageTestDriver: ObservableObject, VideoControlsSession {
     @Published private(set) var hasBytes = false
     @Published private(set) var hostError: String?
     @Published private(set) var selectionKind = MediaSelectionKind.source
-    @Published private(set) var video: MPVVideoBackend?
+    @Published private(set) var video: NativeVideoBackend?
     @Published private(set) var sourceCloseResult: SourceCloseResult?
     @Published private(set) var image: ImagePresentation?
     @Published private(set) var comic: ComicPresentation?
@@ -129,9 +128,7 @@ final class MediaStageTestDriver: ObservableObject, VideoControlsSession {
     private var readWork: Task<Void, Never>?
     private var readHandle: TroveMediaReadTask?
     private var held: StageTestHeldBytes?
-    private var videoBridge: TroveVideoBridge?
-    private var backendStream: UniFfiStream<BackendRequest>?
-    private var backendReader: Task<Void, Never>?
+    let videoSurface = VideoSurface.SurfaceView()
     private var sourceCloseTask: Task<SourceCloseResult, Never>?
     private var transition: Task<Void, Never>?
     private var wantsOpen = false
@@ -662,22 +659,12 @@ final class MediaStageTestDriver: ObservableObject, VideoControlsSession {
         case let .comic(format):
             comic = ComicPresentation(media: opened, format: format) { [weak self] error in self?.recordRendererError(error) }
         case .video:
-            let bridge = TroveVideoBridge(session: opened) { [weak self] error in self?.recordRendererError(error) }
-            let backend = MPVVideoBackend(bridge: bridge)
-            let requests = try opened.attachBackend()
-            videoBridge = bridge
-            video = backend
-            backendStream = requests
-            backendReader = Task { [weak self] in
-                do {
-                    for try await request in requests { backend.apply(try bridge.request(request)) }
-                } catch {
-                    self?.recordRendererError(error)
-                    if let close = try? opened.command(command: .close), let request = try? bridge.request(close) {
-                        backend.apply(request)
-                    }
-                }
+            let backend = try await NativeVideoBackend.open(session: opened, surface: videoSurface) { [weak self] error in
+                self?.recordRendererError(error)
             }
+            video = backend
+            guard shouldAttachMedia else { return }
+            backend.mount()
         }
     }
 
@@ -737,28 +724,24 @@ final class MediaStageTestDriver: ObservableObject, VideoControlsSession {
             do { try await comic.close() } catch { host.append(error: error) }
             self.comic = nil
         }
-        do {
-            if let close = try session?.command(command: .close), let bridge = videoBridge {
-                video?.apply(try bridge.request(close))
-            }
-        } catch { host.append(error: error) }
+        if video == nil {
+            do { _ = try session?.command(command: .close) }
+            catch { host.append(error: error) }
+        }
         readHandle?.cancel()
         await readWork?.value
         releaseBytes()
-        await backendReader?.value
-        let backend = await video?.waitUntilClosed()
-        do { try await backendStream?.close() } catch { host.append(error: error) }
-        if let backend, !backend.acknowledged {
-            return .collected(media: nil, backend: backend, host: host, complete: false)
-        }
-        backendReader = nil
-        backendStream = nil
-        video = nil
-        videoBridge = nil
         var media: MediaCloseResult?
-        do { media = try await session?.close() } catch { host.append(error: error) }
+        do {
+            if let video {
+                media = try await video.close()
+                self.video = nil
+            } else {
+                media = try await session?.close()
+            }
+        } catch { host.append(error: error) }
         guard !hadSource || media != nil else {
-            return .collected(media: nil, backend: backend, host: host, complete: false)
+            return .collected(media: nil, host: host, complete: false)
         }
         do { try await libraryMedia?.close() }
         catch let error as LibraryError {
@@ -773,7 +756,7 @@ final class MediaStageTestDriver: ObservableObject, VideoControlsSession {
         libraryMedia = nil
         readHandle = nil
         readWork = nil
-        return SourceCloseResult.collected(media: media, backend: backend, host: host, complete: true)
+        return SourceCloseResult.collected(media: media, host: host, complete: true)
     }
 
     private func closeLibraryRuntime() async throws {

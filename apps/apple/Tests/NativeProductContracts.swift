@@ -8,7 +8,7 @@ import XCTest
 /// Actual product owners and a real window. Screen paint and audible output are
 /// observed separately; a playing flag or track label cannot prove either.
 @MainActor
-final class MPVProductContracts: XCTestCase {
+final class NativeProductContracts: XCTestCase {
     private var model: MediaStageTestDriver?
     private var window: UIWindow?
 
@@ -42,7 +42,7 @@ final class MPVProductContracts: XCTestCase {
         window.makeKeyAndVisible()
         self.window = window
         model.choose(url)
-        try await eventually { !model.transitioning && model.state?.capabilities?.backend == "libmpv" }
+        try await eventually { !model.transitioning && model.state?.capabilities?.backend == "liberika" }
         XCTAssertTrue(model.isOpen)
         XCTAssertNil(model.hostError)
         XCTAssertNil(model.state?.error)
@@ -59,11 +59,10 @@ final class MPVProductContracts: XCTestCase {
         let backgroundReport = try XCTUnwrap(model.sourceCloseResult)
         try backgroundReport.requireSuccess()
         XCTAssertTrue(backgroundReport.complete)
-        try XCTUnwrap(backgroundReport.media).requireSuccess()
-        let backgroundBackendReport = try XCTUnwrap(backgroundReport.backend)
-        XCTAssertTrue(backgroundBackendReport.acknowledged)
-        let observed = await backend.waitUntilClosed()
-        let repeated = await backend.waitUntilClosed()
+        let backgroundBackendReport = try XCTUnwrap(backgroundReport.media)
+        try backgroundBackendReport.requireSuccess()
+        let observed = try await backend.close()
+        let repeated = try await backend.close()
         XCTAssertEqual(observed, backgroundBackendReport)
         XCTAssertEqual(repeated, backgroundBackendReport)
         XCTAssertNil(model.hostError)
@@ -80,7 +79,7 @@ final class MPVProductContracts: XCTestCase {
 
         model.setActive(true)
         try await eventually {
-            !model.transitioning && model.isOpen && model.state?.capabilities?.backend == "libmpv"
+            !model.transitioning && model.isOpen && model.state?.capabilities?.backend == "liberika"
         }
         let reopenedBackend = try XCTUnwrap(model.video)
         XCTAssertFalse(reopenedBackend === backend)
@@ -100,9 +99,8 @@ final class MPVProductContracts: XCTestCase {
         try finalReport.requireSuccess()
         XCTAssertTrue(finalReport.complete)
         try XCTUnwrap(finalReport.media).requireSuccess()
-        XCTAssertTrue(try XCTUnwrap(finalReport.backend).acknowledged)
-        let finalBackendReport = await reopenedBackend.waitUntilClosed()
-        XCTAssertEqual(finalBackendReport, finalReport.backend)
+        let finalBackendReport = try await reopenedBackend.close()
+        XCTAssertEqual(finalBackendReport, finalReport.media)
         XCTAssertNil(model.hostError)
         XCTAssertNil(model.video)
         XCTAssertFalse(model.isOpen)
@@ -119,7 +117,7 @@ final class MPVProductContracts: XCTestCase {
     private struct Input: Decodable { let path: String; let sha256: String }
     private enum InputError: Error { case changed }
     private func fixture(_ name: String) throws -> URL {
-        let manifest = try XCTUnwrap(ProcessInfo.processInfo.environment["TROVE_MPV_PRODUCT_MANIFEST"])
+        let manifest = try XCTUnwrap(ProcessInfo.processInfo.environment["TROVE_MEDIA_PRODUCT_MANIFEST"])
         let inputs = try JSONDecoder().decode([String: Input].self, from: Data(contentsOf: URL(fileURLWithPath: manifest)))
         let input = try XCTUnwrap(inputs[name])
         let url = URL(fileURLWithPath: input.path)
@@ -128,7 +126,7 @@ final class MPVProductContracts: XCTestCase {
         while let bytes = try file.read(upToCount: 256 * 1024), !bytes.isEmpty { hash.update(data: bytes) }
         try file.close()
         guard hash.finalize().map({ String(format: "%02x", $0) }).joined() == input.sha256 else {
-            XCTFail("MPV fixture bytes do not match the fixed manifest")
+            XCTFail("Native fixture bytes do not match the fixed manifest")
             throw InputError.changed
         }
         return url
@@ -144,7 +142,7 @@ final class MPVProductContracts: XCTestCase {
         window.makeKeyAndVisible()
         self.window = window
         model.choose(url)
-        try await eventually { !model.transitioning && model.state?.capabilities?.backend == "libmpv" }
+        try await eventually { !model.transitioning && model.state?.capabilities?.backend == "liberika" }
         XCTAssertNil(model.hostError)
         XCTAssertNil(model.state?.error)
         XCTAssertTrue(model.state?.capabilities?.tracks.contains(where: { $0.kind == .audio }) == true)
@@ -154,7 +152,7 @@ final class MPVProductContracts: XCTestCase {
                 && (model.state?.presentedReports ?? 0) > 0
         }
         model.videoCommand(.pause)
-        try await eventually { model.state?.phase == .paused && model.state?.observedRate == 0 }
+        try await eventually { model.state?.phase == .paused }
         let generation = try XCTUnwrap(model.state).generation
         model.videoCommand(.seek(positionUs: 2_000_000))
         model.videoCommand(.seek(positionUs: 250_000))
@@ -178,17 +176,16 @@ final class MPVProductContracts: XCTestCase {
         // A close observer is disposable; the accepted product/native close is not.
         model.videoCommand(.seek(positionUs: 1_500_000))
         model.setOpen(false)
-        let observer = Task { await backend.waitUntilClosed() }
+        let observer = Task { try await backend.close() }
         observer.cancel()
         try await eventually { !model.transitioning && model.sourceCloseResult != nil }
         let report = try XCTUnwrap(model.sourceCloseResult)
         try report.requireSuccess()
         XCTAssertTrue(report.complete)
-        XCTAssertTrue(try XCTUnwrap(report.backend).acknowledged)
-        let observed = await observer.value
-        let repeated = await backend.waitUntilClosed()
-        XCTAssertEqual(observed, report.backend)
-        XCTAssertEqual(repeated, report.backend)
+        let observed = try await observer.value
+        let repeated = try await backend.close()
+        XCTAssertEqual(observed, report.media)
+        XCTAssertEqual(repeated, report.media)
         XCTAssertNil(model.video)
         XCTAssertFalse(model.isOpen)
         let state = try XCTUnwrap(model.state)
@@ -206,7 +203,7 @@ final class MPVProductContracts: XCTestCase {
         let deadline = ContinuousClock.now + .seconds(15)
         while !predicate() {
             guard ContinuousClock.now < deadline else {
-                XCTFail("Timed out waiting for actual MPV product state", file: file, line: line)
+                XCTFail("Timed out waiting for native playback state", file: file, line: line)
                 throw VideoFixture.FixtureError.timeout
             }
             try await Task.sleep(for: .milliseconds(10))

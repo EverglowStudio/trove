@@ -1,18 +1,13 @@
 # Trove Apple media host
 
-This SwiftUI host consumes the actual shared `trove-ffi` media session. Tuist
-declares iPhone, iPad and Mac Catalyst destinations in one project. The page opens
-a versioned native file, shows its Rust identity/size/state/budget, reads at most
-256 KiB, explicitly releases bytes, and closes/reopens the source. The default
-sample is 384 KiB and contains Unicode text; Choose File opens an actual selected
-file under a retained security scope. A filesystem path is never a CAS hash.
+The UIKit host consumes the shared Rust media session through `TroveFfiApple`.
+The `Trove` scheme targets iPhone, iPad and Mac Catalyst. The `TroveTV` scheme
+targets Apple TV. Both use the same Rust liberika player and Metal presenter.
+Local video panes mount the presenter through `NativeVideoBackend`. Online
+playback uses the shared Online controllers, including on Apple TV.
 
-Generic sources remain source-only and show Rust `Opening`. Images are routed
-before backend attachment for image pipeline's exclusive ImageSession ownership. Video
-attaches Weft's sole `MPVVideoBackend` and its ANGLE Metal `CAMetalLayer`, with
-play/pause/seek/rate and track controls. Only actual backend observations advance
-Rust playback state. See [video contracts, executed scope and central commands](VIDEO.md).
-Format support follows the actual source and backend; hardware decode is not measured.
+Rust selects the reader and owns playback state. Images and archives use
+their own readers. See the [video contracts and fixture requirements](VIDEO.md).
 
 The app's `NSLocalNetworkUsageDescription` explains access to an existing paired
 Library on the local network. Pairing and operating-system permission remain
@@ -73,10 +68,8 @@ an existing read. This is a stat observation, not a cryptographic content versio
 
 ## Central build
 
-Run from the integrated Trove root after the coordinator publishes and pins the
-MPV-containing Weft revision and updates the lockfile. All platform dependencies
-must use that one full revision and the fixed native binary/header closure.
-Source-only retirement changes require central build and runtime validation.
+Run from the integrated Trove root with the pinned Weft revision and prepared
+native dependencies. Generate the Rust package before building the app.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target"
@@ -110,12 +103,12 @@ graph, runtime/macros/generator and UniFFI gitlink, exact Rust inputs and genera
 package hashes. Swift sources, Tuist manifests and orchestration scripts are
 separately hashed during the app build. A mismatch records specific input paths
 and fails; Tuist `Derived/` files are generated output, not source input.
-The shared Apple package is staged at `apps/apple/.build/WeftMedia` from
-`apple/WeftMedia` in that same Cargo-resolved Weft source. Its manifest and source
-hashes participate in the build guard; no worker/probe path is fixed in the project.
+Use `bindings --tvos` to include Apple TV device and simulator slices. Build
+the TV host with `build --platform tvos-simulator` or `build --platform tvos`.
+The app consumes a single generated package for all destinations.
 
 XCFramework slices and app/embedded framework Mach-O platforms must match
-`IOSSIMULATOR` or `MACCATALYST`. Linked-library inspection must find
+the selected destination. Linked-library inspection must find
 `trove_ffiFFI.framework`. Successful compilation is distinct from actual runtime:
 the script never signs, installs or launches and reports `runtime: not run`.
 Evidence is `.artifacts/apple/evidence/`; generated artifacts never enter Git.
@@ -283,37 +276,3 @@ fail the relevant tests rather than skipping them. New Library waits remain 20
 seconds; existing media UI waits remain 15 seconds and its renderer/decode contracts
 are unchanged. These are contract sources for centralized execution, not an
 implementation-worker build, test or UI result.
-
-
-## Native libmpv video
-
-The sole video backend is `MPVVideoBackend` with the existing typed Rust source and
-read budgets. The native surface is an ANGLE-backed `CAMetalLayer`. The fixed
-mpv/FFmpeg/ANGLE closure and its target slices are assembled by the coordinator;
-the build does not resolve floating binary versions. The libmpv backend passed its Catalyst
-and Simulator minimum loops; the AVPlayer implementation is retired and its
-effective contracts migrate to MPV. AVAssetWriter still creates the real H.264
-test input, and platform AVFoundation/AudioToolbox/VideoToolbox linkage remains.
-
-`SourceCloseResult` retains the raw media and native backend reports before UI
-projection. Media owns errors already accepted through `Closed`; native drain
-and delivery of that ACK are separate facts. A rejected ACK or unavailable Rust
-report leaves the source owner and security scope retained as incomplete.
-Cleanup errors remain typed and ordered, with a sixteen-entry limit and a
-saturating omitted count. Repeated observers receive the same owned completion.
-
-`MPVProductContracts` reads `TROVE_MPV_PRODUCT_MANIFEST`, whose `h264` and `high10`
-entries each contain a local `path` and an exact `sha256`. Each test opens a real
-window with the product model and controls, reads through Rust, changes playback
-and seek state, and checks actual typed close reports and released budgets.
-Audible sound and visible screen output require separate observations; track
-metadata, render submissions, and passing test assertions do not prove them.
-`SourceCloseContracts` also checks typed errors, bounded accumulation, and real
-Rust backend ACK acceptance. The initial libmpv evidence remains tied to its tested source;
-it does not mark the backend retirement and migrated contracts as already run.
-The original nine Apple contracts retain real Rust reads, sequence/generation
-checks and complete close, with the same 15-second predicates. Weft's former
-container-signature contract now uses the real product bridge with deliberately
-misleading extensions; central execution must supply the original Matroska input
-as `TROVE_MPV_EBML_CONTRACT_FILE`. Missing input fails rather than skips. See
-[the exact migration and remaining video scope](VIDEO.md).

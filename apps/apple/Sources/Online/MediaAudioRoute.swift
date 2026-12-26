@@ -1,4 +1,3 @@
-#if TROVE_LIBERIKA
 import AVFAudio
 
 @MainActor
@@ -23,4 +22,3 @@ enum MediaAudioRoute {
         #endif
     }
 }
-#endif

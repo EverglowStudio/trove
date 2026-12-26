@@ -1,4 +1,3 @@
-#if TROVE_LIBERIKA
 import Foundation
 import XCTest
 import TroveFfiApple
@@ -32,4 +31,3 @@ final class MediaSourceContracts: XCTestCase {
         XCTAssertNil(result.firstError)
     }
 }
-#endif

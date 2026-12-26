@@ -7,7 +7,7 @@ import XCTest
 /// Real product track selection through the same command used by VideoControls.
 /// Typed selections do not prove audible output or subtitle screen paint.
 @MainActor
-final class MPVTrackSelectionContracts: XCTestCase {
+final class NativeTrackSelectionContracts: XCTestCase {
     private var model: MediaStageTestDriver?
     private var window: UIWindow?
 
@@ -24,7 +24,7 @@ final class MPVTrackSelectionContracts: XCTestCase {
     }
 
     func testActualAudioAndSubtitleSelectionsCompleteGenerationsAndDrain() async throws {
-        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["TROVE_MPV_EBML_CONTRACT_FILE"],
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["TROVE_MEDIA_TRACKS_FILE"],
             "Central execution must supply the original pinned media fixture tracks.mkv; missing input is not a PASS.")
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let model = MediaStageTestDriver()
@@ -34,7 +34,7 @@ final class MPVTrackSelectionContracts: XCTestCase {
         window.makeKeyAndVisible()
         self.window = window
         model.choose(URL(fileURLWithPath: path))
-        try await eventually { !model.transitioning && model.state?.capabilities?.backend == "libmpv" }
+        try await eventually { !model.transitioning && model.state?.capabilities?.backend == "liberika" }
         XCTAssertTrue(model.isOpen)
         XCTAssertTrue(model.canControlVideo)
         XCTAssertNil(model.hostError)
@@ -51,7 +51,7 @@ final class MPVTrackSelectionContracts: XCTestCase {
                 && (model.state?.presentedReports ?? 0) > 0
         }
         model.videoCommand(.pause)
-        try await eventually { model.state?.phase == .paused && model.state?.observedRate == 0 }
+        try await eventually { model.state?.phase == .paused }
         try await eventually {
             guard let id = model.state?.observedAudioTrack else { return false }
             return audioTracks.contains { $0.id == id }
@@ -81,12 +81,10 @@ final class MPVTrackSelectionContracts: XCTestCase {
         XCTAssertTrue(report.complete)
         let mediaReport = try XCTUnwrap(report.media)
         try mediaReport.requireSuccess()
-        let backendReport = try XCTUnwrap(report.backend)
-        XCTAssertTrue(backendReport.acknowledged)
-        let observed = await backend.waitUntilClosed()
-        let repeated = await backend.waitUntilClosed()
-        XCTAssertEqual(observed, backendReport)
-        XCTAssertEqual(repeated, backendReport)
+        let observed = try await backend.close()
+        let repeated = try await backend.close()
+        XCTAssertEqual(observed, mediaReport)
+        XCTAssertEqual(repeated, mediaReport)
         XCTAssertNil(model.hostError)
         XCTAssertNil(model.video)
         XCTAssertFalse(model.isOpen)
@@ -117,7 +115,7 @@ final class MPVTrackSelectionContracts: XCTestCase {
             return state.sequence > before.sequence && state.generation == before.generation + 1
                 && state.desired.audioTrack == desiredAudio && state.desired.subtitleTrack == desiredSubtitle
                 && state.observedAudioTrack == audio && state.observedSubtitleTrack == subtitle
-                && state.phase == .paused && state.observedRate == 0
+                && state.phase == .paused
         }
         let selected = try XCTUnwrap(model.state)
         XCTAssertEqual(selected.source, before.source)
@@ -131,7 +129,7 @@ final class MPVTrackSelectionContracts: XCTestCase {
         let deadline = ContinuousClock.now + .seconds(15)
         while !predicate() {
             guard ContinuousClock.now < deadline else {
-                XCTFail("Timed out waiting for actual MPV product state", file: file, line: line)
+                XCTFail("Timed out waiting for native playback state", file: file, line: line)
                 throw VideoFixture.FixtureError.timeout
             }
             try await Task.sleep(for: .milliseconds(10))

@@ -128,6 +128,7 @@ final class LibraryRemuxContracts: XCTestCase {
         for index in indices.reversed() { model.selectRemuxStream(index, selected: true) }
         XCTAssertEqual(model.remuxSelection, indices)
         XCTAssertTrue(model.canSubmitLibraryRemux)
+        try mount(VideoControlsViewController(session: model))
         model.submitLibraryRemux()
         try await eventually("Rust remote output receipt", seconds: 260) {
             model.remuxOutputReceived || !model.transitioning
@@ -148,7 +149,6 @@ final class LibraryRemuxContracts: XCTestCase {
         XCTAssertEqual(try self.entry(entry.itemId, in: library), entry)
         XCTAssertEqual(model.state?.source.identity, .cas(hash: remux.file.hash))
         XCTAssertEqual(model.state?.source.size, remux.file.size)
-        try mount(VideoControlsViewController(session: model))
         model.videoCommand(.play)
         try await eventually("actual presented frames") {
             model.state?.phase == .playing && (model.state?.presentedReports ?? 0) > 0

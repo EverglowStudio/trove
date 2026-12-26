@@ -2,7 +2,6 @@ import CryptoKit
 import Foundation
 import TroveFfiApple
 import UIKit
-import class WeftMediaApple.MPVVideoBackend
 import XCTest
 @testable import Trove
 
@@ -224,12 +223,12 @@ final class LibraryMediaContracts: XCTestCase {
         let read = try media.readAt(generation: media.snapshot().generation, offset: 0,
             length: length, priority: .visible)
         held = try await read.wait()
-        let bridge = TroveVideoBridge(session: media) { error in XCTFail("Backend error: \(error)") }
-        let backend = MPVVideoBackend(bridge: bridge)
-        let requests = try media.attachBackend()
+        let surface = VideoSurface.SurfaceView()
+        let backend = try await NativeVideoBackend.open(session: media, surface: surface) { error in
+            XCTFail("Backend error: \(error)")
+        }
 
-        // No playback request has reached the backend. There is no audio or mounted surface.
-        // Keep the actual CAS buffer resident while forwarding only the close request.
+        // Keep the actual CAS buffer resident without mounting the presenter.
         _ = try await stage.dispatchJson(intentJson: UiJson.encode(MediaStageIntent.close))
         let phases = stage.states()
         for try await update in phases {
@@ -252,12 +251,7 @@ final class LibraryMediaContracts: XCTestCase {
         let pending = try XCTUnwrap(waiting.pendingWork.first)
         XCTAssertEqual(pending.work, .awaitBackendClose(paneId: "silent-stage"))
         XCTAssertEqual(try stage.workDisposition(task: pending.identity.native), .outstanding)
-        var closeRequest: BackendRequest?
-        for try await request in requests where request.target.intent == .closed {
-            closeRequest = request
-            break
-        }
-        backend.apply(try bridge.request(XCTUnwrap(closeRequest)))
+        let nativeClose = Task { try await backend.close() }
 
         // Withhold BackendClosed entirely. The production deadline must return an honest
         // non-clean report without waiting on the live buffer or consuming the missing receipt.
@@ -277,14 +271,8 @@ final class LibraryMediaContracts: XCTestCase {
         XCTAssertNil(media.snapshot().closeResult)
 
         held = nil
-        let native = await backend.waitUntilClosed()
-        XCTAssertTrue(native.result.drained)
-        XCTAssertNil(native.result.firstError)
-        XCTAssertTrue(native.result.cleanupErrors.isEmpty)
-        XCTAssertEqual(native.result.omittedCleanupErrors, 0)
-        XCTAssertNil(native.acknowledgementError)
-        try await requests.close()
-        guard native.acknowledged else { throw SourceCloseIssue.incomplete }
+        let native = try await nativeClose.value
+        try native.requireSuccess()
         try await selection.close()
         let drained = media.snapshot()
         XCTAssertEqual(drained.phase, .closed)
@@ -334,9 +322,9 @@ final class LibraryMediaContracts: XCTestCase {
         comic.turn(.forward)
         try await eventually { comic.state?.first == 1 && comic.pages.first?.image.state.phase == .submitted }
 
+        try mount(VideoControlsViewController(session: model))
         model.chooseLibraryEntry(try entry(fixture.videoItemId, in: library))
         try await eventually { !model.transitioning && model.canControlVideo }
-        try mount(VideoControlsViewController(session: model))
         model.videoCommand(.play)
         try await eventually { model.state?.phase == .playing && (model.state?.presentedReports ?? 0) > 0 }
         XCTAssertTrue(comic.pages.isEmpty)

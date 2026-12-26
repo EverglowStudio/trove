@@ -3,82 +3,37 @@
 import CryptoKit
 import TroveFfiApple
 import UIKit
-import os
-import WeftMediaMPV
-@testable import WeftMediaApple
 import XCTest
 @testable import Trove
 
 private struct Presentation: Codable, Sendable {
     let generation: UInt64
     let rgb: [UInt8]
-    let acquired: Double
-    let presented: Double
+    let sampled: Double
 }
 
-// ANGLE draws and swaps on the native render queue. Only accept an unambiguous
-// acquisition inside that draw. Metal callbacks can arrive on arbitrary queues.
-private final class PresentationLayer: CAMetalLayer, WFTMPVFrameProbe {
-    private let lock = NSLock()
-    private weak var drawable: (any CAMetalDrawable)?
-    private var acquisitions = 0
-    private var acquired = 0.0
-    private let frames = OSAllocatedUnfairLock(initialState: [Presentation]())
-
-    func beginFrame() {
-        lock.withLock {
-            drawable = nil
-            acquisitions = 0
-        }
+/// Sample the composited view. An unavailable or blank capture cannot pass
+/// the known-color fixture check. The timestamp includes UIKit capture time.
+@MainActor
+private func centerRGB(_ surface: UIView) -> [UInt8]? {
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.preferredRange = .standard
+    let size = CGSize(width: 1, height: 1)
+    var captured = false
+    let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
+        context.cgContext.translateBy(x: 0.5 - surface.bounds.midX, y: 0.5 - surface.bounds.midY)
+        captured = surface.drawHierarchy(in: surface.bounds, afterScreenUpdates: true)
     }
-
-    override func nextDrawable() -> (any CAMetalDrawable)? {
-        guard let value = super.nextDrawable() else { return nil }
-        lock.withLock {
-            acquisitions += 1
-            acquired = CACurrentMediaTime()
-            drawable = value
-        }
-        return value
-    }
-
-    // A readback that itself acquires a drawable cannot prove a video draw.
-    var acquiredDrawable: Bool {
-        lock.withLock { acquisitions == 1 && drawable != nil }
-    }
-
-    func sample(generation: UInt64, red: UInt8, green: UInt8, blue: UInt8) {
-        let (value, time) = lock.withLock { (acquisitions == 1 ? drawable : nil, acquired) }
-        guard let value, value.layer === self else { return }
-        value.addPresentedHandler { [frames] result in
-            let end = result.presentedTime
-            guard end >= time, end > 0 else { return }
-            let frame = Presentation(generation: generation, rgb: [red, green, blue],
-                                     acquired: time, presented: end)
-            frames.withLock { $0.append(frame) }
-        }
-    }
-
-    func timeoutSummary(generation: UInt64, after start: Double, expected: [UInt8]) -> String {
-        // Inspect one consistent snapshot outside the lock. Callbacks may arrive out of order.
-        let samples = frames.withLock { $0 }
-        guard let latest = samples.max(by: { $0.presented < $1.presented }) else {
-            return "presentations=0 latest=none"
-        }
-        let candidates = samples.filter { $0.generation == generation && $0.acquired >= start }
-        let matching = candidates.filter { matches($0.rgb, expected) }.count
-        return "presentations=\(samples.count) generationAndTimeMatches=\(candidates.count) rgbAlsoMatches=\(matching)"
-            + " latestGeneration=\(latest.generation) latestRGB=\(latest.rgb)"
-            + " acquiredFromStartMs=\((latest.acquired - start) * 1000) presentedFromStartMs=\((latest.presented - start) * 1000)"
-    }
-
-    func first(generation: UInt64, after: Double, expected: [UInt8]) -> Presentation? {
-        frames.withLock { values in
-            values.filter {
-                $0.generation == generation && $0.acquired >= after && matches($0.rgb, expected)
-            }.min { $0.presented < $1.presented }
-        }
-    }
+    guard captured, let pixel = image.cgImage,
+          let rgb = CGColorSpace(name: CGColorSpace.sRGB),
+          let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+                                  bytesPerRow: 4, space: rgb,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+          let data = context.data else { return nil }
+    context.draw(pixel, in: CGRect(origin: .zero, size: size))
+    return [data.load(as: UInt8.self), data.load(fromByteOffset: 1, as: UInt8.self),
+            data.load(fromByteOffset: 2, as: UInt8.self)]
 }
 
 private func matches(_ rgb: [UInt8], _ reference: [UInt8], tolerance: Int = 24) -> Bool {
@@ -94,7 +49,7 @@ private func matches(_ rgb: [UInt8], _ reference: [UInt8], tolerance: Int = 24) 
 /// TROVE_E03_PAIR_ROOT selects an isolated client/ and paired.json. Check
 /// 1080p and the sample hash before import, without warming the client.
 /// This measures media open and the paused seek command, including synchronous
-/// GL readback. Transport, physical input and window occlusion need separate evidence.
+/// UIKit capture. Transport, physical input and window occlusion need separate evidence.
 @MainActor
 final class VideoPresentationContracts: XCTestCase {
     private struct LocalFile: Decodable {
@@ -149,8 +104,8 @@ final class VideoPresentationContracts: XCTestCase {
         let first: Presentation
         let seekStart: Double
         let seek: Presentation
-        var openMs: Double { (first.presented - openStart) * 1000 }
-        var seekMs: Double { (seek.presented - seekStart) * 1000 }
+        var openMs: Double { (first.sampled - openStart) * 1000 }
+        var seekMs: Double { (seek.sampled - seekStart) * 1000 }
     }
 
     private enum Failure: Error { case invalidInput, pairOpen(LibraryError), targetOpen(LibraryError), version, visibility, playback, missingPresentation, incompleteClose }
@@ -276,7 +231,7 @@ final class VideoPresentationContracts: XCTestCase {
             "source": source.group, "group": source.group, "seekUs": input.seekUs, "lanVerified": false,
             "firstRGB": input.firstRGB, "seekRGB": input.seekRGB,
             "requested": count, "completed": samples.count, "timingResult": "incomplete",
-            "seekOrigin": "mediaSliderCommit",
+            "seekOrigin": "mediaSliderCommit", "clock": "UIKit center pixel capture",
             "samples": try JSONSerialization.jsonObject(with: JSONEncoder().encode(samples)),
             "openMs": samples.map(\.openMs), "seekMs": samples.map(\.seekMs)
         ]
@@ -374,25 +329,21 @@ final class VideoPresentationContracts: XCTestCase {
     private func present(_ input: Input, _ surface: VideoSurface.SurfaceView,
                          _ session: TroveMediaSession, _ openStart: Double, _ concurrentRead: URL? = nil) async throws -> Sample {
         let source = session.snapshot().source
-        let bridge = TroveVideoBridge(session: session) { _ in XCTFail("E03 backend report failed") }
-        let requests: UniFfiStream<BackendRequest>
-        do { requests = try session.attachBackend() }
-        catch {
+        let backend: NativeVideoBackend
+        do {
+            backend = try await NativeVideoBackend.open(session: session, surface: surface) { error in
+                XCTFail("E03 renderer failed: \(error)")
+            }
+        } catch {
             try await session.close().requireSuccess()
             throw error
         }
-        let layer = PresentationLayer()
-        let backend = MPVVideoBackend(bridge: bridge, layer: layer)
-        surface.setVideoLayer(layer)
+        let layer = backend.layer
+        backend.mount()
         surface.layoutIfNeeded()
-        defer { surface.setVideoLayer(nil) }
-        let reader = Task {
-            do {
-                for try await request in requests { backend.apply(try bridge.request(request)) }
-            } catch { XCTFail("E03 request stream failed") }
-        }
         func awaitFrame(_ generation: UInt64, _ start: Double, _ position: UInt64,
                         _ rgb: [UInt8]) async throws -> Presentation {
+            var lastRGB: [UInt8]?
             var last: (phase: MediaPhase, position: UInt64?, reports: UInt64)?
             while CACurrentMediaTime() - start < 15 {
                 guard let window = surface.window, window.isKeyWindow, !window.isHidden,
@@ -405,14 +356,17 @@ final class VideoPresentationContracts: XCTestCase {
                 else { throw Failure.playback }
                 if state.phase == .paused, let observed = state.observedPositionUs,
                    observed.distance(to: position).magnitude < 100_000,
-                   let frame = layer.first(generation: generation, after: start, expected: rgb) {
-                    return frame
+                   state.presentedReports > 0, let pixel = centerRGB(surface) {
+                    lastRGB = pixel
+                    if matches(pixel, rgb), session.snapshot().generation == generation {
+                        return Presentation(generation: generation, rgb: pixel, sampled: CACurrentMediaTime())
+                    }
                 }
                 last = (state.phase, state.observedPositionUs, state.presentedReports)
                 try await Task.sleep(for: .milliseconds(10))
             }
             let elapsedMs = (CACurrentMediaTime() - start) * 1000
-            let frames = layer.timeoutSummary(generation: generation, after: start, expected: rgb)
+            let frames = "lastRGB=\(String(describing: lastRGB))"
             let snapshot = last.map { poll in
                 "phase=\(poll.phase) observedUs=\(poll.position.map { String($0) } ?? "none") reports=\(poll.reports)"
             } ?? "snapshot=none"
@@ -454,20 +408,11 @@ final class VideoPresentationContracts: XCTestCase {
             }
             result = .success(Sample(openStart: openStart, first: first, seekStart: seekStart, seek: seek))
         } catch { result = .failure(error) }
-        backend.apply(try bridge.request(session.command(command: .close)))
-        await reader.value
-        let close = await backend.waitUntilClosed()
-        do { try await session.close().requireSuccess() }
-        catch {
-            try await requests.close()
-            throw error
-        }
-        try await requests.close()
+        let close = try await backend.close()
+        try close.requireSuccess()
         let final = session.snapshot()
         guard final.phase == .closed, final.budget.resources == 0, final.budget.inFlight == 0,
-              close.acknowledged, close.acknowledgementError == nil, close.result.drained,
-              close.result.firstError == nil, close.result.cleanupErrors.isEmpty,
-              close.result.omittedCleanupErrors == 0 else { throw Failure.incompleteClose }
+              final.closeResult == close, surface.videoLayer == nil else { throw Failure.incompleteClose }
         return try result.get()
     }
 }

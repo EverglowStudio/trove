@@ -1,4 +1,3 @@
-#if TROVE_LIBERIKA
 import UIKit
 import AVFAudio
 import AVFoundation
@@ -548,4 +547,3 @@ final class OnlinePlayerController: UIViewController {
         present(panel, animated: true)
     }
 }
-#endif

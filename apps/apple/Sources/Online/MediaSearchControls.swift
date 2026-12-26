@@ -1,4 +1,3 @@
-#if TROVE_LIBERIKA
 import UIKit
 import TroveFfiApple
 
@@ -99,4 +98,3 @@ extension OnlinePlayerController {
         present(panel, animated: true)
     }
 }
-#endif

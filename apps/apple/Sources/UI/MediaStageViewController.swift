@@ -1,9 +1,6 @@
 import QuartzCore
 import TroveFfiApple
 import UIKit
-#if !TROVE_LIBERIKA
-import WeftMediaApple
-#endif
 
 /// Commit at the end of the drag. Playback reports must not move the thumb under the pointer.
 @MainActor
@@ -58,12 +55,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     let videoSurfaceView = VideoSurface.SurfaceView()
 
     private(set) var currentSnapshot: MediaStageSnapshot?
-    #if TROVE_LIBERIKA
     private(set) var videoBackend: NativeVideoBackend?
-    #else
-    private(set) var videoBackend: MPVVideoBackend?
-    private(set) var videoBridge: TroveVideoBridge?
-    #endif
     private(set) var mediaSession: TroveMediaSession?
     private(set) var libraryMedia: TroveLibraryMedia?
     private(set) var imagePresentation: ImagePresentation?
@@ -71,9 +63,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
     /// Keep the reader alive until the native backend has acknowledged close.
     private(set) var unacknowledgedRetainedResources: [AnyObject] = []
-    #if !TROVE_LIBERIKA
     var simulateUnacknowledgedBackendCloseForTesting: Bool = false
-    #endif
 
     /// Auditable lifecycle counters & audio state for contract verification (B01, B04, B05, close drain).
     private(set) var backendOpenCount: Int = 0
@@ -92,10 +82,6 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
     private var mediaStateStream: UniFfiStream<MediaState>?
     private var mediaStateTask: Task<Void, Never>?
-    #if !TROVE_LIBERIKA
-    private var backendRequestStream: UniFfiStream<BackendRequest>?
-    private var backendRequestTask: Task<Void, Never>?
-    #endif
 
     // Single task-ID-deduplicated serialized work executor (3A-P0-4).
     private var activeTasksById: [HostTask: Task<Void, Never>] = [:]
@@ -168,9 +154,6 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     deinit {
         attachTask?.cancel()
         mediaStateTask?.cancel()
-        #if !TROVE_LIBERIKA
-        backendRequestTask?.cancel()
-        #endif
         activeTasksById.values.forEach { $0.cancel() }
         let host = self.host
         let paneId = self.paneId
@@ -262,7 +245,6 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
         switch route {
         case .video:
-            #if TROVE_LIBERIKA
             let backend = try await NativeVideoBackend.open(session: opened, surface: videoSurfaceView) { [weak self] error in
                 guard let self, self.expectedAttachGeneration == gen else { return }
                 self.reportRuntimeError(error, mediaGeneration: gen)
@@ -278,66 +260,6 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                   videoBackend === backend else { return }
             videoSurfaceView.isHidden = false
             backend.mount()
-            #else
-            let bridge = TroveVideoBridge(session: opened) { [weak self] error in
-                self?.reportRuntimeError(error, mediaGeneration: gen)
-            }
-            let backend = MPVVideoBackend(bridge: bridge)
-            let requests = try opened.attachBackend()
-
-            guard expectedAttachGeneration == gen, !Task.isCancelled else {
-                if let closeReq = try? opened.command(command: .close),
-                   let mapped = try? bridge.request(closeReq)
-                {
-                    backend.apply(mapped)
-                } else {
-                    backend.apply(VideoRequest(
-                        sequence: .max,
-                        generation: opened.snapshot().generation,
-                        intent: .closed,
-                        seekMicroseconds: nil,
-                        rate: 1.0,
-                        audioTrack: nil,
-                        subtitleTrack: nil
-                    ))
-                }
-                try? await requests.close()
-                _ = await backend.waitUntilClosed()
-                return
-            }
-
-            videoBridge = bridge
-            videoBackend = backend
-            backendOpenCount += 1
-            videoSurfaceView.isHidden = false
-            videoSurfaceView.setVideoLayer(backend.layer)
-
-            // Apply current effective audio state directly to libmpv immediately (3A-P1-3).
-            _ = await backend.setAudio(muted: effectiveMuted, volume: Double(appliedVolume))
-            guard expectedAttachGeneration == gen, !Task.isCancelled else {
-                try? await requests.close()
-                return
-            }
-
-            backendRequestStream = requests
-            backendRequestTask = Task { @MainActor [weak self] in
-                do {
-                    for try await request in requests {
-                        guard let self, !Task.isCancelled, self.expectedAttachGeneration == gen else { break }
-                        backend.apply(try bridge.request(request))
-                    }
-                } catch {
-                    if let self, !Task.isCancelled, self.expectedAttachGeneration == gen {
-                        self.reportRuntimeError(error, mediaGeneration: gen)
-                        if let closeReq = try? opened.command(command: .close),
-                           let mapped = try? bridge.request(closeReq)
-                        {
-                            backend.apply(mapped)
-                        }
-                    }
-                }
-            }
-            #endif
 
             let stateUpdates = opened.states()
             mediaStateStream = stateUpdates
@@ -346,12 +268,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                     var reportedCapabilities = false
                     for try await state in stateUpdates {
                         guard let self, !Task.isCancelled, self.expectedAttachGeneration == gen else { break }
-                        #if TROVE_LIBERIKA
                         if let failure = state.error ?? state.closeResult?.firstError {
                             self.reportRuntimeError(failure, mediaGeneration: gen)
                             break
                         }
-                        #endif
                         if !reportedCapabilities, let capabilities = state.capabilities {
                             reportedCapabilities = true
                             _ = await self.host.dispatchMediaStage(
@@ -838,11 +758,9 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         {
             Task { @MainActor [weak self] in
                 guard let self, currentSnapshot?.mediaGeneration == snapshot.mediaGeneration else { return }
-                #if TROVE_LIBERIKA
                 guard currentSnapshot?.audioOwner == snapshot.audioOwner,
                       currentSnapshot?.effectiveMuted == snapshot.effectiveMuted,
                       currentSnapshot?.volume == snapshot.volume else { return }
-                #endif
                 await applyAudioState(volume: snapshot.volume, effectiveMuted: snapshot.effectiveMuted)
             }
         }
@@ -1388,16 +1306,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
     // MARK: - Surface & Backend Cleanup
 
-    #if TROVE_LIBERIKA
     private static let closeFailure = "Native video backend close unacknowledged"
-    #else
-    private static let closeFailure = "mpv backend close unacknowledged"
-    #endif
 
     private func releaseAllNativeSurfaces() {
-        #if TROVE_LIBERIKA
         videoBackend?.stopDrawing()
-        #endif
         videoSurfaceView.setVideoLayer(nil)
         imageStageView?.removeFromSuperview()
         imageStageView = nil
@@ -1429,10 +1341,9 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private func performBackendCleanup(closeRustMediaIfOwned: Bool) async -> (acknowledged: Bool, error: String?) {
         var firstError: String?
 
-        #if TROVE_LIBERIKA
         // Presenter.close drains the same Rust session, including its reader.
         // A returned report acknowledges the drain even when cleanup failed.
-        var backendAcknowledged = true
+        var backendAcknowledged = !simulateUnacknowledgedBackendCloseForTesting
         if let backend = videoBackend {
             do {
                 let report = try await backend.close()
@@ -1443,40 +1354,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                 firstError = error.localizedDescription
             }
         }
-        #else
-        // 1. Follow the exact Rust + libmpv close drain contract:
-        //    send .close -> apply directly to MPVVideoBackend -> await backend.waitUntilClosed()
-        //    BEFORE closing the session so Rust receives BackendEvent.closed without deadlocking.
-        if let session = mediaSession, let backend = videoBackend, let bridge = videoBridge {
-            if let closeReq = try? session.command(command: .close),
-               let mapped = try? bridge.request(closeReq)
-            {
-                backend.apply(mapped)
-            }
-        }
 
-        var backendAcknowledged = !simulateUnacknowledgedBackendCloseForTesting
-        if let backend = videoBackend {
-            let result = await backend.waitUntilClosed()
-            if !result.acknowledged {
-                backendAcknowledged = false
-                if firstError == nil {
-                    firstError = "Video backend did not acknowledge close (drained=\(result.result.drained), firstError=\(String(describing: result.result.firstError)))"
-                }
-            }
-        }
-        if !backendAcknowledged && firstError == nil {
-            firstError = "mpv backend close unacknowledged"
-        }
-
-        if let reqStream = backendRequestStream {
-            try? await reqStream.close()
-        }
-        backendRequestTask?.cancel()
-        if let task = backendRequestTask { _ = await task.value }
-        backendRequestTask = nil
-        backendRequestStream = nil
-        #endif
+        if !backendAcknowledged && firstError == nil { firstError = Self.closeFailure }
 
         if let stStream = mediaStateStream {
             try? await stStream.close()
@@ -1502,10 +1381,6 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         if !backendAcknowledged {
             // 3A-P0-5: RETAIN unacknowledged backend + session handles instead of discarding or blocking on session.close()!
             if let backend = videoBackend { unacknowledgedRetainedResources.append(backend) }
-            #if !TROVE_LIBERIKA
-            if let bridge = videoBridge { unacknowledgedRetainedResources.append(bridge) }
-            videoBridge = nil
-            #endif
             if let session = mediaSession { unacknowledgedRetainedResources.append(session) }
             if let libMedia = libraryMedia { unacknowledgedRetainedResources.append(libMedia) }
             videoBackend = nil
@@ -1514,11 +1389,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             return (acknowledged: false, error: firstError)
         }
 
-        #if TROVE_LIBERIKA
         if videoBackend != nil { mediaSession = nil }
-        #else
-        videoBridge = nil
-        #endif
         videoBackend = nil
 
         if closeRustMediaIfOwned {

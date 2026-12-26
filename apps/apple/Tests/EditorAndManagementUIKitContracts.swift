@@ -1,7 +1,6 @@
 import Foundation
 import TroveFfiApple
 import UIKit
-import WeftMediaApple
 import XCTest
 @testable import Trove
 
@@ -2278,9 +2277,9 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         XCTAssertFalse(batchVC.openImportedWorksButton.isEnabled)
     }
 
-    // MARK: - Dual Simultaneous MPVVideoBackend Clean Close Contract (B04 EGLDisplay Refcount Verification)
+    // MARK: - Dual Simultaneous NativeVideoBackend Clean Close Contract
 
-    func testDualSimultaneousMPVVideoBackendCleanCloseZeroEGLErrors() async throws {
+    func testDualSimultaneousNativeVideoBackendCleanClose() async throws {
         let mp4A = FileManager.default.temporaryDirectory.appendingPathComponent("trove-p3p4-dual-a-\(UUID().uuidString).mp4")
         let mp4B = FileManager.default.temporaryDirectory.appendingPathComponent("trove-p3p4-dual-b-\(UUID().uuidString).mp4")
         try await VideoFixture.write(to: mp4A)
@@ -2335,10 +2334,10 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         XCTAssertNotNil(stage2.videoBackend)
         XCTAssertFalse(stage1.videoBackend === stage2.videoBackend)
 
-        // Cooperative close of BOTH simultaneous MPVVideoBackend instances MUST succeed cleanly with ZERO EGL errors!
+        // Cooperative close of BOTH simultaneous NativeVideoBackend instances MUST succeed cleanly with ZERO cleanup errors!
         let report = await host.closeAll()
         self.host = nil
-        XCTAssertTrue(report.clean, "Dual simultaneous MPVVideoBackend close must have zero EGL or cleanup errors: \(report.errors)")
+        XCTAssertTrue(report.clean, "Dual simultaneous NativeVideoBackend close must have zero cleanup errors: \(report.errors)")
         XCTAssertTrue(report.errors.isEmpty)
         XCTAssertNil(stage1.videoBackend)
         XCTAssertNil(stage2.videoBackend)

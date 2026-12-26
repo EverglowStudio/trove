@@ -8,7 +8,7 @@ import UIKit.UIGestureRecognizerSubclass
 /// 1. Maintains a stable `[String: UIViewController]` registry keyed strictly by `pane_id`.
 ///    Reorganizing, splitting, or merging panes re-parents the EXACT SAME `UIViewController`
 ///    (and its live `MediaStageViewController` / `VideoSurface.SurfaceView` `CAMetalLayer`)
-///    without ever recreating `MPVVideoBackend` or `TroveLibraryMedia`.
+///    without ever recreating `NativeVideoBackend` or `TroveLibraryMedia`.
 /// 2. Applies exact Rust `ComputedPaneLayout.frame` and `ComputedDivider.frame` coordinates.
 /// 3. Supports interactive split divider dragging (`ResizeSplit`), narrow `StackedSubtree`
 ///    switching (`SelectStackedPane`), and drag-to-split / merge (`SplitPaneAtEdge` / `MergePaneToCenter`).

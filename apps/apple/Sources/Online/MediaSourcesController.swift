@@ -1,4 +1,3 @@
-#if TROVE_LIBERIKA
 import UIKit
 import TroveFfiApple
 
@@ -355,4 +354,3 @@ final class MediaSourcesController: UITableViewController {
         present(panel, animated: true)
     }
 }
-#endif

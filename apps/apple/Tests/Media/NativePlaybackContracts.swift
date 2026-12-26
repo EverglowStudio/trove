@@ -1,4 +1,4 @@
-#if TROVE_LIBERIKA && !os(tvOS)
+#if !os(tvOS)
 import Foundation
 import TroveFfiApple
 import XCTest
@@ -125,7 +125,7 @@ final class NativePlaybackContracts: XCTestCase {
     }
 
     func testMatroskaBytesUnderMP4Name() async throws {
-        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["TROVE_MPV_EBML_CONTRACT_FILE"],
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["TROVE_MEDIA_TRACKS_FILE"],
                                  "Supply the original pinned tracks.mkv")
         try await assertContainer(URL(fileURLWithPath: path), named: "movie.mp4",
                                   expected: ["matroska,webm", "matroska", "mkv"])

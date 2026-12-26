@@ -1,13 +1,13 @@
-#if !TROVE_LIBERIKA
 import Combine
 import TroveFfiApple
 import UIKit
-import WeftMediaApple
+@testable import Trove
 
 /// Thin protocol driving `VideoControlsView` from any Rust-backed media stage or video session.
 @MainActor
 protocol VideoControlsSession: AnyObject {
-    var video: MPVVideoBackend? { get }
+    var video: NativeVideoBackend? { get }
+    var videoSurface: VideoSurface.SurfaceView { get }
     var state: MediaState? { get }
     var canControlVideo: Bool { get }
     var videoStateChanges: AnyPublisher<Void, Never> { get }
@@ -20,7 +20,7 @@ final class VideoControlsView: UIView {
     private let session: any VideoControlsSession
     private var cancellables: Set<AnyCancellable> = []
 
-    let surfaceView = VideoSurface.SurfaceView()
+    var surfaceView: VideoSurface.SurfaceView { session.videoSurface }
     private let stack = UIStackView()
     private let positionLabel = UILabel()
     private let framesLabel = UILabel()
@@ -144,7 +144,6 @@ final class VideoControlsView: UIView {
     func refresh() {
         let hasVideo = session.video != nil
         isHidden = !hasVideo
-        surfaceView.setVideoLayer(session.video?.layer)
 
         let enabled = session.canControlVideo
         playButton.isEnabled = enabled
@@ -247,4 +246,3 @@ final class VideoControlsViewController: UIViewController {
         ])
     }
 }
-#endif

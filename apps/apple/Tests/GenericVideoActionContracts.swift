@@ -4,7 +4,7 @@ import UIKit
 import XCTest
 @testable import Trove
 
-/// Real product model, Rust sources and MPV; the coordinator supplies inputs and a scene.
+/// The hosted driver opens real Rust sources and the native presenter.
 /// These contracts do not provision media or establish screen paint or audible output.
 @MainActor
 final class GenericVideoActionContracts: XCTestCase {
@@ -59,14 +59,14 @@ final class GenericVideoActionContracts: XCTestCase {
         XCTAssertTrue(model.library === library)
 
         model.setOpen(false)
-        let observer = Task { await backend.waitUntilClosed() }
+        let observer = Task { try await backend.close() }
         observer.cancel()
         try await mediaEventually { !model.transitioning && !model.isOpen }
-        try assertDrained(model, backend: true)
-        let observed = await observer.value
-        let repeated = await backend.waitUntilClosed()
-        XCTAssertEqual(observed, model.sourceCloseResult?.backend)
-        XCTAssertEqual(repeated, model.sourceCloseResult?.backend)
+        try assertDrained(model)
+        let observed = try await observer.value
+        let repeated = try await backend.close()
+        XCTAssertEqual(observed, model.sourceCloseResult?.media)
+        XCTAssertEqual(repeated, model.sourceCloseResult?.media)
         XCTAssertTrue(model.library === library)
 
         model.setOpen(true)
@@ -77,7 +77,7 @@ final class GenericVideoActionContracts: XCTestCase {
         XCTAssertTrue(model.canCloseMedia)
         model.setOpen(false)
         try await mediaEventually { !model.transitioning && !model.isOpen }
-        try assertDrained(model, backend: false)
+        try assertDrained(model)
     }
 
     func testLibrarySelectionAndPendingCloseClearVideoIntent() async throws {
@@ -97,11 +97,11 @@ final class GenericVideoActionContracts: XCTestCase {
         model.chooseLibraryEntry(try await entry(other, in: library))
         try await sourceOnly(model)
         XCTAssertTrue(model.libraryInfo?.itemId == other.itemId, "The selected Item must be exact")
-        let retired = await backend.waitUntilClosed()
-        XCTAssertTrue(retired.acknowledged && retired.result.drained)
-        XCTAssertNil(retired.result.firstError)
-        XCTAssertTrue(retired.result.cleanupErrors.isEmpty)
-        XCTAssertEqual(retired.result.omittedCleanupErrors, 0)
+        let retired = try await backend.close()
+        try retired.requireSuccess()
+        XCTAssertNil(retired.firstError)
+        XCTAssertTrue(retired.cleanupErrors.isEmpty)
+        XCTAssertEqual(retired.omittedCleanupErrors, 0)
 
         model.chooseLibraryEntry(try await entry(fixture.video, in: library))
         try await sourceOnly(model)
@@ -112,7 +112,7 @@ final class GenericVideoActionContracts: XCTestCase {
         XCTAssertTrue(model.canCloseMedia)
         model.setOpen(false)
         try await mediaEventually { !model.transitioning && !model.isOpen }
-        try assertDrained(model, backend: false)
+        try assertDrained(model)
         model.setOpen(true)
         try await sourceOnly(model)
         assertSameOriginal(info, source: source, model: model)
@@ -135,16 +135,16 @@ final class GenericVideoActionContracts: XCTestCase {
         model.choose(url)
         try await sourceOnly(model)
         XCTAssertTrue(model.state?.source == source, "Reselection must preserve this fixture's source")
-        let retired = await firstBackend.waitUntilClosed()
-        XCTAssertTrue(retired.acknowledged && retired.result.drained)
+        let retired = try await firstBackend.close()
+        try retired.requireSuccess()
 
         try await promote(model)
         let backend = try XCTUnwrap(model.video)
         model.setActive(false)
         try await mediaEventually { !model.transitioning && !model.isOpen }
-        try assertDrained(model, backend: true)
-        let report = await backend.waitUntilClosed()
-        XCTAssertEqual(report, model.sourceCloseResult?.backend)
+        try assertDrained(model)
+        let report = try await backend.close()
+        XCTAssertEqual(report, model.sourceCloseResult?.media)
         model.setActive(true)
         try await sourceOnly(model)
         XCTAssertTrue(model.state?.source == source, "Foreground must reopen the same source without override")
@@ -211,7 +211,7 @@ final class GenericVideoActionContracts: XCTestCase {
         XCTAssertTrue(model.canPlayAsVideo)
         model.playAsVideo()
         try await mediaEventually {
-            !model.transitioning && (model.state?.capabilities?.backend == "libmpv"
+            !model.transitioning && (model.state?.capabilities?.backend == "liberika"
                 || model.hostError != nil || model.state?.error != nil || model.state?.phase == .unsupported)
         }
         XCTAssertNil(model.hostError)
@@ -222,7 +222,7 @@ final class GenericVideoActionContracts: XCTestCase {
         XCTAssertNotNil(model.video)
         XCTAssertNil(model.image)
         XCTAssertNil(model.comic)
-        XCTAssertEqual(model.state?.capabilities?.backend, "libmpv")
+        XCTAssertEqual(model.state?.capabilities?.backend, "liberika")
     }
 
     private func assertSameOriginal(_ info: LibraryMediaInfo, source: SourceDescriptor, model: MediaStageTestDriver) {
@@ -234,13 +234,12 @@ final class GenericVideoActionContracts: XCTestCase {
         XCTAssertTrue(model.state?.source == source, "Rust source identity and size must not change")
     }
 
-    private func assertDrained(_ model: MediaStageTestDriver, backend: Bool) throws {
+    private func assertDrained(_ model: MediaStageTestDriver) throws {
         let report = try XCTUnwrap(model.sourceCloseResult)
         try report.requireSuccess()
         XCTAssertTrue(report.complete)
         try XCTUnwrap(report.media).requireSuccess()
-        if backend { XCTAssertTrue(try XCTUnwrap(report.backend).acknowledged) }
-        else { XCTAssertNil(report.backend) }
+        XCTAssertNil(model.videoSurface.videoLayer)
         let state = try XCTUnwrap(model.state)
         XCTAssertEqual(state.phase, .closed)
         XCTAssertEqual(state.budget.resources, 0)

@@ -1,4 +1,3 @@
-#if TROVE_LIBERIKA
 import UIKit
 import TroveFfiApple
 #if !os(tvOS)
@@ -131,5 +130,4 @@ extension OnlinePlayerController: UIDocumentPickerDelegate {
         }
     }
 }
-#endif
 #endif

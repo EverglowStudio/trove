@@ -1,4 +1,4 @@
-#if TROVE_LIBERIKA && !os(tvOS)
+#if !os(tvOS)
 import UIKit
 import TroveFfiApple
 

@@ -2,7 +2,6 @@ import Darwin
 import Foundation
 import TroveFfiApple
 import UIKit
-import WeftMediaApple
 import XCTest
 @testable import Trove
 
@@ -5262,7 +5261,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertTrue(treeVC.mediaStageController(for: "pane-media-1") === mediaVC)
         XCTAssertTrue(mediaVC.videoSurfaceView === originalSurface)
         XCTAssertTrue(mediaVC.videoBackend === originalBackend)
-        XCTAssertEqual(mediaVC.backendOpenCount, 1, "Split reorganization must NEVER reopen MPVVideoBackend")
+        XCTAssertEqual(mediaVC.backendOpenCount, 1, "Split reorganization must NEVER reopen NativeVideoBackend")
 
         // Merge back to center -> still EXACT same MediaStageViewController & VideoSurface.SurfaceView!
         await treeVC.handleDrop(
@@ -5273,12 +5272,12 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertTrue(treeVC.mediaStageController(for: "pane-media-1") === mediaVC)
         XCTAssertTrue(mediaVC.videoSurfaceView === originalSurface)
         XCTAssertTrue(mediaVC.videoBackend === originalBackend)
-        XCTAssertEqual(mediaVC.backendOpenCount, 1, "Merge reorganization must NEVER reopen MPVVideoBackend")
+        XCTAssertEqual(mediaVC.backendOpenCount, 1, "Merge reorganization must NEVER reopen NativeVideoBackend")
     }
 
-    // MARK: B04: Dual Simultaneous Real libmpv Playback & Strict Audio Ownership Ordering
+    // MARK: B04: Dual Simultaneous Real liberika Playback & Strict Audio Ownership Ordering
 
-    func testDualSimultaneousLibmpvPlaybackAndStrictAudioOwnershipOrdering() async throws {
+    func testDualSimultaneousNativePlaybackAndStrictAudioOwnershipOrdering() async throws {
         let mp4A = FileManager.default.temporaryDirectory.appendingPathComponent("trove-dual-a-\(UUID().uuidString).mp4")
         let mp4B = FileManager.default.temporaryDirectory.appendingPathComponent("trove-dual-b-\(UUID().uuidString).mp4")
         try await VideoFixture.write(to: mp4A)
@@ -5296,7 +5295,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let stage1 = try XCTUnwrap(treeVC.mediaStageController(for: "pane-media-1"))
         let stage2 = try XCTUnwrap(treeVC.mediaStageController(for: "pane-media-2"))
 
-        // Attach TWO real independent libmpv backends playing simultaneously!
+        // Attach TWO real independent liberika backends playing simultaneously!
         try await stage1.attachLocalFileSession(url: mp4A, autoPlay: true)
         try await stage2.attachLocalFileSession(url: mp4B, autoPlay: true)
         XCTAssertNotNil(stage1.videoBackend)
@@ -5307,21 +5306,24 @@ final class WorkspaceUIKitContracts: XCTestCase {
         // STRICT invariant: mute_audio_pane(media-1) MUST execute strictly BEFORE apply_audio_state(media-2)!
         host.clearAudioEventLog()
         _ = await host.dispatchWorkspace(.activateAudioPane(tabId: "tab-main", paneId: "pane-media-2"))
-        try await eventually { host.audioEventLog.count >= 2 }
+        try await eventually {
+            host.audioEventLog.count >= 2 && stage1.videoBackend?.acknowledgedAudio?.muted == true
+                && stage2.videoBackend?.acknowledgedAudio?.muted == false
+        }
 
         XCTAssertEqual(host.audioEventLog[0], .muteAudioPane(paneId: "pane-media-1"))
         XCTAssertEqual(host.audioEventLog[1], .applyAudioState(paneId: "pane-media-2", volume: 0.75, effectiveMuted: false))
         XCTAssertTrue(stage1.effectiveMuted)
         XCTAssertFalse(stage2.effectiveMuted)
 
-        // 3A-P1-3: Assert REAL libmpv native audio properties (`mute` & `volume`) on BOTH MPVVideoBackend instances!
+        // 3A-P1-3: Check the last audio update acknowledged by each presenter.
         let backend1 = try XCTUnwrap(stage1.videoBackend)
         let backend2 = try XCTUnwrap(stage2.videoBackend)
-        let native1AfterTransfer = await backend1.nativeAudioState()
-        let native2AfterTransfer = await backend2.nativeAudioState()
-        XCTAssertTrue(native1AfterTransfer.muted, "Previous audio owner's libmpv mute property must be true")
-        XCTAssertFalse(native2AfterTransfer.muted, "New audio owner's libmpv mute property must be false")
-        XCTAssertEqual(native2AfterTransfer.volume, 0.75, accuracy: 0.02, "New audio owner's libmpv volume must match 0.75")
+        let native1AfterTransfer = try XCTUnwrap(backend1.acknowledgedAudio)
+        let native2AfterTransfer = try XCTUnwrap(backend2.acknowledgedAudio)
+        XCTAssertTrue(native1AfterTransfer.muted, "Previous audio owner's liberika mute property must be true")
+        XCTAssertFalse(native2AfterTransfer.muted, "New audio owner's liberika mute property must be false")
+        XCTAssertEqual(native2AfterTransfer.volume, 0.75, accuracy: 0.02, "New audio owner's liberika volume must match 0.75")
 
         // Focusing a View pane must NEVER change audio ownership away from pane-media-2!
         _ = await host.dispatchWorkspace(.focusPane(tabId: "tab-main", paneId: "pane-view-1"))
@@ -5332,29 +5334,32 @@ final class WorkspaceUIKitContracts: XCTestCase {
         _ = await host.dispatchWorkspace(.setMediaUserMuted(tabId: "tab-main", paneId: "pane-media-1", muted: true))
         host.clearAudioEventLog()
         _ = await host.dispatchWorkspace(.activateAudioPane(tabId: "tab-main", paneId: "pane-media-1"))
-        try await eventually { host.audioEventLog.count >= 2 }
+        try await eventually {
+            host.audioEventLog.count >= 2 && backend2.acknowledgedAudio?.muted == true
+                && backend1.acknowledgedAudio?.volume == Double(Float(0.8))
+        }
 
         XCTAssertEqual(host.audioEventLog[0], .muteAudioPane(paneId: "pane-media-2"))
         XCTAssertEqual(host.audioEventLog[1], .applyAudioState(paneId: "pane-media-1", volume: 0.8, effectiveMuted: true))
         XCTAssertTrue(stage1.effectiveMuted, "Manual user_muted == true must always take precedence")
 
-        let native2AfterReclaim = await backend2.nativeAudioState()
-        let native1AfterReclaim = await backend1.nativeAudioState()
-        XCTAssertTrue(native2AfterReclaim.muted, "Old audio owner pane-media-2 must be muted in libmpv")
-        XCTAssertTrue(native1AfterReclaim.muted, "Manual user_muted pane-media-1 must remain muted in libmpv")
+        let native2AfterReclaim = try XCTUnwrap(backend2.acknowledgedAudio)
+        let native1AfterReclaim = try XCTUnwrap(backend1.acknowledgedAudio)
+        XCTAssertTrue(native2AfterReclaim.muted, "Old audio owner pane-media-2 must be muted in liberika")
+        XCTAssertTrue(native1AfterReclaim.muted, "Manual user_muted pane-media-1 must remain muted in liberika")
 
         let unmute = try XCTUnwrap(findView(withAccessibilityId: "trove.media.mute", in: stage1.view) as? UIButton)
         unmute.sendActions(for: .touchUpInside)
-        try await eventually { stage1.currentSnapshot?.userMuted == false && !stage1.effectiveMuted }
-        let unmuted = await backend1.nativeAudioState()
-        let other = await backend2.nativeAudioState()
+        try await eventually { stage1.currentSnapshot?.userMuted == false && !stage1.effectiveMuted && backend1.acknowledgedAudio?.muted == false }
+        let unmuted = try XCTUnwrap(backend1.acknowledgedAudio)
+        let other = try XCTUnwrap(backend2.acknowledgedAudio)
         XCTAssertFalse(unmuted.muted)
         XCTAssertTrue(other.muted)
 
-        // Closing TWO simultaneous MPVVideoBackend instances MUST succeed cleanly with ZERO EGL errors!
+        // Closing TWO simultaneous NativeVideoBackend instances MUST succeed cleanly with ZERO cleanup errors!
         let closeReport = await host.closeAll()
         self.host = nil
-        XCTAssertTrue(closeReport.clean, "Dual simultaneous MPVVideoBackend close must have zero EGL errors: \(closeReport.errors)")
+        XCTAssertTrue(closeReport.clean, "Dual simultaneous NativeVideoBackend close must have zero cleanup errors: \(closeReport.errors)")
         XCTAssertTrue(closeReport.errors.isEmpty)
         XCTAssertNil(stage1.videoBackend)
         XCTAssertNil(stage2.videoBackend)
@@ -5555,7 +5560,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
         }
         XCTAssertTrue(mediaVC.retiredNativeGenerations.contains(1))
 
-        // 2. Simulate an unacknowledged MPV close end-to-end through MediaStageViewController -> host.closeAll():
+        // 2. Simulate an unacknowledged native close end-to-end through MediaStageViewController -> host.closeAll():
         //    driver receives `backend_closed(acknowledged: false)`, skips CloseRustReader, and returns `clean: false`!
         mediaVC.simulateUnacknowledgedBackendCloseForTesting = true
         let closeReport = await host.closeAll()
