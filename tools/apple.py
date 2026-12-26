@@ -326,6 +326,7 @@ def build(args, evidence: Path, env: dict) -> None:
     elif shared.exists():
         raise RuntimeError(f"不覆盖已有目录：{shared}")
     shared.symlink_to(Path(inputs["platform_apple"]["root"]), target_is_directory=True)
+    env["TUIST_TROVE_LIBERIKA"] = "1" if env.get("TROVE_LIBERIKA") == "1" else "0"
     run(["tuist", "version"], evidence, "tuist-version", env=env)
     run(["xcodebuild", "-version"], evidence, "xcode-version", env=env)
     run(["tuist", "generate", "--path", APP, "--no-open"], evidence, "tuist-generate", env=env, cwd=APP)
