@@ -1,6 +1,7 @@
 //! Native host for individually approved media catalogs and metadata sources.
 //! Media addresses and credentials stay inside the Rust host, never in Item IDs.
 pub mod dav;
+pub mod installation;
 mod network;
 mod package;
 mod registry;

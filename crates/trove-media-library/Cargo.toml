@@ -19,6 +19,9 @@ url = "2"
 tokio = { workspace = true, features = ["time", "macros", "net"] }
 reqwest = { version = "=0.13.4", default-features = false, features = ["rustls", "json", "stream"] }
 quick-xml = "0.39.4"
+m3u8-rs = "6.0.0"
+rusqlite = "0.38"
+sea-query = { version = "1.0.2", default-features = false, features = ["backend-sqlite"] }
 
 [dev-dependencies]
 tempfile = "3"

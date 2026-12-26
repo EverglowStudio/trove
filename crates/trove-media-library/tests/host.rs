@@ -16,10 +16,7 @@ use trove_core::library::{
     Library,
     media::{MediaMetadata, MetadataPriority, PlaybackStart},
 };
-use trove_media_library::{
-    timeline::{Timeline, Track},
-    *,
-};
+use trove_media_library::{timeline::Timeline, *};
 use weft_core::service::Owner;
 use weft_media::{MediaError, WorkPriority};
 
@@ -53,6 +50,8 @@ fn template(base: &str, meta: bool) -> String {
         doc["list"] = json!("/catalog");
         doc["map"]["stream"] = json!("/file");
         doc["map"]["work"] = json!("/work");
+        doc["map"]["danmaku"] = json!("/comments");
+        doc["map"]["subtitle"] = json!("/subs");
     }
     doc.to_string()
 }
@@ -105,8 +104,10 @@ impl Server {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let config = template(&base, false);
         let package = Package::parse(&config, None).unwrap();
-        let index = json!([{"id":"series","digest":package.preview().digest,"manifest":"/config"}])
-            .to_string();
+        let meta = Package::parse(&script_manifest("meta"), Some(META)).unwrap();
+        let index = json!([{"id":"series","digest":package.preview().digest,"manifest":"/config"},
+            {"id":"meta","digest":meta.preview().digest,"manifest":"/meta/manifest.json"}])
+        .to_string();
         let counters = metrics.clone();
         let task = tokio::spawn(async move {
             loop {
@@ -135,9 +136,13 @@ impl Server {
                         "/config" => config.into_bytes(),
                         "/meta/manifest.json" => script_manifest("meta").into_bytes(),
                         "/meta/main.js" => META.as_bytes().to_vec(),
+                        "/e1.xml" | "/e2.xml" | "/e1.srt" | "/e2.srt" => {
+                            let fixtures = PathBuf::from(std::env::var_os("TROVE_MEDIA_FIXTURES").unwrap());
+                            std::fs::read(fixtures.join(&path[1..])).unwrap()
+                        }
                         "/catalog" | "/search?q=a%26b" => json!({"items":[
-                            {"id":"e1","name":"First","work":"show","file":"e1.mp4"},
-                            {"id":"e2","name":"Next","work":"show","file":"e2.mp4"}]})
+                            {"id":"e1","name":"First","work":"show","file":"e1.mp4","comments":"e1.xml","subs":"e1.srt"},
+                            {"id":"e2","name":"Next","work":"show","file":"e2.mp4","comments":"e2.xml","subs":"e2.srt"}]})
                         .to_string()
                         .into_bytes(),
                         "/wait" => {
@@ -293,8 +298,10 @@ async fn two_episodes_to_item_graph() {
     let root = PathBuf::from(std::env::var_os("TROVE_MEDIA_FIXTURES").unwrap());
     let bytes = ["e1", "e2"].map(|id| std::fs::read(root.join(format!("{id}.mp4"))).unwrap());
     let server = Server::start(bytes.clone()).await;
-    let source = server.approve(Package::parse(&template(&server.base, false), None).unwrap());
-    let scraper = server.script("meta", META);
+    let repo = Repository::new(&format!("{}/index", server.base), true).unwrap();
+    let entries = repo.index().await.unwrap();
+    let source = server.approve(repo.inspect(Some(&entries[0])).await.unwrap());
+    let scraper = server.approve(repo.inspect(Some(&entries[1])).await.unwrap());
     let dir = tempfile::tempdir().unwrap();
     let db = format!("sqlite:{}", dir.path().join("test.db").display());
     let owner = Owner::open(&db).await.unwrap();
@@ -305,14 +312,14 @@ async fn two_episodes_to_item_graph() {
         let opened = entry.open().await.unwrap();
         let binding = opened.register(&library, &entry.title).await.unwrap();
         assert_eq!(content(&opened).await.unwrap(), bytes[idx]);
-        let xml = std::fs::read(root.join(format!("{}.xml", entry.key))).unwrap();
+        let text = entry.subtitle().await.unwrap().unwrap();
+        assert_eq!(
+            text,
+            std::fs::read_to_string(root.join(format!("{}.srt", entry.key))).unwrap()
+        );
+        let track = entry.sidecar(&binding.clip_id).await.unwrap().unwrap();
         let mut timeline = Timeline::new(&binding.clip_id).unwrap();
-        timeline
-            .set_track(
-                Track::parse_xml(&binding.clip_id, "sidecar", &xml).unwrap(),
-                0,
-            )
-            .unwrap();
+        timeline.set_track(track, 0).unwrap();
         let offline = Timeline::from_json(&binding.clip_id, &timeline.to_json().unwrap()).unwrap();
         let cues = offline.range(&binding.clip_id, 0, 12_000_000).unwrap();
         assert_eq!(cues.len(), 4);
@@ -370,5 +377,49 @@ async fn two_episodes_to_item_graph() {
         .await
         .unwrap();
     assert_eq!(tv.position_ms, 4200);
+    let replacement = server.approve(Package::parse(&template(&server.base, true), None).unwrap());
+    let candidate = replacement.lookup(key()).await.unwrap().remove(0);
+    let media = library.media();
+    media
+        .apply_metadata(
+            &clips[0].work_id,
+            &[MediaMetadata {
+                provider: replacement.id().into(),
+                revision: "two".into(),
+                title: Some(candidate.title),
+                summary: None,
+            }],
+            &MetadataPriority {
+                title: vec![replacement.id().into(), scraper.id().into()],
+                summary: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let reopened = page.items[0].open().await.unwrap();
+    let binding = reopened
+        .register(&library, &page.items[0].title)
+        .await
+        .unwrap();
+    assert_eq!(binding, clips[0]);
+    assert_eq!(
+        media
+            .start(&binding.clip_id, "laptop", PlaybackStart::Resume)
+            .await
+            .unwrap()
+            .position_ms,
+        4200
+    );
+    assert!(
+        reopened
+            .session
+            .close()
+            .await
+            .unwrap()
+            .first_error
+            .is_none()
+    );
+    scraper.disable().await;
+    replacement.disable().await;
     source.disable().await;
 }

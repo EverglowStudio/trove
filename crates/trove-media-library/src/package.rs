@@ -61,6 +61,7 @@ pub struct Approval {
 }
 
 pub struct Package {
+    pub(super) manifest: String,
     pub(super) id: String,
     pub(super) capabilities: Vec<String>,
     pub(super) lookup_keys: Vec<String>,
@@ -200,6 +201,7 @@ impl Package {
             base: m.base,
         };
         Ok(Self {
+            manifest: manifest.to_owned(),
             id: m.id,
             capabilities,
             lookup_keys,
