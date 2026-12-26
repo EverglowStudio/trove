@@ -82,6 +82,8 @@ class WebBindings(unittest.TestCase):
     def test_script_inputs_required_and_checked(self):
         self.build()
         before = web.RECEIPT.read_bytes()
+        (web.ROOT / "tools/electron-bindings.py").write_text("unrelated Electron edit")
+        web.check(True)
         for name in ("tools/web-bindings.py", "tools/apple_sources.py"):
             with self.subTest(name=name):
                 receipt = json.loads(before)

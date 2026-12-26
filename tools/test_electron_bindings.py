@@ -612,12 +612,18 @@ class ElectronBindingsTests(unittest.TestCase):
         self.assertIn("crates/trove-host/src/lib.rs", receipt["workspace_inputs"]["files"])
 
         # Clean check passes.
+        before = self.receipt.read_bytes()
+        self.assertEqual(receipt["sources"]["trove"]["revision"], "b" * 40)
+        self.origin["trove"]["revision"] = "f" * 40
+        (self.root / "tools/web-bindings.py").write_text("unrelated Web edit")
         with (
             patch.object(electron_bindings, "metadata", side_effect=lambda *a, **kw: copy.deepcopy(self.raw_metadata)),
             patch.object(sys, "stdout", io.StringIO()) as stdout,
         ):
             electron_bindings.check(offline=True)
             self.assertIn("receipt sha256=", stdout.getvalue())
+
+        self.assertEqual(self.receipt.read_bytes(), before)
 
         # P1-5 Drift A: Mutating a transitive local workspace crate (`crates/trove-management/src/lib.rs`) fails check!
         mgmt_src = self.root / "crates/trove-management/src/lib.rs"
@@ -676,6 +682,76 @@ class ElectronBindingsTests(unittest.TestCase):
         self.receipt.unlink()
         with self.assertRaises(RuntimeError):
             electron_bindings.check(offline=True)
+
+    def mock_generation(self):
+        self.enterContext(patch.multiple(
+            electron_bindings,
+            owned_target=lambda target: self.target,
+            build_generator=lambda origin, env: self.target / "weft-bindgen",
+            metadata=lambda *args: copy.deepcopy(self.raw_metadata),
+            run_build=lambda *args: populate_generated_package(self.package),
+        ))
+        self.enterContext(patch.object(sys, "stdout", io.StringIO()))
+
+    def test_check_requires_script_evidence_and_current_scripts(self):
+        self.mock_generation()
+        electron_bindings.main(["--offline", "build"])
+        before = self.receipt.read_bytes()
+        for name in ("tools/electron-bindings.py", "tools/apple_sources.py"):
+            with self.subTest(name=name):
+                old = json.loads(before)
+                del old["sources"]["trove_inputs"][name]
+                electron_bindings.write(self.receipt, old)
+                with self.assertRaises(RuntimeError):
+                    electron_bindings.check(True)
+                self.receipt.write_bytes(before)
+                script = self.root / name
+                script.write_text("changed")
+                with self.assertRaises(RuntimeError):
+                    electron_bindings.check(True)
+                script.unlink()
+                with self.assertRaises(RuntimeError):
+                    electron_bindings.check(True)
+                script.write_text(script.name)
+                self.assertEqual(self.receipt.read_bytes(), before)
+
+    def test_check_rejects_invalid_revision_on_either_side_and_other_source_drift(self):
+        self.mock_generation()
+        electron_bindings.main(["--offline", "build"])
+        before = self.receipt.read_bytes()
+        for revision in (None, 123, "A" * 40, "a" * 39, "a" * 40 + "\n"):
+            with self.subTest(revision=revision):
+                old = json.loads(before)
+                old["sources"]["trove"]["revision"] = revision
+                electron_bindings.write(self.receipt, old)
+                with self.assertRaisesRegex(RuntimeError, "Trove revision"):
+                    electron_bindings.check(True)
+                self.receipt.write_bytes(before)
+                with patch.dict(self.origin["trove"], revision=revision):
+                    with self.assertRaisesRegex(RuntimeError, "Trove revision"):
+                        electron_bindings.check(True)
+        self.origin["trove"]["revision"] = "f" * 40
+        for section, change in (("trove", {"root": "/other"}), ("platform", {"revision": "d" * 40}),
+                                ("trove_inputs", {"Cargo.lock": "changed"})):
+            with self.subTest(section=section), patch.dict(self.origin[section], change), self.assertRaises(RuntimeError):
+                electron_bindings.check(True)
+        self.assertEqual(self.receipt.read_bytes(), before)
+
+    def test_build_rejects_revision_and_script_changes_during_generation(self):
+        self.mock_generation()
+
+        def generate(*args):
+            populate_generated_package(self.package)
+            if change == "revision":
+                self.origin["trove"]["revision"] = "f" * 40
+            else:
+                (self.root / "tools" / change).write_text("changed")
+
+        for change in ("revision", "electron-bindings.py", "apple_sources.py"):
+            with self.subTest(change=change), patch.object(electron_bindings, "run_build", generate):
+                with self.assertRaisesRegex(RuntimeError, "sources changed during build"):
+                    electron_bindings.main(["--offline", "build"])
+                self.assertFalse(self.receipt.exists())
 
     def test_build_refuses_receipt_when_sources_or_proto_change_during_build(self):
         fake_generator = self.target / "binding-cache/generator/weft-bindgen"
