@@ -436,7 +436,7 @@ async fn import_people() {
         )
         .await
         .unwrap();
-    let roles = media.author_roles(&work).await.unwrap();
+    let roles = media.people(&work).await.unwrap();
     assert_eq!(
         roles.iter().map(|a| a.role.as_str()).collect::<Vec<_>>(),
         ["actor", "director"]

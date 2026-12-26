@@ -19,7 +19,7 @@ pub async fn append_author_mutations(
 
     let mut credits: BTreeSet<_> = library
         .media()
-        .author_roles(work_id)
+        .people(work_id)
         .await?
         .into_iter()
         .map(|author| (author.person_id, author.role))
@@ -115,7 +115,7 @@ pub async fn append_author_mutations(
 impl MediaLibrary<'_> {
     /// Include both manually confirmed people and provider identities, without
     /// claiming that equal names from two namespaces identify the same person.
-    pub async fn author_roles(&self, work_id: &str) -> Result<Vec<MediaPerson>, ConnectError> {
+    pub async fn people(&self, work_id: &str) -> Result<Vec<MediaPerson>, ConnectError> {
         let entries = self
             .entries(
                 ItemQueryScope::Parents {

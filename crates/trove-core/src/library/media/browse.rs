@@ -157,38 +157,6 @@ impl MediaLibrary<'_> {
         Ok(resolve(person, &self.write(state, batch).await?))
     }
 
-    pub async fn people(&self, work_id: &str) -> Result<Vec<MediaPerson>, ConnectError> {
-        let entries = self
-            .entries(
-                ItemQueryScope::Parents {
-                    child: work_id.into(),
-                    relation: AUTHORED_RELATION.into(),
-                },
-                ItemFilter {
-                    types: vec![PERSON_TYPE.into()],
-                    properties: vec![],
-                }
-                .into(),
-            )
-            .await?;
-        let mut people = BTreeMap::new();
-        for entry in entries {
-            if let Some(edge) = entry.edge
-                && let Some(role) = edge.properties.get(ROLE_PROPERTY).and_then(|v| v.as_str())
-            {
-                people.insert(
-                    (entry.item.id.clone(), role.to_owned()),
-                    MediaPerson {
-                        person_id: entry.item.id,
-                        name: entry.item.title,
-                        role: role.into(),
-                    },
-                );
-            }
-        }
-        Ok(people.into_values().collect())
-    }
-
     pub async fn season(
         &self,
         work_id: &str,

@@ -6,7 +6,7 @@ mod preferences;
 mod search;
 pub use browse::{ContinuePage, ContinueRow, MediaClip, MediaPerson};
 pub use preferences::PluginReference;
-mod metadata;
+pub mod metadata;
 mod playback;
 pub use metadata::{
     MediaCredits, MediaMetadata, MetadataField, MetadataOrigin, MetadataPriority, MetadataUndo,

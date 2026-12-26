@@ -275,7 +275,7 @@ impl EnrichmentEngine {
 
             let work_authors = library
                 .media()
-                .author_roles(&target.work_item_id)
+                .people(&target.work_item_id)
                 .await
                 .map_err(catalog_err)?
                 .into_iter()
@@ -738,7 +738,7 @@ impl EnrichmentEngine {
                 // Authors (idempotent union preserving existing authors)
                 let existing_authors: BTreeSet<_> = library
                     .media()
-                    .author_roles(work_id)
+                    .people(work_id)
                     .await
                     .map_err(catalog_err)?
                     .into_iter()
