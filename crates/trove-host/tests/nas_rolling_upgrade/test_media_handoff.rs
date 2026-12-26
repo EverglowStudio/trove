@@ -275,4 +275,8 @@ pub async fn run() {
         0
     );
     no_other_request(&server).await;
+    println!(
+        "MEDIA_IMPORT_HANDOFF_VERIFIED={}",
+        json!({"previous_epoch": initial.writer_epoch, "writer_epoch": promoted.writer_epoch})
+    );
 }
