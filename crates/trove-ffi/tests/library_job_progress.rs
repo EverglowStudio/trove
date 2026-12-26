@@ -384,13 +384,13 @@ impl Pair {
 }
 
 async fn open_pair(authority: &Arc<trove_host::TroveHost>, root: &std::path::Path) -> Pair {
-    pair_with_consumer(authority, root, None).await
+    pair_with_consumer(authority, root, false).await
 }
 
 async fn pair_with_consumer(
     authority: &Arc<trove_host::TroveHost>,
     root: &std::path::Path,
-    consumer: Option<weft_core::CancellationToken>,
+    media_enabled: bool,
 ) -> Pair {
     use trove_management::api::ManagementServiceExt;
     use weft_core::{
@@ -455,9 +455,11 @@ async fn pair_with_consumer(
             }
         }),
     );
-    let rpc = if let Some(consumer) = consumer {
+    let rpc = if media_enabled {
         let lifetime = std::sync::OnceLock::new();
-        lifetime.set(consumer).unwrap();
+        lifetime
+            .set(authority.management().owner_epoch_token().child_token())
+            .unwrap();
         rpc.with_workspace_scope(WORKSPACE)
             .with_trash_scope(
                 trove_management::recently_deleted::TrashScope::library_owner(WORKSPACE).unwrap(),

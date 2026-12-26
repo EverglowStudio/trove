@@ -78,7 +78,7 @@ async fn nas_download_is_scoped_and_reopens_from_the_authority() {
     feed.set_rss_imports(true).await.unwrap();
     feed.refresh_rss_calendar(&stop).await.unwrap();
 
-    let pair = pair_with_consumer(&h.host, h.temporary.path(), Some(stop.clone())).await;
+    let pair = pair_with_consumer(&h.host, h.temporary.path(), true).await;
     let local = TroveLibrary::from_host(pair.mac.clone(), WORKSPACE.into(), LibraryLocation::Local)
         .await
         .unwrap();
