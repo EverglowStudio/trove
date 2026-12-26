@@ -1181,46 +1181,52 @@ async fn refresh_runs_on_catalog_timer_and_drains_on_cancel() {
     )
     .unwrap();
     let stop = CancellationToken::new();
-    let (tx, mut rx) = tokio::sync::watch::channel::<Option<Result<RefreshReport>>>(None);
+    let mut rounds = Vec::new();
+    let run = feed.run(&s, None, &stop, |result| {
+        rounds.push(result);
+        if rounds.len() == 2 {
+            stop.cancel();
+        }
+    });
+    let mut requests = Vec::new();
+    let start = tokio::time::Instant::now();
     let reply = async {
-        let start = tokio::time::Instant::now();
-        for _ in 0..2 {
+        for (status, body) in [
+            ("503 Service Unavailable", ""),
+            ("200 OK", "<rss><channel></channel></rss>"),
+        ] {
             let (mut stream, _) = listener.accept().await.unwrap();
+            requests.push(start.elapsed());
             let mut data = Vec::new();
             while !data.ends_with(b"\r\n\r\n") {
                 data.push(stream.read_u8().await.unwrap());
             }
-            let body = "<rss><channel></channel></rss>";
             stream
                 .write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     )
                     .as_bytes(),
                 )
                 .await
                 .unwrap();
-            rx.changed().await.unwrap();
-            assert_eq!(
-                rx.borrow_and_update()
-                    .as_ref()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap()
-                    .discovered,
-                0
-            );
         }
-        assert!(start.elapsed() >= std::time::Duration::from_millis(950));
-        stop.cancel();
     };
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        let (outcome, _) = tokio::join!(feed.run(&s, None, &stop, tx), reply);
+        let (outcome, _) = tokio::join!(run, reply);
         outcome.unwrap();
     })
     .await
     .unwrap();
+    assert!(requests[0] < std::time::Duration::from_secs(1));
+    assert!(requests[1] >= std::time::Duration::from_millis(950));
+    assert_eq!(rounds.len(), 2);
+    assert!(matches!(
+        rounds[0],
+        Err(Error::Evidence("RSS response rejected"))
+    ));
+    assert_eq!(rounds[1].as_ref().unwrap().discovered, 0);
     drop(s);
     f.close().await;
 }

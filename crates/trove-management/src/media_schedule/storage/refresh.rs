@@ -9,7 +9,6 @@ use crate::{
 };
 use regex::Regex;
 use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
-use tokio::sync::watch;
 use unicode_normalization::UnicodeNormalization;
 use weft_core::CancellationToken;
 
@@ -163,13 +162,14 @@ impl HttpFeed {
     }
 
     /// Poll immediately on start or foreground resume. Never overlap two
-    /// rounds. The owner cancels and joins this future when leaving service.
+    /// rounds. Keep the callback brief since it runs between rounds.
+    /// The owner cancels and joins this future when leaving service.
     pub async fn run(
         &self,
         s: &MediaSchedule,
         season: Option<u32>,
         stop: &CancellationToken,
-        updates: watch::Sender<Option<Result<RefreshReport>>>,
+        mut on_refresh: impl FnMut(Result<RefreshReport>),
     ) -> Result<()> {
         let interval = s
             .change(|state, item, _| {
@@ -193,7 +193,7 @@ impl HttpFeed {
             if matches!(result, Err(Error::Disabled | Error::Closed | Error::Fenced)) {
                 return result.map(drop);
             }
-            updates.send_replace(Some(result));
+            on_refresh(result);
         }
     }
 }
