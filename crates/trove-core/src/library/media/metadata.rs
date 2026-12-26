@@ -3,6 +3,11 @@ use super::*;
 use catalog::projection::{WorkMetadataPatch, WorkMetadataPatchResult};
 use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
 
+mod authors;
+pub use authors::append_author_mutations;
+mod candidate;
+pub mod scoring;
+pub use candidate::{EnrichmentAuthor, EnrichmentCandidatePatch, EnrichmentTag, field_rank};
 mod revision;
 pub use revision::MetadataUndo;
 use revision::{Revision, atomic};
@@ -32,6 +37,7 @@ impl MediaMetadata {
         {
             return Err(ConnectError::invalid_argument("unsupported or empty NFO"));
         }
+        let parsed = EnrichmentCandidatePatch::from(&parsed);
         Ok(Self {
             provider: NFO_PROVIDER.into(),
             revision: blake3::hash(bytes).to_hex().to_string(),
@@ -109,7 +115,8 @@ impl MediaCredits {
 }
 
 impl MediaLibrary<'_> {
-    pub(super) async fn initialize_metadata(&self) -> Result<(), ConnectError> {
+    /// Install the shared origin and undo schema before the first pinned write.
+    pub async fn initialize_metadata(&self) -> Result<(), ConnectError> {
         let mut schema = SchemaSet::new("trove:media:origins:v1");
         for key in [TITLE_ORIGIN, SUMMARY_ORIGIN] {
             schema.property(
@@ -230,74 +237,49 @@ impl MediaLibrary<'_> {
             }
         }
         let item = self.0.catalog().get(work_id.into()).await?;
-        let locked = facts::read_locked_fields(&item);
-        let mut mutations = vec![];
-        let command = Uuid::now_v7().to_string();
-        let mut record = Revision::new(work_id);
         let mut patch = WorkMetadataPatch::default();
-        for (field, key, order, previous) in [
-            (
-                "title",
-                TITLE_ORIGIN,
-                &priority.title,
-                Some(item.summary.title.as_str()),
-            ),
-            ("summary", SUMMARY_ORIGIN, &priority.summary, summary(&item)),
+        let mut mutations = vec![];
+        let mut revision = MetadataRevision::new(&item);
+        for (field, order) in [
+            (MetadataField::Title, &priority.title),
+            (MetadataField::Summary, &priority.summary),
         ] {
-            for name in order {
-                let Some(candidate) = providers.get(name) else {
-                    continue;
-                };
-                let value = if field == "title" {
-                    &candidate.title
-                } else {
-                    &candidate.summary
-                };
-                let Some(text) = value.as_deref().filter(|v| !v.trim().is_empty()) else {
-                    continue;
-                };
-                if field == "title" {
-                    patch.title = value.clone();
-                } else {
+            let winner = order
+                .iter()
+                .enumerate()
+                .filter_map(|(index, name)| {
+                    let candidate = *providers.get(name)?;
+                    let text = match field {
+                        MetadataField::Title => candidate.title.as_deref(),
+                        MetadataField::Summary => candidate.summary.as_deref(),
+                    }?;
+                    if text.trim().is_empty() {
+                        return None;
+                    }
+                    Some((
+                        field_rank(0, u16::MAX.saturating_sub(index as u16), 0, 0, name),
+                        candidate,
+                        text,
+                    ))
+                })
+                .min_by_key(|(rank, _, _)| *rank);
+            let Some((_, candidate, text)) = winner else {
+                continue;
+            };
+            match field {
+                MetadataField::Title => patch.title = Some(text.into()),
+                MetadataField::Summary => {
                     if text.len() > facts::MAX_SUMMARY_BYTES {
                         return Err(ConnectError::invalid_argument(
                             "media summary exceeds inline limit",
                         ));
                     }
-                    patch.summary = value.clone();
+                    patch.summary = Some(text.into());
                 }
-                if facts::is_field_locked(&locked, field) {
-                    break;
-                }
-                let before = origin(&item, key, previous.unwrap_or_default())?;
-                if before.as_ref().is_some_and(|old| {
-                    old.provider == *name
-                        && old.revision == candidate.revision
-                        && previous == Some(text)
-                }) {
-                    break;
-                }
-                let after = MetadataOrigin {
-                    provider: name.clone(),
-                    revision: candidate.revision.clone(),
-                    command_id: command.clone(),
-                    digest: digest(text),
-                };
-                mutations.push(atomic(
-                    ItemRef::Id(work_id.into()),
-                    key,
-                    serde_json::json!(after),
-                ));
-                record.capture(field, previous, before, after);
-                break;
             }
+            revision.capture(field, text, &candidate.provider, &candidate.revision)?;
         }
-        let command_id = if mutations.is_empty() {
-            None
-        } else {
-            record.append(&command, &mut mutations);
-            Some(command)
-        };
+        let command_id = revision.append(&mut mutations);
         self.0
             .catalog()
             .patch_work_metadata_with_extra_mutations_and_command_id(
@@ -309,5 +291,71 @@ impl MediaLibrary<'_> {
                 command_id,
             )
             .await
+    }
+}
+
+/// Build a revision alongside the Catalog mutations for the same pinned snapshot.
+/// This never writes independently, so budget splitting, replay and CAS cover both.
+pub struct MetadataRevision<'a> {
+    item: &'a Item,
+    command: String,
+    record: Revision,
+    origins: Vec<ItemMutation>,
+}
+
+impl<'a> MetadataRevision<'a> {
+    pub fn new(item: &'a Item) -> Self {
+        Self {
+            item,
+            command: Uuid::now_v7().to_string(),
+            record: Revision::new(&item.summary.id),
+            origins: Vec::new(),
+        }
+    }
+
+    pub fn capture(
+        &mut self,
+        field: MetadataField,
+        text: &str,
+        provider: &str,
+        revision: &str,
+    ) -> Result<(), ConnectError> {
+        identifier(provider)?;
+        identifier(revision)?;
+        if facts::is_field_locked(&facts::read_locked_fields(self.item), field.name()) {
+            return Ok(());
+        }
+        let (key, previous) = match field {
+            MetadataField::Title => (TITLE_ORIGIN, Some(self.item.summary.title.as_str())),
+            MetadataField::Summary => (SUMMARY_ORIGIN, summary(self.item)),
+        };
+        let before = origin(self.item, key, previous.unwrap_or_default())?;
+        if before.as_ref().is_some_and(|old| {
+            old.provider == provider && old.revision == revision && previous == Some(text)
+        }) {
+            return Ok(());
+        }
+        let after = MetadataOrigin {
+            provider: provider.into(),
+            revision: revision.into(),
+            command_id: self.command.clone(),
+            digest: digest(text),
+        };
+        self.origins.push(atomic(
+            ItemRef::Id(self.item.summary.id.clone()),
+            key,
+            serde_json::json!(after),
+        ));
+        self.record.capture(field.name(), previous, before, after);
+        Ok(())
+    }
+
+    pub fn append(self, mutations: &mut Vec<ItemMutation>) -> Option<String> {
+        if self.origins.is_empty() {
+            return None;
+        }
+        mutations.extend(self.origins);
+        self.record.append(&self.command, mutations);
+        Some(self.command)
     }
 }

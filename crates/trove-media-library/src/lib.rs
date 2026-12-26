@@ -11,13 +11,20 @@ pub use network::Credential;
 use network::Transport;
 pub use package::{Approval, Package, Preview};
 pub use registry::{Repository, RepositoryEntry, Slot, Trial};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     sync::{Arc, Weak},
 };
 use tokio::sync::RwLock;
+use trove_core::library::media::{
+    MediaMetadata,
+    metadata::{
+        EnrichmentAuthor, EnrichmentCandidatePatch,
+        scoring::{DistanceScore, WorkScoringContext, apply_dual_threshold_gate},
+    },
+};
 pub use trove_integration_protocol::{MetadataLookupKey, TitleHints};
 use trove_media_script::{CancellationToken, Limits, ScriptError};
 use url::Url;
@@ -51,15 +58,47 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Candidate {
+struct LookupRow {
     pub id: String,
     pub title: String,
     pub summary: Option<String>,
     pub source_url: Option<String>,
     pub year: Option<u16>,
     pub poster: Option<String>,
+    #[serde(default)]
+    authors: Vec<EnrichmentAuthor>,
+    #[serde(default)]
+    confidence_bps: Option<u16>,
+    duration_ms: Option<u64>,
+}
+
+/// Only the package instance and the actual request supply provenance and match kind.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Candidate {
+    pub id: String,
+    pub title: String,
+    pub year: Option<u16>,
+    pub poster: Option<String>,
+    pub patch: EnrichmentCandidatePatch,
+    pub score: DistanceScore,
+}
+
+impl Candidate {
+    pub fn approved(&self, version: &str) -> Result<MediaMetadata> {
+        let provider = self.patch.provider_id.clone().ok_or(Error::Invalid)?;
+        let evidence = self
+            .patch
+            .digest("media", &provider, Some(&self.id))
+            .map_err(|_| Error::Invalid)?;
+        Ok(MediaMetadata {
+            provider,
+            revision: format!("{version}:{evidence}"),
+            title: self.patch.title.clone(),
+            summary: self.patch.summary.clone(),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -492,6 +531,16 @@ impl Source {
         {
             return Err(Error::Invalid);
         }
+        let context = match &key {
+            MetadataLookupKey::TitleHints { hints } => WorkScoringContext {
+                title: hints.title.clone(),
+                authors: hints.authors.clone(),
+                published_year: hints.published_year.map(i32::from),
+                duration_ms: hints.duration_ms,
+                ..Default::default()
+            },
+            _ => WorkScoringContext::default(),
+        };
         let key = serde_json::to_value(key).map_err(|_| Error::Invalid)?;
         if serde_json::to_vec(&key).map_err(|_| Error::Invalid)?.len() > 8192 {
             return Err(Error::Budget);
@@ -510,12 +559,14 @@ impl Source {
         let result = self
             .call("lookupMetadata", json!({"key":key,"max_candidates":8}))
             .await?;
-        let mut rows: Vec<Candidate> =
+        let mut rows: Vec<LookupRow> =
             serde_json::from_value(result).map_err(|_| Error::Invalid)?;
         if rows.len() > 8 {
             return Err(Error::Budget);
         }
         let mut seen = HashSet::new();
+        let mut scores = Vec::with_capacity(rows.len());
+        let mut patches = Vec::with_capacity(rows.len());
         for row in &mut rows {
             if !public_id(&row.id)
                 || !seen.insert(row.id.clone())
@@ -526,8 +577,63 @@ impl Source {
             validate_label(&row.title)?;
             row.source_url = public_link(row.source_url.take())?;
             row.poster = public_link(row.poster.take())?;
+            let confidence = row.confidence_bps.unwrap_or(10_000);
+            if confidence > 10_000 || row.authors.len() > 64 {
+                return Err(Error::Invalid);
+            }
+            for author in &mut row.authors {
+                validate_label(&author.display_name)?;
+                validate_label(&author.role)?;
+                if author
+                    .external_id
+                    .as_deref()
+                    .is_some_and(|id| !public_id(id))
+                    || author.aliases.len() > 16
+                {
+                    return Err(Error::Invalid);
+                }
+                for alias in &author.aliases {
+                    validate_label(alias)?;
+                }
+                author.source_url = public_link(author.source_url.take())?;
+            }
+            let patch = EnrichmentCandidatePatch {
+                provider_id: Some(self.id().into()),
+                account_scope: Some(self.instance.clone()),
+                duration_ms: row.duration_ms,
+                canonical_work_external_id: Some(row.id.clone()),
+                title: Some(row.title.clone()),
+                summary: row.summary.take(),
+                source_url: row.source_url.take(),
+                authors: std::mem::take(&mut row.authors),
+                ..Default::default()
+            };
+            scores.push((
+                Some(row.id.clone()),
+                patch.score(
+                    &context,
+                    key["kind"].as_str().ok_or(Error::Invalid)?,
+                    confidence,
+                    row.year.map(i32::from),
+                ),
+            ));
+            patches.push(patch);
         }
+        apply_dual_threshold_gate(&mut scores);
+        // Lookup results are advisory. Only explicitly selected evidence can be applied.
         self.check()?;
-        Ok(rows)
+        Ok(rows
+            .into_iter()
+            .zip(patches)
+            .zip(scores)
+            .map(|((row, patch), (_, score))| Candidate {
+                id: row.id,
+                title: row.title,
+                year: row.year,
+                poster: row.poster,
+                patch,
+                score,
+            })
+            .collect())
     }
 }

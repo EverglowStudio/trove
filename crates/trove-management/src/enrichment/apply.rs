@@ -22,12 +22,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     Item, ItemMutation, ItemProperties, ItemRef, Library,
     catalog::{
-        AUTHORED_RELATION, Assertion, ChangeSummaryBatchPacker, ChangeSummaryBudget,
-        ChangeSummaryBudgetLimits, EXTERNAL_ID_PROPERTY, ExternalId, PUBLIC_IDENTITY_TYPE, Record,
-        TAG_TYPE, WORK_TAG_RELATION, assertion_mutation, facts, identity,
+        Assertion, ChangeSummaryBatchPacker, ChangeSummaryBudget, ChangeSummaryBudgetLimits,
+        EXTERNAL_ID_PROPERTY, ExternalId, Record, TAG_TYPE, WORK_TAG_RELATION, assertion_mutation,
+        facts, identity,
         projection::{PlannedWorkMetadataPatch, WorkBodyPatch, WorkBodyVersion, WorkMetadataPatch},
         record_mutation,
     },
+    media::{MetadataField, metadata::MetadataRevision},
 };
 use trove_integration_protocol::MetadataSourceTier;
 use weft_core::items::ItemVersion;
@@ -181,6 +182,15 @@ impl EnrichmentEngine {
             }
         }
 
+        if decisions_by_work.values().flatten().any(|d| {
+            d.field_path == "summary" || (!request.pure_meta_only && d.field_path == "title")
+        }) {
+            library
+                .media()
+                .initialize_metadata()
+                .await
+                .map_err(catalog_err)?;
+        }
         // Step 2: Lane A — Pure Metadata Slow Batch packed via ChangeSummaryBudget.
         if !lane_a_work_ids.is_empty() {
             let crashed = Box::pin(self.apply_lane_a_pure_meta(
@@ -808,7 +818,7 @@ impl EnrichmentEngine {
 
                 let (patch, dec_writes) = build_lane_a_patch(&lane_a_decs, candidates_by_id)?;
                 let temp_prefix = format!("ea-{cas_attempt}-{idx}");
-                let planned = match catalog
+                let mut planned = match catalog
                     .plan_work_metadata_patch(
                         work_id,
                         &patch,
@@ -855,6 +865,13 @@ impl EnrichmentEngine {
                     Err(err) => return Err(catalog_err(err)),
                 };
 
+                append_revision(
+                    &work,
+                    &patch,
+                    &mut planned,
+                    &decisions_by_work[work_id],
+                    candidates_by_id,
+                )?;
                 report.locked_fields_skipped += planned.skipped_locked_fields.len();
                 let all_decision_paths: Vec<String> =
                     dec_writes.iter().map(|w| w.field_path.clone()).collect();
@@ -900,7 +917,7 @@ impl EnrichmentEngine {
                 if all_sub_fit {
                     for (sub_idx, (sub_fields, sub_patch)) in sub_patches.into_iter().enumerate() {
                         let sub_prefix = format!("ea-{cas_attempt}-{unit_idx}-s{sub_idx}");
-                        let sub_planned = catalog
+                        let mut sub_planned = catalog
                             .plan_work_metadata_patch(
                                 &work_id,
                                 &sub_patch,
@@ -909,6 +926,17 @@ impl EnrichmentEngine {
                             )
                             .await
                             .map_err(catalog_err)?;
+                        let work = snapshots_items
+                            .iter()
+                            .find(|item| item.summary.id == work_id)
+                            .ok_or(Error::Schema)?;
+                        append_revision(
+                            work,
+                            &sub_patch,
+                            &mut sub_planned,
+                            &decisions_by_work[&work_id],
+                            candidates_by_id,
+                        )?;
                         if sub_planned.mutations.is_empty() {
                             continue;
                         }
@@ -1443,7 +1471,7 @@ impl EnrichmentEngine {
                 let (patch, dec_writes, tags, authors) =
                     build_lane_b_patch(&lane_b_decs, candidates_by_id)?;
                 let temp_prefix = format!("eb-{cas_attempt}-{idx}");
-                let planned = if let Some(refs) = patch.ext_set.get("references") {
+                let mut planned = if let Some(refs) = patch.ext_set.get("references") {
                     let row = lane_b_decs
                         .iter()
                         .find(|d| d.field_path == "ext.references")
@@ -1472,6 +1500,13 @@ impl EnrichmentEngine {
                         .await
                 }
                 .map_err(catalog_err)?;
+                append_revision(
+                    &work,
+                    &patch,
+                    &mut planned,
+                    &decisions_by_work[work_id],
+                    candidates_by_id,
+                )?;
                 report.locked_fields_skipped += planned.skipped_locked_fields.len();
 
                 let mut muts = planned.mutations;
@@ -2344,110 +2379,59 @@ pub(crate) async fn append_author_mutations(
     temp_prefix: &str,
     mutations: &mut Vec<ItemMutation>,
 ) -> Result<()> {
-    let catalog = library.catalog();
-    let source_provider =
-        identity::canonical_provider_slug(provider).unwrap_or_else(|_| provider.to_owned());
-    let namespace =
-        identity::canonical_publication_provider(provider).unwrap_or_else(|_| provider.to_owned());
+    trove_core::library::media::metadata::append_author_mutations(
+        library,
+        work_id,
+        provider,
+        authors,
+        temp_prefix,
+        mutations,
+    )
+    .await
+    .map_err(catalog_err)
+}
 
-    let existing_edges = library
-        .query(
-            trove_core::library::ItemQuery {
-                scope: trove_core::library::ItemQueryScope::Parents {
-                    child: work_id.to_owned(),
-                    relation: AUTHORED_RELATION.into(),
-                },
-                predicate: Default::default(),
-                order: Vec::new(),
-            },
-            String::new(),
-            64,
-        )
-        .await
-        .map_err(catalog_err)?;
-    let existing_author_ids: BTreeSet<String> = existing_edges
-        .entries
-        .into_iter()
-        .filter(|e| e.item.alive)
-        .map(|e| e.item.id)
-        .collect();
-
-    for (idx, author) in authors.iter().enumerate() {
-        facts::validate_public_text(&author.display_name, "enrichment author name")
-            .map_err(catalog_err)?;
-        let role = if author.role.trim().is_empty() {
-            "author".to_owned()
-        } else {
-            author.role.trim().to_owned()
+// Use only the two explicitly proposed scalar values. A body write may also
+// project a truncated summary, but undoing a scalar must never roll back a body.
+fn append_revision(
+    work: &Item,
+    patch: &WorkMetadataPatch,
+    planned: &mut PlannedWorkMetadataPatch,
+    decisions: &[decision::Model],
+    candidates: &BTreeMap<String, candidate::Model>,
+) -> Result<()> {
+    let mut revision = MetadataRevision::new(work);
+    for (path, field, text) in [
+        ("title", MetadataField::Title, patch.title.as_deref()),
+        (
+            "summary",
+            MetadataField::Summary,
+            patch.summary.as_deref().map(facts::truncate_summary),
+        ),
+    ] {
+        let Some(text) = text else {
+            continue;
         };
-        facts::validate_public_text(&role, "enrichment author role").map_err(catalog_err)?;
-        let ext_val = author
-            .external_id
-            .clone()
-            .unwrap_or_else(|| format!("name:{}", author.display_name.trim().to_ascii_lowercase()));
-        let ext_id = ExternalId {
-            namespace: namespace.clone(),
-            value: ext_val,
+        if !planned.applied_fields.iter().any(|name| name == path) {
+            continue;
+        }
+        let Some(candidate) = decisions
+            .iter()
+            .find(|d| d.field_path == path)
+            .and_then(|d| d.chosen_candidate_id.as_ref())
+            .and_then(|id| candidates.get(id))
+        else {
+            continue;
         };
-        let lookup = catalog
-            .lookup(
-                Some(PUBLIC_IDENTITY_TYPE.into()),
-                ext_id.clone(),
-                String::new(),
-                2,
+        revision
+            .capture(
+                field,
+                text,
+                &candidate.source_id,
+                &candidate.candidate_digest,
             )
-            .await
             .map_err(catalog_err)?;
-        let author_ref = if let Some(found) = lookup.entries.first() {
-            if existing_author_ids.contains(&found.item.id) {
-                continue;
-            }
-            ItemRef::Id(found.item.id.clone())
-        } else {
-            let temp_id = format!("{temp_prefix}-author-{idx}");
-            let mut props = ItemProperties::from([(
-                facts::SOURCE_PROVIDER.into(),
-                Value::String(source_provider.clone()),
-            )]);
-            if !author.aliases.is_empty() {
-                props.insert(
-                    facts::ALIASES_PROPERTY.into(),
-                    serde_json::json!(author.aliases),
-                );
-            }
-            if let Some(url) = &author.source_url {
-                facts::validate_public_url(url, "enrichment author url").map_err(catalog_err)?;
-                props.insert(facts::SOURCE_URL.into(), Value::String(url.clone()));
-            }
-            mutations.push(
-                record_mutation(
-                    temp_id.clone(),
-                    Record {
-                        type_id: PUBLIC_IDENTITY_TYPE.into(),
-                        title: author.display_name.clone(),
-                        external_id: Some(ext_id),
-                        properties: props,
-                    },
-                )
-                .map_err(catalog_err)?,
-            );
-            ItemRef::Temp(temp_id)
-        };
-        mutations.push(
-            assertion_mutation(
-                format!("{temp_prefix}-author-edge-{idx}"),
-                AUTHORED_RELATION.into(),
-                author_ref,
-                ItemRef::Id(work_id.to_owned()),
-                Assertion {
-                    source: format!("enrichment:{source_provider}"),
-                    confirmed: true,
-                    role: Some(role),
-                    properties: ItemProperties::new(),
-                },
-            )
-            .map_err(catalog_err)?,
-        );
     }
+    let _ = revision.append(&mut planned.mutations);
     Ok(())
 }

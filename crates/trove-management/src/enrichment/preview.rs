@@ -13,10 +13,7 @@ use super::{
         validate_auth_scope_for_library,
     },
     scan::year_from_epoch_ms,
-    scoring::{
-        CandidateScoringInput, DistanceScore, Recommendation, WorkScoringContext,
-        apply_dual_threshold_gate, score_candidate,
-    },
+    scoring::{DistanceScore, Recommendation, WorkScoringContext, apply_dual_threshold_gate},
     store::{RunStatsDelta, parse_source_tier, source_tier_rank},
 };
 use crate::{Error, Result};
@@ -24,10 +21,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     Item, ItemFilter, ItemQuery, ItemQueryScope, Library,
-    catalog::{
-        ARTIFACT_TYPE, AUTHORED_RELATION, WORK_ARTIFACT_RELATION, WORK_TAG_RELATION, facts,
-        identity,
-    },
+    catalog::{ARTIFACT_TYPE, WORK_ARTIFACT_RELATION, WORK_TAG_RELATION, facts, identity},
 };
 use trove_integration_protocol::MetadataSourceTier;
 
@@ -279,7 +273,14 @@ impl EnrichmentEngine {
                 .map_err(catalog_err)?;
             live_body_texts.insert(target.work_item_id.clone(), body_text);
 
-            let work_authors = read_work_author_names(library, &target.work_item_id).await?;
+            let work_authors = library
+                .media()
+                .author_roles(&target.work_item_id)
+                .await
+                .map_err(catalog_err)?
+                .into_iter()
+                .map(|a| a.name)
+                .collect::<Vec<_>>();
             let ctx = WorkScoringContext {
                 title: work.summary.title.clone(),
                 authors: work_authors,
@@ -322,21 +323,11 @@ impl EnrichmentEngine {
                 let patch: EnrichmentCandidatePatch =
                     serde_json::from_str(&row.patch_json).map_err(|_| Error::Schema)?;
                 // P1-8: Always score from immutable `raw_confidence_bps` (never `confidence_bps`)!
-                let score = score_candidate(
+                let score = patch.score(
                     &ctx,
-                    &CandidateScoringInput {
-                        matched_key_kind: row.matched_key_kind.clone(),
-                        reported_confidence_bps: row.raw_confidence_bps.clamp(0, 10_000) as u16,
-                        candidate_title: patch.title.clone(),
-                        candidate_authors: patch
-                            .authors
-                            .iter()
-                            .map(|a| a.display_name.clone())
-                            .collect(),
-                        candidate_published_year: patch.published_ms.and_then(year_from_epoch_ms),
-                        candidate_duration_ms: None,
-                        candidate_source_url: patch.source_url.clone(),
-                    },
+                    &row.matched_key_kind,
+                    row.raw_confidence_bps.clamp(0, 10_000) as u16,
+                    patch.published_ms.and_then(year_from_epoch_ms),
                 );
                 scored_pairs.push((row.canonical_external_id.clone(), score));
                 patches.push(patch);
@@ -529,6 +520,8 @@ impl EnrichmentEngine {
 
             let locked = facts::read_locked_fields(work);
             let field_owners = self.store.get_field_owners_for_work(work_id).await?;
+            let credits =
+                trove_core::library::media::MediaCredits::from_work(work).map_err(catalog_err)?;
             let existing_body_text = live_body_texts.get(work_id).and_then(|opt| opt.as_deref());
 
             let mut work_lane_a_fields = Vec::new();
@@ -572,6 +565,7 @@ impl EnrichmentEngine {
                         &base_val,
                         &locked,
                         &field_owners,
+                        &credits,
                         &active_auth_scopes,
                         persist,
                     )
@@ -630,6 +624,7 @@ impl EnrichmentEngine {
                         &base_val,
                         &locked,
                         &field_owners,
+                        &credits,
                         &active_auth_scopes,
                         persist,
                     )
@@ -741,10 +736,13 @@ impl EnrichmentEngine {
                 }
 
                 // Authors (idempotent union preserving existing authors)
-                let existing_authors: BTreeSet<String> = read_work_author_names(library, work_id)
-                    .await?
+                let existing_authors: BTreeSet<_> = library
+                    .media()
+                    .author_roles(work_id)
+                    .await
+                    .map_err(catalog_err)?
                     .into_iter()
-                    .map(|n| n.to_ascii_lowercase())
+                    .map(|a| (a.name.trim().to_ascii_lowercase(), a.role))
                     .collect();
                 let mut new_authors: BTreeMap<(String, String), EnrichmentAuthor> = BTreeMap::new();
                 let mut author_cands = Vec::new();
@@ -753,9 +751,9 @@ impl EnrichmentEngine {
                         author_cands.push(*cand);
                         for author in &cand.patch.authors {
                             let norm = author.display_name.trim().to_ascii_lowercase();
-                            if !existing_authors.contains(&norm) {
+                            if !existing_authors.contains(&(norm.clone(), author.role.clone())) {
                                 new_authors
-                                    .entry((author.display_name.clone(), author.role.clone()))
+                                    .entry((norm, author.role.clone()))
                                     .or_insert_with(|| author.clone());
                             }
                         }
@@ -1021,6 +1019,7 @@ impl EnrichmentEngine {
         base_val: &Value,
         locked: &BTreeSet<String>,
         field_owners: &BTreeMap<String, super::entities::field_owner::Model>,
+        credits: &trove_core::library::media::MediaCredits,
         active_auth_scopes: &BTreeMap<String, String>,
         persist: bool,
     ) -> Result<Option<PreviewDecisionItem>> {
@@ -1074,13 +1073,14 @@ impl EnrichmentEngine {
                 (*cand, val, f_prio, f_conf)
             })
             .collect();
-        ranked.sort_by(|a, b| {
-            source_tier_rank(b.0.tier)
-                .cmp(&source_tier_rank(a.0.tier))
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| b.3.cmp(&a.3))
-                .then_with(|| b.0.score.confidence_bps.cmp(&a.0.score.confidence_bps))
-                .then_with(|| a.0.row.candidate_digest.cmp(&b.0.row.candidate_digest))
+        ranked.sort_by_key(|(cand, _, priority, confidence)| {
+            trove_core::library::media::metadata::field_rank(
+                source_tier_rank(cand.tier),
+                *priority,
+                *confidence,
+                cand.score.confidence_bps,
+                &cand.row.candidate_digest,
+            )
         });
 
         let (winner, winner_val, _, winner_field_conf) = ranked[0];
@@ -1106,6 +1106,11 @@ impl EnrichmentEngine {
         let overruled_json = serde_json::to_string(&overruled).map_err(|_| Error::Schema)?;
         let winner_scope = winner.row.auth_scope.as_str();
 
+        let current_origin = match field_path {
+            "title" => credits.title.as_ref(),
+            "summary" => credits.summary.as_ref(),
+            _ => None,
+        };
         // 1. CRDT `trove:locked_fields` hard guard (user lock wins unconditionally!).
         let (action, decided_by) = if facts::is_field_locked(locked, field_path) {
             ("skip_locked", "auto")
@@ -1116,6 +1121,14 @@ impl EnrichmentEngine {
             .await?
         {
             ("manual_reject", "user")
+        // An explicit selection on another device supersedes the local ownership ledger.
+        } else if current_origin.is_some_and(|origin| {
+            origin.provider != winner.row.source_id
+                && field_owners
+                    .get(field_path)
+                    .is_none_or(|row| row.owner != origin.provider)
+        }) {
+            ("skip_owned", "auto")
         // 3. Automatic tier ownership ledger (`trove_enrich_field_owner`).
         } else if let Some(owner_row) = field_owners.get(field_path)
             && !base_val.is_null()
@@ -1569,30 +1582,6 @@ pub(crate) fn read_live_scalar_value(
             .unwrap_or(Value::Null),
         _ => Value::Null,
     }
-}
-
-async fn read_work_author_names(library: &Library, work_id: &str) -> Result<Vec<String>> {
-    let page = library
-        .query(
-            ItemQuery {
-                scope: ItemQueryScope::Parents {
-                    child: work_id.to_owned(),
-                    relation: AUTHORED_RELATION.into(),
-                },
-                predicate: Default::default(),
-                order: Vec::new(),
-            },
-            String::new(),
-            64,
-        )
-        .await
-        .map_err(catalog_err)?;
-    Ok(page
-        .entries
-        .into_iter()
-        .filter(|e| e.item.alive)
-        .map(|e| e.item.title)
-        .collect())
 }
 
 async fn read_work_tag_keys(library: &Library, work_id: &str) -> Result<BTreeSet<String>> {

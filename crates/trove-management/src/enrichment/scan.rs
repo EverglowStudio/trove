@@ -3,10 +3,8 @@
 //! `local_observation`, and `source_url` hints.
 
 use super::{
-    DerivedLookupKey, EnrichmentAuthor, EnrichmentCandidatePatch, EnrichmentEngine, EnrichmentTag,
-    ScanReport, ScanRequest, compute_candidate_digest,
-    scoring::{CandidateScoringInput, WorkScoringContext, score_candidate},
-    store::RunStatsDelta,
+    DerivedLookupKey, EnrichmentAuthor, EnrichmentCandidatePatch, EnrichmentEngine, ScanReport,
+    ScanRequest, compute_candidate_digest, scoring::WorkScoringContext, store::RunStatsDelta,
 };
 use crate::{Error, Result};
 use rc_zip::{
@@ -244,25 +242,15 @@ impl EnrichmentEngine {
             };
 
             for (source_id, _fmt, parsed) in parsed_sidecars {
-                let patch = patch_from_sidecar(&parsed);
+                let patch = EnrichmentCandidatePatch::from(&parsed);
                 if patch.is_empty() {
                     continue;
                 }
-                let score = score_candidate(
+                let score = patch.score(
                     &scoring_ctx,
-                    &CandidateScoringInput {
-                        matched_key_kind: "sidecar".into(),
-                        reported_confidence_bps: 9_200,
-                        candidate_title: patch.title.clone(),
-                        candidate_authors: patch
-                            .authors
-                            .iter()
-                            .map(|a| a.display_name.clone())
-                            .collect(),
-                        candidate_published_year: patch.published_ms.and_then(year_from_epoch_ms),
-                        candidate_duration_ms: None,
-                        candidate_source_url: patch.source_url.clone(),
-                    },
+                    "sidecar",
+                    9_200,
+                    patch.published_ms.and_then(year_from_epoch_ms),
                 );
                 let digest = compute_candidate_digest("local_sidecar", &source_id, None, &patch)?;
                 let patch_json = serde_json::to_string(&patch).map_err(|_| Error::Schema)?;
@@ -293,25 +281,15 @@ impl EnrichmentEngine {
             }
 
             for (source_id, _fmt, parsed) in parsed_archive_sidecars {
-                let patch = patch_from_sidecar(&parsed);
+                let patch = EnrichmentCandidatePatch::from(&parsed);
                 if patch.is_empty() {
                     continue;
                 }
-                let score = score_candidate(
+                let score = patch.score(
                     &scoring_ctx,
-                    &CandidateScoringInput {
-                        matched_key_kind: "sidecar".into(),
-                        reported_confidence_bps: 9_100,
-                        candidate_title: patch.title.clone(),
-                        candidate_authors: patch
-                            .authors
-                            .iter()
-                            .map(|a| a.display_name.clone())
-                            .collect(),
-                        candidate_published_year: patch.published_ms.and_then(year_from_epoch_ms),
-                        candidate_duration_ms: None,
-                        candidate_source_url: patch.source_url.clone(),
-                    },
+                    "sidecar",
+                    9_100,
+                    patch.published_ms.and_then(year_from_epoch_ms),
                 );
                 let digest = compute_candidate_digest("archive_sidecar", &source_id, None, &patch)?;
                 let patch_json = serde_json::to_string(&patch).map_err(|_| Error::Schema)?;
@@ -346,22 +324,7 @@ impl EnrichmentEngine {
             if let Some(obs_patch) = patch_from_local_observation(&work)
                 && !obs_patch.is_empty()
             {
-                let score = score_candidate(
-                    &scoring_ctx,
-                    &CandidateScoringInput {
-                        matched_key_kind: "sidecar".into(),
-                        reported_confidence_bps: 8_600,
-                        candidate_title: obs_patch.title.clone(),
-                        candidate_authors: obs_patch
-                            .authors
-                            .iter()
-                            .map(|a| a.display_name.clone())
-                            .collect(),
-                        candidate_published_year: None,
-                        candidate_duration_ms: None,
-                        candidate_source_url: obs_patch.source_url.clone(),
-                    },
-                );
+                let score = obs_patch.score(&scoring_ctx, "sidecar", 8_600, None);
                 let digest = compute_candidate_digest(
                     "local_xattr",
                     "sidecar:local_observation",
@@ -974,47 +937,6 @@ where
             }
         }
         _ => {}
-    }
-}
-
-fn patch_from_sidecar(parsed: &ParsedSidecarMetadata) -> EnrichmentCandidatePatch {
-    EnrichmentCandidatePatch {
-        provider_id: None,
-        canonical_work_external_id: None,
-        account_scope: None,
-        title: parsed.title.clone(),
-        aliases: parsed.aliases.clone(),
-        summary: parsed.summary.clone(),
-        body_text: parsed.body_text.clone(),
-        body_format: parsed.body_format.clone(),
-        published_ms: parsed.published_ms,
-        published_at: parsed.published_at.clone(),
-        source_url: parsed.source_url.clone(),
-        content_rating: None,
-        is_ai_generated: None,
-        authors: parsed
-            .authors
-            .iter()
-            .map(|a| EnrichmentAuthor {
-                external_id: a.external_id.clone(),
-                display_name: a.name.clone(),
-                role: a.role.clone(),
-                aliases: a.aliases.clone(),
-                source_url: a.source_url.clone(),
-            })
-            .collect(),
-        tags: parsed
-            .tags
-            .iter()
-            .map(|t| EnrichmentTag {
-                namespace: t.namespace.clone(),
-                key: t.name.clone(),
-                display_name: Some(t.name.clone()),
-                aliases: Vec::new(),
-            })
-            .collect(),
-        ext: parsed.ext.clone(),
-        field_confidence_bps: BTreeMap::new(),
     }
 }
 

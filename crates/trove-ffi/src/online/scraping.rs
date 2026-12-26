@@ -4,7 +4,6 @@ use super::{
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use std::{collections::BTreeSet, sync::Arc};
-use trove_core::library::media::MediaMetadata;
 
 #[derive(Clone)]
 #[cfg_attr(feature = "native-file-bindings", derive(uniffi::Enum))]
@@ -54,12 +53,27 @@ impl MediaMetadataQuery {
     }
 }
 
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
+pub struct MediaCandidateAuthor {
+    pub name: String,
+    pub role: String,
+}
+
 #[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
 pub struct TroveMediaCandidate {
     authority: Arc<MediaAuthority>,
     provider: Arc<host::Source>,
     version: String,
     candidate: host::Candidate,
+}
+
+impl TroveMediaCandidate {
+    fn authorize(&self, owner: &Arc<MediaAuthority>) -> Result<(), LibraryError> {
+        if !Arc::ptr_eq(&self.authority, owner) || !self.provider.is_active() {
+            return Err(LibraryError::Cancelled);
+        }
+        Ok(())
+    }
 }
 
 #[cfg_attr(feature = "native-file-bindings", uniffi::export)]
@@ -71,10 +85,27 @@ impl TroveMediaCandidate {
         self.candidate.title.clone()
     }
     pub fn summary(&self) -> Option<String> {
-        self.candidate.summary.clone()
+        self.candidate.patch.summary.clone()
     }
     pub fn external_id(&self) -> String {
         self.candidate.id.clone()
+    }
+    pub fn confidence_bps(&self) -> u16 {
+        self.candidate.score.confidence_bps
+    }
+    pub fn recommendation(&self) -> String {
+        self.candidate.score.recommendation.as_str().into()
+    }
+    pub fn authors(&self) -> Vec<MediaCandidateAuthor> {
+        self.candidate
+            .patch
+            .authors
+            .iter()
+            .map(|author| MediaCandidateAuthor {
+                name: author.display_name.clone(),
+                role: author.role.clone(),
+            })
+            .collect()
     }
     pub fn year(&self) -> Option<u16> {
         self.candidate.year
@@ -146,6 +177,33 @@ impl TroveMediaBrowser {
 
 #[cfg_attr(feature = "native-file-bindings", uniffi::export)]
 impl TroveOnlinePlayback {
+    /// Approve only the displayed people and roles for this instance.
+    pub async fn accept_authors(
+        &self,
+        row: Arc<TroveMediaCandidate>,
+    ) -> Result<bool, LibraryError> {
+        let owner = self.clone();
+        super::catalog_task(move || async move {
+            let _admission = owner.authority.enter().await?;
+            row.authorize(&owner.authority)?;
+            let work = owner.work.as_deref().ok_or(LibraryError::Unsupported)?;
+            let library = owner.library.core_library().0;
+            Ok(library
+                .media()
+                .apply_metadata_authors(
+                    work,
+                    row.candidate
+                        .patch
+                        .account_scope
+                        .as_deref()
+                        .ok_or(LibraryError::InvalidInput)?,
+                    &row.candidate.patch.authors,
+                )
+                .await?)
+        })
+        .await
+    }
+
     /// Apply only the confirmed candidates under the library's current field
     /// priorities and locks. A candidate from another library or browser is invalid.
     pub async fn accept(
@@ -160,15 +218,8 @@ impl TroveOnlinePlayback {
             }
             let mut patches = Vec::with_capacity(candidates.len());
             for row in candidates {
-                if !Arc::ptr_eq(&row.authority, &owner.authority) || !row.provider.is_active() {
-                    return Err(LibraryError::Cancelled);
-                }
-                patches.push(MediaMetadata {
-                    provider: row.provider_id(),
-                    revision: row.version.clone(),
-                    title: Some(row.title()),
-                    summary: row.summary(),
-                });
+                row.authorize(&owner.authority)?;
+                patches.push(row.candidate.approved(&row.version)?);
             }
             let work = owner.work.as_deref().ok_or(LibraryError::Unsupported)?;
             let library = owner.library.core_library().0;

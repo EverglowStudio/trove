@@ -1443,6 +1443,51 @@ async fn lane_a_pure_meta_slow_batch_preserves_bounded_summary_and_unchanged_vie
         assert_eq!(refresh, NativeRefreshPlan::Unchanged);
     }
 
+    // A batch is still reversible from an independent media client. The prior
+    // body and other Works in the same budget unit must survive a field undo.
+    let media = library.media();
+    let first = &work_ids[0];
+    let second = &work_ids[1];
+    let credit = media
+        .metadata_credits(first)
+        .await
+        .unwrap()
+        .summary
+        .unwrap();
+    let other = media
+        .metadata_credits(second)
+        .await
+        .unwrap()
+        .summary
+        .unwrap();
+    assert_ne!(credit.command_id, other.command_id);
+    assert_eq!(credit.provider, format!("provider:{PROVIDER_A}"));
+    let body = library.catalog().read_work_body_text(first).await.unwrap();
+    assert_eq!(
+        media
+            .undo_metadata(first, &credit.command_id)
+            .await
+            .unwrap()
+            .restored,
+        ["summary"]
+    );
+    assert_eq!(
+        library.catalog().read_work_body_text(first).await.unwrap(),
+        body
+    );
+    assert_eq!(
+        media.metadata_credits(second).await.unwrap().summary,
+        Some(other)
+    );
+    assert!(
+        media
+            .metadata_credits(first)
+            .await
+            .unwrap()
+            .summary
+            .is_none()
+    );
+
     harness.close().await;
 }
 

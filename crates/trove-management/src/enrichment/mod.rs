@@ -13,7 +13,6 @@ pub mod fixture;
 pub mod preview;
 pub mod scan;
 pub mod schema;
-pub mod scoring;
 pub mod store;
 
 pub use fetch::{
@@ -38,98 +37,15 @@ pub use store::{
 
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use trove_core::library::catalog::{ChangeSummaryBudgetLimits, projection::PromotionSourcePolicy};
 use trove_integration_protocol::MetadataLookupKey;
 use weft_core::files::FileStore;
 
-/// Normalized author payload carried inside an [`EnrichmentCandidatePatch`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EnrichmentAuthor {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_id: Option<String>,
-    pub display_name: String,
-    pub role: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aliases: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_url: Option<String>,
-}
-
-/// Normalized tag payload carried inside an [`EnrichmentCandidatePatch`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EnrichmentTag {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub namespace: Option<String>,
-    pub key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aliases: Vec<String>,
-}
-
-/// Unified candidate metadata patch persisted in `trove_enrich_candidate.patch_json`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EnrichmentCandidatePatch {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub canonical_work_external_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_scope: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aliases: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body_text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body_format: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub published_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub published_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_rating: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub is_ai_generated: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub authors: Vec<EnrichmentAuthor>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<EnrichmentTag>,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    pub ext: Map<String, Value>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub field_confidence_bps: BTreeMap<String, u16>,
-}
-
-impl EnrichmentCandidatePatch {
-    pub fn is_empty(&self) -> bool {
-        self.title.is_none()
-            && self.aliases.is_empty()
-            && self.summary.is_none()
-            && self.body_text.is_none()
-            && self.body_format.is_none()
-            && self.published_ms.is_none()
-            && self.published_at.is_none()
-            && self.source_url.is_none()
-            && self.content_rating.is_none()
-            && self.is_ai_generated.is_none()
-            && self.authors.is_empty()
-            && self.tags.is_empty()
-            && self.ext.is_empty()
-            && self.canonical_work_external_id.is_none()
-    }
-}
+pub use trove_core::library::media::metadata::{
+    EnrichmentAuthor, EnrichmentCandidatePatch, EnrichmentTag, scoring,
+};
 
 /// Deterministic BLAKE3 digest identifying a candidate's exact evidence payload.
 pub fn compute_candidate_digest(
@@ -138,15 +54,9 @@ pub fn compute_candidate_digest(
     canonical_external_id: Option<&str>,
     patch: &EnrichmentCandidatePatch,
 ) -> Result<String> {
-    let payload = serde_json::to_vec(&(
-        "trove:enrich:candidate:v1",
-        source_kind,
-        source_id,
-        canonical_external_id,
-        patch,
-    ))
-    .map_err(|_| Error::Schema)?;
-    Ok(blake3::hash(&payload).to_hex().to_string())
+    patch
+        .digest(source_kind, source_id, canonical_external_id)
+        .map_err(|_| Error::Schema)
 }
 
 /// Lookup key derived during offline `scan` and persisted on `trove_enrich_target`.

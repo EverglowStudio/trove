@@ -85,7 +85,7 @@ impl Revision {
 
     pub(super) fn append(self, command: &str, mutations: &mut Vec<ItemMutation>) {
         mutations.push(ItemMutation::Create {
-            temp_id: "revision".into(),
+            temp_id: format!("revision-{command}"),
             kind: ItemContentKind::Metadata,
             types: vec![REVISION.into()],
             title: "Metadata revision".into(),
@@ -93,7 +93,7 @@ impl Revision {
             file: None,
         });
         mutations.push(atomic(
-            ItemRef::Temp("revision".into()),
+            ItemRef::Temp(format!("revision-{command}")),
             CHANGES,
             serde_json::json!(self),
         ));

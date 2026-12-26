@@ -351,3 +351,99 @@ async fn remote_undo() {
     b.close().await.unwrap();
     a.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn approved_nfo_authors_respect_locks_roles_and_repeated_imports() {
+    scenario(import_people).await;
+}
+
+async fn import_people() {
+    use trove_core::library::{
+        ItemQuery, ItemQueryScope,
+        catalog::{AUTHORED_RELATION, sidecar::parse_nfo},
+        media::metadata::EnrichmentCandidatePatch,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Owner::open(&format!(
+        "sqlite:{}",
+        dir.path().join("credits.db").display()
+    ))
+    .await
+    .unwrap();
+    let library = Library::local(owner.clone(), "movies");
+    let media = library.media();
+    media.initialize().await.unwrap();
+    let work = media.register(&source(), "Imported").await.unwrap().work_id;
+    let parsed=parse_nfo(b"<movie><title>Harbor</title><director>Lee</director><actor><name>Lee</name></actor></movie>").unwrap();
+    let patch = EnrichmentCandidatePatch::from(&parsed);
+    assert_eq!(patch.authors.len(), 2);
+    library
+        .catalog()
+        .patch_work_metadata(
+            &work,
+            &WorkMetadataPatch {
+                lock_fields: vec!["authors".into()],
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !media
+            .apply_metadata_authors(&work, NFO_PROVIDER, &patch.authors)
+            .await
+            .unwrap()
+    );
+    library
+        .catalog()
+        .patch_work_metadata(
+            &work,
+            &WorkMetadataPatch {
+                unlock_fields: vec!["authors".into()],
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        media
+            .apply_metadata_authors(&work, NFO_PROVIDER, &patch.authors)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !media
+            .apply_metadata_authors(&work, NFO_PROVIDER, &patch.authors)
+            .await
+            .unwrap()
+    );
+    let credits = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    child: work.clone(),
+                    relation: AUTHORED_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: vec![],
+            },
+            String::new(),
+            8,
+        )
+        .await
+        .unwrap();
+    let roles = media.author_roles(&work).await.unwrap();
+    assert_eq!(
+        roles.iter().map(|a| a.role.as_str()).collect::<Vec<_>>(),
+        ["actor", "director"]
+    );
+    assert_eq!(credits.entries.len(), 2);
+    assert_eq!(credits.entries[0].item.id, credits.entries[1].item.id);
+    assert_eq!(library.get(work).await.unwrap().summary.title, "Imported");
+    drop(library);
+    owner.close().await.unwrap();
+}

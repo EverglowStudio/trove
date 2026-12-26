@@ -1597,6 +1597,7 @@ fn convert_and_validate_candidate(
         body_text: m.body_text.clone(),
         body_format: m.body_format.clone(),
         published_ms: m.published_ms,
+        duration_ms: m.duration_ms,
         published_at: m.published_day.clone(),
         source_url: m.source_url.clone(),
         content_rating: m.content_rating.clone(),

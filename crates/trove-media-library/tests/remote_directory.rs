@@ -493,3 +493,39 @@ async fn renewal_rejects_another_origin_without_contacting_it() {
     }
     session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn approved_scraper_scores_conflicting_ids_and_keeps_provenance() {
+    use trove_core::library::media::metadata::scoring::Recommendation;
+    let manifest = json!({"id":"lookup","version":"1","apiVersion":1,"entry":"main.js",
+        "permissions":{"network":[]},"capabilities":["lookupMetadata"],"lookupKeys":["title_hints"]});
+    let script = r#"export function lookupMetadata({key}) {
+        const author={external_id:"actor.1",display_name:"Lee",role:"actor"};
+        return ["a","b"].map(id=>({id,title:key.hints.title,year:2026,authors:[author]}));
+    }"#;
+    let package = Package::parse(&manifest.to_string(), Some(script)).unwrap();
+    let digest = package.preview().digest.clone();
+    let source = package
+        .approve(Approval {
+            digest: digest.clone(),
+            instance: "lookup".into(),
+            base: "https://example.invalid".into(),
+            allow_local: false,
+            allow_post: false,
+            scraper_id: None,
+        })
+        .unwrap();
+    let key=serde_json::from_value(json!({"kind":"title_hints","hints":{"title":"Harbor","published_year":2026,"authors":["Lee"]}})).unwrap();
+    let rows = source.lookup(key).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(row.score.confidence_bps, 9400);
+        assert_eq!(row.score.recommendation, Recommendation::Medium);
+        assert_eq!(row.patch.authors[0].display_name, "Lee");
+        assert_eq!(row.approved(&digest).unwrap().provider, source.id());
+    }
+    assert_ne!(
+        rows[0].approved(&digest).unwrap().revision,
+        rows[1].approved(&digest).unwrap().revision
+    );
+}
