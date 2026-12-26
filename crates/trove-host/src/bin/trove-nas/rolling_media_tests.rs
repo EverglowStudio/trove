@@ -174,7 +174,8 @@ async fn rolling_media_drains_before_unlock_and_rebinds_only_to_the_current_writ
             .await
             .unwrap();
     };
-    let (calendar, ()) = tokio::join!(imports.refresh_rss_calendar(&stop), respond);
+    let calendar_stop = weft_core::CancellationToken::new();
+    let (calendar, ()) = tokio::join!(imports.refresh_rss_calendar(&calendar_stop), respond);
     calendar.unwrap();
     let ticket = LocalRss::import_candidates(&manager.store, workspace)
         .await
