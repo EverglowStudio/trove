@@ -1880,3 +1880,25 @@ async fn initialize_verified_fails_closed_when_installed_declaration_group_is_de
 
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn same_declarations_from_an_unrelated_seed_cannot_be_adopted_or_duplicated() {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let library = Library::local(owner.clone(), "other-seed");
+    library
+        .apply(
+            "independent-test-definition".into(),
+            None,
+            schema().mutations().unwrap(),
+        )
+        .await
+        .unwrap();
+    let before = library.state().await.unwrap();
+    assert_eq!(
+        library.catalog().initialize().await.unwrap_err().code,
+        weft_core::ErrorCode::FailedPrecondition
+    );
+    assert_eq!(library.state().await.unwrap(), before);
+    drop(library);
+    owner.close().await.unwrap();
+}
