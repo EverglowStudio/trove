@@ -369,3 +369,96 @@ async fn paired_clip_resume_and_revocation() {
     pair.close().await;
     h.close().await;
 }
+
+/// Time the FFI save, the TLS round trip and propagation to an independent
+/// observer's local Item projection. A successful remote read is insufficient.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the generated media fixtures and two isolated library peers"]
+async fn paired_checkpoint_visibility() {
+    use std::time::{Duration, Instant};
+
+    let fixtures = support::env_path("TROVE_MEDIA_FIXTURES");
+    let h = support::Harness::open().await;
+    let authority = Library::local(h.host.files().owner(), WORKSPACE);
+    let (_, clip) = seed_clip(&h, &authority, &fixtures).await;
+    let sender_root = tempfile::tempdir_in(h.temporary.path()).unwrap();
+    let observer_root = tempfile::tempdir_in(h.temporary.path()).unwrap();
+    let sender = super::open_pair(&h.host, sender_root.path()).await;
+    let observer = super::open_pair(&h.host, observer_root.path()).await;
+    let replica = Library::local(observer.mac.files().owner(), WORKSPACE);
+    let local =
+        TroveLibrary::from_host(sender.mac.clone(), WORKSPACE.into(), LibraryLocation::Local)
+            .await
+            .unwrap();
+    let browser = TroveMediaBrowser::new(local.clone());
+    browser
+        .paired_files("authority".into(), true)
+        .await
+        .unwrap();
+    let page = browser.snapshot();
+    let playback = browser
+        .play(page.revision, 0, "sender".into())
+        .await
+        .unwrap();
+    assert_eq!(playback.clip_id(), clip);
+    assert!(!playback.is_local());
+    Box::pin(converged(&authority, &replica)).await;
+    assert_ne!(
+        authority.state().await.unwrap().peer_id,
+        replica.state().await.unwrap().peer_id
+    );
+
+    let mut samples = Vec::with_capacity(100);
+    for sequence in 1..=105 {
+        // Alternate forward and backward seeks within the twelve-second fixture.
+        let position = 500 + (sequence * 4211) % 11000;
+        let start = Instant::now();
+        assert!(playback.save(sequence, position, false).await.unwrap());
+        let committed = start.elapsed();
+        Box::pin(converged(&authority, &replica)).await;
+        let visible = replica.media().resume(&clip).await.unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(visible.len(), 1);
+        let head = &visible[0];
+        assert_eq!(head.device, "sender");
+        assert_eq!(head.sequence, sequence);
+        assert_eq!(head.position_ms, position);
+        assert!(!head.completed);
+        println!(
+            "loopback sequence={sequence} saved_us={} visible_us={} position_ms={position}",
+            committed.as_micros(),
+            elapsed.as_micros()
+        );
+        if sequence > 5 {
+            samples.push(elapsed);
+        }
+    }
+    assert!(
+        playback
+            .media()
+            .close()
+            .await
+            .unwrap()
+            .first_error
+            .is_none()
+    );
+    browser.close().await;
+    drop((playback, browser));
+    support::drained(&local.close().await, false);
+    drop((local, replica, authority));
+    sender.close().await;
+    observer.close().await;
+    sender_root.close().unwrap();
+    observer_root.close().unwrap();
+    h.close().await;
+
+    samples.sort_unstable();
+    assert_eq!(samples.len(), 100);
+    println!(
+        "checkpoint_visibility loopback samples=100 p50_us={} p95_us={} max_us={}",
+        samples[49].as_micros(),
+        samples[94].as_micros(),
+        samples[99].as_micros()
+    );
+    assert!(samples[94] <= Duration::from_secs(3));
+}
