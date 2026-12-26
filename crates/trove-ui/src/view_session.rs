@@ -3109,6 +3109,7 @@ impl Feature for ViewSession {
                 ViewIntent::SetBatchContext { .. }
                     | ViewIntent::SetReadOnlyCeiling { .. }
                     | ViewIntent::SetWriteAuthorization { .. }
+                    | ViewIntent::RevokeAuthorization { .. }
                     | ViewIntent::Close
             )
         {
@@ -3856,6 +3857,9 @@ impl Feature for ViewSession {
                 }
                 ViewIntent::SetBatchContext { context } => {
                     if let Some(run_id) = self.view_id.strip_prefix("batch:") {
+                        if matches!(self.phase, ViewPhase::PermissionDenied) {
+                            return;
+                        }
                         let Some(ctx) = context.as_ref().filter(|ctx| ctx.run_command_id == run_id)
                         else {
                             return;
