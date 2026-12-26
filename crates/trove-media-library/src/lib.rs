@@ -65,6 +65,7 @@ pub struct Candidate {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Entry {
+    folder: Option<bool>,
     key: String,
     title: String,
     work: Option<String>,
@@ -153,14 +154,39 @@ impl Episode {
         Ok(Some(track))
     }
 
+    /// Directory packages distinguish files and folders at every depth.
+    pub fn folder(&self) -> Option<bool> {
+        self.owner
+            .package
+            .directory
+            .as_ref()
+            .map(|_| self.key.starts_with("folder:"))
+    }
+
     pub async fn chapters(&self) -> Result<Page> {
+        self.chapters_page(None).await
+    }
+
+    pub async fn chapters_page(&self, cursor: Option<&str>) -> Result<Page> {
+        if self.folder() == Some(false) {
+            return Err(Error::Unsupported);
+        }
+        if cursor.is_some_and(|s| s.is_empty() || s.len() > 1024) {
+            return Err(Error::Invalid);
+        }
         let source = &self.owner;
         let _lease = source.lease().await?;
-        let value = source.call("detail", json!({"key":self.key})).await?;
+        let value = source
+            .call("detail", json!({"key":self.key,"cursor":cursor}))
+            .await?;
         if string(&value, "key")? != self.key {
             return Err(Error::Invalid);
         }
-        let mut page = source.page(value)?;
+        let mut page = source.page(value, cursor)?;
+        // A directory entry keeps its identity regardless of the route used to find it.
+        if self.folder().is_some() {
+            return Ok(page);
+        }
         for episode in &mut page.items {
             episode.work = self.work.clone();
         }
@@ -191,13 +217,20 @@ impl Episode {
     pub async fn open(&self) -> Result<Opened> {
         let plugin = &self.owner;
         let _lease = plugin.lease().await?;
+        if self.folder() == Some(true) {
+            return Err(Error::Unsupported);
+        }
         let url = match &self.stream {
             Some(url) => url.clone(),
             None => {
                 let stream = plugin
                     .call("resolveStream", json!({"key": self.key}))
                     .await?;
-                plugin.http.media_address(string(&stream, "url")?)?
+                if let Some(directory) = &plugin.package.directory {
+                    directory.resolve(&plugin.http, &self.key, stream).await?
+                } else {
+                    plugin.http.media_address(string(&stream, "url")?)?
+                }
             }
         };
         let source_id = format!("{}:{}", plugin.instance, self.key);
@@ -313,6 +346,7 @@ impl Source {
         }
         let value = if let Some(script) = &self.package.script {
             let http = self.http.clone();
+            let directory = self.package.directory.clone();
             let config =
                 json!({"baseUrl":http.base(), "provider": self.id(),"scraperId":self.scraper_id});
             trove_media_script::run(
@@ -324,7 +358,8 @@ impl Source {
                 self.cancel.child_token(),
                 move |request| {
                     let http = http.clone();
-                    async move { http.script(request).await }
+                    let directory = directory.clone();
+                    async move { http.script(request, directory.as_deref()).await }
                 },
             )
             .await
@@ -359,10 +394,10 @@ impl Source {
                 json!({"title":title,"cursor":cursor,"category":category}),
             )
             .await?;
-        self.page(page)
+        self.page(page, cursor)
     }
 
-    fn page(self: &Arc<Self>, page: Value) -> Result<Page> {
+    fn page(self: &Arc<Self>, page: Value, previous: Option<&str>) -> Result<Page> {
         let rows = page["items"].as_array().ok_or(Error::Invalid)?;
         if rows.len() > 128 {
             return Err(Error::Budget);
@@ -372,6 +407,23 @@ impl Source {
         for value in rows {
             let row: Entry = serde_json::from_value(value.clone()).map_err(|_| Error::Invalid)?;
             if !public_id(&row.key) || !seen.insert(row.key.clone()) {
+                return Err(Error::Invalid);
+            }
+            if self.package.directory.is_some() {
+                let prefix = if row.folder.ok_or(Error::Invalid)? {
+                    "folder:"
+                } else {
+                    "file:"
+                };
+                if row.key.strip_prefix(prefix).is_none_or(str::is_empty)
+                    || row.stream.is_some()
+                    || row.subtitle.is_some()
+                    || row.danmaku.is_some()
+                    || row.source_url.is_some()
+                {
+                    return Err(Error::Invalid);
+                }
+            } else if row.folder.is_some() {
                 return Err(Error::Invalid);
             }
             validate_label(&row.title)?;
@@ -417,7 +469,11 @@ impl Source {
         }
         let cursor = match &page["cursor"] {
             Value::Null => None,
-            Value::String(s) if !s.is_empty() && s.len() <= 1024 => Some(s.clone()),
+            Value::String(s)
+                if !s.is_empty() && s.len() <= 1024 && previous != Some(s.as_str()) =>
+            {
+                Some(s.clone())
+            }
             _ => return Err(Error::Invalid),
         };
         self.check()?;
@@ -426,6 +482,16 @@ impl Source {
 
     pub async fn lookup(&self, key: MetadataLookupKey) -> Result<Vec<Candidate>> {
         let _lease = self.lease().await?;
+        if let MetadataLookupKey::ContentHash { algorithm, digest } = &key
+            && (algorithm.len() > 32
+                || !algorithm.is_ascii()
+                || !public_id(algorithm)
+                || !(16..=128).contains(&digest.len())
+                || !digest.len().is_multiple_of(2)
+                || !digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(Error::Invalid);
+        }
         let key = serde_json::to_value(key).map_err(|_| Error::Invalid)?;
         if serde_json::to_vec(&key).map_err(|_| Error::Invalid)?.len() > 8192 {
             return Err(Error::Budget);

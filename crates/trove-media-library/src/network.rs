@@ -1,4 +1,6 @@
+mod directory;
 mod hls;
+pub(super) use directory::Directory;
 
 use super::{Approval, Error, Result};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, dns, header::*};
@@ -266,13 +268,14 @@ impl Transport {
     pub(super) async fn script(
         &self,
         request: HttpRequest,
+        directory: Option<&Directory>,
     ) -> std::result::Result<Value, ScriptError> {
         let mut url = self
             .address(&request.url)
             .map_err(|_| ScriptError::Denied)?;
         let options = request.options.as_object().ok_or(ScriptError::Denied)?;
-        let req = match request.method {
-            "GET" if options.keys().all(|k| k == "query") => {
+        let response = match request.method {
+            "GET" if directory.is_none() && options.keys().all(|k| k == "query") => {
                 if let Some(query) = options.get("query") {
                     for (key, v) in query.as_object().ok_or(ScriptError::Denied)? {
                         let value = match v {
@@ -286,14 +289,20 @@ impl Transport {
                 if !valid(&url) {
                     return Err(ScriptError::Limit);
                 }
-                self.client.get(url)
+                self.value(self.client.get(url)).await
             }
             "POST" if self.post && options.len() == 1 && options.contains_key("body") => {
-                self.client.post(url).json(&options["body"])
+                let body = &options["body"];
+                match directory {
+                    Some(policy) if body.is_object() => policy.query(self, url, body).await,
+                    Some(_) => return Err(ScriptError::Denied),
+                    None => self.value(self.client.post(url).json(body)).await,
+                }
             }
             _ => return Err(ScriptError::Denied),
         };
-        self.value(req).await.map_err(|e| match e {
+        response.map_err(|e| match e {
+            Error::Denied => ScriptError::Denied,
             Error::Disabled => ScriptError::Cancelled,
             Error::Budget => ScriptError::Limit,
             _ => ScriptError::Http,

@@ -1,3 +1,4 @@
+use super::network::Directory;
 use super::{Error, Result, Source, network::Transport, public_id, validate_label};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,6 +23,7 @@ struct Manifest {
     capabilities: Option<Vec<String>>,
     lookup_keys: Option<Vec<String>>,
     permissions: Option<Permissions>,
+    directory: Option<Directory>,
     #[serde(rename = "type")]
     kind: Option<String>,
     base: Option<String>,
@@ -66,6 +68,7 @@ pub struct Package {
     pub(super) capabilities: Vec<String>,
     pub(super) lookup_keys: Vec<String>,
     pub(super) script: Option<String>,
+    pub(super) directory: Option<Arc<Directory>>,
     template: Option<Template>,
     preview: Preview,
 }
@@ -180,7 +183,11 @@ impl Package {
                 || keys.iter().any(|k| {
                     !matches!(
                         k.as_str(),
-                        "release_code" | "title_hints" | "url" | "canonical_external_id"
+                        "release_code"
+                            | "title_hints"
+                            | "url"
+                            | "canonical_external_id"
+                            | "content_hash"
                     )
                 })
                 || domains
@@ -191,6 +198,17 @@ impl Package {
             }
             (None, caps, keys, domains)
         };
+        if let Some(directory) = &m.directory {
+            if script.is_none()
+                || !["catalog", "detail", "resolveStream"]
+                    .iter()
+                    .all(|name| capabilities.iter().any(|c| c == name))
+                || capabilities.len() != 3
+            {
+                return Err(Error::Invalid);
+            }
+            directory.validate()?;
+        }
         let preview = Preview {
             id: m.id.clone(),
             name,
@@ -206,6 +224,7 @@ impl Package {
             capabilities,
             lookup_keys,
             script: script.map(str::to_owned),
+            directory: m.directory.map(Arc::new),
             template,
             preview,
         })
