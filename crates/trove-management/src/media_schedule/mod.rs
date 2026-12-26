@@ -9,9 +9,12 @@ use crate::{Error, ManagementStore, Result, store};
 pub use policy::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(feature = "media-bt")]
+pub use storage::bt::{BtProgress, LoopbackTorrent};
 pub use storage::{
     MediaSchedule,
     http::{Download, EpisodeMatch, FeedEntry, HttpFeed},
+    refresh::RefreshReport,
 };
 
 const WAIT_MS: i64 = 30 * 60 * 1000;

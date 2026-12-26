@@ -548,14 +548,7 @@ async fn library_distribution_replay() {
     f.close().await;
 }
 
-/// Exercise the native NAS path with real MP4 bytes and a local range server.
-#[tokio::test]
-#[ignore = "requires ffmpeg and ffprobe on PATH and 40 GiB of free space"]
-async fn rss_resume_import_and_replay() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use weft_core::CancellationToken;
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+fn synthetic_mp4(root: &std::path::Path) -> (std::path::PathBuf, Vec<u8>, std::path::PathBuf) {
     let video = root.join("fixture.mp4");
     let status = std::process::Command::new("ffmpeg")
         .args([
@@ -569,6 +562,8 @@ async fn rss_resume_import_and_replay() {
             "1",
             "-c:v",
             "mpeg4",
+            "-threads",
+            "1",
         ])
         .arg(&video)
         .status()
@@ -579,16 +574,34 @@ async fn rss_resume_import_and_replay() {
     bytes.extend((chunk as u32).to_be_bytes());
     bytes.extend(b"free");
     bytes.resize(bytes.len() + chunk - 8, 0);
-    let length = bytes.len();
-    let expected = bytes.clone();
+    let start = bytes.len() - chunk + 8;
+    for (index, byte) in bytes[start..].iter_mut().enumerate() {
+        *byte = (1 + index % 251) as u8;
+    }
+    std::fs::write(&video, &bytes).unwrap();
     let probe = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|d| d.join("ffprobe"))
         .find(|p| p.is_file())
         .unwrap();
+    (video, bytes, probe)
+}
+
+/// Exercise the native NAS path with real MP4 bytes and a local range server.
+#[tokio::test]
+#[ignore = "requires ffmpeg and ffprobe on PATH and 40 GiB of free space"]
+async fn rss_resume_import_and_replay() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use weft_core::CancellationToken;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_, bytes, probe) = synthetic_mp4(root);
+    let chunk = 4 * 1024 * 1024_usize;
+    let length = bytes.len();
+    let expected = bytes.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let enclosure = format!(
-        r#"<item><title>Episode 4</title><guid>release4</guid><enclosure url="{origin}/clip.mp4" type="video/mp4" length="{length}"/></item>"#
+        r#"<item><title>Creator S01E04 [1080p] [简中]</title><guid>release4</guid><enclosure url="{origin}/clip.mp4" type="video/mp4" length="{length}"/></item>"#
     );
     let rss = format!("<rss version=\"2.0\"><channel>{enclosure}{enclosure}</channel></rss>");
     let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -701,9 +714,10 @@ async fn rss_resume_import_and_replay() {
         .unwrap();
     let feed = make_feed(&s, "fixture");
     let entries = feed.poll(&s, &stop).await.unwrap();
-    let Download::Published { file_id, clip_id } =
-        feed.download(&s, &entries[0], &m, &stop).await.unwrap()
-    else {
+    let mut report = feed.refresh(&s, Some(1), &stop).await.unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.discovered, 1);
+    let Download::Published { file_id, clip_id } = report.published.pop().unwrap() else {
         panic!()
     };
     assert!(!part.exists());
@@ -773,4 +787,209 @@ async fn rss_resume_import_and_replay() {
     f.close().await;
     server.abort();
     let _ = server.await;
+}
+
+#[cfg(feature = "media-bt")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ffmpeg and ffprobe on PATH and 40 GiB of free space"]
+async fn local_peer_interrupt_recheck_resume_and_publish() {
+    use tokio::sync::watch;
+    use weft_core::CancellationToken;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let seed = root.join("seed");
+    let staging = root.join("staging");
+    std::fs::create_dir(&seed).unwrap();
+    std::fs::create_dir(&staging).unwrap();
+    let (video, expected, probe) = synthetic_mp4(&seed);
+    let db = format!("sqlite:{}", root.join("bt.db").display());
+    let f = Fixture::open(&db).await;
+    let (s, item) = f.subscribe().await;
+    let m = EpisodeMatch {
+        target: missing().target,
+        kind: ReleaseKind::Single,
+        height: 1080,
+        simplified_chinese: true,
+        subtitle_group: None,
+    };
+    let bt = LoopbackTorrent::prepare("fixture", video.clone(), staging.clone(), probe.clone())
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let (send, mut receive) = watch::channel(BtProgress::default());
+    let interrupt = async {
+        while receive.changed().await.is_ok() {
+            let current = *receive.borrow_and_update();
+            if current.verified > 0 {
+                assert!(current.verified < current.total);
+                stop.cancel();
+                return;
+            }
+        }
+    };
+    let (first, _) = tokio::join!(
+        bt.download(&s, &m, &stop, send, std::num::NonZeroU32::new(512 * 1024)),
+        interrupt
+    );
+    assert!(matches!(first, Err(Error::Closed)), "{first:?}");
+    assert_eq!(receive.borrow().restored, 0);
+    let pending = s.pending().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let part = staging.join(&pending[0].command).join("fixture.mp4");
+    assert!(part.is_file());
+    drop((s, bt));
+    f.close().await;
+
+    let f = Fixture::open(&db).await;
+    f.owner
+        .attach_files(weft_core::files::FileStore::open(root.join("cas")).unwrap())
+        .unwrap();
+    let library = f.store.library("media").unwrap();
+    library.media().initialize().await.unwrap();
+    let s = MediaSchedule::open(&f.store, "media", &item.item_id)
+        .await
+        .unwrap();
+    assert_eq!(s.pending().await.unwrap(), pending);
+    let bt = LoopbackTorrent::prepare("fixture", video, staging, probe)
+        .await
+        .unwrap();
+    let (send, receive) = watch::channel(BtProgress::default());
+    let stop = CancellationToken::new();
+    let Download::Published { file_id, .. } = bt
+        .download(&s, &m, &stop, send.clone(), None)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let progress = *receive.borrow();
+    assert!(progress.restored > 0 && progress.restored < progress.total);
+    assert_eq!(progress.verified, expected.len() as u64);
+    assert!(!part.exists());
+    let file = library.get(file_id).await.unwrap().summary.file.unwrap();
+    let local = f
+        .owner
+        .files()
+        .unwrap()
+        .ready_path(&file.hash)
+        .await
+        .unwrap();
+    assert_eq!(
+        blake3::hash(&std::fs::read(local).unwrap()),
+        blake3::hash(&expected)
+    );
+    assert!(s.pending().await.unwrap().is_empty());
+    assert_eq!(
+        bt.download(&s, &m, &stop, send, None).await.unwrap(),
+        Download::Skipped
+    );
+    drop((library, s));
+    f.close().await;
+}
+
+#[test]
+fn explicit_series_match_rejects_packs_remakes_and_ambiguous_numbers() {
+    let parse = |title| EpisodeMatch::from_release_name("Blue Skies", Some(2), title);
+    let found = parse("[Group] Blue Skies S02E07v2 [1080p] [简中]").unwrap();
+    assert_eq!(found.target.episode, episode(2, 7));
+    assert_eq!(found.target.edition, "v2");
+    assert_eq!(found.subtitle_group.as_deref(), Some("Group"));
+    assert_eq!(found.height, 1080);
+    assert!(found.simplified_chinese);
+    assert_eq!(
+        parse("Blue Skies - 03 720p [CHS]").unwrap().target.episode,
+        episode(2, 3)
+    );
+    assert_eq!(
+        parse("Blue Skies 第04集 [1080p]").unwrap().target.episode,
+        episode(2, 4)
+    );
+    assert!(EpisodeMatch::from_release_name("Blue Skies", None, "Blue Skies - 03 720p").is_none());
+    for title in [
+        "Blue Skies S02E01-12 [1080p]",
+        "Blue Skies 2026 S02E01 1080p",
+        "Blue Skies S02E01E02 1080p",
+        "Blue Skies S02E00 1080p",
+        "Blue Skies S01E01 1080p",
+        "Blue Skies S02E01 1080p [Preview]",
+        "Blue Skies Special - 01 1080p",
+    ] {
+        assert!(parse(title).is_none(), "{title}");
+    }
+}
+
+#[tokio::test]
+async fn refresh_runs_on_catalog_timer_and_drains_on_cancel() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use weft_core::CancellationToken;
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::open(&format!("sqlite:{}", dir.path().join("timer.db").display())).await;
+    let (s, item) = f.subscribe().await;
+    let mut config = item.subscription.config;
+    config.interval_secs = 1;
+    let updated = f
+        .store
+        .library("media")
+        .unwrap()
+        .catalog()
+        .update_subscription(id(), item.item_id, item.revision, config, false)
+        .await
+        .unwrap();
+    s.configure(updated.revision, Preferences::animation())
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feed = HttpFeed::new(
+        &s,
+        "fixture",
+        format!("http://{}/feed", listener.local_addr().unwrap())
+            .parse()
+            .unwrap(),
+        dir.path().into(),
+        dir.path().join("unused"),
+    )
+    .unwrap();
+    let stop = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::watch::channel::<Option<Result<RefreshReport>>>(None);
+    let reply = async {
+        let start = tokio::time::Instant::now();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            while !data.ends_with(b"\r\n\r\n") {
+                data.push(stream.read_u8().await.unwrap());
+            }
+            let body = "<rss><channel></channel></rss>";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            rx.changed().await.unwrap();
+            assert_eq!(
+                rx.borrow_and_update()
+                    .as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .discovered,
+                0
+            );
+        }
+        assert!(start.elapsed() >= std::time::Duration::from_millis(950));
+        stop.cancel();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let (outcome, _) = tokio::join!(feed.run(&s, None, &stop, tx), reply);
+        outcome.unwrap();
+    })
+    .await
+    .unwrap();
+    drop(s);
+    f.close().await;
 }

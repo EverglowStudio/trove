@@ -9,6 +9,7 @@ publish.workspace = true
 [features]
 # Integration tests run on small temporary volumes.
 scheduler-fixture = []
+media-bt = ["dep:librqbit", "dep:sha1"]
 postgres = ["weft-route/postgres", "weft-account-private/postgres", "weft-storage/postgres", "weft-ingest/postgres", "weft-core/postgres", "sea-orm/sqlx-postgres", "sea-orm/runtime-tokio-rustls"]
 
 [[bin]]
@@ -31,6 +32,9 @@ trove-core = { path = "../trove-core" }
 trove-browser-helper = { path = "../../browser-helper/receiver" }
 trove-browser-contract = { path = "../trove-browser-contract", features = ["route-context"] }
 reqwest = { version = "=0.13.4", default-features = false, features = ["rustls", "stream"] }
+librqbit = { version = "=9.1.0", optional = true, default-features = false, features = ["rust-tls"] }
+sha1 = { version = "0.10", optional = true }
+regex = "1"
 quick-xml = { version = "0.39.4", features = ["serialize"] }
 rustix = { version = "1", features = ["fs", "process"] }
 trove-integration-protocol.workspace = true
