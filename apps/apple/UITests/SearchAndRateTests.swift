@@ -45,12 +45,14 @@ final class SearchAndRateTests: XCTestCase {
             let home = root.appendingPathComponent("home").path
             driver.app.launchEnvironment = ["HOME": home, "CFFIXED_USER_HOME": home]
             driver.app.launchArguments = launch.arguments
+            guard ContinuousClock.now < deadline else { throw Failure("Case timed out before launch \(number)") }
             driver.app.launch()
             do {
                 try driver.start(previous: priorPID)
                 priorPID = driver.pid
                 try driver.exercise()
                 try driver.quit()
+                guard ContinuousClock.now < deadline else { throw Failure("Case timed out after quit \(number)") }
             } catch {
                 attach("mac-failure.txt", "public.plain-text", Data(String(describing: error).utf8))
                 if driver.app.state == .runningForeground {
@@ -318,9 +320,8 @@ private final class Driver {
         guard app.state == .runningForeground else { throw Failure("Smoke app lost foreground before quit") }
         quitRequested = true
         app.typeKey("q", modifierFlags: .command)
-        let remaining = ContinuousClock.now.duration(to: deadline).components
-        let seconds = Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18
-        let exited = app.wait(for: .notRunning, timeout: min(10, max(0, seconds)))
+        // Give shutdown its full budget to capture drain evidence even after a case timeout.
+        let exited = app.wait(for: .notRunning, timeout: 10)
         let ui = try read("quit")?["ui_clean"] as? Bool == true
         let library = try read("library")
         let clean = library?["library_clean"] as? Bool == true
