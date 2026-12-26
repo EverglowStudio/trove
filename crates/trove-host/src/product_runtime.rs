@@ -3,10 +3,14 @@
 
 mod control;
 mod generation;
+#[cfg(feature = "nas")]
+mod media;
 mod offline;
 mod recovery;
 mod source_locks;
 
+#[cfg(feature = "nas")]
+pub use media::NasMedia;
 pub use source_locks::inherit as inherit_source_locks;
 
 use crate::{Config, Error, Result, TroveHost};
