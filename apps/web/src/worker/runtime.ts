@@ -4437,7 +4437,7 @@ export class TroveWorkerRuntime {
           const initialEnv = facade.snapshot();
           this.tryPublishRustEnvelope("view", initialEnv, pump);
           const viewSnap = this.viewSnapshots.get(sid);
-          if (viewSnap?.phase?.phase === "idle") {
+          if (viewSnap?.phase?.phase === "idle" && viewSnap.source_kind !== "subscriptions") {
             try {
               const detached = new Promise<void>((resolve) => {
                 this.cancelCoordinatorPageWait = resolve;

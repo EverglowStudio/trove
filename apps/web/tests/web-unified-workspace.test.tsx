@@ -260,6 +260,7 @@ function makeFullAppleParityBackend(options: {
     commandId: string;
     payloadJson: string | null;
   }> = [];
+  const initialPageViews: string[] = [];
   const widthCalls: Array<{ sessionId: string; width: number }> = [];
   const anchorCalls: Array<{ sessionId: string; firstRow: string; visible: readonly string[] }> = [];
   const openedViews = new Map<string, { viewId: string; handle: WorkerSessionHandle }>();
@@ -280,6 +281,7 @@ function makeFullAppleParityBackend(options: {
       makeWorkRow("row-1", "work-1", "Glacier Panorama", 80, 11),
       makeWorkRow("row-2", "work-2", "Desert Dusk", 60, 22),
     ],
+    subscriptions: [],
     rated_works: [makeWorkRow("row-3", "work-3", "Ocean Horizon", 100, 33)],
   };
 
@@ -591,21 +593,22 @@ function makeFullAppleParityBackend(options: {
           view: async (sessionId: string, viewId: string) => {
             await options.beforeOpenView?.(sessionId);
             const rows = rowsByView[viewId] ?? rowsByView.recent_imports!;
+            const subscriptions = viewId === "subscriptions";
             const initial: ViewSessionSnapshot = {
               session_id: sessionId,
               view_id: viewId,
-              title: viewId === "rated_works" ? "Rated Works" : "Recent Imports",
-              source_kind: "works",
+              title: subscriptions ? "Subscriptions" : viewId === "rated_works" ? "Rated Works" : "Recent Imports",
+              source_kind: subscriptions ? "subscriptions" : "works",
               generation: 1,
               revision: 1,
               read_version: { epoch: "ep-1", change_head: 1 },
               phase: { phase: "idle" },
               capabilities: {
-                can_search: true,
-                can_rate: true,
-                can_edit_view: true,
+                can_search: !subscriptions,
+                can_rate: !subscriptions,
+                can_edit_view: !subscriptions,
                 can_rerandomize: false,
-                supported_layouts: ["list", "gallery", "column"],
+                supported_layouts: subscriptions ? ["list"] : ["list", "gallery", "column"],
               },
               layout: "list",
               sections: [],
@@ -655,6 +658,9 @@ function makeFullAppleParityBackend(options: {
               if (intent.kind === "set_visible") {
                 anchorCalls.push({ sessionId, firstRow: intent.first_visible_row_id,
                   visible: intent.visible_row_ids });
+              }
+              if (intent.kind === "request_page" && intent.direction.direction === "initial") {
+                initialPageViews.push(viewId);
               }
               if (intent.kind === "request_page" || intent.kind === "apply_refresh") {
                 return {
@@ -998,6 +1004,7 @@ function makeFullAppleParityBackend(options: {
   return {
     backend,
     rowActionCalls,
+    initialPageViews,
     widthCalls,
     anchorCalls,
     openedViews,
@@ -1330,6 +1337,42 @@ describe("WorkspaceShell and WebMediaSurface playback invariants", () => {
     }
   });
 
+  it("keeps the background subscriptions view idle and reports missing remote management access", async () => {
+    const harness = makeFullAppleParityBackend();
+    const { transport } = createInMemoryWorkerTransport(harness.backend);
+    const host = createWebTroveHostClient({ transport });
+    try {
+      await host.connectHttpsRemote({
+        workspaceId: "ws-library",
+        url: "https://nas.example.test",
+        token: "tok-library",
+        writable: true,
+        managementAuthorized: false,
+      });
+      const workspace = host.workspaceStore.getSnapshot();
+      expect(workspace.active_tab_id).toBe("tab-recent");
+      const root = workspace.tabs["tab-subscriptions"]?.root;
+      if (root?.node !== "leaf" || root.kind.kind !== "view") {
+        throw new Error("Expected the independent subscriptions view");
+      }
+      const sessionId = root.kind.session_id;
+      expect([...harness.initialPageViews].sort()).toEqual(["rated_works", "recent_imports"]);
+      expect(host.getViewStore(sessionId).getSnapshot()).toMatchObject({
+        source_kind: "subscriptions", phase: { phase: "idle" },
+      });
+      expect(harness.portableCalls).toEqual([]);
+      expect(host.subscriptionsStore.getSnapshot().last_error).toMatchObject({
+        code: "permission_denied",
+        message: WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_TOKEN_REQUIRED,
+      });
+
+      await host.dispatchView(sessionId, { kind: "request_page", direction: { direction: "initial" } });
+      expect(harness.initialPageViews.at(-1)).toBe("subscriptions");
+    } finally {
+      await host.dispose();
+    }
+  });
+
   it("mounts real WorkspaceShell with split panes, sidebar navigation, Subscriptions/Routes/Activity panels, and pane-local Inspector", async () => {
     const mgmtFetch: typeof fetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -1386,6 +1429,7 @@ describe("WorkspaceShell and WebMediaSurface playback invariants", () => {
       });
       expect(render.container.querySelector('[data-testid="subscriptions-panel"]')).not.toBeNull();
       expect(render.container.textContent).toContain("Studio Feed");
+      expect(harness.initialPageViews).not.toContain("subscriptions");
 
       // Switch sidebar to fixed bottom Routes panel
       const routesBtn = render.container.querySelector('[data-testid="sidebar-fixed-routes"]');
