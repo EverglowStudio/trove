@@ -148,7 +148,7 @@ async fn approved_loopback_feed_publishes_once() {
     let count = requests.clone();
     let ready = Arc::new(tokio::sync::Notify::new());
     let started = ready.clone();
-    let serve = tokio::spawn(async move {
+    let mut serve = tokio::spawn(async move {
         let mut polls = 0;
         loop {
             let (mut stream, _) = server.accept().await.unwrap();
@@ -161,7 +161,7 @@ async fn approved_loopback_feed_publishes_once() {
             let len = data.len();
             if request.starts_with("get /feed ") {
                 polls += 1;
-                if polls == 1 {
+                if polls == 1 || polls == 6 {
                     started.notify_one();
                     assert!(stream.read_u8().await.is_err());
                     continue;
@@ -171,11 +171,21 @@ async fn approved_loopback_feed_publishes_once() {
                 } else {
                     origin.clone()
                 };
-                let rss = format!(
-                    r#"<rss><channel><item><title>Series S01E01 [1080p]</title><guid>a</guid><enclosure url="{base}/file" length="{len}" type="video/mp4"/></item></channel></rss>"#
-                );
+                let mut rss = String::from("<rss><channel>");
+                let mut entry = |guid: &str, title: &str| {
+                    rss.push_str(&format!(r#"<item><title>{title}</title><guid>{guid}</guid><enclosure url="{base}/file" length="{len}" type="video/mp4"/></item>"#));
+                };
+                entry("a", "Series S01E01 [1080p]");
+                if polls >= 7 {
+                    entry("b", "[Group] Series S01E02 [1080p] [CHS]");
+                    entry("c", "[Group] Series S01E03 [720p] [CHS]");
+                    entry("d", "[Other] Series S01E04 [1080p] [CHS]");
+                    entry("e", "[Group] Series S01E05 [1080p] [CHT]");
+                    entry("f", "[Group] Series S02E01 [1080p] [CHS]");
+                }
+                rss.push_str("</channel></rss>");
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rss}",rss.len()).as_bytes()).await.unwrap();
-                if polls == 5 {
+                if polls == 8 {
                     break;
                 }
             } else {
@@ -247,8 +257,292 @@ async fn approved_loopback_feed_publishes_once() {
         ui.snapshot().subscriptions[0].scope,
         MediaDownloadScope::All
     );
-    assert_eq!(ui.refresh(id).await.unwrap().skipped, 1);
+    assert_eq!(ui.refresh(id.clone()).await.unwrap().skipped, 1);
     assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert!(!ui.snapshot().subscriptions[0].automatic);
+    ui.start_scheduler().await.unwrap();
+    ui.start_scheduler().await.unwrap();
+    assert!(ui.snapshot().scheduler_running);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), ready.notified())
+            .await
+            .is_err()
+    );
+    ui.set_automatic(id.clone(), true).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), ready.notified())
+        .await
+        .unwrap();
+    ui.set_scope(id.clone(), MediaDownloadScope::Paused)
+        .await
+        .unwrap();
+    ui.stop_scheduler().await.unwrap();
+    assert!(!ui.snapshot().scheduler_running);
+    assert!(ui.snapshot().refreshing.is_none());
+    ui.set_automatic(id.clone(), false).await.unwrap();
+    ui.set_filters(id.clone(), Some(1080), Some("Group".into()), true)
+        .await
+        .unwrap();
+    ui.set_scope(id.clone(), MediaDownloadScope::NewSeason { number: 1 })
+        .await
+        .unwrap();
+    ui.set_automatic(id.clone(), true).await.unwrap();
+    let mut events = ui.states();
+    ui.start_scheduler().await.unwrap();
+    let state = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let state = events.next().await.unwrap().unwrap();
+            if state.refreshing.is_none() && state.last.as_ref().is_some_and(|r| r.discovered == 6)
+            {
+                break state;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let row = &state.subscriptions[0];
+    assert!(row.automatic);
+    assert_eq!(row.calendar.len(), 6);
+    assert_eq!(row.calendar.iter().filter(|e| e.published).count(), 2);
+    assert!(
+        row.calendar
+            .iter()
+            .any(|e| e.season == 1 && e.number == 2 && e.published)
+    );
+    let due = row.next_poll_ms.unwrap();
+    let result = state.last.unwrap();
+    assert_eq!(result.clip_ids.len(), 1);
+    assert_eq!(result.skipped, 5);
+    ui.stop_scheduler().await.unwrap();
+    drop(ui);
+    assert!(library.close().await.first_error.is_none());
+    drop(library);
+    let library = TroveLibrary::open_existing(
+        dir.path().join("host").display().to_string(),
+        "personal".into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .unwrap();
+    let ui = TroveSubscriptions::new(library.clone());
+    ui.start_scheduler().await.unwrap();
+    let row = &ui.snapshot().subscriptions[0];
+    assert_eq!(row.scope, MediaDownloadScope::NewSeason { number: 1 });
+    assert_eq!(row.next_poll_ms, Some(due));
+    assert_eq!(row.height, Some(1080));
+    assert_eq!(row.subtitle_group.as_deref(), Some("Group"));
+    assert!(row.simplified_chinese);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut serve)
+            .await
+            .is_err()
+    );
+    ui.stop_scheduler().await.unwrap();
+    assert_eq!(ui.refresh(id).await.unwrap().skipped, 6);
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
     serve.await.unwrap();
+    assert!(library.close().await.first_error.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn due_claim_uses_local_clock_freezes_baseline_and_survives_reopen() {
+    use std::sync::atomic::AtomicI64;
+    use trove_management::media_schedule::{
+        Episode, LocalRss, MediaSchedule, RSS_INTERVAL_MS, RssScope,
+    };
+    use weft_core::CancellationToken;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("host").display().to_string();
+    let library = TroveLibrary::initialize_local(root, "personal".into())
+        .await
+        .unwrap();
+    let clock = Arc::new(AtomicI64::new(1000));
+    let now = clock.clone();
+    let store = library
+        .native_host()
+        .unwrap()
+        .management()
+        .store
+        .clone()
+        .with_clock(Arc::new(move || now.load(Ordering::SeqCst)));
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let key = LocalRss::approve(
+        &store,
+        "personal",
+        "Series".into(),
+        format!("{base}/feed"),
+        RssScope::NewEpisodes,
+    )
+    .await
+    .unwrap();
+    let s = MediaSchedule::open(&store, "personal", &key).await.unwrap();
+    let stop = CancellationToken::new();
+    let check = || s.refresh_due_rss(dir.path().to_owned(), dir.path().join("unused"), &stop);
+    assert!(matches!(
+        check().await,
+        Err(trove_management::Error::Disabled)
+    ));
+    assert_eq!(RSS_INTERVAL_MS, 900_000);
+    let responder = tokio::spawn(async move {
+        for number in [7, 8] {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut request = vec![];
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+                assert!(request.len() < 16384);
+            }
+            assert!(request.starts_with(b"GET /feed "));
+            let date = if number == 7 {
+                "invalid"
+            } else {
+                "Thu, 01 Jan 1970 00:01:00 +0000"
+            };
+            let body = format!(
+                r#"<rss><channel><item><pubDate>{date}</pubDate><guid>{number}</guid><title>Series S01E0{number} [1080p]</title><enclosure type="video/mp4" length="512" url="{base}/episode"/></item></channel></rss>"#
+            );
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    s.set_rss_automatic(true).await.unwrap();
+    let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(check(), check())
+    })
+    .await
+    .unwrap();
+    let (ok, rejected) = if a.is_ok() { (a, b) } else { (b, a) };
+    assert_eq!(ok.unwrap().skipped, 1);
+    assert!(matches!(rejected, Err(trove_management::Error::Disabled)));
+    let prefs = s.preferences().await.unwrap().unwrap();
+    assert!(!prefs.includes(Episode {
+        season: 1,
+        number: 7
+    }));
+    assert!(prefs.includes(Episode {
+        season: 1,
+        number: 8
+    }));
+    let due = LocalRss::list(&store, "personal").await.unwrap()[0].next_poll_ms;
+    assert_eq!(due, Some(901_000));
+    clock.store(900_999, Ordering::SeqCst);
+    s.set_rss_automatic(true).await.unwrap();
+    assert!(matches!(
+        check().await,
+        Err(trove_management::Error::Disabled)
+    ));
+    s.set_rss_filters(Some(720), None, false).await.unwrap();
+    let reopened = MediaSchedule::open(&store, "personal", &key).await.unwrap();
+    clock.store(901_000, Ordering::SeqCst);
+    let wake = tokio::sync::Notify::new();
+    let run = LocalRss::run(&store, "personal", &stop, &wake, |id| {
+        assert_eq!(id, key);
+        async {
+            let report = reopened
+                .refresh_due_rss(dir.path().into(), dir.path().join("unused"), &stop)
+                .await
+                .unwrap();
+            assert_eq!(report.skipped, 1);
+            stop.cancel();
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .unwrap()
+        .unwrap();
+    responder.await.unwrap();
+    let rows = LocalRss::list(&store, "personal").await.unwrap();
+    assert_eq!(rows[0].next_poll_ms, Some(1_801_000));
+    assert_eq!(rows[0].calendar.len(), 2);
+    assert_eq!(rows[0].calendar[0].first_seen_ms, 901_000);
+    assert_eq!(rows[0].calendar[0].published_at_ms, Some(60_000));
+    assert_eq!(rows[0].calendar[1].published_at_ms, None);
+    assert_eq!(rows[0].calendar[0].episode.number, 8);
+    drop((s, reopened, store));
+    assert!(library.close().await.first_error.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the native verifier to admit the HTTP request"]
+async fn shutdown_drains_only_its_owner_and_rejects_new_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = TroveLibrary::initialize_local(
+        dir.path().join("host").display().to_string(),
+        "personal".into(),
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/feed", listener.local_addr().unwrap());
+    for automatic in [false, true] {
+        let ui = TroveSubscriptions::new(library.clone());
+        let id = ui
+            .approve_rss("Series".into(), url.clone(), MediaDownloadScope::All)
+            .await
+            .unwrap();
+        let mut stream = ui.states();
+        ui.set_automatic(id.clone(), automatic).await.unwrap();
+        ui.start_scheduler().await.unwrap();
+        let manual = if automatic {
+            None
+        } else {
+            let handle = ui.clone();
+            let key = id.clone();
+            Some(tokio::spawn(async move { handle.refresh(key).await }))
+        };
+        let (mut stream_socket, _) =
+            tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let mut req = vec![];
+        while !req.ends_with(b"\r\n\r\n") {
+            req.push(stream_socket.read_u8().await.unwrap());
+            assert!(req.len() < 16384);
+        }
+        let other = TroveSubscriptions::new(library.clone());
+        other.shutdown().await.unwrap();
+        if !automatic {
+            ui.stop_scheduler().await.unwrap();
+        }
+        assert_eq!(ui.snapshot().refreshing, Some(id.clone()));
+        tokio::time::timeout(Duration::from_secs(10), ui.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        ui.shutdown().await.unwrap();
+        if let Some(handle) = manual {
+            assert!(matches!(
+                handle.await.unwrap(),
+                Err(LibraryError::Cancelled)
+            ));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), stream_socket.read_u8())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(stream.next().await.is_none());
+        assert!(ui.states().next().await.is_none());
+        assert!(ui.snapshot().subscriptions.is_empty());
+        assert!(matches!(ui.restore().await, Err(LibraryError::Closed)));
+        assert!(matches!(
+            ui.start_scheduler().await,
+            Err(LibraryError::Closed)
+        ));
+        assert!(matches!(
+            ui.set_automatic(id.clone(), true).await,
+            Err(LibraryError::Closed)
+        ));
+        assert!(matches!(ui.refresh(id).await, Err(LibraryError::Closed)));
+    }
     assert!(library.close().await.first_error.is_none());
 }

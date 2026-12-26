@@ -1,5 +1,4 @@
 //! Device-local RSS grants. No implicit network access on open or observation.
-#![cfg(not(target_os = "tvos"))]
 
 use crate::{LibraryError, TroveLibrary};
 use rust_runtime::BoxStream;
@@ -13,22 +12,35 @@ use trove_management::{
     Error, ManagementStore,
     media_schedule::{Download, LocalRss, MediaSchedule, RssScope},
 };
-use weft_core::CancellationToken;
+use weft_core::{CancellationToken, task::Owned};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MediaDownloadScope {
     Paused,
     All,
     Season { number: u32 },
+    NewEpisodes,
+    NewSeason { number: u32 },
 }
 impl From<MediaDownloadScope> for RssScope {
     fn from(value: MediaDownloadScope) -> Self {
         match value {
             MediaDownloadScope::Paused => Self::Paused,
+            MediaDownloadScope::NewEpisodes => Self::NewEpisodes,
+            MediaDownloadScope::NewSeason { number } => Self::NewSeason(number),
             MediaDownloadScope::All => Self::All,
             MediaDownloadScope::Season { number } => Self::Season(number),
         }
     }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct MediaCalendarEpisode {
+    pub season: u32,
+    pub number: u32,
+    pub first_seen_ms: i64,
+    pub published_at_ms: Option<i64>,
+    pub published: bool,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -37,6 +49,12 @@ pub struct MediaSubscription {
     pub title: String,
     pub origin: String,
     pub scope: MediaDownloadScope,
+    pub automatic: bool,
+    pub next_poll_ms: Option<i64>,
+    pub height: Option<u16>,
+    pub subtitle_group: Option<String>,
+    pub simplified_chinese: bool,
+    pub calendar: Vec<MediaCalendarEpisode>,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -55,10 +73,19 @@ pub struct MediaSubscriptionState {
     pub refreshing: Option<String>,
     pub last: Option<MediaRefresh>,
     pub failed_id: Option<String>,
+    pub scheduler_running: bool,
 }
 
 #[derive(uniffi::Object)]
 pub struct TroveSubscriptions {
+    session: Arc<Session>,
+    job: tokio::sync::Mutex<Option<Owned<Result<(), LibraryError>>>>,
+}
+
+struct Session {
+    closed: CancellationToken,
+    refresh: tokio::sync::Mutex<()>,
+    wake: tokio::sync::Notify,
     library: Arc<TroveLibrary>,
     edits: tokio::sync::Mutex<()>,
     tx: watch::Sender<MediaSubscriptionState>,
@@ -66,15 +93,19 @@ pub struct TroveSubscriptions {
 
 // Multiple native views of the same Host must not run the same transfer twice.
 type Key = (PathBuf, String);
-static ACTIVE: Mutex<BTreeMap<Key, CancellationToken>> = Mutex::new(BTreeMap::new());
+struct Active {
+    stop: CancellationToken,
+    automatic: bool,
+}
+static ACTIVE: Mutex<BTreeMap<Key, Active>> = Mutex::new(BTreeMap::new());
 struct Running<'a> {
     key: Key,
     tx: &'a watch::Sender<MediaSubscriptionState>,
 }
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        if let Some(stop) = ACTIVE.lock().unwrap().remove(&self.key) {
-            stop.cancel();
+        if let Some(active) = ACTIVE.lock().unwrap().remove(&self.key) {
+            active.stop.cancel();
         }
         self.tx.send_modify(|s| s.refreshing = None);
     }
@@ -91,9 +122,14 @@ fn error(e: Error) -> LibraryError {
     }
 }
 
-impl TroveSubscriptions {
+impl Session {
+    // All mutations, restores, refreshes and scheduler starts pass this gate
+    // before opening a Host, selecting a verifier or spawning a worker.
     fn local(&self) -> Result<(ManagementStore, PathBuf), LibraryError> {
-        if self.library.is_closed() {
+        if cfg!(target_os = "tvos") {
+            return Err(LibraryError::Unsupported);
+        }
+        if self.closed.is_cancelled() || self.library.is_closed() {
             return Err(LibraryError::Closed);
         }
         if self.library.is_remote_media() {
@@ -118,7 +154,25 @@ impl TroveSubscriptions {
                 id: row.id,
                 title: row.title,
                 origin: row.origin,
+                automatic: row.next_poll_ms.is_some(),
+                next_poll_ms: row.next_poll_ms,
+                height: row.height,
+                subtitle_group: row.subtitle_group,
+                simplified_chinese: row.simplified_chinese,
+                calendar: row
+                    .calendar
+                    .into_iter()
+                    .map(|e| MediaCalendarEpisode {
+                        season: e.episode.season,
+                        number: e.episode.number,
+                        first_seen_ms: e.first_seen_ms,
+                        published_at_ms: e.published_at_ms,
+                        published: e.published,
+                    })
+                    .collect(),
                 scope: match row.scope {
+                    RssScope::NewEpisodes => MediaDownloadScope::NewEpisodes,
+                    RssScope::NewSeason(number) => MediaDownloadScope::NewSeason { number },
                     RssScope::Paused => MediaDownloadScope::Paused,
                     RssScope::All => MediaDownloadScope::All,
                     RssScope::Season(number) => MediaDownloadScope::Season { number },
@@ -128,101 +182,76 @@ impl TroveSubscriptions {
         self.tx.send_modify(|s| s.subscriptions = subscriptions);
         Ok(())
     }
-}
 
-#[uniffi::export]
-impl TroveSubscriptions {
-    #[uniffi::constructor]
-    pub fn new(library: Arc<TroveLibrary>) -> Arc<Self> {
-        Arc::new(Self {
-            library,
-            edits: Default::default(),
-            tx: watch::channel(Default::default()).0,
-        })
-    }
-
-    pub fn snapshot(&self) -> MediaSubscriptionState {
-        self.tx.borrow().clone()
-    }
-
-    pub fn states(&self) -> BoxStream<'static, Result<MediaSubscriptionState, LibraryError>> {
-        let mut rx = self.tx.subscribe();
-        rx.mark_changed();
-        Box::pin(futures::stream::unfold(rx, |mut rx| async move {
-            rx.changed().await.ok()?;
-            let state = rx.borrow_and_update().clone();
-            Some((Ok(state), rx))
-        }))
-    }
-
-    pub async fn restore(&self) -> Result<(), LibraryError> {
-        let _edit = self.edits.lock().await;
-        self.reload(&self.local()?.0).await
-    }
-
-    /// Call only after explicit confirmation of the exact feed and same-origin
-    /// MP4 downloads. Never pass a plugin-suggested endpoint without review.
-    pub async fn approve_rss(
+    async fn edited(
         &self,
-        title: String,
-        url: String,
-        scope: MediaDownloadScope,
-    ) -> Result<String, LibraryError> {
-        let _edit = self.edits.lock().await;
-        let (store, _) = self.local()?;
-        let id = LocalRss::approve(
+        store: &ManagementStore,
+        root: PathBuf,
+        id: String,
+        automatic_only: bool,
+    ) -> Result<(), LibraryError> {
+        if let Some(active) = ACTIVE.lock().unwrap().get(&(root, id))
+            && (!automatic_only || active.automatic)
+        {
+            active.stop.cancel();
+        }
+        self.wake.notify_one();
+        self.reload(store).await
+    }
+
+    async fn run(
+        &self,
+        store: ManagementStore,
+        stop: CancellationToken,
+    ) -> Result<(), LibraryError> {
+        let closing = self.library.media_stop();
+        let run = LocalRss::run(
             &store,
             self.library.workspace_id(),
-            title,
-            url,
-            scope.into(),
-        )
-        .await
-        .map_err(error)?;
-        self.reload(&store).await?;
-        Ok(id)
+            &stop,
+            &self.wake,
+            |id| {
+                let stop = &stop;
+                async move {
+                    if !stop.is_cancelled() {
+                        let _ = self.check(id, Some(stop)).await;
+                    }
+                }
+            },
+        );
+        tokio::pin!(run);
+        let result = tokio::select! {biased;
+            _=self.closed.cancelled()=>{stop.cancel();run.await}
+            _=closing.cancelled()=>{stop.cancel();run.await}
+            r=&mut run=>r,
+        };
+        self.tx.send_modify(|s| s.scheduler_running = false);
+        result.map_err(error)
     }
-
-    pub async fn set_scope(
+    async fn check(
         &self,
         id: String,
-        scope: MediaDownloadScope,
-    ) -> Result<(), LibraryError> {
-        let _edit = self.edits.lock().await;
-        let (store, root) = self.local()?;
-        let schedule = MediaSchedule::open(&store, self.library.workspace_id(), &id)
-            .await
-            .map_err(error)?;
-        schedule.set_rss_scope(scope.into()).await.map_err(error)?;
-        if let Some(stop) = ACTIVE.lock().unwrap().get(&(root, id)) {
-            stop.cancel();
+        automatic: Option<&CancellationToken>,
+    ) -> Result<MediaRefresh, LibraryError> {
+        if self.closed.is_cancelled() {
+            return Err(LibraryError::Closed);
         }
-        self.reload(&store).await
-    }
-
-    /// The only network action. A missing trusted verifier fails before polling.
-    pub async fn refresh(&self, id: String) -> Result<MediaRefresh, LibraryError> {
+        let _permit = self.refresh.try_lock().map_err(|_| LibraryError::Busy)?;
         let (store, root) = self.local()?;
-        #[cfg(target_os = "ios")]
-        let probe = trove_management::media_schedule::VideoProbe::Portable;
-        #[cfg(not(target_os = "ios"))]
-        let probe = [
-            "/opt/homebrew/bin/ffprobe",
-            "/usr/local/bin/ffprobe",
-            "/usr/bin/ffprobe",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
-        .ok_or(LibraryError::Unsupported)?;
         let key = (root.clone(), id.clone());
         let stop = CancellationToken::new();
         let _running = {
             let mut active = ACTIVE.lock().unwrap();
-            if active.contains_key(&key) || self.tx.borrow().refreshing.is_some() {
+            if active.contains_key(&key) {
                 return Err(LibraryError::Busy);
             }
-            active.insert(key.clone(), stop.clone());
+            active.insert(
+                key.clone(),
+                Active {
+                    stop: stop.clone(),
+                    automatic: automatic.is_some(),
+                },
+            );
             self.tx.send_modify(|s| {
                 s.refreshing = Some(id.clone());
                 s.failed_id = None;
@@ -232,13 +261,28 @@ impl TroveSubscriptions {
         };
         let closing = self.library.media_stop();
         let work = async {
+            #[cfg(target_os = "ios")]
+            let probe = trove_management::media_schedule::VideoProbe::Portable;
+            #[cfg(not(target_os = "ios"))]
+            let probe = [
+                "/opt/homebrew/bin/ffprobe",
+                "/usr/local/bin/ffprobe",
+                "/usr/bin/ffprobe",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+            .ok_or(LibraryError::Unsupported)?;
+
             let schedule = MediaSchedule::open(&store, self.library.workspace_id(), &id)
                 .await
                 .map_err(error)?;
-            let report = schedule
-                .refresh_rss(root, probe, &stop)
-                .await
-                .map_err(error)?;
+            let report = if automatic.is_some() {
+                schedule.refresh_due_rss(root, probe, &stop).await
+            } else {
+                schedule.refresh_rss(root, probe, &stop).await
+            }
+            .map_err(error)?;
             Ok(MediaRefresh {
                 id: id.clone(),
                 discovered: report.discovered as u32,
@@ -257,13 +301,198 @@ impl TroveSubscriptions {
         };
         tokio::pin!(work);
         let result = tokio::select! {biased;
+            _=self.closed.cancelled()=>{stop.cancel();work.await}
             _=closing.cancelled()=>{stop.cancel();work.await}
+            _=async{match automatic{Some(token)=>token.cancelled().await,None=>std::future::pending().await}}=>{stop.cancel();work.await}
             r=&mut work=>r,
         };
+        if !closing.is_cancelled() && !self.closed.is_cancelled() {
+            let _edit = self.edits.lock().await;
+            self.reload(&store).await?;
+        }
         self.tx.send_modify(|s| match &result {
             Ok(report) => s.last = Some(report.clone()),
+            Err(LibraryError::Cancelled) => {}
             Err(_) => s.failed_id = Some(id.clone()),
         });
         result
+    }
+}
+
+impl Drop for TroveSubscriptions {
+    fn drop(&mut self) {
+        self.session.closed.cancel();
+        if let Some(job) = self.job.get_mut() {
+            job.shutdown();
+        }
+    }
+}
+
+#[uniffi::export]
+impl TroveSubscriptions {
+    #[uniffi::constructor]
+    pub fn new(library: Arc<TroveLibrary>) -> Arc<Self> {
+        Arc::new(Self {
+            job: Default::default(),
+            session: Arc::new(Session {
+                closed: CancellationToken::new(),
+                refresh: Default::default(),
+                wake: Default::default(),
+                library,
+                edits: Default::default(),
+                tx: watch::channel(Default::default()).0,
+            }),
+        })
+    }
+
+    pub fn snapshot(&self) -> MediaSubscriptionState {
+        self.session.tx.borrow().clone()
+    }
+
+    pub fn states(&self) -> BoxStream<'static, Result<MediaSubscriptionState, LibraryError>> {
+        let mut rx = self.session.tx.subscribe();
+        rx.mark_changed();
+        let closed = self.session.closed.clone();
+        Box::pin(futures::stream::unfold(
+            (rx, closed),
+            |(mut rx, closed)| async move {
+                tokio::select! {biased;
+                    _=closed.cancelled()=>return None,
+                    result=rx.changed()=>result.ok()?,
+                }
+                let state = rx.borrow_and_update().clone();
+                Some((Ok(state), (rx, closed)))
+            },
+        ))
+    }
+
+    pub async fn restore(&self) -> Result<(), LibraryError> {
+        let _edit = self.session.edits.lock().await;
+        self.session.reload(&self.session.local()?.0).await
+    }
+
+    /// Call only after explicit confirmation of the exact feed and same-origin
+    /// MP4 downloads. Never pass a plugin-suggested endpoint without review.
+    pub async fn approve_rss(
+        &self,
+        title: String,
+        url: String,
+        scope: MediaDownloadScope,
+    ) -> Result<String, LibraryError> {
+        let _edit = self.session.edits.lock().await;
+        let (store, _) = self.session.local()?;
+        let id = LocalRss::approve(
+            &store,
+            self.session.library.workspace_id(),
+            title,
+            url,
+            scope.into(),
+        )
+        .await
+        .map_err(error)?;
+        self.session.reload(&store).await?;
+        Ok(id)
+    }
+
+    pub async fn set_scope(
+        &self,
+        id: String,
+        scope: MediaDownloadScope,
+    ) -> Result<(), LibraryError> {
+        let _edit = self.session.edits.lock().await;
+        let (store, root) = self.session.local()?;
+        let schedule = MediaSchedule::open(&store, self.session.library.workspace_id(), &id)
+            .await
+            .map_err(error)?;
+        schedule.set_rss_scope(scope.into()).await.map_err(error)?;
+        self.session.edited(&store, root, id, false).await
+    }
+
+    pub async fn set_automatic(&self, id: String, enabled: bool) -> Result<(), LibraryError> {
+        let _edit = self.session.edits.lock().await;
+        let (store, root) = self.session.local()?;
+        let schedule = MediaSchedule::open(&store, self.session.library.workspace_id(), &id)
+            .await
+            .map_err(error)?;
+        schedule.set_rss_automatic(enabled).await.map_err(error)?;
+        if enabled {
+            self.session.wake.notify_one();
+            self.session.reload(&store).await
+        } else {
+            self.session.edited(&store, root, id, true).await
+        }
+    }
+
+    pub async fn set_filters(
+        &self,
+        id: String,
+        height: Option<u16>,
+        subtitle_group: Option<String>,
+        simplified_chinese: bool,
+    ) -> Result<(), LibraryError> {
+        let _edit = self.session.edits.lock().await;
+        let (store, root) = self.session.local()?;
+        let schedule = MediaSchedule::open(&store, self.session.library.workspace_id(), &id)
+            .await
+            .map_err(error)?;
+        schedule
+            .set_rss_filters(height, subtitle_group, simplified_chinese)
+            .await
+            .map_err(error)?;
+        self.session.edited(&store, root, id, false).await
+    }
+
+    /// Start on foreground entry. This never grants consent to a subscription.
+    pub async fn start_scheduler(&self) -> Result<(), LibraryError> {
+        let mut job = self.job.lock().await;
+        let (store, _) = self.session.local()?;
+        if job.as_ref().is_some_and(|j| j.completed().is_none()) {
+            return Ok(());
+        }
+        self.restore().await?;
+        let session = self.session.clone();
+        let stop = CancellationToken::new();
+        session.tx.send_modify(|s| s.scheduler_running = true);
+        *job = Some(Owned::spawn(
+            stop.clone(),
+            async move { session.run(store, stop).await },
+            || Err(LibraryError::Worker),
+        ));
+        Ok(())
+    }
+
+    /// Cancel and drain only foreground work, preserving per-series consent.
+    pub async fn stop_scheduler(&self) -> Result<(), LibraryError> {
+        if self.session.closed.is_cancelled() {
+            return Err(LibraryError::Closed);
+        }
+        self.drain_scheduler().await
+    }
+
+    /// Permanent host teardown. Close admission before draining both kinds
+    /// of work, without holding the edit lock needed by a completing refresh.
+    pub async fn shutdown(&self) -> Result<(), LibraryError> {
+        self.session.closed.cancel();
+        let result = self.drain_scheduler().await;
+        let _refresh = self.session.refresh.lock().await;
+        let _edit = self.session.edits.lock().await;
+        self.session.tx.send_replace(Default::default());
+        result
+    }
+
+    pub async fn refresh(&self, id: String) -> Result<MediaRefresh, LibraryError> {
+        self.session.check(id, None).await
+    }
+}
+
+impl TroveSubscriptions {
+    async fn drain_scheduler(&self) -> Result<(), LibraryError> {
+        let mut job = self.job.lock().await;
+        if let Some(running) = job.as_ref() {
+            let result = running.close().await;
+            *job = None;
+            result?;
+        }
+        Ok(())
     }
 }
