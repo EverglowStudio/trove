@@ -3,6 +3,9 @@
 #[path = "library_job_progress/paired_media.rs"]
 mod paired_media;
 
+#[path = "library_job_progress/paired_imports.rs"]
+mod paired_imports;
+
 use futures::StreamExt;
 use std::{
     sync::{
@@ -381,6 +384,14 @@ impl Pair {
 }
 
 async fn open_pair(authority: &Arc<trove_host::TroveHost>, root: &std::path::Path) -> Pair {
+    pair_with_consumer(authority, root, None).await
+}
+
+async fn pair_with_consumer(
+    authority: &Arc<trove_host::TroveHost>,
+    root: &std::path::Path,
+    consumer: Option<weft_core::CancellationToken>,
+) -> Pair {
     use trove_management::api::ManagementServiceExt;
     use weft_core::{
         lan,
@@ -444,6 +455,30 @@ async fn open_pair(authority: &Arc<trove_host::TroveHost>, root: &std::path::Pat
             }
         }),
     );
+    let rpc = if let Some(consumer) = consumer {
+        let lifetime = std::sync::OnceLock::new();
+        lifetime.set(consumer).unwrap();
+        rpc.with_workspace_scope(WORKSPACE)
+            .with_trash_scope(
+                trove_management::recently_deleted::TrashScope::library_owner(WORKSPACE).unwrap(),
+            )
+            .with_nas_media_imports(
+                Arc::new(|cx| {
+                    if cx.header("authorization").and_then(|h| h.to_str().ok())
+                        == Some(format!("Bearer {LIBRARY}").as_str())
+                    {
+                        Ok(())
+                    } else {
+                        Err(weft_core::ConnectError::permission_denied(
+                            "Library proof required",
+                        ))
+                    }
+                }),
+                Arc::new(lifetime),
+            )
+    } else {
+        rpc
+    };
     let stop = weft_core::CancellationToken::new();
     let task = tokio::spawn(lan::serve_lan_service(
         listener,
