@@ -2259,8 +2259,55 @@ pub struct TroveUiApp {
     registry: Arc<ChildRegistry>,
     coordinator: Arc<AppCoordinator>,
     action_center_init: Mutex<()>,
+    #[cfg(unix)]
+    online_media: Arc<tokio::sync::Mutex<Option<Arc<crate::TroveMediaBrowser>>>>,
     retained_action_center: Arc<Mutex<Option<Arc<TroveUiActionCenter>>>>,
     close_report: Mutex<Option<watch::Receiver<Option<UiCloseReport>>>>,
+}
+
+#[cfg(unix)]
+#[uniffi::export]
+impl TroveUiApp {
+    /// A local device may run its own approved media plugins without a daemon.
+    /// Existing remote handles and explicit write restrictions do not grant that authority.
+    pub async fn online_media(&self) -> Result<Option<Arc<crate::TroveMediaBrowser>>, UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
+        let mut browser = self.online_media.lock().await;
+        let state = self
+            .coordinator
+            .target_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if state.read_only_ceiling
+            || !state.can_write_views
+            || state.explicit_local_mgmt == Some(false)
+            || self.library.native_host().is_none()
+            || self.library.is_remote_media()
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            browser
+                .get_or_insert_with(|| crate::TroveMediaBrowser::new(self.library.clone()))
+                .clone(),
+        ))
+    }
+
+    pub async fn revoke_online_media(&self) -> Result<(), UiFfiError> {
+        let mut slot = self.online_media.lock().await;
+        let clean = if let Some(browser) = slot.as_ref() {
+            browser.drain().await
+        } else {
+            true
+        };
+        slot.take();
+        if !clean {
+            return Err(UiFfiError::Internal {
+                message: "media cleanup failed".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[uniffi::export]
@@ -2359,6 +2406,8 @@ impl TroveUiApp {
             registry,
             coordinator,
             action_center_init: Mutex::new(()),
+            #[cfg(unix)]
+            online_media: Arc::default(),
             retained_action_center: Arc::new(Mutex::new(None)),
             close_report: Mutex::new(None),
         }))
@@ -4449,11 +4498,19 @@ impl TroveUiApp {
             )?
         };
         #[cfg(unix)]
+        let media_close = if !local_management {
+            self.revoke_online_media().await
+        } else {
+            Ok(())
+        };
+        #[cfg(unix)]
         for handle in to_close {
             handle.revoke_authorization();
             let _ = handle.close().await;
         }
         self.coordinator.broadcast_capabilities_and_editors().await;
+        #[cfg(unix)]
+        media_close?;
         Ok(status_json)
     }
 
@@ -4478,6 +4535,12 @@ impl TroveUiApp {
                 self.coordinator.library_is_remote,
             )?
         };
+        #[cfg(unix)]
+        let media_close = if read_only {
+            self.revoke_online_media().await
+        } else {
+            Ok(())
+        };
         for view in self.registry.live_views() {
             let _ = view.sync_live_permissions().await;
         }
@@ -4488,6 +4551,8 @@ impl TroveUiApp {
                 .await;
         }
         self.coordinator.broadcast_capabilities_and_editors().await;
+        #[cfg(unix)]
+        media_close?;
         Ok(status_json)
     }
 
@@ -4511,6 +4576,12 @@ impl TroveUiApp {
                 self.coordinator.library_is_remote,
             )?
         };
+        #[cfg(unix)]
+        let media_close = if !can_write_views {
+            self.revoke_online_media().await
+        } else {
+            Ok(())
+        };
         for view in self.registry.live_views() {
             view.requested_write_authorization
                 .store(can_write_views, Ordering::Release);
@@ -4520,6 +4591,8 @@ impl TroveUiApp {
             coord.sync_live_permissions().await;
         }
         self.coordinator.broadcast_editor_permissions().await;
+        #[cfg(unix)]
+        media_close?;
         Ok(status_json)
     }
 
@@ -4721,10 +4794,18 @@ impl TroveUiApp {
                 let coordinator = self.coordinator.clone();
                 let ui_client = self.ui_client.clone();
                 let retained_action_center = self.retained_action_center.clone();
+                #[cfg(unix)]
+                let online_media = self.online_media.clone();
                 let handle = rust_runtime::spawn(async move {
                     // Wait for every in-flight factory to either register or drain its rejected child.
                     registry.wait_factories_drained().await;
                     let mut errors = Vec::new();
+                    #[cfg(unix)]
+                    if let Some(browser) = online_media.lock().await.take()
+                        && !browser.drain().await
+                    {
+                        errors.push("media cleanup failed".into());
+                    }
                     let mut live_children = registry.take_all_for_close();
                     if let Some(ac) = retained_action_center
                         .lock()

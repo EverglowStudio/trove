@@ -1,8 +1,8 @@
 //! Save the selected revision through its existing media session. No second
 //! resolver, transport or credential path is involved.
-#![cfg(not(target_os = "tvos"))]
 
 use super::TroveOnlinePlayback;
+use super::tracks::Tracks;
 use crate::{LibraryError, LibraryMediaOpenTarget, TroveLibrary};
 use std::{
     fs::{self, File, OpenOptions},
@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use trove_core::library::media::MediaFileRole;
 use trove_core::library::{ItemContentKind, ItemFile, ItemMutation, catalog::FILE_TYPE};
 use trove_management::scratch::{DEFAULT_SAFETY_MARGIN_BYTES, probe_verified_volume};
 use weft_core::{
@@ -56,26 +57,25 @@ impl TroveOnlinePlayback {
     pub fn download_offline(
         &self,
         title: String,
-        media_type: String,
     ) -> Result<Arc<TroveOfflineDownload>, LibraryError> {
-        if self.library.is_closed() {
-            return Err(LibraryError::Closed);
-        }
-        if self.library.is_remote_media() || self.library.native_host().is_none() {
+        // All Apple slices share the same generated Swift API. Deny device
+        // storage here, before allocating an operation slot or opening a file.
+        if cfg!(target_os = "tvos") {
             return Err(LibraryError::Unsupported);
         }
-        if title.trim().is_empty()
-            || title.len() > 1024
-            || title.chars().any(char::is_control)
-            || media_type.len() > 255
-            || !media_type.split_once('/').is_some_and(|(kind, subtype)| {
-                [kind, subtype].iter().all(|s| {
-                    !s.is_empty()
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
-                })
-            })
+        let permit = self
+            .authority
+            .0
+            .try_read()
+            .map_err(|_| LibraryError::Closed)?;
+        if *permit || self.library.is_closed() {
+            return Err(LibraryError::Closed);
+        }
+        if self.is_local() || self.library.is_remote_media() || self.library.native_host().is_none()
         {
+            return Err(LibraryError::Unsupported);
+        }
+        if title.trim().is_empty() || title.len() > 1024 || title.chars().any(char::is_control) {
             return Err(LibraryError::InvalidInput);
         }
         let session = self.media.inner.clone();
@@ -100,7 +100,7 @@ impl TroveOnlinePlayback {
             clip: self.progress.clip_id.clone(),
             size: state.source.size,
             title,
-            media_type,
+            tracks: self.tracks.clone(),
             stop: stop.clone(),
             lease,
         };
@@ -134,7 +134,7 @@ struct Save {
     clip: String,
     size: u64,
     title: String,
-    media_type: String,
+    tracks: Arc<Tracks>,
     stop: CancellationToken,
     lease: ResourceLease,
 }
@@ -166,6 +166,7 @@ impl Save {
         blocking(move || require_space(&cas, bytes)).await?;
         check_stop(&self.stop)?;
         let files = host.files();
+        let media_type = staged.media_type;
         // Keep reclamation excluded until the verified hash has a durable owner.
         let _file_use = files.acquire_use().await.map_err(storage)?;
         let result = files
@@ -180,23 +181,102 @@ impl Save {
         self.lease.ensure_current()?;
         check_stop(&self.stop)?;
 
-        // Commit boundary. Do not abandon a durable Item midway through
-        // marking its local bytes Ready or attaching it to the clip.
+        let mut companions = Vec::new();
+        if let Some(subtitle) = &self.tracks.subtitle {
+            companions.push((
+                MediaFileRole::Subtitle,
+                "srt",
+                "application/x-subrip",
+                subtitle.clone(),
+            ));
+        }
+        {
+            let timeline = self.tracks.timeline.lock().await;
+            if !timeline
+                .range(&self.clip, 0, u64::MAX)
+                .map_err(|_| LibraryError::Integrity)?
+                .is_empty()
+            {
+                let saved = timeline.to_json().map_err(|_| LibraryError::Integrity)?;
+                companions.push((
+                    MediaFileRole::Timeline,
+                    "json",
+                    "application/vnd.trove.timeline+json",
+                    Arc::new(saved),
+                ));
+            }
+        }
+        let mut ready = Vec::new();
+        for (role, suffix, mime, body) in companions {
+            let root = host.root().to_owned();
+            let cas = host.cas_root().to_owned();
+            let expected = body.len() as u64;
+            let stage = blocking(move || {
+                let mut temp = Staged::create(&root, &cas, expected)?;
+                temp.file.write_all(&body).map_err(io_error)?;
+                Ok(temp)
+            })
+            .await?;
+            let result = files
+                .import_file_cancellable(&stage.path, self.stop.clone())
+                .await;
+            let removed = blocking(move || stage.remove()).await;
+            let part = result.map_err(storage)?;
+            removed?;
+            if part.size != expected {
+                return Err(LibraryError::Integrity);
+            }
+            ready.push((role, suffix, mime, part));
+        }
+        self.lease.ensure_current()?;
+        check_stop(&self.stop)?;
+        // No cancellation after the first durable mutation. Publish the playable
+        // file last, after the exact companion revisions have local owners.
+        for (role, suffix, mime, part) in ready {
+            self.publish(
+                role,
+                part,
+                format!("{}.{}", self.title, suffix),
+                mime.into(),
+            )
+            .await?;
+        }
+        self.publish(
+            MediaFileRole::Primary,
+            manifest,
+            self.title.clone(),
+            media_type.into(),
+        )
+        .await
+    }
+
+    async fn publish(
+        &self,
+        role: MediaFileRole,
+        manifest: weft_core::files::Manifest,
+        title: String,
+        media_type: String,
+    ) -> Outcome {
+        let host = self
+            .library
+            .native_host()
+            .ok_or(LibraryError::Unsupported)?
+            .files();
         let library = self.library.core_library().0;
         let file = ItemFile {
             hash: manifest.hash.clone(),
             size: manifest.size,
-            media_type: self.media_type.clone(),
+            media_type: media_type.clone(),
         };
         let created = library
             .apply(
-                format!("offline-{}-{}", self.clip, manifest.hash),
+                format!("offline-{role:?}-{}-{}", self.clip, manifest.hash),
                 None,
                 vec![ItemMutation::Create {
                     temp_id: "file".into(),
                     kind: ItemContentKind::File,
                     types: vec![FILE_TYPE.into()],
-                    title: self.title.clone(),
+                    title: title.clone(),
                     properties: Default::default(),
                     file: Some(file),
                 }],
@@ -217,18 +297,21 @@ impl Save {
         if ready.item_id != item_id
             || ready.status != LocalFileStatus::Ready
             || ready.hash != manifest.hash
-            || ready.verified_bytes != self.size
+            || ready.verified_bytes != manifest.size
         {
             return Err(LibraryError::Integrity);
         }
-        library.media().bind_file(&self.clip, &item_id).await?;
+        library
+            .media()
+            .bind_clip_file(&self.clip, &item_id, role)
+            .await?;
         Ok(LibraryMediaOpenTarget {
             item_id,
             entry_id: String::new(),
-            display_name: self.title,
+            display_name: title,
             expected_hash: manifest.hash,
             expected_size: manifest.size,
-            media_type: self.media_type,
+            media_type,
         })
     }
 }
@@ -252,6 +335,9 @@ async fn copy(
             if bytes.len() != count {
                 return Err(LibraryError::Integrity);
             }
+            if offset == 0 {
+                staged.media_type = container(bytes);
+            }
             staged.file.write_all(bytes).map_err(io_error)?;
             Ok(staged)
         })
@@ -269,7 +355,24 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| LibraryError::Worker)?
 }
 
+fn container(bytes: &[u8]) -> &'static str {
+    if bytes.get(4..8) == Some(b"ftyp") {
+        "video/mp4"
+    } else if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        if bytes.windows(4).take(256).any(|w| w == b"webm") {
+            "video/webm"
+        } else {
+            "video/x-matroska"
+        }
+    } else if [0, 188, 376].iter().all(|i| bytes.get(*i) == Some(&0x47)) {
+        "video/mp2t"
+    } else {
+        "application/octet-stream"
+    }
+}
+
 struct Staged {
+    media_type: &'static str,
     file: File,
     path: PathBuf,
 }
@@ -296,7 +399,11 @@ impl Staged {
             .mode(0o600)
             .open(&path)
             .map_err(io_error)?;
-        Ok(Self { file, path })
+        Ok(Self {
+            file,
+            path,
+            media_type: "application/octet-stream",
+        })
     }
 
     fn remove(mut self) -> Result<(), LibraryError> {

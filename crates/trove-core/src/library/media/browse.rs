@@ -237,6 +237,60 @@ impl MediaLibrary<'_> {
         Ok(clips)
     }
 
+    /// Include unplayed subscription imports and finished cuts. File availability
+    /// is determined on the viewing device, outside the replicated catalog.
+    pub async fn filed_clips(
+        &self,
+        after: String,
+    ) -> Result<(Vec<MediaClip>, Option<String>), ConnectError> {
+        let page = self
+            .0
+            .query_page(ItemQueryPageRequest {
+                query: ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemPredicate::And {
+                        predicates: vec![
+                            ItemFilter {
+                                types: vec![ARTIFACT_TYPE.into()],
+                                properties: vec![ItemPropertyFilter {
+                                    path: vec![SEASON.into()],
+                                    operator: ItemPropertyOperator::Gt,
+                                    value: ItemScalar::String(String::new()),
+                                }],
+                            }
+                            .into(),
+                            ItemPredicate::Exists {
+                                relation: ARTIFACT_FILE_RELATION.into(),
+                                direction: ItemRelationDirection::Outgoing,
+                                edge_predicate: Default::default(),
+                                target_predicate: Box::new(
+                                    ItemFilter {
+                                        types: vec![FILE_TYPE.into()],
+                                        properties: vec![],
+                                    }
+                                    .into(),
+                                ),
+                            },
+                        ],
+                    },
+                    order: vec![],
+                },
+                after,
+                limit: 40,
+                paths: vec![vec![EXTERNAL_ID_PROPERTY.into()]],
+            })
+            .await?;
+        let next = page.page.has_more.then_some(page.page.through);
+        let clips = page
+            .page
+            .entries
+            .into_iter()
+            .zip(page.properties)
+            .map(|(entry, properties)| clip(entry.item.id, properties))
+            .collect::<Result<_, _>>()?;
+        Ok((clips, next))
+    }
+
     /// Page unique cuts by recent activity, then hydrate all current choices
     /// at the same read version. A completed branch is visible in a conflict.
     pub async fn continue_page(&self, after: String) -> Result<ContinuePage, ConnectError> {

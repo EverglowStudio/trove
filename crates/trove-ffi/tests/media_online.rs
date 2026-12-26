@@ -26,7 +26,8 @@ async fn online_listing_selection_and_checkpoint() {
     let base = format!("http://{}", server.local_addr().unwrap());
     let thread = std::thread::spawn(move || {
         let mut probes = 0;
-        while probes < 2 {
+        let mut companions = 0;
+        while probes < 2 || companions < 4 {
             let (mut s, _) = server.accept().unwrap();
             let mut input = vec![];
             while !input.ends_with(b"\r\n\r\n") {
@@ -36,6 +37,20 @@ async fn online_listing_selection_and_checkpoint() {
                 assert!(input.len() < 16384);
             }
             let head = String::from_utf8(input).unwrap().to_lowercase();
+            let path = head.split_ascii_whitespace().nth(1).unwrap();
+            if matches!(path, "/e1.xml" | "/e1.srt") {
+                let body = std::fs::read(root.join(&path[1..])).unwrap();
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                s.write_all(&body).unwrap();
+                companions += 1;
+                continue;
+            }
+            assert_eq!(path, "/episode");
             let range = head
                 .lines()
                 .find_map(|line| line.strip_prefix("range: bytes="))
@@ -59,7 +74,7 @@ async fn online_listing_selection_and_checkpoint() {
     });
     let preview=TroveMediaPreview::local(
         r#"{"id":"local","apiVersion":1,"version":"1","entry":"main.js","permissions":{"network":[]},"capabilities":["catalog"]}"#.into(),
-        Some(r#"export function catalog(q,c){return {items:[{key:"e1",title:"Episode",stream:"/episode"}]}}"#.into())
+        Some(r#"export function catalog(q,c){return {items:[{key:"e1",title:"Episode",timelineKey:"series:1:cut1",stream:"/episode",subtitle:"e1.srt",danmaku:"e1.xml"}]}}"#.into())
     ).unwrap();
     let grant = MediaPluginGrant {
         digest: preview.info().digest,
@@ -80,6 +95,29 @@ async fn online_listing_selection_and_checkpoint() {
     let browser = TroveMediaBrowser::new(library.clone());
     browser.restore().await.unwrap();
     assert_eq!(browser.snapshot().plugins[0].key, key);
+    let comments = TroveMediaPreview::local(
+        r#"{"id":"cue","apiVersion":1,"version":"1","entry":"main.js","permissions":{"network":[]},"capabilities":["catalog","lookupDanmaku"]}"#.into(),
+        Some(r#"export function catalog(q){
+                const entry={key:"one",title:q.title,timelineKey:q.title==="Other"?"series:1:cut2":"series:1:cut1"};
+                return {items:q.title==="Both"?[entry,{...entry,key:"two"}]:[entry]}
+            }
+            export function lookupDanmaku({key}) {
+              return { id:key.key, xml:'<i><d p="1,1,25,16777215">second source</d></i>' };
+            }"#.into())
+    ).unwrap();
+    let grant = MediaPluginGrant {
+        digest: comments.info().digest,
+        instance: "home".into(),
+        base: "https://example.invalid/".into(),
+        allow_local: false,
+        allow_post: false,
+        scraper_id: None,
+        access: None,
+    };
+    let comment_key = browser
+        .install(comments, grant, "Episode".into())
+        .await
+        .unwrap();
     let mut events = browser.states();
     browser.browse(key.clone(), String::new()).await.unwrap();
     let listing = events.next().await.unwrap().unwrap();
@@ -89,21 +127,43 @@ async fn online_listing_selection_and_checkpoint() {
         .await
         .unwrap();
     assert!(first.save(2, 4200, false).await.unwrap());
-    assert!(!first.save(1, 900, false).await.unwrap());
-    let downloaded = first
-        .download_offline("Episode.mp4".into(), "video/mp4".into())
+    verify_scrapers(&browser, &first).await;
+    assert!(first.has_subtitle());
+    assert_eq!(first.comment_count().await.unwrap(), 4);
+    for (query, count) in [("Other", 0), ("Both", 0), ("Episode", 1), ("Episode", 0)] {
+        let added = browser
+            .match_comments(vec![comment_key.clone()], query.into(), first.clone())
+            .await
+            .unwrap();
+        assert_eq!(added, count);
+    }
+    let matches = browser
+        .comment_matches(comment_key.clone(), "Episode".into(), first.clone())
+        .await
         .unwrap();
+    first.merge_comments(matches[0].clone(), -20).await.unwrap();
+    assert_eq!(first.comment_count().await.unwrap(), 5);
+    first.offset_sidecar(125).await.unwrap();
+    first
+        .filter_comments(vec!["第1集".into()], false)
+        .await
+        .unwrap();
+    assert_eq!(first.comment_count().await.unwrap(), 1);
+    assert!(!first.save(1, 900, false).await.unwrap());
+    let downloaded = first.download_offline("Episode.mp4".into()).unwrap();
     let offline = downloaded.wait().await.unwrap();
     assert_eq!(offline.expected_size, original.len() as u64);
+    assert_eq!(offline.media_type, "video/mp4");
     drop(downloaded);
     assert!(first.media().close().await.unwrap().first_error.is_none());
     let second = browser
-        .play(listing.revision, 0, "tv".into())
+        .play(browser.snapshot().revision, 0, "tv".into())
         .await
         .unwrap();
     assert_eq!(second.clip_id(), first.clip_id());
     assert_eq!(second.position_ms(), 4200);
     browser.disable(key).await.unwrap();
+    browser.disable(comment_key).await.unwrap();
     assert!(browser.snapshot().entries.is_empty());
     assert!(matches!(
         browser.play(listing.revision, 0, "tv".into()).await,
@@ -111,6 +171,25 @@ async fn online_listing_selection_and_checkpoint() {
     ));
     assert!(second.media().close().await.unwrap().first_error.is_none());
     thread.join().unwrap();
+    browser.continue_offline().await.unwrap();
+    let page = browser.snapshot();
+    assert_eq!(page.entries.len(), 1);
+    let saved = browser
+        .play(page.revision, 0, "tablet".into())
+        .await
+        .unwrap();
+    assert!(saved.is_local() && saved.has_subtitle());
+    assert_eq!(saved.position_ms(), 4200);
+    assert_eq!(saved.comment_count().await.unwrap(), 1);
+    saved.filter_comments(vec![], false).await.unwrap();
+    assert_eq!(saved.comment_count().await.unwrap(), 5);
+    assert!(saved.save(8, 11_990, true).await.unwrap());
+    assert!(saved.media().close().await.unwrap().first_error.is_none());
+    drop(saved);
+    browser.continue_offline().await.unwrap();
+    assert!(browser.snapshot().entries.is_empty());
+    browser.downloads().await.unwrap();
+    assert_eq!(browser.snapshot().entries.len(), 1);
     let local = library.open_media_target(offline).await.unwrap();
     let session = local.media();
     let snapshot = session.snapshot();
@@ -133,6 +212,10 @@ async fn online_listing_selection_and_checkpoint() {
     local.close().await.unwrap();
     drop((session, local));
     browser.close().await;
+    assert!(matches!(
+        first.save(100, 7000, false).await,
+        Err(LibraryError::Closed)
+    ));
     drop((second, first, browser, events));
     let restored = TroveMediaBrowser::new(library.clone());
     restored.restore().await.unwrap();
@@ -141,4 +224,220 @@ async fn online_listing_selection_and_checkpoint() {
     drop(restored);
     let report = library.close().await;
     assert!(report.media_drained && report.first_error.is_none());
+}
+
+async fn verify_scrapers(browser: &TroveMediaBrowser, playback: &TroveOnlinePlayback) {
+    let mut ids = Vec::new();
+    for name in ["alpha", "beta"] {
+        let preview = TroveMediaPreview::local(
+            r#"{"id":"NAME","apiVersion":1,"version":"1","entry":"main.js",
+                "permissions":{"network":[]},"capabilities":["lookupMetadata"],
+                "lookupKeys":["title_hints","url","canonical_external_id","release_code","content_hash"]}"#.replace("NAME", name),
+            Some(r#"export function lookupMetadata({key}) {
+                const row = {id:key.kind,title:"NAME",summary:"Notes NAME",year:2026};
+                if (key.hints?.title === "ambiguous") return [row,{id:"other",title:"Same"}];
+                return [row];
+            }"#.replace("NAME", name)),
+        ).unwrap();
+        let grant = MediaPluginGrant {
+            digest: preview.info().digest,
+            instance: "desk".into(),
+            base: "https://example.invalid/".into(),
+            allow_local: false,
+            allow_post: false,
+            scraper_id: None,
+            access: None,
+        };
+        ids.push(
+            browser
+                .install(preview, grant, "Episode".into())
+                .await
+                .unwrap(),
+        );
+    }
+    use MediaMetadataQuery::*;
+    for (query, kind) in [
+        (
+            External {
+                provider: "catalog".into(),
+                key: "12".into(),
+            },
+            "canonical_external_id",
+        ),
+        (
+            Release {
+                code: "AB-12".into(),
+            },
+            "release_code",
+        ),
+        (
+            PublicPage {
+                address: "https://example.invalid/12".into(),
+            },
+            "url",
+        ),
+        (
+            Fingerprint {
+                algorithm: "example".into(),
+                digest: "0123456789abcdef".into(),
+            },
+            "content_hash",
+        ),
+    ] {
+        let rows = browser.lookup(ids[0].clone(), query).await.unwrap();
+        assert_eq!(rows[0].external_id(), kind);
+    }
+    assert!(
+        browser
+            .lookup(
+                ids[0].clone(),
+                PublicPage {
+                    address: "https://example.invalid/item?token=private".into()
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        browser
+            .lookup_group(ids.clone(), "ambiguous".into())
+            .await
+            .is_err()
+    );
+    assert!(
+        browser
+            .lookup_group(vec![ids[0].clone(), ids[0].clone()], "Episode".into())
+            .await
+            .is_err()
+    );
+    let rows = browser
+        .lookup_group(ids.clone(), "Episode".into())
+        .await
+        .unwrap();
+    assert!(!playback.accept(rows.clone()).await.unwrap());
+    browser
+        .set_metadata_priority(MediaMetadataPriority {
+            title: vec!["beta".into(), "alpha".into()],
+            summary: vec!["alpha".into()],
+        })
+        .await
+        .unwrap();
+    assert!(playback.accept(rows.clone()).await.unwrap());
+    let fields = playback.metadata_state().await.unwrap();
+    assert_eq!(fields.title.value.as_deref(), Some("beta"));
+    assert_eq!(fields.summary.value.as_deref(), Some("Notes alpha"));
+    assert_eq!(fields.title.command_id, fields.summary.command_id);
+    for key in ids {
+        browser.disable(key).await.unwrap();
+    }
+    assert!(matches!(
+        playback.accept(rows).await,
+        Err(LibraryError::Cancelled)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_revocation_drains_subscriptions_and_seals_old_browser() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = TroveLibrary::initialize_local(
+        dir.path().join("host").display().to_string(),
+        "personal".into(),
+    )
+    .await
+    .unwrap();
+    let app = TroveUiApp::from_library(library.clone(), "phone".into(), None).unwrap();
+    let first = app.online_media().await.unwrap().unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &first,
+        &app.online_media().await.unwrap().unwrap()
+    ));
+    let feeds = first.subscriptions();
+    feeds.start_scheduler().await.unwrap();
+    assert!(feeds.snapshot().scheduler_running);
+    app.set_read_only_ceiling(true).await.unwrap();
+    assert!(first.snapshot().closed && !feeds.snapshot().scheduler_running);
+    assert!(matches!(first.restore().await, Err(LibraryError::Closed)));
+    assert!(matches!(
+        first.metadata_priority().await,
+        Err(LibraryError::Closed)
+    ));
+    assert!(app.online_media().await.unwrap().is_none());
+    app.set_read_only_ceiling(false).await.unwrap();
+    let second = app.online_media().await.unwrap().unwrap();
+    app.set_management_authorization(false, false, None)
+        .await
+        .unwrap();
+    assert!(second.snapshot().closed && app.online_media().await.unwrap().is_none());
+    app.set_management_authorization(true, false, None)
+        .await
+        .unwrap();
+    let third = app.online_media().await.unwrap().unwrap();
+    assert!(!third.snapshot().closed);
+    assert!(app.close().await.clean);
+    assert!(third.snapshot().closed);
+    assert!(library.close().await.media_drained);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_chapters_without_leaking_previous_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = TroveLibrary::initialize_local(
+        dir.path().join("library").display().to_string(),
+        "local".into(),
+    )
+    .await
+    .unwrap();
+    let browser = TroveMediaBrowser::new(library.clone());
+    let preview=TroveMediaPreview::local(
+        r#"{"id":"pages","apiVersion":1,"version":"1","entry":"main.js","permissions":{"network":[]},"capabilities":["catalog","detail","resolveStream"]}"#.into(),
+        Some(r#"export function catalog({title}) {
+            if (title !== "pages") throw Error("missing trial query");
+            return {items:[{key:"series",title:"Album"}]};
+        }
+        export function detail({key,cursor}) {
+            if (key !== "series") throw Error("wrong parent")
+            if (cursor === "third") return {key,items:[{key:"c",title:"Page C"}]}
+            return {key,cursor:"third",items:[{key:"a",title:"Page A"},{key:"b",title:"Page B"}]}
+        }
+        export function resolveStream(){throw Error("navigation must not open a stream");}"#.into())
+    ).unwrap();
+    let grant = MediaPluginGrant {
+        digest: preview.info().digest,
+        instance: "reader".into(),
+        base: "https://example.invalid/".into(),
+        allow_local: false,
+        allow_post: false,
+        scraper_id: None,
+        access: None,
+    };
+    let id = browser
+        .install(preview, grant, "pages".into())
+        .await
+        .unwrap();
+    browser.browse(id, "pages".into()).await.unwrap();
+    let listing = browser.snapshot();
+    assert!(listing.entries[0].folder);
+    browser.folder(listing.revision, 0).await.unwrap();
+    let pages = browser.snapshot();
+    assert!(pages.has_parent);
+    assert_eq!(pages.entries.len(), 2);
+    assert_eq!(pages.entries[1].title, "Page B");
+    assert!(!pages.entries[0].folder);
+    assert!(pages.has_next);
+    browser.next_page(pages.revision).await.unwrap();
+    let final_page = browser.snapshot();
+    assert!(final_page.has_parent && !final_page.has_next);
+    assert_eq!(final_page.entries[0].title, "Page C");
+    assert!(matches!(
+        browser.parent(pages.revision),
+        Err(LibraryError::Cancelled)
+    ));
+    browser.parent(final_page.revision).unwrap();
+    assert_eq!(browser.snapshot().entries[0].title, "Album");
+    assert!(matches!(
+        browser.play(pages.revision, 0, "reader".into()).await,
+        Err(LibraryError::Cancelled)
+    ));
+    browser.close().await;
+    assert!(library.close().await.media_drained);
 }

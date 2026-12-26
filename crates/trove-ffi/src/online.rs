@@ -1,10 +1,16 @@
 //! Native browser projections. UI handles contain no media URL, credentials or byte payload.
-#[cfg(not(target_os = "tvos"))]
+mod metadata;
+pub use metadata::*;
 mod offline;
+mod saved;
+mod scraping;
+pub use scraping::*;
+mod subscriptions;
+pub use subscriptions::*;
+mod tracks;
 use crate::{LibraryError, TroveLibrary, TroveMediaSession};
 use base64::Engine;
 use host::installation::{Authentication, Installations, Installed as Active, Receipt};
-#[cfg(not(target_os = "tvos"))]
 pub use offline::TroveOfflineDownload;
 use rust_runtime::BoxStream;
 use std::{
@@ -12,7 +18,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
-use trove_core::library::media::{MediaMetadata, MetadataPriority, PlaybackSession, PlaybackStart};
+use tracks::Tracks;
+pub use tracks::TroveCommentMatch;
+use trove_core::library::media::{PlaybackSession, PlaybackStart};
 use trove_media_library as host;
 
 impl From<host::Error> for LibraryError {
@@ -67,12 +75,14 @@ pub struct MediaListing {
 
 #[derive(Clone, Default, uniffi::Record)]
 pub struct MediaBrowserState {
+    pub closed: bool,
     pub revision: u64,
     pub plugins: Vec<MediaPluginInfo>,
     pub inactive: Vec<MediaPluginInfo>,
     pub selected: Option<String>,
     pub entries: Vec<MediaListing>,
     pub has_next: bool,
+    pub has_parent: bool,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -178,13 +188,37 @@ impl TroveMediaPreview {
 }
 
 enum Entry {
+    Collection(host::Episode),
     Catalog(host::Episode),
     File(host::dav::DavEntry),
+    Saved {
+        clip: String,
+        target: crate::LibraryMediaOpenTarget,
+    },
 }
 
 impl Entry {
+    fn from_page(page: host::Page, collection: bool) -> (Vec<Arc<Entry>>, Option<String>) {
+        let entries = page
+            .items
+            .into_iter()
+            .map(|row| {
+                Arc::new(if row.folder().unwrap_or(collection) {
+                    Self::Collection(row)
+                } else {
+                    Self::Catalog(row)
+                })
+            })
+            .collect();
+        (entries, page.cursor)
+    }
+
     fn listing(&self) -> MediaListing {
         match self {
+            Self::Collection(row) => MediaListing {
+                title: row.title.clone(),
+                folder: true,
+            },
             Self::Catalog(e) => MediaListing {
                 title: e.title.clone(),
                 folder: false,
@@ -192,6 +226,10 @@ impl Entry {
             Self::File(e) => MediaListing {
                 title: e.name.clone(),
                 folder: e.is_dir,
+            },
+            Self::Saved { target, .. } => MediaListing {
+                title: target.display_name.clone(),
+                folder: false,
             },
         }
     }
@@ -202,8 +240,20 @@ struct Installed {
     source: Arc<host::Source>,
 }
 
+struct ParentPage {
+    collection: Option<Arc<Entry>>,
+    entries: Vec<Arc<Entry>>,
+    directory: String,
+    cursor: Option<String>,
+    title: String,
+}
+
 #[derive(Default)]
 struct Browser {
+    collection: Option<Arc<Entry>>,
+    show_all_downloads: bool,
+    sessions: Vec<std::sync::Weak<weft_media::MediaSession>>,
+    parents: Vec<ParentPage>,
     next: u64,
     installed: BTreeMap<String, Installed>,
     inactive: BTreeMap<String, Receipt>,
@@ -257,15 +307,31 @@ impl Browser {
     }
 
     fn clear(&mut self) {
+        self.parents.clear();
+        self.collection = None;
         self.selected = None;
         self.cursor = None;
         self.entries.clear();
         self.title.clear();
         self.directory.clear();
     }
+    fn descend(&mut self) -> Result<(), LibraryError> {
+        if self.parents.len() >= 32 {
+            return Err(LibraryError::Busy);
+        }
+        self.parents.push(ParentPage {
+            collection: self.collection.take(),
+            entries: std::mem::take(&mut self.entries),
+            directory: std::mem::take(&mut self.directory),
+            cursor: self.cursor.take(),
+            title: std::mem::take(&mut self.title),
+        });
+        Ok(())
+    }
     fn publish(&mut self, tx: &watch::Sender<MediaBrowserState>) {
         self.revision = self.next;
         tx.send_replace(MediaBrowserState {
+            closed: self.closed,
             revision: self.revision,
             selected: self.selected.clone(),
             plugins: self.installed.values().map(|i| i.info.clone()).collect(),
@@ -285,16 +351,33 @@ impl Browser {
                 .collect(),
             entries: self.entries.iter().map(|e| e.listing()).collect(),
             has_next: self.cursor.is_some(),
+            has_parent: !self.parents.is_empty(),
         });
     }
 }
 
-#[derive(uniffi::Object)]
+#[derive(Clone, uniffi::Object)]
 pub struct TroveMediaBrowser {
-    store: tokio::sync::Mutex<Option<Installations>>,
+    shutdown: Arc<std::sync::OnceLock<weft_core::task::Owned<bool>>>,
+    authority: Arc<MediaAuthority>,
+    store: Arc<tokio::sync::Mutex<Option<Installations>>>,
+    subscriptions: Arc<TroveSubscriptions>,
     library: Arc<TroveLibrary>,
-    inner: Mutex<Browser>,
+    inner: Arc<Mutex<Browser>>,
     tx: watch::Sender<MediaBrowserState>,
+}
+
+#[derive(Default)]
+struct MediaAuthority(tokio::sync::RwLock<bool>);
+
+impl MediaAuthority {
+    async fn enter(&self) -> Result<tokio::sync::RwLockReadGuard<'_, bool>, LibraryError> {
+        let guard = self.0.read().await;
+        if *guard {
+            return Err(LibraryError::Closed);
+        }
+        Ok(guard)
+    }
 }
 
 fn title_key(title: String) -> Result<host::MetadataLookupKey, LibraryError> {
@@ -345,6 +428,29 @@ impl TroveMediaBrowser {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    async fn open_collection(
+        &self,
+        ticket: u64,
+        entry: Arc<Entry>,
+        cursor: Option<String>,
+    ) -> Result<(), LibraryError> {
+        let Entry::Collection(row) = entry.as_ref() else {
+            return Err(LibraryError::InvalidInput);
+        };
+        let page = row.chapters_page(cursor.as_deref()).await?;
+        let mut b = self.lock();
+        b.check(ticket)?;
+        if cursor.is_none() {
+            b.descend()?;
+        }
+        b.collection = Some(entry);
+        let (entries, cursor) = Entry::from_page(page, false);
+        b.entries = entries;
+        b.cursor = cursor;
+        b.publish(&self.tx);
+        Ok(())
+    }
+
     async fn list(
         &self,
         id: String,
@@ -352,7 +458,7 @@ impl TroveMediaBrowser {
         directory: String,
         cursor: Option<String>,
     ) -> Result<(), LibraryError> {
-        let (ticket, source, dav) = {
+        let (ticket, source, dav, detail) = {
             let mut b = self.lock();
             let ticket = b.begin()?;
             let plugin = b.installed.get(&id).ok_or(LibraryError::NotFound)?;
@@ -360,6 +466,7 @@ impl TroveMediaBrowser {
                 ticket,
                 plugin.source.clone(),
                 plugin.info.capabilities.iter().any(|c| c == "webdav"),
+                plugin.info.capabilities.iter().any(|c| c == "detail"),
             )
         };
         let (entries, cursor) = if dav {
@@ -370,16 +477,16 @@ impl TroveMediaBrowser {
             )
         } else {
             let page = source.catalog(&title, cursor.as_deref()).await?;
-            (
-                page.items
-                    .into_iter()
-                    .map(|e| Arc::new(Entry::Catalog(e)))
-                    .collect(),
-                page.cursor,
-            )
+            Entry::from_page(page, detail)
         };
         let mut b = self.lock();
         b.check(ticket)?;
+        if directory.is_empty() {
+            b.parents.clear();
+            b.collection = None;
+        } else {
+            b.descend()?;
+        }
         b.selected = Some(id);
         b.title = title;
         b.directory = directory;
@@ -395,9 +502,12 @@ impl TroveMediaBrowser {
     #[uniffi::constructor]
     pub fn new(library: Arc<TroveLibrary>) -> Arc<Self> {
         Arc::new(Self {
-            store: tokio::sync::Mutex::new(None),
+            shutdown: Arc::default(),
+            authority: Arc::default(),
+            store: Arc::default(),
+            subscriptions: TroveSubscriptions::new(library.clone()),
             library,
-            inner: Mutex::default(),
+            inner: Arc::default(),
             tx: watch::channel(MediaBrowserState::default()).0,
         })
     }
@@ -470,7 +580,11 @@ impl TroveMediaBrowser {
         let store = guard.as_ref().ok_or(LibraryError::Closed)?;
         let info = preview.info();
         let trial = if info.capabilities.iter().any(|s| s == "catalog") {
-            host::Trial::Catalog
+            if trial_title.is_empty() {
+                host::Trial::Catalog
+            } else {
+                host::Trial::Search(trial_title)
+            }
         } else if info.capabilities.iter().any(|s| s == "webdav") {
             host::Trial::WebDav
         } else {
@@ -523,6 +637,14 @@ impl TroveMediaBrowser {
     }
 
     pub async fn folder(&self, revision: u64, index: u32) -> Result<(), LibraryError> {
+        let (selected, ticket) = {
+            let mut b = self.lock();
+            let entry = b.entry(revision, index)?;
+            (entry, b.begin()?)
+        };
+        if matches!(selected.as_ref(), Entry::Collection(_)) {
+            return self.open_collection(ticket, selected, None).await;
+        }
         let (id, path) = {
             let b = self.lock();
             let entry = b.entry(revision, index)?;
@@ -540,42 +662,88 @@ impl TroveMediaBrowser {
         self.list(id, String::new(), path, None).await
     }
 
+    pub fn parent(&self, revision: u64) -> Result<(), LibraryError> {
+        let mut b = self.lock();
+        if b.revision != revision {
+            return Err(LibraryError::Cancelled);
+        }
+        b.begin()?;
+        let page = b.parents.pop().ok_or(LibraryError::NotFound)?;
+        b.collection = page.collection;
+        b.title = page.title;
+        b.directory = page.directory;
+        b.cursor = page.cursor;
+        b.entries = page.entries;
+        b.publish(&self.tx);
+        Ok(())
+    }
+
     pub async fn next_page(&self, revision: u64) -> Result<(), LibraryError> {
-        let (id, title, cursor) = {
-            let b = self.lock();
+        let (id, title, cursor, collection, all) = {
+            let mut b = self.lock();
             if b.revision != revision {
                 return Err(LibraryError::Cancelled);
             }
+            let collection = if let Some(entry) = b.collection.clone() {
+                Some((b.begin()?, entry))
+            } else {
+                None
+            };
             (
-                b.selected.clone().ok_or(LibraryError::NotFound)?,
+                b.selected.clone(),
                 b.title.clone(),
                 b.cursor.clone().ok_or(LibraryError::NotFound)?,
+                collection,
+                b.show_all_downloads,
             )
         };
-        self.list(id, title, String::new(), Some(cursor)).await
+        if let Some((ticket, entry)) = collection {
+            return self.open_collection(ticket, entry, Some(cursor)).await;
+        }
+        if id.is_none() {
+            return self.list_saved(cursor, all).await;
+        }
+        self.list(
+            id.ok_or(LibraryError::NotFound)?,
+            title,
+            String::new(),
+            Some(cursor),
+        )
+        .await
     }
 
-    pub async fn lookup(
+    pub async fn adjacent(
         &self,
-        id: String,
-        title: String,
-    ) -> Result<Vec<Arc<TroveMediaCandidate>>, LibraryError> {
-        let (source, version) = {
+        current: Arc<TroveOnlinePlayback>,
+        forward: bool,
+        device: String,
+    ) -> Result<Option<Arc<TroveOnlinePlayback>>, LibraryError> {
+        let (revision, index) = {
             let b = self.lock();
-            let plugin = b.installed.get(&id).ok_or(LibraryError::NotFound)?;
-            (plugin.source.clone(), plugin.info.digest.clone())
+            let i = b
+                .entries
+                .iter()
+                .position(|e| Arc::ptr_eq(e, &current.entry))
+                .ok_or(LibraryError::Cancelled)?;
+            let Some(next) = (if forward {
+                i.checked_add(1)
+            } else {
+                i.checked_sub(1)
+            }) else {
+                return Ok(None);
+            };
+            let Some(row) = b.entries.get(next) else {
+                return Ok(None);
+            };
+            if row.listing().folder {
+                return Ok(None);
+            }
+            (
+                b.revision,
+                u32::try_from(next).map_err(|_| LibraryError::Busy)?,
+            )
         };
-        let rows = source.lookup(title_key(title)?).await?;
-        Ok(rows
-            .into_iter()
-            .map(|candidate| {
-                Arc::new(TroveMediaCandidate {
-                    provider: source.clone(),
-                    version: version.clone(),
-                    candidate,
-                })
-            })
-            .collect())
+        self.play(revision, index, device).await.map(Some)
     }
 
     pub async fn play(
@@ -590,26 +758,33 @@ impl TroveMediaBrowser {
             (b.begin()?, entry)
         };
         let opened = match entry.as_ref() {
+            Entry::Collection(_) => return Err(LibraryError::InvalidInput),
             Entry::Catalog(e) => e.open().await?,
             Entry::File(e) => e.open().await?,
+            Entry::Saved { .. } => return self.play_saved(ticket, entry, &device).await,
         };
         let session = opened.session.clone();
         let result = async {
             self.lock().check(ticket)?;
             let library = self.library.core_library().0;
+            let _admission = self.authority.enter().await?;
             let binding = opened.register(&library, &entry.listing().title).await?;
+            let tracks = Arc::new(Tracks::load(&entry, &binding.clip_id).await?);
             self.lock().check(ticket)?;
             let progress = library
                 .media()
                 .start(&binding.clip_id, &device, PlaybackStart::Resume)
                 .await?;
-            self.lock().check(ticket)?;
+            self.track(ticket, &opened.session)?;
             Ok(Arc::new(TroveOnlinePlayback {
+                authority: self.authority.clone(),
                 library: self.library.clone(),
                 media: Arc::new(TroveMediaSession {
                     inner: opened.session,
                 }),
-                work: binding.work_id,
+                work: Some(binding.work_id),
+                tracks,
+                _local: None,
                 entry,
                 progress,
             }))
@@ -622,46 +797,67 @@ impl TroveMediaBrowser {
     }
 
     pub async fn close(&self) {
+        let _ = self.drain().await;
+    }
+}
+
+impl TroveMediaBrowser {
+    fn track(
+        &self,
+        ticket: u64,
+        session: &Arc<weft_media::MediaSession>,
+    ) -> Result<(), LibraryError> {
+        let mut b = self.lock();
+        b.check(ticket)?;
+        b.sessions.retain(|s| s.strong_count() > 0);
+        b.sessions.push(Arc::downgrade(session));
+        Ok(())
+    }
+
+    pub(crate) async fn drain(&self) -> bool {
+        self.shutdown
+            .get_or_init(|| {
+                self.lock().closed = true;
+                let owner = self.clone();
+                weft_core::task::Owned::observe(async move { owner.finish_close().await }, || false)
+            })
+            .wait()
+            .await
+    }
+
+    async fn finish_close(&self) -> bool {
         let mut store = self.store.lock().await;
-        let plugins = {
+        let (plugins, sessions) = {
             let mut b = self.lock();
             b.closed = true;
             b.clear();
             b.inactive.clear();
             let plugins = std::mem::take(&mut b.installed);
             b.publish(&self.tx);
-            plugins
+            (plugins, std::mem::take(&mut b.sessions))
         };
+        *self.authority.0.write().await = true;
+        let mut clean = self.subscriptions.shutdown().await.is_ok();
         for plugin in plugins.into_values() {
             plugin.source.disable().await;
         }
+        for session in sessions.into_iter().filter_map(|s| s.upgrade()) {
+            clean &= session.close().await.is_ok_and(|r| r == Default::default());
+        }
         store.take();
-    }
-}
-
-#[derive(uniffi::Object)]
-pub struct TroveMediaCandidate {
-    provider: Arc<host::Source>,
-    version: String,
-    candidate: host::Candidate,
-}
-
-#[uniffi::export]
-impl TroveMediaCandidate {
-    pub fn title(&self) -> String {
-        self.candidate.title.clone()
-    }
-    pub fn summary(&self) -> Option<String> {
-        self.candidate.summary.clone()
+        clean
     }
 }
 
 #[derive(uniffi::Object)]
 pub struct TroveOnlinePlayback {
+    authority: Arc<MediaAuthority>,
     entry: Arc<Entry>,
     library: Arc<TroveLibrary>,
     media: Arc<TroveMediaSession>,
-    work: String,
+    work: Option<String>,
+    tracks: Arc<Tracks>,
+    _local: Option<Arc<crate::TroveLibraryMedia>>,
     progress: PlaybackSession,
 }
 
@@ -669,6 +865,10 @@ pub struct TroveOnlinePlayback {
 impl TroveOnlinePlayback {
     pub fn title(&self) -> String {
         self.entry.listing().title
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.work.is_none()
     }
 
     /// Use the native session's observation sequence, never the UI's display clock.
@@ -703,6 +903,7 @@ impl TroveOnlinePlayback {
         position_ms: u64,
         completed: bool,
     ) -> Result<bool, LibraryError> {
+        let _admission = self.authority.enter().await?;
         Ok(self
             .library
             .core_library()
@@ -710,32 +911,5 @@ impl TroveOnlinePlayback {
             .media()
             .save(&self.progress, sequence, position_ms, completed)
             .await?)
-    }
-
-    /// Only an explicit user selection can write a proposed metadata patch.
-    pub async fn accept(&self, candidate: Arc<TroveMediaCandidate>) -> Result<(), LibraryError> {
-        if !candidate.provider.is_active() {
-            return Err(LibraryError::Cancelled);
-        }
-        let id = candidate.provider.id().to_owned();
-        let patch = MediaMetadata {
-            provider: id.clone(),
-            revision: candidate.version.clone(),
-            title: Some(candidate.title()),
-            summary: candidate.summary(),
-        };
-        let library = self.library.core_library().0;
-        let media = library.media();
-        let mut priority = media.metadata_priority().await?;
-        if priority == MetadataPriority::default() {
-            priority = MetadataPriority {
-                title: vec![id.clone()],
-                summary: vec![id],
-            };
-        }
-        media
-            .apply_metadata(&self.work, &[patch], &priority)
-            .await?;
-        Ok(())
     }
 }
