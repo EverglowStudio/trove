@@ -1,5 +1,6 @@
 mod directory;
 mod hls;
+mod recovery;
 pub(super) use directory::Directory;
 
 use super::{Approval, Error, Result};
@@ -90,10 +91,12 @@ async fn bounded(mut resp: Response, cap: usize) -> Result<Vec<u8>> {
     if header(&resp, CONTENT_ENCODING)?.is_some_and(|s| !s.eq_ignore_ascii_case("identity")) {
         return Err(Error::Invalid);
     }
-    if resp.content_length().is_some_and(|n| n > cap as u64) {
+    let declared = resp.content_length().unwrap_or_default();
+    if declared > cap as u64 {
         return Err(Error::Budget);
     }
-    let mut bytes = Vec::new();
+    // In particular, a validated range must fit its exact session reservation.
+    let mut bytes = Vec::with_capacity(declared as usize);
     while let Some(chunk) = resp.chunk().await.map_err(|_| Error::Transport)? {
         if chunk.len() > cap - bytes.len() {
             return Err(Error::Budget);
@@ -317,27 +320,21 @@ impl Transport {
         })
     }
 
-    async fn range(
-        &self,
-        url: &Url,
-        offset: u64,
-        length: usize,
-        etag: Option<&str>,
-    ) -> Result<RangeResponse> {
-        let last = offset
-            .checked_add(length as u64)
-            .and_then(|v| v.checked_sub(1))
-            .ok_or(Error::Invalid)?;
+    fn range_request(&self, url: &Url, start: u64, end: u64) -> RequestBuilder {
+        let client = if url.origin() == self.base.origin() {
+            &self.client
+        } else {
+            &self.public_client
+        };
+        client
+            .get(url.clone())
+            .header(ACCEPT_ENCODING, "identity")
+            .header(RANGE, format!("bytes={start}-{end}"))
+    }
+
+    async fn probe(&self, url: &Url, etag: Option<&str>) -> Result<RangeResponse> {
         self.run(async {
-            let client = if url.origin() == self.base.origin() {
-                &self.client
-            } else {
-                &self.public_client
-            };
-            let mut req = client
-                .get(url.clone())
-                .header(ACCEPT_ENCODING, "identity")
-                .header(RANGE, format!("bytes={offset}-{last}"));
+            let mut req = self.range_request(url, 0, 0);
             if let Some(tag) = etag {
                 req = req.header(IF_MATCH, tag);
             }
@@ -355,7 +352,7 @@ impl Transport {
             let revision = header(&resp, ETAG)?;
             let content_range = header(&resp, CONTENT_RANGE)?;
             let content_length = header(&resp, CONTENT_LENGTH)?.and_then(|s| s.parse::<u64>().ok());
-            let bytes = bounded(resp, length).await?.into();
+            let bytes = bounded(resp, 1).await?.into();
             Ok(RangeResponse {
                 status,
                 content_range,
@@ -365,6 +362,38 @@ impl Transport {
             })
         })
         .await
+    }
+
+    async fn pin_revision(&self, url: &Url) -> Result<(u64, String)> {
+        let probe = self.probe(url, None).await?;
+        match probe.status {
+            401 | 403 => return Err(Error::Login),
+            429 => return Err(Error::Limited),
+            206 if probe.content_length == Some(1) && probe.bytes.len() == 1 => (),
+            _ => return Err(Error::Unversioned),
+        }
+        let size = probe
+            .content_range
+            .as_deref()
+            .and_then(|s| s.strip_prefix("bytes 0-0/"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| *n > 0 && *n <= i64::MAX as u64)
+            .ok_or(Error::Unversioned)?;
+        if probe.content_range != Some(format!("bytes 0-0/{size}")) {
+            return Err(Error::Unversioned);
+        }
+        let version = probe
+            .revision
+            .filter(|v| {
+                (3..=512).contains(&v.len())
+                    && v.starts_with('"')
+                    && v.ends_with('"')
+                    && v[1..v.len() - 1]
+                        .bytes()
+                        .all(|b| b > 32 && b != b'"' && b != 127)
+            })
+            .ok_or(Error::Unversioned)?;
+        Ok((size, version))
     }
 
     pub(super) async fn media(
@@ -380,32 +409,7 @@ impl Transport {
         {
             return self.hls(url, source_id).await;
         }
-        let probe = self.range(&url, 0, 1, None).await?;
-        match probe.status {
-            401 | 403 => return Err(Error::Login),
-            429 => return Err(Error::Limited),
-            206 if probe.content_length == Some(1) && probe.bytes.len() == 1 => (),
-            _ => return Err(Error::Unversioned),
-        }
-        let size = probe
-            .content_range
-            .as_deref()
-            .and_then(|s| s.strip_prefix("bytes 0-0/"))
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&n| n > 0)
-            .ok_or(Error::Unversioned)?;
-        let version = probe
-            .revision
-            .filter(|v| {
-                v.len() >= 3
-                    && v.len() <= 512
-                    && v.starts_with('"')
-                    && v.ends_with('"')
-                    && v[1..v.len() - 1]
-                        .bytes()
-                        .all(|b| b > 32 && b != b'"' && b != 127)
-            })
-            .ok_or(Error::Unversioned)?;
+        let (size, version) = self.pin_revision(&url).await?;
         let desc = SourceDescriptor {
             identity: SourceIdentity::Versioned {
                 source_id: source_id.to_owned(),
@@ -424,6 +428,7 @@ impl Transport {
         let upstream = Arc::new(Remote {
             http: self.clone(),
             url: RwLock::new(url),
+            size,
             renewal: download.map(|request| Box::new((request, desc.clone()))),
             version,
         });
@@ -435,6 +440,7 @@ impl Transport {
 struct Remote {
     http: Arc<Transport>,
     url: RwLock<Url>,
+    size: u64,
     renewal: Option<Box<(directory::Download, SourceDescriptor)>>,
     version: String,
 }
@@ -458,10 +464,7 @@ impl RangeUpstream for Remote {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(MediaError::Cancelled),
-                result = async {
-                    let url = self.url.read().await.clone();
-                    self.http.range(&url, offset, length, Some(&self.version)).await
-                } => result.map_err(media_error),
+                result = self.http.run(self.recover_range(offset, length)) => result.map_err(media_error),
             }
         })
     }
@@ -482,7 +485,7 @@ impl RangeUpstream for Remote {
                         return Err(MediaError::SourceChanged);
                     }
                     // Validate before publishing the new address to concurrent readers.
-                    let probe = self.http.range(&url, 0, 1, Some(&self.version)).await.map_err(media_error)?;
+                    let probe = self.http.probe(&url, Some(&self.version)).await.map_err(media_error)?;
                     if probe.status != 206
                         || probe.revision.as_ref() != Some(&self.version)
                         || probe.content_range != Some(format!("bytes 0-0/{}", descriptor.size))

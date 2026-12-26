@@ -63,11 +63,23 @@ fn key() -> MetadataLookupKey {
     serde_json::from_value(json!({"kind":"title_hints","hints":{"title":"A&B"}})).unwrap()
 }
 
+#[derive(Clone, Copy)]
+enum Fault {
+    Disconnect,
+    Stall,
+    Progress,
+    Status(u16),
+    WrongRange,
+}
+
 #[derive(Default)]
 struct Counters {
     replaced: AtomicBool,
     contacted: AtomicUsize,
     block: Notify,
+    fault: std::sync::Mutex<Option<(Fault, tokio::time::Instant)>>,
+    reads: AtomicUsize,
+    unpinned: AtomicBool,
 }
 
 struct Server {
@@ -165,6 +177,47 @@ impl Server {
                                 start.parse::<usize>().unwrap(),
                                 end.parse::<usize>().unwrap(),
                             );
+                            if start != end {
+                                counters.reads.fetch_add(1, Ordering::SeqCst);
+                                if !request.contains("if-match: \"one\"") {
+                                    counters.unpinned.store(true, Ordering::SeqCst);
+                                }
+                                let fault = *counters.fault.lock().unwrap();
+                                if let Some((fault, until)) = fault
+                                    && tokio::time::Instant::now() < until
+                                {
+                                    let head = match fault {
+                                        Fault::Status(code) => format!(
+                                            "HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        ),
+                                        _ => {
+                                            let first = start + usize::from(matches!(fault, Fault::WrongRange));
+                                            format!(
+                                                "HTTP/1.1 206 Partial Content\r\nETag: \"one\"\r\nContent-Range: bytes {first}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                                bytes.len(), end - start + 1
+                                            )
+                                        }
+                                    };
+                                    let _ = stream.write_all(head.as_bytes()).await;
+                                    if matches!(fault, Fault::Progress) {
+                                        for chunk in bytes[start..=end].chunks(1024) {
+                                            tokio::time::sleep(Duration::from_millis(750)).await;
+                                            if stream.write_all(chunk).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        return;
+                                    }
+                                    if !matches!(fault, Fault::Status(_)) {
+                                        let _ = stream.write_all(b"X").await;
+                                    }
+                                    counters.block.notify_one();
+                                    if matches!(fault, Fault::Stall | Fault::WrongRange) {
+                                        let _ = stream.read_u8().await;
+                                    }
+                                    return;
+                                }
+                            }
                             if counters.replaced.load(Ordering::SeqCst)
                                 && request.contains("if-match: \"one\"")
                             {
@@ -215,6 +268,120 @@ async fn content(opened: &Opened) -> weft_media::MediaResult<Vec<u8>> {
         output.extend_from_slice(chunk.bytes()?);
     }
     Ok(output)
+}
+
+async fn interrupted(fault: Fault) -> (Server, Arc<Source>, Opened, tokio::time::Instant) {
+    let server = Server::start([vec![7; 4096], vec![]]).await;
+    let source = server.script("js", CATALOG);
+    let item = source.catalog("", None).await.unwrap().items.remove(0);
+    let opened = item.open().await.unwrap();
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    *server.metrics.fault.lock().unwrap() = Some((fault, until));
+    (server, source, opened, until)
+}
+
+async fn recovers(fault: Fault) {
+    let (server, _source, opened, until) = interrupted(fault).await;
+    let bytes = tokio::time::timeout_at(until + Duration::from_secs(5), content(&opened))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes, vec![7; 4096]);
+    assert!(tokio::time::Instant::now() >= until);
+    assert!((2..=15).contains(&server.metrics.reads.load(Ordering::SeqCst)));
+    assert!(!server.metrics.unpinned.load(Ordering::SeqCst));
+    opened.session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_disconnect_10s() {
+    recovers(Fault::Disconnect).await;
+}
+
+#[tokio::test]
+async fn recovery_stall_10s() {
+    recovers(Fault::Stall).await;
+}
+
+#[tokio::test]
+async fn recovery_allows_progress() {
+    let (server, _source, opened, _) = interrupted(Fault::Progress).await;
+    assert_eq!(content(&opened).await.unwrap(), vec![7; 4096]);
+    assert_eq!(server.metrics.reads.load(Ordering::SeqCst), 1);
+    opened.session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_rejects_replacement() {
+    let (server, _source, opened, _) = interrupted(Fault::Status(503)).await;
+    let replace = async {
+        server.metrics.block.notified().await;
+        server.metrics.replaced.store(true, Ordering::SeqCst);
+        *server.metrics.fault.lock().unwrap() = None;
+    };
+    let (result, ()) = tokio::join!(content(&opened), replace);
+    assert_eq!(result.unwrap_err(), MediaError::SourceChanged);
+    assert_eq!(server.metrics.reads.load(Ordering::SeqCst), 2);
+    opened.session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_drains() {
+    for (action, fault) in [
+        ("cancel", Fault::Stall),
+        ("close", Fault::Stall),
+        ("disable", Fault::Stall),
+        ("cancel", Fault::Status(504)),
+    ] {
+        let (server, source, opened, _) = interrupted(fault).await;
+        let session = &opened.session;
+        let task = session
+            .read_at(
+                session.snapshot().generation,
+                0,
+                4096,
+                WorkPriority::Visible,
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), server.metrics.block.notified())
+            .await
+            .unwrap();
+        if matches!(fault, Fault::Status(_)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            match action {
+                "cancel" => task.cancel(),
+                "close" => {
+                    session.close().await.unwrap();
+                }
+                _ => source.disable().await,
+            }
+            assert!(task.wait().await.is_err());
+            session.close().await.unwrap();
+        })
+        .await
+        .unwrap();
+        let budget = session.snapshot().budget;
+        assert_eq!((budget.in_flight, budget.compressed_bytes), (0, 0));
+        assert_eq!(server.metrics.reads.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn recovery_terminal_errors() {
+    for (fault, error) in [
+        (Fault::WrongRange, MediaError::Integrity),
+        (Fault::Status(200), MediaError::Integrity),
+        (Fault::Status(416), MediaError::SourceChanged),
+        (Fault::Status(403), MediaError::Io),
+        (Fault::Status(429), MediaError::Io),
+    ] {
+        let (server, _source, opened, _) = interrupted(fault).await;
+        assert_eq!(content(&opened).await.unwrap_err(), error);
+        assert_eq!(server.metrics.reads.load(Ordering::SeqCst), 1);
+        opened.session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]

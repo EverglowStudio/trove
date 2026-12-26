@@ -5,7 +5,13 @@ use super::{
     Result, SourceDescriptor, SourceIdentity, Transport, Url, VersionedRangeSource,
 };
 use m3u8_rs::MediaPlaylistType;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use weft_media::{CancellationToken, MediaSource, READ_BLOCK_BYTES, SourceRead};
 
 const MAX_SEGMENTS: usize = 4096;
@@ -150,38 +156,12 @@ fn opening(error: MediaError) -> Error {
 
 impl Transport {
     async fn pin(self: &Arc<Self>, url: &Url) -> Result<Arc<VersionedRangeSource>> {
-        let probe = self.range(url, 0, 1, None).await?;
-        match probe.status {
-            401 | 403 => return Err(Error::Login),
-            429 => return Err(Error::Limited),
-            206 if probe.content_length == Some(1) && probe.bytes.len() == 1 => (),
-            _ => return Err(Error::Unversioned),
-        }
-        let size = probe
-            .content_range
-            .as_deref()
-            .and_then(|s| s.strip_prefix("bytes 0-0/"))
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|n| *n > 0 && *n <= i64::MAX as u64)
-            .ok_or(Error::Unversioned)?;
-        if probe.content_range != Some(format!("bytes 0-0/{size}")) {
-            return Err(Error::Unversioned);
-        }
-        let version = probe
-            .revision
-            .filter(|v| {
-                (3..=512).contains(&v.len())
-                    && v.starts_with('"')
-                    && v.ends_with('"')
-                    && v[1..v.len() - 1]
-                        .bytes()
-                        .all(|b| b > 32 && b != b'"' && b != 127)
-            })
-            .ok_or(Error::Unversioned)?;
+        let (size, version) = self.pin_revision(url).await?;
         let id = blake3::hash(url.as_str().as_bytes()).to_hex().to_string();
         let upstream = Remote {
             http: self.clone(),
             url: url.clone().into(),
+            size,
             version: version.clone(),
             renewal: None,
         };
@@ -207,8 +187,8 @@ impl Transport {
             .await
             .map_err(opening)?;
         let urls = resolve(self, &url, &manifest.bytes)?;
-        // Pin each distinct object once, preserving repeated segments. Poll
-        // bounded batches inline so abandoning an open drops all pending I/O.
+        // Keep four probes in flight even when one CDN response stalls.
+        // Inline workers drop pending requests with the open future.
         let mut pinned = HashMap::new();
         let mut unique = Vec::new();
         for url in &urls {
@@ -216,17 +196,17 @@ impl Transport {
                 unique.push(url);
             }
         }
-        for batch in unique.chunks(4) {
-            let probe = |i: usize| async move {
-                match batch.get(i) {
-                    Some(url) => self.pin(url).await.map(Some),
-                    None => Ok(None),
-                }
-            };
-            let (a, b, c, d) = tokio::try_join!(probe(0), probe(1), probe(2), probe(3))?;
-            for (url, source) in batch.iter().zip([a, b, c, d]) {
-                pinned.insert(*url, source);
+        let next = AtomicUsize::new(0);
+        let probe = || async {
+            let mut results = Vec::new();
+            while let Some(&url) = unique.get(next.fetch_add(1, Ordering::Relaxed)) {
+                results.push((url, self.pin(url).await?));
             }
+            Ok::<_, Error>(results)
+        };
+        let (a, b, c, d) = tokio::try_join!(probe(), probe(), probe(), probe())?;
+        for (url, source) in [a, b, c, d].into_iter().flatten() {
+            pinned.insert(url, Some(source));
         }
         let mut size = 0u64;
         let mut parts = Vec::with_capacity(urls.len());
@@ -271,6 +251,10 @@ impl Transport {
 }
 
 impl MediaSource for Vod {
+    fn reuse_decoder_blocks(&self) -> bool {
+        true
+    }
+
     fn descriptor(&self) -> SourceDescriptor {
         self.descriptor.clone()
     }
@@ -308,7 +292,9 @@ impl MediaSource for Vod {
                         bytes: chunk.bytes,
                     });
                 }
-                bytes.reserve_exact(chunk.bytes.len());
+                if cursor == offset {
+                    bytes.reserve_exact(length);
+                }
                 bytes.extend_from_slice(&chunk.bytes);
                 cursor += count;
             }
@@ -410,6 +396,9 @@ mod tests {
         Precondition,
         Unsatisfiable,
         Stall,
+        SlowProbe,
+        Recover,
+        ChangeAfterRetry,
     }
 
     struct Fixture {
@@ -430,6 +419,9 @@ mod tests {
             let (request, done, shutdown) = (started.clone(), drained.clone(), stop.clone());
             let task = tokio::spawn(async move {
                 let mut served_segment = false;
+                let mut served_prefix = false;
+                let mut probes = std::collections::HashSet::new();
+                let mut pending = None;
                 loop {
                     let (socket, _) = tokio::select! {
                         _ = shutdown.cancelled() => return,
@@ -451,6 +443,7 @@ mod tests {
                         "/vod/init.mp4" => "INIT",
                         "/vod/a.ts" | "/vod/a.m4s" => "abc",
                         "/b.ts" | "/b.m4s" => "defg",
+                        "/vod/c.ts" | "/vod/d.ts" | "/vod/e.ts" => "x",
                         _ => panic!("unexpected object"),
                     };
                     assert!(lines.iter().any(|s| s == "authorization: bearer fixture"));
@@ -473,6 +466,23 @@ mod tests {
                         done.notify_one();
                         continue;
                     }
+                    if matches!(fault, Fault::Recover | Fault::ChangeAfterRetry)
+                        && conditional
+                        && path == "/vod/a.m4s"
+                    {
+                        assert!(!served_prefix, "retry re-read the validated prefix");
+                        served_prefix = true;
+                    }
+                    if matches!(fault, Fault::Recover | Fault::ChangeAfterRetry) && segment {
+                        assert_eq!(range, "0-2");
+                        if !served_segment {
+                            served_segment = true;
+                            socket.get_mut().write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            ).await.unwrap();
+                            continue;
+                        }
+                    }
                     let status = match fault {
                         Fault::Whole if segment => "200 OK",
                         Fault::Precondition if segment => "412 Precondition Failed",
@@ -482,7 +492,7 @@ mod tests {
                     let tag = match fault {
                         Fault::Weak if path.contains("list.m3u8") => "ETag: W/\"v1\"\r\n",
                         Fault::Missing if path.contains("list.m3u8") => "",
-                        Fault::Change if segment => "ETag: \"v2\"\r\n",
+                        Fault::Change | Fault::ChangeAfterRetry if segment => "ETag: \"v2\"\r\n",
                         Fault::ListChange if check_list && served_segment => "ETag: \"v2\"\r\n",
                         _ => "ETag: \"v1\"\r\n",
                     };
@@ -498,6 +508,19 @@ mod tests {
                         object.len(),
                         body.len()
                     );
+                    if fault == Fault::SlowProbe && !conditional && path.ends_with(".ts") {
+                        assert!(probes.insert(path.to_owned()), "duplicate probe");
+                        // Hold the first object until the fifth distinct probe arrives.
+                        if path == "/vod/a.ts" && probes.len() < 5 {
+                            pending = Some((socket.into_inner(), reply));
+                            continue;
+                        }
+                        if probes.len() == 5
+                            && let Some((mut stream, response)) = pending.take()
+                        {
+                            stream.write_all(response.as_bytes()).await.unwrap();
+                        }
+                    }
                     socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
                 }
             });
@@ -552,6 +575,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slow_probe_does_not_block_later_objects_or_reorder_repeated_segments() {
+        let list = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\na.ts\n#EXTINF:5,\n../b.ts\n#EXTINF:5,\na.ts\n#EXTINF:5,\nc.ts\n#EXTINF:5,\nd.ts\n#EXTINF:5,\ne.ts\n#EXT-X-ENDLIST\n";
+        let server = Fixture::start(list, Fault::SlowProbe).await;
+        let session = timeout(Duration::from_secs(3), server.open())
+            .await
+            .unwrap()
+            .unwrap();
+        let prefetch = session
+            .read_at(
+                session.snapshot().generation,
+                2,
+                11,
+                WorkPriority::AdjacentPrefetch,
+            )
+            .unwrap();
+        assert_eq!(
+            prefetch.wait().await.unwrap().bytes().unwrap(),
+            b"cdefgabcxxx"
+        );
+        session.close().await.unwrap();
+        server.finish().await;
+    }
+
+    #[tokio::test]
     async fn missing_or_weak_playlist_version_never_opens() {
         for fault in [Fault::Weak, Fault::Missing] {
             let server = Fixture::start(TS, fault).await;
@@ -580,6 +627,33 @@ mod tests {
             assert_eq!(read(&session, offset, length).await.unwrap_err(), error);
             assert_eq!(session.snapshot().phase, weft_media::MediaPhase::Failed);
             let _ = session.close().await;
+            server.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_segment_prefetch_retries_only_the_failed_range_and_checks_revision() {
+        for fault in [Fault::Recover, Fault::ChangeAfterRetry] {
+            let server = Fixture::start(MP4, fault).await;
+            let session = server.open().await.unwrap();
+            let prefetch = session
+                .read_at(
+                    session.snapshot().generation,
+                    6,
+                    4,
+                    WorkPriority::AdjacentPrefetch,
+                )
+                .unwrap();
+            let result = timeout(Duration::from_secs(5), prefetch.wait())
+                .await
+                .unwrap();
+            if fault == Fault::Recover {
+                assert_eq!(result.unwrap().bytes().unwrap(), b"cdef");
+                session.close().await.unwrap();
+            } else {
+                assert!(matches!(result, Err(MediaError::SourceChanged)));
+                let _ = session.close().await;
+            }
             server.finish().await;
         }
     }
