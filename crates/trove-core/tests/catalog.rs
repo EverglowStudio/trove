@@ -1342,7 +1342,7 @@ async fn public_identity_is_an_author_without_a_person_and_schema_rejects_wrong_
 }
 
 #[tokio::test]
-async fn presentation_name_index_projects_existing_items_and_binding_edges() {
+async fn base_schema_indexes_presentation_names_on_items_and_binding_edges() {
     let temp = tempfile::tempdir().unwrap();
     let database = format!(
         "sqlite:{}",
@@ -1350,7 +1350,7 @@ async fn presentation_name_index_projects_existing_items_and_binding_edges() {
     );
     let owner = Owner::open(&database).await.unwrap();
     let library = Library::local(owner.clone(), "presentation-index");
-    library
+    let installed = library
         .apply(
             "trove:catalog:schema:v4".into(),
             None,
@@ -1437,15 +1437,7 @@ async fn presentation_name_index_projects_existing_items_and_binding_edges() {
         predicate: predicate("original.mp4").into(),
         order: Vec::new(),
     };
-    assert!(
-        library
-            .query(query.clone(), String::new(), 2)
-            .await
-            .is_err()
-    );
-    let initialized = library.catalog().initialize().await.unwrap();
-    assert!(initialized.receipt.applied && initialized.receipt.durable);
-    assert_eq!(initialized.created_items.len(), 82);
+    // Both queries must work with only the base SchemaSet installed.
     let matches = library.query(query, String::new(), 2).await.unwrap();
     assert_eq!(matches.entries.len(), 1);
     assert_eq!(matches.entries[0].item.id, created.created_items["work"]);
@@ -1470,6 +1462,11 @@ async fn presentation_name_index_projects_existing_items_and_binding_edges() {
         matches.entries[0].item.id,
         created.created_items["artifact"]
     );
+    assert_eq!(installed.created_items.len(), 82);
+    let initialized = library.catalog().initialize().await.unwrap();
+    assert!(initialized.receipt.applied && initialized.receipt.durable);
+    assert!(initialized.receipt.duplicate);
+    assert_eq!(initialized.created_items, installed.created_items);
     let version = library.state().await.unwrap();
     let retry = library.catalog().initialize().await.unwrap();
     assert!(retry.receipt.duplicate);
@@ -1488,6 +1485,73 @@ async fn presentation_name_index_projects_existing_items_and_binding_edges() {
             .len(),
         1
     );
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_incompatible_presentation_definition_or_seed_digest_without_writes() {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let library = Library::local(owner.clone(), "incompatible-presentation");
+    let mut command = schema().command(library.space()).unwrap();
+    let (temp_id, indexed) = command
+        .mutations
+        .iter_mut()
+        .find_map(|mutation| {
+            let ItemMutation::Create {
+                temp_id,
+                properties,
+                ..
+            } = mutation
+            else {
+                return None;
+            };
+            let definition = properties.get_mut(SCHEMA_DEFINITION_PROPERTY)?;
+            if definition["name"] != facts::PRESENTATION_FACTS {
+                return None;
+            }
+            let indexed = definition.clone();
+            assert_eq!(indexed["value_index"], true);
+            definition["value_index"] = false.into();
+            Some((temp_id.clone(), indexed))
+        })
+        .unwrap();
+    let installed = library
+        .apply(command.command_id, None, command.mutations)
+        .await
+        .unwrap();
+    let before = library.state().await.unwrap();
+    let catalog = library.catalog();
+    assert_eq!(
+        catalog.initialize().await.unwrap_err().code,
+        ErrorCode::FailedPrecondition
+    );
+    assert_eq!(
+        catalog.initialize_verified().await.unwrap_err().code,
+        ErrorCode::FailedPrecondition
+    );
+    assert_eq!(library.state().await.unwrap(), before);
+
+    // Matching live definitions cannot repair a conflicting durable seed receipt.
+    library
+        .apply(
+            "fixture:edit-index".into(),
+            None,
+            vec![ItemMutation::EditProperties {
+                item: ItemRef::Id(installed.created_items[&temp_id].clone()),
+                mutations: vec![ItemPropertyMutation::MapSet {
+                    path: Vec::new(),
+                    key: SCHEMA_DEFINITION_PROPERTY.into(),
+                    value: ItemPropertyValue::Atomic(indexed),
+                }],
+            }],
+        )
+        .await
+        .unwrap();
+    let before = library.state().await.unwrap();
+    assert!(catalog.initialize().await.is_err());
+    assert!(catalog.initialize_verified().await.is_err());
+    assert_eq!(library.state().await.unwrap(), before);
     drop(library);
     owner.close().await.unwrap();
 }

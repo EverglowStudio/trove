@@ -451,10 +451,10 @@ impl<'a> Catalog<'a> {
 
     /// Install shared schema Items and their query indexes. Fails closed before
     /// emitting any write when an incompatible older Catalog schema already exists.
-    /// The final durable receipt carries the stable identities installed by the schema command.
+    /// The durable base schema receipt carries the stable Catalog identities.
     pub async fn initialize(&self) -> Result<ItemMutationResult, ConnectError> {
-        schema::assert_v4_compatible(self.library).await?;
-        let (result, _) = self.apply_schema_commands().await?;
+        let pre = schema::assert_v4_compatible_verified(self.library).await?;
+        let (result, _) = self.apply_schema_commands(pre.base_installed).await?;
         Ok(result)
     }
 
@@ -470,7 +470,7 @@ impl<'a> Catalog<'a> {
             summary_pages: 0,
             reverified: false,
         };
-        let (result, any_applied_new) = self.apply_schema_commands().await?;
+        let (result, any_applied_new) = self.apply_schema_commands(pre.base_installed).await?;
         let after_version = ItemReadVersion::from(&self.library.state().await?);
 
         let verified_at = if pre.complete
@@ -560,7 +560,34 @@ impl<'a> Catalog<'a> {
             .await
     }
 
-    async fn apply_schema_commands(&self) -> Result<(ItemMutationResult, bool), ConnectError> {
+    async fn apply_schema_commands(
+        &self,
+        base_installed: bool,
+    ) -> Result<(ItemMutationResult, bool), ConnectError> {
+        // An edited definition can match the current schema despite a different
+        // original command digest. Check that receipt before adding any groups.
+        let mut any_applied_new = false;
+        if !base_installed {
+            any_applied_new = self.apply_additional_schema_commands().await?;
+        }
+        let installed = self
+            .library
+            .client
+            .item_apply(schema().command(self.library.space())?)
+            .await?;
+        if !installed.receipt.durable || !installed.receipt.applied {
+            return Err(ConnectError::internal(
+                "catalog schema command was not durably applied",
+            ));
+        }
+        if base_installed {
+            any_applied_new = self.apply_additional_schema_commands().await?;
+        }
+        any_applied_new |= !installed.receipt.duplicate;
+        Ok((installed, any_applied_new))
+    }
+
+    async fn apply_additional_schema_commands(&self) -> Result<bool, ConnectError> {
         let space = self.library.space();
         let mut any_applied_new = false;
         for command in [
@@ -570,7 +597,7 @@ impl<'a> Catalog<'a> {
             schema::media_similarity().command(space.clone())?,
             schema::media_similarity_v2().command(space.clone())?,
             schema::media_similarity_v3().command(space.clone())?,
-            schema::work_references().command(space.clone())?,
+            schema::work_references().command(space)?,
         ] {
             let applied = self.library.client.item_apply(command).await?;
             if !applied.receipt.durable || !applied.receipt.applied {
@@ -580,15 +607,7 @@ impl<'a> Catalog<'a> {
             }
             any_applied_new |= !applied.receipt.duplicate;
         }
-        let installed = self
-            .library
-            .client
-            .item_apply(schema().command(space)?)
-            .await?;
-        any_applied_new |= !installed.receipt.duplicate;
-        let indexed = schema::index_presentation(self.library, installed).await?;
-        any_applied_new |= !indexed.receipt.duplicate;
-        Ok((indexed, any_applied_new))
+        Ok(any_applied_new)
     }
 
     pub async fn create(

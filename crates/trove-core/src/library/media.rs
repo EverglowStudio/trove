@@ -111,8 +111,7 @@ fn resolve(reference: ItemRef, result: &ItemMutationResult) -> String {
 }
 
 impl MediaLibrary<'_> {
-    /// Install once per workspace. A joining replica must receive the
-    /// workspace's schema commands before replaying them locally.
+    /// Install the shared Catalog and media declarations on this replica.
     pub async fn initialize(&self) -> Result<(), ConnectError> {
         self.0.catalog().initialize().await?;
         let mut schema = SchemaSet::new("trove:media:schema:v1");

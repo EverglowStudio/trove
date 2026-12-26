@@ -2,9 +2,8 @@ use super::facts::*;
 use super::*;
 use std::collections::BTreeMap;
 use weft_core::items::{
-    ItemPropertyDefinition, ItemPropertyMutation, ItemPropertyValue, ItemSchemaCardinality,
-    ItemSchemaValueType, PROPERTY_SCHEMA_TYPE, PageItems, RELATION_SCHEMA_TYPE,
-    SCHEMA_DEFINITION_PROPERTY, TYPE_SCHEMA_TYPE, schema::SchemaSet,
+    ItemSchemaCardinality, ItemSchemaValueType, PROPERTY_SCHEMA_TYPE, PageItems,
+    RELATION_SCHEMA_TYPE, SCHEMA_DEFINITION_PROPERTY, TYPE_SCHEMA_TYPE, schema::SchemaSet,
 };
 
 pub const MEDIA_SIMILARITY_SCHEMA_ID: &str = "trove:catalog:media-similarity-schema:v1";
@@ -42,7 +41,6 @@ enum ReadDefinitionsOutcome {
         definitions: Definitions,
         version: ItemReadVersion,
         pages_read: u32,
-        presentation_indexed: bool,
     },
     VersionDrift {
         pages_read: u32,
@@ -54,7 +52,6 @@ struct VerifiedDefinitions {
     version: ItemReadVersion,
     pages_read: u32,
     retries: u32,
-    presentation_indexed: bool,
 }
 
 /// Exact snapshot version and scan telemetry produced by a verified v4 schema check.
@@ -64,6 +61,7 @@ pub(super) struct SchemaCheckReport {
     pub(super) pages_read: u32,
     pub(super) retries: u32,
     pub(super) complete: bool,
+    pub(super) base_installed: bool,
 }
 
 async fn definitions(library: &Library) -> Result<Definitions, ConnectError> {
@@ -81,7 +79,6 @@ async fn definitions_with_version(library: &Library) -> Result<VerifiedDefinitio
                 definitions,
                 version,
                 pages_read,
-                presentation_indexed,
             } => {
                 total_pages = total_pages.saturating_add(pages_read);
                 return Ok(VerifiedDefinitions {
@@ -89,7 +86,6 @@ async fn definitions_with_version(library: &Library) -> Result<VerifiedDefinitio
                     version,
                     pages_read: total_pages,
                     retries: attempt,
-                    presentation_indexed,
                 });
             }
             ReadDefinitionsOutcome::VersionDrift { pages_read } => {
@@ -106,7 +102,6 @@ async fn read_definitions(library: &Library) -> Result<ReadDefinitionsOutcome, C
     let mut definitions = Definitions::new();
     let mut version = None;
     let mut pages_read = 0u32;
-    let mut presentation_indexed = false;
     // Schema kinds are mutually exclusive. Each lookup can use the type index.
     for kind in [TYPE_SCHEMA_TYPE, RELATION_SCHEMA_TYPE, PROPERTY_SCHEMA_TYPE] {
         let mut after = String::new();
@@ -136,8 +131,7 @@ async fn read_definitions(library: &Library) -> Result<ReadDefinitionsOutcome, C
                 if !entry.item.types.iter().any(|ty| ty == kind) {
                     return Err(ConnectError::internal("missing schema definition kind"));
                 }
-                let Some(mut value) = properties.values.into_iter().next().and_then(|v| v.value)
-                else {
+                let Some(value) = properties.values.into_iter().next().and_then(|v| v.value) else {
                     return Err(ConnectError::failed_precondition(
                         "missing schema definition",
                     ));
@@ -147,14 +141,6 @@ async fn read_definitions(library: &Library) -> Result<ReadDefinitionsOutcome, C
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| ConnectError::failed_precondition("unnamed schema definition"))?
                     .to_owned();
-                // The presentation index is installed by a separate durable command.
-                if kind == PROPERTY_SCHEMA_TYPE
-                    && name == PRESENTATION_FACTS
-                    && value["value_index"] == true
-                {
-                    presentation_indexed = true;
-                    value["value_index"] = false.into();
-                }
                 definitions
                     .entry((kind.to_owned(), name))
                     .or_default()
@@ -175,7 +161,6 @@ async fn read_definitions(library: &Library) -> Result<ReadDefinitionsOutcome, C
         definitions,
         version,
         pages_read,
-        presentation_indexed,
     })
 }
 
@@ -298,10 +283,6 @@ async fn similarity_ready(
     Ok(false)
 }
 
-pub(super) async fn assert_v4_compatible(library: &Library) -> Result<(), ConnectError> {
-    assert_v4_compatible_verified(library).await.map(|_| ())
-}
-
 pub(super) async fn assert_v4_compatible_verified(
     library: &Library,
 ) -> Result<SchemaCheckReport, ConnectError> {
@@ -310,7 +291,7 @@ pub(super) async fn assert_v4_compatible_verified(
 
 /// Strict post-install proof requiring every Catalog v4 declaration group
 /// (directories, subscriptions, enrichment properties, work references, core
-/// schema, media similarity v1/v2/v3, and the presentation index) to be live
+/// schema, and media similarity v1/v2/v3) to be live
 /// and intact. Fails closed if any group was deleted while receipts remained.
 pub(super) async fn assert_v4_complete_verified(
     library: &Library,
@@ -330,13 +311,17 @@ async fn check_v4_definitions(
     {
         return Err(ConnectError::failed_precondition(INCOMPATIBLE_CATALOG));
     }
-    let mut complete = true;
+    let base_installed =
+        !installed_items(existing, schema().mutations()?, INCOMPATIBLE_CATALOG)?.is_empty();
+    if require_complete && !base_installed {
+        return Err(ConnectError::failed_precondition(INCOMPATIBLE_CATALOG));
+    }
+    let mut complete = base_installed;
     for mutations in [
         SchemaSet::directories().mutations()?,
         subscriptions().mutations()?,
         enrichment_properties().mutations()?,
         work_references().mutations()?,
-        schema().mutations()?,
     ] {
         let items = installed_items(existing, mutations, INCOMPATIBLE_CATALOG)?;
         if items.is_empty() {
@@ -353,17 +338,12 @@ async fn check_v4_definitions(
         }
         complete = false;
     }
-    if !verified.presentation_indexed {
-        if require_complete {
-            return Err(ConnectError::failed_precondition(INCOMPATIBLE_CATALOG));
-        }
-        complete = false;
-    }
     Ok(SchemaCheckReport {
         version: verified.version,
         pages_read: verified.pages_read,
         retries: verified.retries,
         complete,
+        base_installed,
     })
 }
 
@@ -478,9 +458,6 @@ pub(super) fn subscriptions() -> SchemaSet {
     set
 }
 
-/// Additive enrichment property declarations installed alongside base Catalog v4
-/// so existing v4 workspaces upgrade idempotently without mutating the immutable
-/// `trove:catalog:schema:v4` seed command.
 pub(super) fn enrichment_properties() -> SchemaSet {
     let mut set = SchemaSet::new("trove:catalog:enrichment-schema:v1");
     set.property(
@@ -492,7 +469,7 @@ pub(super) fn enrichment_properties() -> SchemaSet {
     set
 }
 
-/// Only unresolved targets need a reverse index. Keep the v4 seed immutable.
+/// Only unresolved targets need a reverse index.
 pub(super) fn work_references() -> SchemaSet {
     let mut set = SchemaSet::new("trove:catalog:work-references:v1");
     set.property(
@@ -606,65 +583,6 @@ pub fn media_similarity_v3() -> SchemaSet {
         set.property(name, value_type, ItemSchemaCardinality::One, indexed);
     }
     set
-}
-
-/// The seed command's immutable payload and identities are independent of the
-/// current index policy. A normal schema edit projects existing owners through
-/// the same storage contract used for later property writes.
-pub(super) async fn index_presentation(
-    library: &Library,
-    installed: ItemMutationResult,
-) -> Result<ItemMutationResult, ConnectError> {
-    if !installed.receipt.durable || !installed.receipt.applied {
-        return Err(ConnectError::internal(
-            "catalog schema command was not applied",
-        ));
-    }
-    let temp = schema()
-        .mutations()?
-        .into_iter()
-        .find_map(|mutation| match mutation {
-            ItemMutation::Create { temp_id, title, .. } if title == PRESENTATION_FACTS => {
-                Some(temp_id)
-            }
-            _ => None,
-        })
-        .ok_or_else(|| ConnectError::internal("catalog presentation definition is missing"))?;
-    let item = installed
-        .created_items
-        .get(&temp)
-        .cloned()
-        .ok_or_else(|| ConnectError::internal("catalog presentation identity is missing"))?;
-    let value = serde_json::to_value(ItemPropertyDefinition {
-        name: PRESENTATION_FACTS.into(),
-        value_type: ItemSchemaValueType::Object,
-        cardinality: ItemSchemaCardinality::One,
-        ref_types: Vec::new(),
-        value_index: true,
-    })
-    .map_err(|_| ConnectError::invalid_argument("invalid catalog schema"))?;
-    let mut result = library
-        .apply(
-            "trove:catalog:presentation-index:v4".into(),
-            None,
-            vec![ItemMutation::EditProperties {
-                item: ItemRef::Id(item),
-                mutations: vec![ItemPropertyMutation::MapSet {
-                    path: Vec::new(),
-                    key: SCHEMA_DEFINITION_PROPERTY.into(),
-                    value: ItemPropertyValue::Atomic(value),
-                }],
-            }],
-        )
-        .await?;
-    if !result.receipt.durable || !result.receipt.applied {
-        return Err(ConnectError::internal(
-            "catalog name index command was not applied",
-        ));
-    }
-    result.created_items = installed.created_items;
-    result.created_edges = installed.created_edges;
-    Ok(result)
 }
 
 pub fn schema() -> SchemaSet {
@@ -822,10 +740,15 @@ pub fn schema() -> SchemaSet {
         (BODY_FORMAT_PROPERTY, ItemSchemaValueType::String),
         (USER_NOTE_PROPERTY, ItemSchemaValueType::String),
         (DATE_FACTS, ItemSchemaValueType::Object),
-        (PRESENTATION_FACTS, ItemSchemaValueType::Object),
     ] {
         set.property(name, value_type, ItemSchemaCardinality::One, false);
     }
+    set.property(
+        PRESENTATION_FACTS,
+        ItemSchemaValueType::Object,
+        ItemSchemaCardinality::One,
+        true,
+    );
     set
 }
 
