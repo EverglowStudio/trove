@@ -306,7 +306,7 @@ async fn automatic_feed_publishes_a_verified_episode() {
     let schedule = MediaSchedule::open(&f.host.management().store, WORKSPACE, &id)
         .await
         .unwrap();
-    let stop = tokio_util::sync::CancellationToken::new();
+    let stop = weft_core::CancellationToken::new();
     let replay = schedule.refresh_rss(f.dir.path().to_owned(), probe, &stop);
     let respond = async {
         let (mut stream, _) = f.server.accept().await.unwrap();
