@@ -439,6 +439,47 @@ impl MediaSchedule {
         Ok(())
     }
 
+    async fn recover_import(
+        &self,
+        ticket: &str,
+        claim: &Claim,
+        path: &std::path::Path,
+    ) -> Result<crate::media_schedule::Download> {
+        // Serialize a negative receipt with the original apply_intent, even
+        // across staging directories. A lookup error leaves the marker intact.
+        let gate = self.store.subscription_gate.lock().await;
+        if let Some(receipt) = self.publication_receipt(claim).await? {
+            drop(gate);
+            return self.complete_publication(claim, path, receipt, None).await;
+        }
+        // A crash can leave a committed marker without a catalog command.
+        // Retire only this exact request and claim, without resubmitting.
+        self.change_locked(|state, item, _| {
+            let choice = binding(state, item)?.current(ticket)?;
+            if choice.request != Some(Request::Pending) || choice.recovery(state)? != Some(claim) {
+                return Err(Error::Conflict);
+            }
+            let choice = state
+                .rss
+                .as_mut()
+                .and_then(|grant| grant.imports.iter_mut().find(|c| c.ticket == ticket))
+                .ok_or(Error::Disabled)?;
+            choice.publication = None;
+            choice.request = Some(Request::Failed);
+            let slot = state
+                .slots
+                .get_mut(&claim.target.key()?)
+                .ok_or(Error::Conflict)?;
+            slot.pending = None;
+            slot.aborted = Some(claim.command.clone());
+            Ok(())
+        })
+        .await?;
+        drop(gate);
+        tokio::fs::remove_file(path).await?;
+        Err(Error::Conflict)
+    }
+
     /// Called by the exclusive NAS driver after resource admission.
     pub async fn refresh_requested_rss(
         mut self,
@@ -479,9 +520,7 @@ impl MediaSchedule {
             if let Some(claim) = recovery {
                 super::super::publication::stopped(stop)?;
                 let (path, _lock) = feed.lock_partial(&claim)?;
-                let done = Box::pin(self.reconcile(&claim, &path))
-                    .await?
-                    .ok_or(Error::Conflict)?;
+                let done = Box::pin(self.recover_import(&ticket, &claim, &path)).await?;
                 return Ok(RefreshReport {
                     published: vec![done],
                     ..Default::default()

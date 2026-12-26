@@ -360,8 +360,11 @@ impl MediaSchedule {
         if let Some(interrupt) = self.after_import_marker {
             interrupt(stop)?;
         }
-        stopped(stop)?;
-        // Once submitted, await the durable receipt even if cancellation arrives.
+        // The manual marker admits this command under the subscription gate.
+        // Drain it even if cancellation arrived while committing that marker.
+        if self.import_ticket.is_none() {
+            stopped(stop)?;
+        }
         let receipt = library
             .apply_intent(
                 claim.command.clone(),
