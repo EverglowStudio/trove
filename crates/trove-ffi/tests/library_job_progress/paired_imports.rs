@@ -153,6 +153,10 @@ async fn remote_management_revocation_blocks_nas_imports_but_keeps_browsing() {
 
     // tvOS retains an independent shelf while the panel owns its UI app.
     // Closing one panel must not grant its successor access or close the library.
+    standalone
+        .paired_files("authority".into(), true)
+        .await
+        .unwrap();
     for _ in 0..2 {
         let app = TroveUiApp::from_library(local.clone(), "apple-local".into(), None).unwrap();
         let browser = app.online_media().await.unwrap().unwrap();
@@ -170,6 +174,18 @@ async fn remote_management_revocation_blocks_nas_imports_but_keeps_browsing() {
             .await
             .unwrap();
         let mut updates = imports.states();
+        assert_eq!(updates.next().await.unwrap().unwrap().episodes.len(), 2);
+        standalone
+            .paired_files("authority".into(), true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            standalone
+                .paired_imports("authority".into(), MANAGEMENT.into())
+                .await,
+            Err(LibraryError::PermissionDenied)
+        ));
+        imports.clone().reload().await.unwrap();
         assert_eq!(updates.next().await.unwrap().unwrap().episodes.len(), 2);
         assert!(app.close().await.clean);
         assert_eq!(imports.reload().await, Err(LibraryError::Closed));

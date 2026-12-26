@@ -62,7 +62,7 @@ impl AuthorizedFileBindings {
 }
 
 #[derive(Clone)]
-pub(super) enum LivePairingAuth {
+pub(crate) enum LivePairingAuth {
     Daemon {
         management_sock: String,
         workspace: String,
@@ -140,7 +140,7 @@ impl LivePairingAuth {
         }
     }
 
-    pub(super) async fn verify_active_timed(&self) -> Result<()> {
+    pub(crate) async fn verify_active_timed(&self) -> Result<()> {
         let timed = tokio::time::timeout(LIVE_AUTH_TIMEOUT, self.verify_active());
         timed.await.map_err(|_| LibraryError::Unavailable)?
     }

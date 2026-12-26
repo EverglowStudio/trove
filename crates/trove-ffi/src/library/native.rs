@@ -55,18 +55,23 @@ pub(super) struct Native {
     expected_pairing: Option<NativePairingExpectation>,
 }
 
+impl NativePairingExpectation {
+    fn auth(&self, host: &Arc<TroveHost>, space: &ItemSpaceKey) -> LivePairingAuth {
+        LivePairingAuth::Native {
+            host: Arc::downgrade(host),
+            space: space.clone(),
+            pairing_id: self.pairing_id.clone(),
+            expected_route: self.route,
+            expected_url: self.base_url.clone(),
+            expected_token: self.bearer_token.clone(),
+            expected_cert: self.trusted_cert_pem.clone(),
+        }
+    }
+}
+
 impl Native {
     fn live_pairing_auth(&self, space: &ItemSpaceKey) -> Option<LivePairingAuth> {
-        let expected = self.expected_pairing.as_ref()?;
-        Some(LivePairingAuth::Native {
-            host: Arc::downgrade(self.host.get()),
-            space: space.clone(),
-            pairing_id: expected.pairing_id.clone(),
-            expected_route: expected.route,
-            expected_url: expected.base_url.clone(),
-            expected_token: expected.bearer_token.clone(),
-            expected_cert: expected.trusted_cert_pem.clone(),
-        })
+        Some(self.expected_pairing.as_ref()?.auth(self.host.get(), space))
     }
 
     pub(super) async fn verify_pairing_active(&self, space: &ItemSpaceKey) -> Result<()> {
@@ -206,60 +211,80 @@ fn paired_client_from_record_fields(
     }
 }
 
+// Bind both the transport and the live checks to a single pairing read, even
+// if the owner replaces the record twice while the connection is opening.
+async fn paired_connection(
+    host: &Arc<TroveHost>,
+    workspace: &str,
+    pairing_id: &str,
+) -> Result<(Client, NativePairingExpectation)> {
+    let record = host
+        .files()
+        .owner()
+        .paired_record("trove", workspace, pairing_id)
+        .await
+        .map_err(map_pairing_error)?;
+    let route = record.route.as_str();
+    let client = paired_client_from_record_fields(
+        route,
+        &record.base_url,
+        &record.trusted_cert_pem,
+        &record.bearer_token,
+    )?;
+    let http = client.connection().is_some_and(|(transport, config)| {
+        matches!(transport, Transport::Http(_))
+            && matches!(config.base_uri().scheme_str(), Some("http" | "https"))
+    });
+    if !http {
+        client.close().await;
+        return Err(LibraryError::Unsupported);
+    }
+    let expected = NativePairingExpectation {
+        pairing_id: pairing_id.to_owned(),
+        route,
+        base_url: record.base_url,
+        bearer_token: record.bearer_token,
+        trusted_cert_pem: record.trusted_cert_pem,
+    };
+    Ok((client, expected))
+}
+
+impl TroveLibrary {
+    // A Management panel needs only a connection. The browsing shelf can
+    // already own the exclusive file cache for this exact workspace and peer.
+    pub(crate) async fn paired_control(
+        &self,
+        pairing_id: &str,
+    ) -> Result<(Client, LivePairingAuth)> {
+        if self.is_remote_media() || self.is_closed() {
+            return Err(LibraryError::Unsupported);
+        }
+        if !super::valid_scope(pairing_id) {
+            return Err(LibraryError::InvalidInput);
+        }
+        let host = self.native_host().ok_or(LibraryError::Unsupported)?;
+        let workspace = self.workspace_id();
+        let (client, expected) = paired_connection(&host, workspace, pairing_id).await?;
+        let space = trove_core::library::Library::new(client.clone(), workspace).space();
+        Ok((client, expected.auth(&host, &space)))
+    }
+}
+
 pub(super) async fn assemble(
     host: Host,
     workspace: String,
     location: LibraryLocation,
 ) -> Result<Arc<TroveLibrary>> {
-    // Construct BOTH the live remote Client and the NativePairingExpectation snapshot from a
-    // SINGLE `paired_record` fetch so concurrent A -> B -> A updates can never cause the active
-    // client transport and live revalidation target to diverge.
     let (client, expected_pairing) = match &location {
         LibraryLocation::Local => (Client::direct(host.get().files().owner()), None),
         LibraryLocation::Pair { pairing_id } => {
-            let record = match host
-                .get()
-                .files()
-                .owner()
-                .paired_record("trove", &workspace, pairing_id)
-                .await
-            {
-                Ok(record) => record,
+            match paired_connection(host.get(), &workspace, pairing_id).await {
+                Ok((client, expected)) => (client, Some(expected)),
                 Err(error) => {
                     host.close().await;
-                    return Err(map_pairing_error(error));
+                    return Err(error);
                 }
-            };
-            let route = record.route.as_str();
-            let client = match paired_client_from_record_fields(
-                route,
-                &record.base_url,
-                &record.trusted_cert_pem,
-                &record.bearer_token,
-            ) {
-                Ok(client) => client,
-                Err(error) => {
-                    host.close().await;
-                    return Err(error.into());
-                }
-            };
-            let http = client.connection().is_some_and(|(transport, config)| {
-                matches!(transport, Transport::Http(_))
-                    && matches!(config.base_uri().scheme_str(), Some("http" | "https"))
-            });
-            if !http {
-                client.close().await;
-                host.close().await;
-                return Err(LibraryError::Unsupported);
             }
-            let expected = NativePairingExpectation {
-                pairing_id: pairing_id.clone(),
-                route,
-                base_url: record.base_url,
-                bearer_token: record.bearer_token,
-                trusted_cert_pem: record.trusted_cert_pem,
-            };
-            (client, Some(expected))
         }
     };
     // Each live library closes its own exclusive cache. Bind peer leases to the

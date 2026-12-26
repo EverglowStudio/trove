@@ -2,6 +2,7 @@
 //! Only the server can resolve a ticket to an approved local feed and transfer.
 
 use super::{LibraryError, TroveLibrary, TroveMediaBrowser, catalog_task};
+use crate::library::authorized::LivePairingAuth;
 use rust_runtime::BoxStream;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, watch};
@@ -160,6 +161,7 @@ impl NasImportSession {
 #[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
 pub struct TroveNasImports {
     library: Arc<TroveLibrary>,
+    pairing: Arc<LivePairingAuth>,
     session: Arc<NasImportSession>,
     tx: watch::Sender<NasImportPage>,
 }
@@ -184,36 +186,33 @@ impl TroveMediaBrowser {
                 .register_imports(&session)?;
             state.imports = Arc::downgrade(&session);
         }
-        let browser = self.clone();
+        let library = self.library.clone();
         catalog_task(move || async move {
-            let library = tokio::select! {
+            let closing = library.media_stop();
+            let (peer, pairing) = tokio::select! {
                 biased;
                 _ = session.stop.cancelled() => return Err(LibraryError::Closed),
-                result = async {
-                    let library = browser.paired_library(pairing_id).await?;
-                    library.verify_pairing_live().await?;
-                    Ok::<_, LibraryError>(library)
-                } => result?,
+                _ = closing.cancelled() => return Err(LibraryError::Closed),
+                result = library.paired_control(&pairing_id) => result?,
             };
+            let client =
+                trove_host::browser_capture::paired_management_client(&peer, &management_token);
+            drop(management_token);
+            peer.close().await;
             {
                 let mut access = session.access.lock().await;
-                if session.is_closed() {
+                if session.is_closed() || closing.is_cancelled() {
                     return Err(LibraryError::Closed);
                 }
-                let client = trove_host::browser_capture::paired_management_client(
-                    library.client(),
-                    &management_token,
-                )
-                .map_err(|_| LibraryError::InvalidInput)?;
-                drop(management_token);
                 *access = Some(Access {
-                    client,
+                    client: client.map_err(|_| LibraryError::InvalidInput)?,
                     page: Page::default(),
                 });
             }
             let service = Arc::new(TroveNasImports {
                 session,
                 library,
+                pairing: Arc::new(pairing),
                 tx: watch::channel(NasImportPage::default()).0,
             });
             service.exchange(None).await?;
@@ -256,7 +255,7 @@ impl TroveNasImports {
         selection: Option<(u64, u32)>,
     ) -> Result<(), LibraryError> {
         let workspace_id = self.library.workspace_id().to_string();
-        self.library.verify_pairing_live().await?;
+        self.pairing.verify_active_timed().await?;
         if self.session.is_closed() {
             return Err(LibraryError::Closed);
         }
@@ -283,7 +282,7 @@ impl TroveNasImports {
             let list = access.client.list_media_imports(query).await?.into_owned();
             page.replace(list.candidates)?;
         }
-        self.library.verify_pairing_live().await?;
+        self.pairing.verify_active_timed().await?;
         if self.session.is_closed() {
             return Err(LibraryError::Closed);
         }
@@ -302,11 +301,11 @@ impl TroveNasImports {
         let mut rx = self.tx.subscribe();
         rx.mark_changed();
         let stop = self.session.stop.clone();
-        let library = self.library.clone();
+        let closing = self.library.media_stop();
+        let pairing = self.pairing.clone();
         Box::pin(futures::stream::unfold(
-            (rx, stop, library),
-            |(mut rx, stop, library)| async move {
-                let closing = library.media_stop();
+            (rx, stop, closing, pairing),
+            |(mut rx, stop, closing, pairing)| async move {
                 let result = tokio::select! {
                     biased;
                     _ = closing.cancelled() => return None,
@@ -314,13 +313,13 @@ impl TroveNasImports {
                     result = async {
                         rx.changed().await.ok()?;
                         let value = rx.borrow_and_update().clone();
-                        Some(library.verify_pairing_live().await.map(|_| value))
+                        Some(pairing.verify_active_timed().await.map(|_| value))
                     } => result?,
                 };
                 if result.is_err() {
                     stop.cancel();
                 }
-                Some((result, (rx, stop, library)))
+                Some((result, (rx, stop, closing, pairing)))
             },
         ))
     }
