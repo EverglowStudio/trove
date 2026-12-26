@@ -432,7 +432,7 @@ impl TroveUiCoordinatorHandle {
         resolve: impl Fn(String) -> Fut,
     ) -> Result<String, UiFfiError>
     where
-        Fut: Future<Output = Result<trove_ui::driver::ResolvedViewReference, UiFfiError>> + Send,
+        Fut: Future<Output = Result<trove_ui::driver::ResolvedViewReference, UiFfiError>>,
     {
         let ws = self
             .inner
