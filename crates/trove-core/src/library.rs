@@ -1,6 +1,7 @@
 //! Typed Item metadata in Trove's fixed application namespace.
 
 pub mod catalog;
+pub mod media;
 pub mod preview;
 pub mod remux;
 pub mod views;
