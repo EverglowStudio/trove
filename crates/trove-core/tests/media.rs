@@ -323,6 +323,80 @@ async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
     a.set_favorite(&binding.work_id, true).await.unwrap();
     converge(&lib_a, &lib_b).await;
     assert!(b.is_favorite(&binding.work_id).await.unwrap());
+
+    use trove_core::library::{
+        catalog::{facts::SUMMARY_PROPERTY, projection::WorkMetadataPatch},
+        media::{MediaMetadata, MetadataPriority},
+    };
+    let work = &binding.work_id;
+    let priority = MetadataPriority {
+        title: vec!["first".into(), "second".into()],
+        summary: vec!["second".into(), "first".into()],
+    };
+    let first = MediaMetadata {
+        provider: "first".into(),
+        revision: "v1".into(),
+        title: Some("Original".into()),
+        summary: Some("First summary".into()),
+    };
+    let second = MediaMetadata {
+        provider: "second".into(),
+        revision: "v1".into(),
+        title: Some("Alternate".into()),
+        summary: Some("Second summary".into()),
+    };
+    let before = a.resume(clip).await.unwrap();
+    let other = a
+        .register(
+            &MediaSource {
+                cut: "short".into(),
+                ..source()
+            },
+            "Episode",
+        )
+        .await
+        .unwrap();
+    assert_eq!(other.work_id, *work);
+    assert_ne!(other.clip_id, *clip);
+    a.apply_metadata(work, &[second.clone(), first.clone()], &priority)
+        .await
+        .unwrap();
+    converge(&lib_a, &lib_b).await;
+    let actual = lib_b.get(work.clone()).await.unwrap();
+    assert_eq!(actual.summary.title, "Original");
+    assert_eq!(actual.properties[SUMMARY_PROPERTY], "Second summary");
+    let credits = b.metadata_credits(work).await.unwrap();
+    assert_eq!(credits.title.unwrap().provider, "first");
+    assert_eq!(credits.summary.unwrap().provider, "second");
+    lib_b
+        .catalog()
+        .patch_work_metadata(
+            work,
+            &WorkMetadataPatch {
+                title: Some("Manual".into()),
+                lock_fields: vec!["title".into()],
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    converge(&lib_a, &lib_b).await;
+    let report = a.apply_metadata(work, &[first], &priority).await.unwrap();
+    assert!(report.skipped_locked_fields.contains(&"title".to_owned()));
+    converge(&lib_a, &lib_b).await;
+    let actual = lib_b.get(work.clone()).await.unwrap();
+    assert_eq!(actual.summary.title, "Manual");
+    assert_eq!(actual.properties[SUMMARY_PROPERTY], "First summary");
+    let credits = b.metadata_credits(work).await.unwrap();
+    assert!(credits.title.is_none());
+    assert_eq!(credits.summary.unwrap().provider, "first");
+    assert_eq!(b.register(&source(), "Re-scraped").await.unwrap(), binding);
+    assert_eq!(b.sources(work).await.unwrap().len(), 2);
+    assert!(b.resume(&other.clip_id).await.unwrap().is_empty());
+    assert_eq!(b.resume(clip).await.unwrap(), before);
+    assert_eq!(a.resume(clip).await.unwrap(), before);
     stop.cancel();
     server.await.unwrap().unwrap();
     drop((lib_a, lib_b));

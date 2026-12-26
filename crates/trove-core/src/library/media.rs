@@ -1,5 +1,7 @@
 //! Online media and playback in the existing Trove Item space.
+mod metadata;
 mod playback;
+pub use metadata::{MediaCredits, MediaMetadata, MetadataOrigin, MetadataPriority};
 pub use playback::{PlaybackSession, PlaybackStart};
 
 use super::{catalog::*, *};
@@ -126,7 +128,7 @@ impl MediaLibrary<'_> {
             .client
             .item_apply(schema.command(self.0.space())?)
             .await?;
-        Ok(())
+        self.initialize_metadata().await
     }
 
     async fn write(
