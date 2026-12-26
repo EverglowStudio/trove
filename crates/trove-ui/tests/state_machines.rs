@@ -7767,6 +7767,40 @@ fn pending_batch_never_queries_unrelated_works() {
 }
 
 #[test]
+fn pending_batch_revocation_blocks_late_binding_and_still_allows_close() {
+    let mut store = Store::new(ViewSession::pending_batch("session", "run-1"));
+    let before = store.state().generation();
+    let revoked = store.send(ViewIntent::RevokeAuthorization {
+        reason: "access revoked".into(),
+    });
+    assert_eq!(revoked.view.generation, before + 1);
+    assert_eq!(revoked.view.phase, ViewPhase::PermissionDenied);
+    assert!(revoked.step.effects.is_empty());
+    assert!(revoked.step.facts.iter().any(|fact| matches!(
+        fact,
+        ViewFact::AuthorizationRevoked { session_id, generation, cleared_row_ids }
+            if session_id == "session" && *generation == revoked.view.generation && cleared_row_ids.is_empty()
+    )));
+
+    let late = store.send(ViewIntent::SetBatchContext {
+        context: Some(trove_ui::BatchViewOpenContext {
+            run_command_id: "run-1".into(),
+            work_ids: vec!["w1".into()],
+            ..Default::default()
+        }),
+    });
+    assert!(late.step.effects.is_empty());
+    assert!(late.view.batch_context.is_none());
+    assert_eq!(late.view.phase, ViewPhase::PermissionDenied);
+    assert_eq!(late.view.generation, revoked.view.generation);
+    let page = store.send(ViewIntent::RequestPage {
+        direction: PageRequestDirection::Initial,
+    });
+    assert!(page.step.effects.is_empty());
+    assert_eq!(store.send(ViewIntent::Close).view.phase, ViewPhase::Closed);
+}
+
+#[test]
 fn batch_works_view_spec_chunks_large_work_id_lists_validly() {
     assert!(build_batch_works_view_spec("run-1", &[]).is_err());
     assert!(build_batch_works_view_spec("   ", &["w-1".into()]).is_err());
