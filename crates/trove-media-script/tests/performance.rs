@@ -18,7 +18,8 @@ const BYTES: usize = 256 * 1024;
 const WAVE: usize = 8;
 const LOOKUPS: usize = 128;
 const CANCELS: usize = 100;
-const LOOKUP_LIMIT: Duration = Duration::from_millis(150);
+const LOOKUP_LIMIT: Duration = Duration::from_millis(100);
+const TOTAL_LIMIT: Duration = Duration::from_millis(150);
 const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
 fn fixture() -> Arc<[u8]> {
@@ -190,7 +191,7 @@ where
                 before.push(boundary - sample.submitted);
                 let elapsed = sample.finished - boundary;
                 after.push(elapsed);
-                if elapsed > limit || (lookup && overall > limit) {
+                if elapsed > limit || (lookup && overall > TOTAL_LIMIT) {
                     first_over.get_or_insert_with(|| {
                         json!({
                             "sample":number,"boundary_to_finish_us":elapsed.as_micros(),
@@ -211,7 +212,7 @@ where
     let (after, p95) = summary(after);
     let passed = successes == count
         && p95.is_some_and(|d| d <= limit)
-        && (!lookup || total_p95.is_some_and(|d| d <= limit));
+        && (!lookup || total_p95.is_some_and(|d| d <= TOTAL_LIMIT));
     println!(
         "\n{}",
         json!({
@@ -219,7 +220,8 @@ where
             "operation":name,"wave":WAVE,"attempted":count,"successes":successes,
             "failed":count-successes,"first_failure":first_failure,"first_over_limit":first_over,
             "submit_to_boundary_including_queue":before,"boundary_to_finish":after,
-            "submit_to_finish":total,"p95_limit_us":limit.as_micros(),"passed":passed
+            "submit_to_finish":total,"p95_limit_us":limit.as_micros(),
+            "total_p95_limit_us":lookup.then_some(TOTAL_LIMIT.as_micros()),"passed":passed
         })
     );
     passed
