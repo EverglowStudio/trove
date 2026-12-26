@@ -88,6 +88,13 @@ def host_graph(offline: bool) -> dict:
             "resolve": {"root": "<generated-host>", "nodes": sorted(nodes, key=lambda n: n["id"])}}
 
 
+def check_web_exports(source: str) -> None:
+    check_smoke_exports(source, SMOKE)
+    for symbol in ("TroveMediaBrowser", "onlineMedia", "revokeOnlineMedia"):
+        if symbol in source:
+            raise RuntimeError(f"Unexpected native media export in browser bindings: {symbol}")
+
+
 def artifacts(origin: dict, offline: bool, plan: dict) -> dict:
     check_plan(plan, origin)
     for relative in ("src/ffi/browser/index.js", "src/ffi/browser/index.d.ts",
@@ -95,7 +102,7 @@ def artifacts(origin: dict, offline: bool, plan: dict) -> dict:
                      "src/ffi/components/trove_ffi/index.d.ts", HOST):
         if not (PACKAGE / relative).is_file():
             raise RuntimeError(f"缺少正式生成文件：{relative}")
-    check_smoke_exports((PACKAGE / "src/ffi/components/trove_ffi/index.d.ts").read_text(), SMOKE)
+    check_web_exports((PACKAGE / "src/ffi/components/trove_ffi/index.d.ts").read_text())
     wasm = list((PACKAGE / "artifacts/browser").rglob("*.wasm"))
     if wasm != [PACKAGE / plan["artifact"]]:
         raise RuntimeError("需要与计划一致的唯一实际 WASM 模块")

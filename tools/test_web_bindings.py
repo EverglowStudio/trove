@@ -92,3 +92,12 @@ class WebBindings(unittest.TestCase):
         self.assertEqual(command[1:5], ["artifacts", "build", "--plan-json", "--release"])
         self.assertNotIn("--library-path", command)
         self.assertNotIn("--cargo-feature", command)
+
+    def test_browser_excludes_native_media_in_both_profiles(self):
+        smoke_api = "uiSmokeObserveJson seedUiSmokeOpfs startUiSmokeRecording finishUiSmokeRecording"
+        for smoke, api in [(False, ""), (True, smoke_api)]:
+            with patch.object(web, "SMOKE", smoke):
+                web.check_web_exports(api)
+                for symbol in ("TroveMediaBrowser", "onlineMedia", "revokeOnlineMedia"):
+                    with self.subTest(smoke=smoke, symbol=symbol), self.assertRaisesRegex(RuntimeError, symbol):
+                        web.check_web_exports(f"{api} {symbol}")
