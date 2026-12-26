@@ -3923,6 +3923,25 @@ struct ActionCommandRejectedFact: Sendable, Decodable, Equatable {
 
 typealias MediaOpenTarget = TroveGeneratedModels.MediaOpenTarget
 
+extension MediaPaneBinding {
+    func workspaceTarget(tabId: String) -> MediaOpenTarget {
+        MediaOpenTarget(
+            sessionId: "workspace-\(tabId)",
+            queryGeneration: 1,
+            rowId: rowId,
+            title: title,
+            workId: workId,
+            artifactId: artifactId,
+            bindingId: bindingId,
+            fileId: fileId,
+            expectedHash: expectedHash,
+            expectedSize: expectedSize,
+            aliasOccurrence: aliasOccurrence,
+            mediaKind: mediaKind
+        )
+    }
+}
+
 extension MediaOpenTarget {
     var asPaneBinding: MediaPaneBinding {
         MediaPaneBinding(

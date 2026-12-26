@@ -587,30 +587,11 @@ protocol MediaStageDrainParticipant: AnyObject {
     func stopAudioTrackImmediately() async
     func pauseMediaFromWorkspace()
     func resumeMediaFromWorkspace(positionMs: UInt64)
-    func openMediaBindingFromWorkspace(_ binding: MediaPaneBinding, tabId: String)
-    func openMediaSequenceFromWorkspace(_ sequence: MediaSequence, groupIndex: Int, memberIndex: Int, tabId: String)
+    func openMediaSequenceFromWorkspace(_ sequence: MediaSequence, groupIndex: Int, memberIndex: Int, tabId: String) async
     func detachProtectedMediaForAuthRevocation()
     func receiveMediaDrainProgress(pendingWork: [PendingMediaStageWork])
     func beginMediaClose()
     func finishMediaClose() -> [String]
-}
-
-extension MediaStageDrainParticipant {
-    func receiveMediaDrainProgress(pendingWork: [PendingMediaStageWork]) {}
-
-    func openMediaSequenceFromWorkspace(_ sequence: MediaSequence, groupIndex: Int, memberIndex: Int, tabId: String) {
-        // Default fallback when a participant only implements single-binding open.
-        switch sequence {
-        case let .works(groups) where groups.indices.contains(groupIndex) && groups[groupIndex].members.indices.contains(memberIndex):
-            openMediaBindingFromWorkspace(groups[groupIndex].members[memberIndex].asPaneBinding, tabId: tabId)
-        case let .similarClusters(clusters) where clusters.indices.contains(groupIndex) && clusters[groupIndex].members.indices.contains(memberIndex):
-            openMediaBindingFromWorkspace(clusters[groupIndex].members[memberIndex].target.asPaneBinding, tabId: tabId)
-        case let .flat(items) where items.indices.contains(memberIndex):
-            openMediaBindingFromWorkspace(items[memberIndex].asPaneBinding, tabId: tabId)
-        default:
-            break
-        }
-    }
 }
 
 extension PendingMediaStageWork {
@@ -4841,7 +4822,10 @@ final class UiHostController {
                 guard opened != nil else { throw UiError(code: .unavailable, message: "Unable to open media sequence") }
             } else {
                 bindMediaStageToWorkspace(paneId: paneId, tabId: tabId, activateAudioOnTransition: true)
-                mediaParticipants[paneId]?.value?.openMediaBindingFromWorkspace(media, tabId: tabId)
+                await mediaParticipants[paneId]?.value?.openMediaSequenceFromWorkspace(
+                    .flat(items: [media.workspaceTarget(tabId: tabId)]),
+                    groupIndex: 0, memberIndex: 0, tabId: tabId
+                )
             }
 
         case let .cloneViewSession(_, toSessionId, context):

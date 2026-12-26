@@ -395,41 +395,19 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         _ = try? mediaSession?.command(command: .play)
     }
 
-    func openMediaBindingFromWorkspace(_ binding: MediaPaneBinding, tabId: String) {
-        self.tabId = tabId
-        hasRestoredPersistedBinding = true
-        let target = MediaOpenTarget(
-            sessionId: "workspace-\(tabId)",
-            queryGeneration: 1,
-            rowId: binding.rowId,
-            title: binding.title,
-            workId: binding.workId,
-            artifactId: binding.artifactId,
-            bindingId: binding.bindingId,
-            fileId: binding.fileId,
-            expectedHash: binding.expectedHash,
-            expectedSize: binding.expectedSize,
-            aliasOccurrence: binding.aliasOccurrence,
-            mediaKind: binding.mediaKind
-        )
-        Task { @MainActor in
-            _ = await host.dispatchMediaStage(paneId: paneId, .openTarget(target: target))
-        }
-    }
-
     func openMediaSequenceFromWorkspace(
         _ sequence: MediaSequence,
         groupIndex: Int,
         memberIndex: Int,
         tabId: String
-    ) {
+    ) async {
+        guard !retiring, !host.isClosed, !host.isAuthorizationRevoked else { return }
         self.tabId = tabId
-        Task { @MainActor in
-            _ = await host.dispatchMediaStage(
-                paneId: paneId,
-                .openSequence(sequence: sequence, groupIndex: groupIndex, memberIndex: memberIndex)
-            )
-        }
+        hasRestoredPersistedBinding = true
+        _ = await host.dispatchMediaStage(
+            paneId: paneId,
+            .openSequence(sequence: sequence, groupIndex: groupIndex, memberIndex: memberIndex)
+        )
     }
 
     func installInFlightAttachTaskForTesting(_ task: Task<Void, Never>) {
@@ -1073,20 +1051,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                 let currentTab = owningTab.tabId
                 Task { @MainActor [weak self] in
                     guard let self, !self.host.isClosed, !self.host.isAuthorizationRevoked else { return }
-                    let target = MediaOpenTarget(
-                        sessionId: "workspace-\(currentTab)",
-                        queryGeneration: 1,
-                        rowId: binding.rowId,
-                        title: binding.title,
-                        workId: binding.workId,
-                        artifactId: binding.artifactId,
-                        bindingId: binding.bindingId,
-                        fileId: binding.fileId,
-                        expectedHash: binding.expectedHash,
-                        expectedSize: binding.expectedSize,
-                        aliasOccurrence: binding.aliasOccurrence,
-                        mediaKind: binding.mediaKind
-                    )
+                    let target = binding.workspaceTarget(tabId: currentTab)
                     _ = await self.host.dispatchMediaStage(
                         paneId: self.paneId,
                         .restoreTarget(target: target, positionMs: savedPos)

@@ -9684,6 +9684,65 @@ extension WorkspaceUIKitContracts {
         }
     }
 
+    func testWorkspaceParticipantPreservesSequenceAcrossGroupsAndDrainsOnce() async throws {
+        let workspace = ContractWorkspaceDriver(initial: makeSplitWorkspace())
+        let app = ContractAppDriver(workspace: workspace)
+        let host = try UiHostController(appDriver: app)
+        self.host = host
+        let pane = "pane-media-1"
+        let stage = MediaStageViewController(host: host, tabId: "tab-main", paneId: pane)
+        stage.loadViewIfNeeded()
+        let participant: any MediaStageDrainParticipant = stage
+        let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[pane] })
+        driver.withOwner {
+            $0.nativeHostAttached = true
+            $0.deferActiveMediaOpen = true
+        }
+        func target(_ work: String, _ file: String) -> MediaOpenTarget {
+            MediaOpenTarget(
+                sessionId: "source", queryGeneration: 7, rowId: work, title: file,
+                workId: work, artifactId: file, bindingId: file, fileId: file,
+                expectedHash: "hash-\(file)", expectedSize: 100, aliasOccurrence: nil, mediaKind: .image
+            )
+        }
+        let binding = target("x", "single").asPaneBinding
+        let media = try UiJson.decode(JSONValue.self, from: UiJson.encode(binding))
+        let envelope = try workspace.withOwner { state in
+            let open = state.receipts.issue(JSONValue.object([
+                "kind": .string("open_media_in_pane"), "pane_id": .string(pane),
+                "tab_id": .string("tab-main"), "media": media,
+            ]))
+            state.queue.append(open)
+            state.receipts.pendingRevision += 1
+            state.revision += 1
+            return try workspace.makeSnapshot(s: state)
+        }
+        workspace.publish(envelope)
+        try await eventually {
+            host.mediaStageSnapshot(for: pane)?.currentTarget?.asPaneBinding == binding
+                && driver.withOwner { $0.sequence == .flat(items: [binding.workspaceTarget(tabId: "tab-main")]) }
+        }
+
+        let second = target("a", "second")
+        let third = target("b", "third")
+        let sequence = MediaSequence.works(groups: [
+            WorkMediaGroup(workId: "a", title: "A", rating100: nil, members: [target("a", "first"), second]),
+            WorkMediaGroup(workId: "b", title: "B", rating100: nil, members: [third]),
+        ])
+        await participant.openMediaSequenceFromWorkspace(sequence, groupIndex: 0, memberIndex: 1, tabId: "tab-main")
+        XCTAssertEqual(driver.withOwner { $0.sequence }, sequence)
+        XCTAssertEqual(host.mediaStageSnapshot(for: pane)?.currentTarget, second)
+        let next = await host.dispatchMediaStage(paneId: pane, .navigateNextItem)
+        XCTAssertEqual(next?.currentTarget, third)
+
+        host.retainMediaParticipantForRetirement(paneId: pane, participant: participant)
+        let report = await host.closeAll()
+        self.host = nil
+        XCTAssertTrue(report.clean, "\(report.errors)")
+        XCTAssertEqual(driver.completedReplies, ["audio_stopped", "surfaces_released", "backend_closed"])
+        XCTAssertEqual(driver.withOwner { $0.closeCalls }, 1)
+    }
+
     func testMediaCloseCancelsAndAwaitsInFlightAttachTaskBeforeAwaitBackendClose() async throws {
         let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
         let host = try UiHostController(appDriver: app)
@@ -9742,7 +9801,10 @@ extension WorkspaceUIKitContracts {
             func stopAudioTrackImmediately() async {}
             func pauseMediaFromWorkspace() {}
             func resumeMediaFromWorkspace(positionMs: UInt64) {}
-            func openMediaBindingFromWorkspace(_ binding: MediaPaneBinding, tabId: String) {}
+            func openMediaSequenceFromWorkspace(_ sequence: MediaSequence, groupIndex: Int, memberIndex: Int, tabId: String) async {
+                XCTFail("A retiring audio participant must not receive a new sequence")
+            }
+            func receiveMediaDrainProgress(pendingWork: [PendingMediaStageWork]) {}
             func detachProtectedMediaForAuthRevocation() {}
             func beginMediaClose() {}
             func finishMediaClose() -> [String] { [] }
