@@ -681,297 +681,306 @@ impl Catalog<'_> {
             .and_then(Value::as_i64);
 
         if let Some(existing_target_entry) = target_artifacts.entries.first() {
-            // Branch 3: canonical target Artifact already exists -> merge locations,
-            // unique variants (by variant_key), and user curation, then retire old local shell.
-            if existing_target_entry.item.id == request.source_artifact_id {
-                return Ok(PromotionOutcome::Conflict {
-                    reason: "source artifact already holds the target canonical identity".into(),
-                });
-            }
-            let target_artifact = self
-                .library
-                .get(existing_target_entry.item.id.clone())
-                .await?;
-            let target_parents = self
-                .parents_all(&target_artifact.summary.id, WORK_ARTIFACT_RELATION)
-                .await?;
-            let expected_work_key = work_ext.key()?;
-            let parent_work_entry = match target_parents.as_slice() {
-                [entry] => entry,
-                [] => {
-                    return Err(ConnectError::failed_precondition(
-                        "existing canonical artifact has no parent work",
-                    ));
-                }
-                _ => {
+            // Keep the merge state off the new-publication path. The latter polls
+            // author and tag lookups deep inside an enrichment transaction.
+            let merge = async {
+                // Branch 3: canonical target Artifact already exists -> merge locations,
+                // unique variants (by variant_key), and user curation, then retire old local shell.
+                if existing_target_entry.item.id == request.source_artifact_id {
                     return Ok(PromotionOutcome::Conflict {
-                        reason: "existing canonical artifact has ambiguous multiple parent works"
+                        reason: "source artifact already holds the target canonical identity"
                             .into(),
                     });
                 }
-            };
-            let target_work_id = parent_work_entry.item.id.clone();
-            if let Some(lookup_entry) = target_works.entries.first()
-                && lookup_entry.item.id != target_work_id
-            {
-                return Ok(PromotionOutcome::Conflict {
-                    reason: "existing canonical artifact parent work conflicts with target work"
-                        .into(),
-                });
-            }
-            if let Some(retained) = &retained_work
-                && retained.summary.id != target_work_id
-            {
-                return Ok(PromotionOutcome::Conflict {
-                    reason: "retained work conflicts with existing canonical target work".into(),
-                });
-            }
-            let target_work = self.library.get(target_work_id.clone()).await?;
-            if !target_work.summary.alive
-                || !target_work.summary.types.iter().any(|ty| ty == WORK_TYPE)
-                || target_work
-                    .properties
-                    .get(EXTERNAL_ID_PROPERTY)
-                    .and_then(Value::as_str)
-                    != Some(expected_work_key.as_str())
-            {
-                return Ok(PromotionOutcome::Conflict {
-                    reason:
-                        "existing canonical artifact parent work does not match requested target work"
-                            .into(),
-                });
-            }
-            let target_reps = self
-                .children_all(&target_artifact.summary.id, ARTIFACT_FILE_RELATION)
-                .await?;
-            let target_locations = self
-                .children_all(&target_artifact.summary.id, LOCATED_AT_RELATION)
-                .await?;
-            let target_work_tags = self
-                .children_all(&target_work_id, WORK_TAG_RELATION)
-                .await?;
-            let target_artifact_tags = self
-                .children_all(&target_artifact.summary.id, WORK_TAG_RELATION)
-                .await?;
-
-            // Map existing target variants by variant_key for conflict check.
-            let mut merged_variants: BTreeMap<String, (String, Option<(String, u64)>)> =
-                BTreeMap::new();
-            let mut target_has_preferred = false;
-            for entry in &target_reps {
-                let Some(edge) = &entry.edge else {
-                    continue;
+                let target_artifact = self
+                    .library
+                    .get(existing_target_entry.item.id.clone())
+                    .await?;
+                let target_parents = self
+                    .parents_all(&target_artifact.summary.id, WORK_ARTIFACT_RELATION)
+                    .await?;
+                let expected_work_key = work_ext.key()?;
+                let parent_work_entry = match target_parents.as_slice() {
+                    [entry] => entry,
+                    [] => {
+                        return Err(ConnectError::failed_precondition(
+                            "existing canonical artifact has no parent work",
+                        ));
+                    }
+                    _ => {
+                        return Ok(PromotionOutcome::Conflict {
+                            reason:
+                                "existing canonical artifact has ambiguous multiple parent works"
+                                    .into(),
+                        });
+                    }
                 };
-                if edge_is_preferred(edge) {
-                    target_has_preferred = true;
+                let target_work_id = parent_work_entry.item.id.clone();
+                if let Some(lookup_entry) = target_works.entries.first()
+                    && lookup_entry.item.id != target_work_id
+                {
+                    return Ok(PromotionOutcome::Conflict {
+                        reason:
+                            "existing canonical artifact parent work conflicts with target work"
+                                .into(),
+                    });
                 }
-                let file_sig = entry.item.file.as_ref().map(|f| (f.hash.clone(), f.size));
-                merged_variants.insert(
-                    edge_variant_key(edge).to_owned(),
-                    (entry.item.id.clone(), file_sig),
-                );
-            }
+                if let Some(retained) = &retained_work
+                    && retained.summary.id != target_work_id
+                {
+                    return Ok(PromotionOutcome::Conflict {
+                        reason: "retained work conflicts with existing canonical target work"
+                            .into(),
+                    });
+                }
+                let target_work = self.library.get(target_work_id.clone()).await?;
+                if !target_work.summary.alive
+                    || !target_work.summary.types.iter().any(|ty| ty == WORK_TYPE)
+                    || target_work
+                        .properties
+                        .get(EXTERNAL_ID_PROPERTY)
+                        .and_then(Value::as_str)
+                        != Some(expected_work_key.as_str())
+                {
+                    return Ok(PromotionOutcome::Conflict {
+                        reason:
+                            "existing canonical artifact parent work does not match requested target work"
+                                .into(),
+                    });
+                }
+                let target_reps = self
+                    .children_all(&target_artifact.summary.id, ARTIFACT_FILE_RELATION)
+                    .await?;
+                let target_locations = self
+                    .children_all(&target_artifact.summary.id, LOCATED_AT_RELATION)
+                    .await?;
+                let target_work_tags = self
+                    .children_all(&target_work_id, WORK_TAG_RELATION)
+                    .await?;
+                let target_artifact_tags = self
+                    .children_all(&target_artifact.summary.id, WORK_TAG_RELATION)
+                    .await?;
 
-            let mut mutations = Vec::new();
-            let mut added_variants = Vec::new();
-            let mut created_binding_temps = Vec::new();
-            let mut transferred_file_ids = BTreeSet::new();
-            for binding in &resolved_bindings {
-                let entry = rep_by_edge_id
-                    .get(binding.source_binding_edge_id.as_str())
-                    .copied()
-                    .ok_or_else(|| {
-                        ConnectError::internal("missing resolved promotion representation")
-                    })?;
-                let Some(edge) = &entry.edge else {
-                    continue;
-                };
-                let variant = binding.target_variant_key.as_str();
-                let src_sig = entry.item.file.as_ref().map(|f| (f.hash.clone(), f.size));
-                if let Some((existing_file_id, existing_sig)) = merged_variants.get(variant) {
-                    if *existing_sig != src_sig {
+                // Map existing target variants by variant_key for conflict check.
+                let mut merged_variants: BTreeMap<String, (String, Option<(String, u64)>)> =
+                    BTreeMap::new();
+                let mut target_has_preferred = false;
+                for entry in &target_reps {
+                    let Some(edge) = &entry.edge else {
+                        continue;
+                    };
+                    if edge_is_preferred(edge) {
+                        target_has_preferred = true;
+                    }
+                    let file_sig = entry.item.file.as_ref().map(|f| (f.hash.clone(), f.size));
+                    merged_variants.insert(
+                        edge_variant_key(edge).to_owned(),
+                        (entry.item.id.clone(), file_sig),
+                    );
+                }
+
+                let mut mutations = Vec::new();
+                let mut added_variants = Vec::new();
+                let mut created_binding_temps = Vec::new();
+                let mut transferred_file_ids = BTreeSet::new();
+                for binding in &resolved_bindings {
+                    let entry = rep_by_edge_id
+                        .get(binding.source_binding_edge_id.as_str())
+                        .copied()
+                        .ok_or_else(|| {
+                            ConnectError::internal("missing resolved promotion representation")
+                        })?;
+                    let Some(edge) = &entry.edge else {
+                        continue;
+                    };
+                    let variant = binding.target_variant_key.as_str();
+                    let src_sig = entry.item.file.as_ref().map(|f| (f.hash.clone(), f.size));
+                    if let Some((existing_file_id, existing_sig)) = merged_variants.get(variant) {
+                        if *existing_sig != src_sig {
+                            return Ok(PromotionOutcome::Conflict {
+                                reason: format!(
+                                    "conflicting file bytes for variant '{variant}' during promotion"
+                                ),
+                            });
+                        }
+                        // Duplicate variant pointing to identical bytes is deduplicated cleanly;
+                        // if intra-source duplicate points to a distinct File with different bytes
+                        // it was rejected above.
+                        let _ = existing_file_id;
+                        continue;
+                    }
+                    if !transferred_file_ids.insert(entry.item.id.clone()) {
                         return Ok(PromotionOutcome::Conflict {
                             reason: format!(
-                                "conflicting file bytes for variant '{variant}' during promotion"
+                                "file '{}' cannot be bound under multiple variants during promotion",
+                                entry.item.id
                             ),
                         });
                     }
-                    // Duplicate variant pointing to identical bytes is deduplicated cleanly;
-                    // if intra-source duplicate points to a distinct File with different bytes
-                    // it was rejected above.
-                    let _ = existing_file_id;
-                    continue;
-                }
-                if !transferred_file_ids.insert(entry.item.id.clone()) {
-                    return Ok(PromotionOutcome::Conflict {
-                        reason: format!(
-                            "file '{}' cannot be bound under multiple variants during promotion",
-                            entry.item.id
-                        ),
+                    merged_variants.insert(variant.to_owned(), (entry.item.id.clone(), src_sig));
+                    let target_file = self.library.get(entry.item.id.clone()).await?;
+                    let target_file_ext = identity::file_external_id(&member_ext, variant)?;
+                    let target_file_key = target_file_ext.key()?;
+                    if let Err(err) = transfer_promoted_file_claim(
+                        &target_file,
+                        &target_file_key,
+                        &allowed_transfer_file_keys,
+                        &mut mutations,
+                    ) {
+                        return Ok(PromotionOutcome::Conflict {
+                            reason: err.to_string(),
+                        });
+                    }
+                    let mut props = edge.properties.clone();
+                    props.insert(facts::VARIANT_KEY.into(), variant.into());
+                    let make_preferred = !target_has_preferred && edge_is_preferred(edge);
+                    if make_preferred {
+                        target_has_preferred = true;
+                    }
+                    props.insert(facts::IS_PREFERRED.into(), make_preferred.into());
+                    let temp_id = format!("promote-rep-{}", mutations.len());
+                    created_binding_temps.push(temp_id.clone());
+                    mutations.push(ItemMutation::Link {
+                        temp_id,
+                        parent: ItemRef::Id(target_artifact.summary.id.clone()),
+                        child: ItemRef::Id(entry.item.id.clone()),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                        types: Vec::new(),
+                        name: edge.name.clone(),
+                        properties: props,
+                        order: ItemOrderTarget::End,
                     });
+                    added_variants.push(variant.to_owned());
                 }
-                merged_variants.insert(variant.to_owned(), (entry.item.id.clone(), src_sig));
-                let target_file = self.library.get(entry.item.id.clone()).await?;
-                let target_file_ext = identity::file_external_id(&member_ext, variant)?;
-                let target_file_key = target_file_ext.key()?;
-                if let Err(err) = transfer_promoted_file_claim(
-                    &target_file,
-                    &target_file_key,
-                    &allowed_transfer_file_keys,
-                    &mut mutations,
-                ) {
-                    return Ok(PromotionOutcome::Conflict {
-                        reason: err.to_string(),
-                    });
-                }
-                let mut props = edge.properties.clone();
-                props.insert(facts::VARIANT_KEY.into(), variant.into());
-                let make_preferred = !target_has_preferred && edge_is_preferred(edge);
-                if make_preferred {
-                    target_has_preferred = true;
-                }
-                props.insert(facts::IS_PREFERRED.into(), make_preferred.into());
-                let temp_id = format!("promote-rep-{}", mutations.len());
-                created_binding_temps.push(temp_id.clone());
-                mutations.push(ItemMutation::Link {
-                    temp_id,
-                    parent: ItemRef::Id(target_artifact.summary.id.clone()),
-                    child: ItemRef::Id(entry.item.id.clone()),
-                    relation: ARTIFACT_FILE_RELATION.into(),
-                    types: Vec::new(),
-                    name: edge.name.clone(),
-                    properties: props,
-                    order: ItemOrderTarget::End,
-                });
-                added_variants.push(variant.to_owned());
-            }
 
-            let existing_loc_ids: BTreeSet<_> = target_locations
-                .iter()
-                .map(|entry| entry.item.id.as_str())
-                .collect();
-            let mut added_locations = 0;
-            for loc in &source_locations {
-                if existing_loc_ids.contains(loc.item.id.as_str()) {
-                    continue;
-                }
-                let props = loc
-                    .edge
-                    .as_ref()
-                    .map(|edge| edge.properties.clone())
-                    .unwrap_or_default();
-                mutations.push(ItemMutation::Link {
-                    temp_id: format!("promote-loc-{}", mutations.len()),
-                    parent: ItemRef::Id(target_artifact.summary.id.clone()),
-                    child: ItemRef::Id(loc.item.id.clone()),
-                    relation: LOCATED_AT_RELATION.into(),
-                    types: Vec::new(),
-                    name: loc
+                let existing_loc_ids: BTreeSet<_> = target_locations
+                    .iter()
+                    .map(|entry| entry.item.id.as_str())
+                    .collect();
+                let mut added_locations = 0;
+                for loc in &source_locations {
+                    if existing_loc_ids.contains(loc.item.id.as_str()) {
+                        continue;
+                    }
+                    let props = loc
                         .edge
                         .as_ref()
-                        .map(|edge| edge.name.clone())
-                        .unwrap_or_default(),
-                    properties: props,
-                    order: ItemOrderTarget::End,
-                });
-                added_locations += 1;
-            }
+                        .map(|edge| edge.properties.clone())
+                        .unwrap_or_default();
+                    mutations.push(ItemMutation::Link {
+                        temp_id: format!("promote-loc-{}", mutations.len()),
+                        parent: ItemRef::Id(target_artifact.summary.id.clone()),
+                        child: ItemRef::Id(loc.item.id.clone()),
+                        relation: LOCATED_AT_RELATION.into(),
+                        types: Vec::new(),
+                        name: loc
+                            .edge
+                            .as_ref()
+                            .map(|edge| edge.name.clone())
+                            .unwrap_or_default(),
+                        properties: props,
+                        order: ItemOrderTarget::End,
+                    });
+                    added_locations += 1;
+                }
 
-            // Merge user curation (rating100, user_note, tags), reporting non-empty conflicts.
-            if let Err(reason) =
-                carry_curation_properties(&source_artifact, &target_artifact, &mut mutations)
-            {
-                return Ok(PromotionOutcome::Conflict { reason });
-            }
-            if let Some(src_work) = &source_work
-                && let Err(reason) =
-                    carry_curation_properties(src_work, &target_work, &mut mutations)
-            {
-                return Ok(PromotionOutcome::Conflict { reason });
-            }
-            carry_tags(
-                &source_artifact_tags,
-                &target_artifact_tags,
-                &ItemRef::Id(target_artifact.summary.id.clone()),
-                &mut mutations,
-            );
-            carry_tags(
-                &source_work_tags,
-                &target_work_tags,
-                &ItemRef::Id(target_work_id.clone()),
-                &mut mutations,
-            );
+                // Merge user curation (rating100, user_note, tags), reporting non-empty conflicts.
+                if let Err(reason) =
+                    carry_curation_properties(&source_artifact, &target_artifact, &mut mutations)
+                {
+                    return Ok(PromotionOutcome::Conflict { reason });
+                }
+                if let Some(src_work) = &source_work
+                    && let Err(reason) =
+                        carry_curation_properties(src_work, &target_work, &mut mutations)
+                {
+                    return Ok(PromotionOutcome::Conflict { reason });
+                }
+                carry_tags(
+                    &source_artifact_tags,
+                    &target_artifact_tags,
+                    &ItemRef::Id(target_artifact.summary.id.clone()),
+                    &mut mutations,
+                );
+                carry_tags(
+                    &source_work_tags,
+                    &target_work_tags,
+                    &ItemRef::Id(target_work_id.clone()),
+                    &mut mutations,
+                );
 
-            // Unlink retired local binding and location edges explicitly before deleting
-            // the local shell so retired bindings never pin File bytes or locations.
-            for edge_id in &retired_binding_edge_ids {
-                mutations.push(ItemMutation::Unlink {
-                    edge_id: edge_id.clone(),
-                });
-            }
-            for edge_id in &retired_location_edge_ids {
-                mutations.push(ItemMutation::Unlink {
-                    edge_id: edge_id.clone(),
-                });
-            }
-            mutations.push(ItemMutation::Delete {
-                item: ItemRef::Id(request.source_artifact_id.to_owned()),
-            });
-            let retired_work_id = if retire_source_work
-                && source_work
-                    .as_ref()
-                    .is_some_and(|w| w.summary.id != target_work_id)
-            {
-                let id = source_work.as_ref().unwrap().summary.id.clone();
+                // Unlink retired local binding and location edges explicitly before deleting
+                // the local shell so retired bindings never pin File bytes or locations.
+                for edge_id in &retired_binding_edge_ids {
+                    mutations.push(ItemMutation::Unlink {
+                        edge_id: edge_id.clone(),
+                    });
+                }
+                for edge_id in &retired_location_edge_ids {
+                    mutations.push(ItemMutation::Unlink {
+                        edge_id: edge_id.clone(),
+                    });
+                }
                 mutations.push(ItemMutation::Delete {
-                    item: ItemRef::Id(id.clone()),
+                    item: ItemRef::Id(request.source_artifact_id.to_owned()),
                 });
-                Some(id)
-            } else {
-                None
-            };
+                let retired_work_id = if retire_source_work
+                    && source_work
+                        .as_ref()
+                        .is_some_and(|w| w.summary.id != target_work_id)
+                {
+                    let id = source_work.as_ref().unwrap().summary.id.clone();
+                    mutations.push(ItemMutation::Delete {
+                        item: ItemRef::Id(id.clone()),
+                    });
+                    Some(id)
+                } else {
+                    None
+                };
 
-            // Claim transfers and retirement must share the caller's single OCC fence.
-            ChangeSummaryBudget::require_atomic(
-                &mutations,
-                &[
-                    (target_work_id.clone(), target_work.properties),
-                    (
-                        target_artifact.summary.id.clone(),
-                        target_artifact.properties,
-                    ),
-                ]
-                .into(),
-            )?;
-            let payload = serde_json::to_vec(&(&request.expected_version, &mutations))
-                .map_err(|_| ConnectError::internal("invalid promotion merge command"))?;
-            let command = format!("trove:catalog:promote:{}", blake3::hash(&payload));
-            let result = Box::pin(self.library.apply(
-                command,
-                Some(request.expected_version),
-                mutations,
-            ))
-            .await?;
-            if !result.receipt.applied || !result.receipt.durable {
-                return Err(ConnectError::failed_precondition(
-                    "promotion merge was not applied",
-                ));
-            }
-            let mut created_binding_edge_ids: Vec<String> = created_binding_temps
-                .iter()
-                .filter_map(|temp| result.created_edges.get(temp).cloned())
-                .collect();
-            created_binding_edge_ids.sort();
-            return Ok(PromotionOutcome::MergedIntoExisting {
-                work_id: target_work_id,
-                artifact_id: target_artifact.summary.id,
-                retired_artifact_id: request.source_artifact_id.to_owned(),
-                retired_work_id,
-                retired_binding_edge_ids,
-                created_binding_edge_ids,
-                added_variants,
-                added_locations,
-            });
+                // Claim transfers and retirement must share the caller's single OCC fence.
+                ChangeSummaryBudget::require_atomic(
+                    &mutations,
+                    &[
+                        (target_work_id.clone(), target_work.properties),
+                        (
+                            target_artifact.summary.id.clone(),
+                            target_artifact.properties,
+                        ),
+                    ]
+                    .into(),
+                )?;
+                let payload = serde_json::to_vec(&(&request.expected_version, &mutations))
+                    .map_err(|_| ConnectError::internal("invalid promotion merge command"))?;
+                let command = format!("trove:catalog:promote:{}", blake3::hash(&payload));
+                let result = Box::pin(self.library.apply(
+                    command,
+                    Some(request.expected_version),
+                    mutations,
+                ))
+                .await?;
+                if !result.receipt.applied || !result.receipt.durable {
+                    return Err(ConnectError::failed_precondition(
+                        "promotion merge was not applied",
+                    ));
+                }
+                let mut created_binding_edge_ids: Vec<String> = created_binding_temps
+                    .iter()
+                    .filter_map(|temp| result.created_edges.get(temp).cloned())
+                    .collect();
+                created_binding_edge_ids.sort();
+                Ok(PromotionOutcome::MergedIntoExisting {
+                    work_id: target_work_id,
+                    artifact_id: target_artifact.summary.id,
+                    retired_artifact_id: request.source_artifact_id.to_owned(),
+                    retired_work_id,
+                    retired_binding_edge_ids,
+                    created_binding_edge_ids,
+                    added_variants,
+                    added_locations,
+                })
+            };
+            return Box::pin(merge).await;
         }
 
         // Branch 2: canonical target Artifact does not exist yet -> each resolved
