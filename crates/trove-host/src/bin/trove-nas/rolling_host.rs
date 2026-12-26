@@ -1604,6 +1604,14 @@ impl RollingController {
             }
         }
 
+        // Reacquiring our own lease succeeds, but PromoteGuard must never
+        // release a lock retained by an incomplete demotion.
+        if prev_role == HostRole::Demoted && self.layout.holds_exclusive() {
+            return Err(ConnectError::failed_precondition(
+                "finish demotion before promoting a host that retained its lock",
+            ));
+        }
+
         // Step 1: Strict non-blocking old-writer proof via `<data_root>/host.lock`.
         let layout_for_lock = self.layout.clone();
         match tokio::task::spawn_blocking(move || layout_for_lock.acquire_exclusive())
