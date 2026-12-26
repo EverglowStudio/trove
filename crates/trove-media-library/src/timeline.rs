@@ -168,6 +168,21 @@ impl Timeline {
         Ok(())
     }
 
+    /// A background match must not reset a user-selected track or its offset.
+    pub fn add_match(&mut self, track: Track) -> Result<bool> {
+        self.check_clip(&track.clip_id)?;
+        if self
+            .saved
+            .tracks
+            .iter()
+            .any(|t| t.source_id == track.source_id)
+        {
+            return Ok(false);
+        }
+        self.set_track(track, 0)?;
+        Ok(true)
+    }
+
     /// Positive offsets delay comments. Negative targets are omitted rather
     /// than clamped into a burst at zero. Invalid updates leave old tracks intact.
     pub fn set_track(&mut self, mut track: Track, offset_us: i64) -> Result<()> {

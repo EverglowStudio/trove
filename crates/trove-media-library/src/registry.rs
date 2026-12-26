@@ -80,6 +80,7 @@ impl Repository {
 
 pub enum Trial {
     Catalog,
+    Search(String),
     WebDav,
     Metadata(Box<MetadataLookupKey>),
 }
@@ -111,6 +112,7 @@ impl Slot {
         }
         let result = match trial {
             Trial::Catalog => next.catalog("", None).await.map(drop),
+            Trial::Search(title) => next.catalog(&title, None).await.map(drop),
             Trial::WebDav => next.dav_list("").await.map(drop),
             Trial::Metadata(key) => next.lookup(*key).await.map(drop),
         };

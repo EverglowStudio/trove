@@ -71,6 +71,7 @@ struct Entry {
     season: Option<String>,
     cut: Option<String>,
     episode: Option<String>,
+    timeline_key: Option<String>,
     source_url: Option<String>,
     stream: Option<String>,
     subtitle: Option<String>,
@@ -86,6 +87,7 @@ pub struct Episode {
     season: String,
     cut: String,
     episode: String,
+    timeline_key: Option<String>,
     stream: Option<Url>,
     subtitle: Option<Url>,
     danmaku: Option<Url>,
@@ -119,6 +121,12 @@ impl Opened {
 }
 
 impl Episode {
+    /// Both plugins must supply the same namespaced edition and time base.
+    /// Provider-local episode numbers and titles do not establish a match.
+    pub fn same_timeline(&self, other: &Self) -> bool {
+        self.timeline_key.is_some() && self.timeline_key == other.timeline_key
+    }
+
     pub async fn subtitle(&self) -> Result<Option<String>> {
         let Some(url) = self.subtitle.as_ref() else {
             return Ok(None);
@@ -379,7 +387,13 @@ impl Source {
             {
                 return Err(Error::Invalid);
             }
+            if row.timeline_key.as_deref().is_some_and(|key| {
+                !public_id(key) || key.split(':').count() < 3 || key.split(':').any(str::is_empty)
+            }) {
+                return Err(Error::Invalid);
+            }
             items.push(Episode {
+                timeline_key: row.timeline_key,
                 work: row.work.unwrap_or_else(|| row.key.clone()),
                 season: row.season.unwrap_or_else(|| "default".into()),
                 episode: row.episode.unwrap_or_else(|| row.key.clone()),
