@@ -3408,17 +3408,18 @@ impl Catalog<'_> {
         allowed_transfer_file_keys: &BTreeSet<String>,
         variant_key_override: Option<&str>,
     ) -> Result<PublicationPlan, ConnectError> {
-        let (_, plan) = self
-            .plan_publication_resolved_with_file_transfers(
-                provider,
-                publication,
-                metadata,
-                retained_work,
-                None,
-                allowed_transfer_file_keys,
-                variant_key_override,
-            )
-            .await?;
+        // Promotion can already be nested under a full enrichment apply.
+        // Keep the publication planner out of the caller's future.
+        let (_, plan) = Box::pin(self.plan_publication_resolved_with_file_transfers(
+            provider,
+            publication,
+            metadata,
+            retained_work,
+            None,
+            allowed_transfer_file_keys,
+            variant_key_override,
+        ))
+        .await?;
         Ok(plan)
     }
 
