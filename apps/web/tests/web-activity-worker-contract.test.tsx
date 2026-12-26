@@ -72,6 +72,7 @@ import {
 } from "../src/worker/command-journal.ts";
 import {
   createInMemoryWorkerTransport,
+  createWebTroveHostClient,
   TroveUiWorkerClient,
   WorkerRpcError,
 } from "../src/worker/client.ts";
@@ -2215,27 +2216,61 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
     const { transport } = createInMemoryWorkerTransport(backend);
     const client = new TroveUiWorkerClient(transport);
 
-    const render = mountReact(<WebWorkspaceView client={client} />);
-    const openActivityTab = async () => {
+    // Observe the actual promise discarded by the sidebar click handler.
+    const hostClient = createWebTroveHostClient({ client });
+    const dispatch = hostClient.dispatchWorkspace;
+    let navigation: Promise<void> | undefined;
+    hostClient.dispatchWorkspace = (intent) => {
+      navigation = dispatch(intent);
+      return navigation;
+    };
+
+    // Without a coordinator the shell has no selected tab. Exercise the panel
+    // directly against the same live worker stores in those two states.
+    const workspace = (showUnavailablePanel = false) => (
+      <>
+        <WebWorkspaceView client={client} hostClient={hostClient} />
+        {showUnavailablePanel && (
+          <JobsActivityPanel
+            store={client.activityStore}
+            connection={client.connectionStore.getSnapshot()}
+            canControlJobs={client.capabilitiesStore.getSnapshot().canControlJobs}
+            onIntent={(intent) => void client.dispatchActivity(intent)}
+          />
+        )}
+      </>
+    );
+    const render = mountReact(workspace());
+    const openActivityTab = async (connected = true) => {
       const jobsNav = render.container.querySelector('[data-testid="sidebar-fixed-jobs"]');
       expect(jobsNav).not.toBeNull();
       await act(async () => {
+        navigation = undefined;
         fireEvent(jobsNav!, "click");
+        expect(navigation).toBeDefined();
+        if (connected) {
+          await navigation;
+        } else {
+          await expect(navigation).rejects.toMatchObject({ code: "failed_precondition" });
+        }
         await flushMicrotasks(12);
       });
     };
     try {
       // 1. Disconnected
-      await openActivityTab();
+      await openActivityTab(false);
+      expect(render.container.querySelector('[data-status="Offline"]')).not.toBeNull();
+      render.rerender(workspace(true));
+      expect(client.workspaceStore.getSnapshot().active_fixed_entry).toBeNull();
       expect(
         render.container.querySelector('[data-testid="jobs-activity-unavailable"]')?.getAttribute(
           "data-unavailable-reason-code",
         ),
       ).toBe("disconnected");
       expect(render.container.querySelector('[data-testid="activity-refresh-button"]')?.disabled).toBe(true);
-      expect(render.container.querySelector('[data-status="Offline"]')).not.toBeNull();
 
       // 2. OPFS-only
+      render.rerender(workspace());
       await act(async () => {
         await client.connectOpfsLocal({ workspaceId: "ws-opfs", storageKey: "opfs-k" });
         await flushMicrotasks(12);
@@ -2313,6 +2348,9 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
       });
       expect(client.viewStore.getSnapshot().rows).toHaveLength(1);
 
+      await openActivityTab();
+      expect(client.workspaceStore.getSnapshot().active_fixed_entry).toBe("jobs");
+
       // This immediate 401 invalidates the route before its acknowledgement.
       // No old-owner decision may be delivered after all domains were cleared.
       const decisions: (string | null)[] = [];
@@ -2327,7 +2365,7 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
         }, decision => decisions.push(decision))).rejects.toMatchObject({ code: "cancelled" });
         await flushMicrotasks(24);
       });
-      await openActivityTab();
+      expect(client.workspaceStore.getSnapshot().active_fixed_entry).toBeNull();
       expect(mgmtCalls).toBeGreaterThan(callsBefore);
       expect(decisions).toEqual([]);
 
@@ -2339,6 +2377,14 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
         reason_code: "unauthorized",
       });
       expect(render.container.querySelector('[data-status="Unauthorized"]')).not.toBeNull();
+      await openActivityTab(false);
+      expect(client.workspaceStore.getSnapshot().active_fixed_entry).toBeNull();
+      render.rerender(workspace(true));
+      expect(
+        render.container.querySelector('[data-testid="jobs-activity-unavailable"]')?.getAttribute(
+          "data-unavailable-reason-code",
+        ),
+      ).toBe("unauthorized");
       expect(render.container.querySelector('[data-testid="activity-refresh-button"]')?.disabled).toBe(true);
     } finally {
       render.cleanup();
