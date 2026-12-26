@@ -112,6 +112,17 @@ fn samples(kinds: &[&str]) -> Samples {
     Samples { objects, luma }
 }
 
+// A seek or decoder teardown can cancel a range while the server is
+// receiving its headers or writing the response. Keep serving the next AVIO.
+fn connected<T>(result: std::io::Result<T>) -> Option<T> {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    match result {
+        Ok(value) => Some(value),
+        Err(e) if matches!(e.kind(), BrokenPipe | ConnectionAborted | ConnectionReset) => None,
+        Err(e) => panic!("fixture socket: {e}"),
+    }
+}
+
 async fn serve(objects: BTreeMap<String, Object>) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -135,11 +146,14 @@ async fn serve(objects: BTreeMap<String, Object>) -> Server {
             let mut socket = BufReader::new(socket);
             let mut request = String::new();
             while !request.ends_with("\r\n\r\n") && request.len() < 16384 {
-                if socket.read_line(&mut request).await.unwrap() == 0 {
+                if matches!(
+                    connected(socket.read_line(&mut request).await),
+                    None | Some(0)
+                ) {
                     break;
                 }
             }
-            if request.is_empty() {
+            if !request.ends_with("\r\n\r\n") {
                 continue;
             }
             let path = request.split_ascii_whitespace().nth(1).unwrap();
@@ -186,8 +200,9 @@ async fn serve(objects: BTreeMap<String, Object>) -> Server {
                 body.len()
             );
             let stream = socket.get_mut();
-            stream.write_all(head.as_bytes()).await.unwrap();
-            stream.write_all(body).await.unwrap();
+            if connected(stream.write_all(head.as_bytes()).await).is_some() {
+                let _ = connected(stream.write_all(body).await);
+            }
         }
     });
     Server {
@@ -321,6 +336,68 @@ async fn hls_transport_parity() {
         }
         assert_eq!(a.close, weft_media::MediaCloseResult::default());
         assert_eq!(b.close, weft_media::MediaCloseResult::default());
+    }
+    source.disable().await;
+}
+
+// Exercise the actual offscreen Metal presenter. The audio gain applies only
+// to this player, before opening any media. The system output is unchanged.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hls_presenter_seek() {
+    use tokio::time::{sleep, timeout};
+    use weft_liberika::live::{Observations, Player, Sidecars};
+    use weft_media::{MediaCommand, MediaPhase};
+
+    async fn first_frame(player: &Player, generation: u64) -> Observations {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let sample = player.observations();
+                if sample.generation == generation && sample.frames > 0 {
+                    return sample;
+                }
+                player.draw(640, 360, 1., 1. / 60.).unwrap();
+                sleep(Duration::from_millis(12)).await;
+            }
+        })
+        .await
+        .expect("no presented frame for the requested generation")
+    }
+
+    let Samples { objects, .. } = tokio::task::spawn_blocking(|| samples(&["mpegts", "fmp4"]))
+        .await
+        .unwrap();
+    let server = serve(objects).await;
+    let source = server.approve(Package::parse(&template(&server.base, false), None).unwrap());
+    let page = source.catalog("", None).await.unwrap();
+    assert_eq!(page.items.len(), 4);
+    for entry in page.items {
+        let session = entry.open().await.unwrap().session;
+        let player = Player::attach(session.clone(), 640, 360, 1., Sidecars::default()).unwrap();
+        timeout(Duration::from_secs(5), player.set_audio(true, 0.))
+            .await
+            .unwrap()
+            .unwrap();
+        let open = session.command(MediaCommand::Play).unwrap();
+        let mut previous = first_frame(&player, open.generation).await;
+        assert_eq!(session.snapshot().capabilities.unwrap().output, "Metal");
+        for position_us in [6_000_000, 500_000, 6_500_000] {
+            let seek = session.command(MediaCommand::Seek { position_us }).unwrap();
+            let frame = first_frame(&player, seek.generation).await;
+            println!("{} target_us={position_us} {frame:?}", entry.key);
+            assert!(frame.generation > previous.generation);
+            assert!(frame.position_us.abs_diff(position_us) < 100_000);
+            previous = frame;
+        }
+        let close = timeout(Duration::from_secs(5), player.close())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(close, Default::default());
+        sleep(Duration::from_millis(150)).await;
+        let state = session.snapshot();
+        assert_eq!(state.phase, MediaPhase::Closed);
+        assert_eq!(state.budget, Default::default());
     }
     source.disable().await;
 }
