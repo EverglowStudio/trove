@@ -15,6 +15,7 @@ pub use storage::{
     MediaSchedule,
     http::{Download, EpisodeMatch, FeedEntry, HttpFeed},
     refresh::RefreshReport,
+    rss::{LocalRss, RssScope},
 };
 
 const WAIT_MS: i64 = 30 * 60 * 1000;
@@ -290,6 +291,7 @@ impl Slot {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct State {
+    rss: Option<storage::rss::Grant>,
     revision: u64,
     retired: Option<u64>,
     preferences: Option<Preferences>,

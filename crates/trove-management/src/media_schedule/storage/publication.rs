@@ -50,7 +50,10 @@ impl MediaSchedule {
         state: &State,
         item: &SubscriptionItem,
     ) -> Result<()> {
-        self.executor(item)?;
+        self.local_executor(item)?;
+        if source == super::rss::SOURCE {
+            super::rss::authorized(state, item)?;
+        }
         if source != item.subscription.source_provider || state.revision != item.revision {
             return Err(Error::Disabled);
         }
@@ -182,6 +185,13 @@ impl MediaSchedule {
         let authorize = |state: &mut State, item: &SubscriptionItem, _: i64| {
             stopped(stop)?;
             self.authorize_source(&claim.release.source, state, item)?;
+            if !state
+                .preferences
+                .as_ref()
+                .is_some_and(|p| p.includes(claim.target.episode))
+            {
+                return Err(Error::Disabled);
+            }
             if state
                 .slots
                 .get(&key)

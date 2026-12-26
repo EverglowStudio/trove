@@ -3,6 +3,7 @@ pub(super) mod bt;
 pub(super) mod http;
 mod publication;
 pub(super) mod refresh;
+pub(super) mod rss;
 use super::*;
 use sea_orm::{
     ConnectionTrait,
@@ -120,10 +121,17 @@ impl MediaSchedule {
     }
 
     fn executor(&self, item: &SubscriptionItem) -> Result<()> {
+        if item.subscription.config.manual_only {
+            return Err(Error::Disabled);
+        }
+        self.local_executor(item)
+    }
+
+    fn local_executor(&self, item: &SubscriptionItem) -> Result<()> {
         let config = &item.subscription.config;
         if cfg!(target_os = "tvos")
             || !config.enabled
-            || config.manual_only
+            || config.manual_only != (item.subscription.source_provider == rss::SOURCE)
             || config.execution_node_id != self.store.node_id
         {
             return Err(Error::Disabled);

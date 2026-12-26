@@ -157,6 +157,9 @@ impl HttpFeed {
         let interval = s
             .change(|state, item, _| {
                 self.authorized(s, state, item)?;
+                if item.subscription.config.manual_only {
+                    return Err(Error::Disabled);
+                }
                 Ok(Duration::from_secs(
                     item.subscription.config.interval_secs.clamp(1, 900) as u64,
                 ))

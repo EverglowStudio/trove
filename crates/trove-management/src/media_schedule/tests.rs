@@ -993,3 +993,81 @@ async fn refresh_runs_on_catalog_timer_and_drains_on_cancel() {
     drop(s);
     f.close().await;
 }
+
+#[tokio::test]
+async fn local_rss_grant_is_bound_to_endpoint_revision_and_executor() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", dir.path().join("grant.db").display());
+    let f = Fixture::open(&db).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/feed", listener.local_addr().unwrap());
+    let key = LocalRss::approve(
+        &f.store,
+        "media",
+        "Series".into(),
+        url.clone(),
+        RssScope::Season(1),
+    )
+    .await
+    .unwrap();
+    let s = MediaSchedule::open(&f.store, "media", &key).await.unwrap();
+    let prefs = s.preferences().await.unwrap().unwrap();
+    assert!(prefs.includes(episode(1, 1)));
+    assert!(!prefs.includes(episode(2, 1)));
+    assert!(matches!(s.observe(&missing()).await, Err(Error::Disabled)));
+    let probe = dir.path().join("unused");
+    let stop = weft_core::CancellationToken::new();
+    let foreign = HttpFeed::new(
+        &s,
+        "media-rss",
+        format!("{url}/other").parse().unwrap(),
+        dir.path().into(),
+        probe.clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        foreign.poll(&s, &stop).await,
+        Err(Error::Disabled)
+    ));
+    s.set_rss_scope(RssScope::Paused).await.unwrap();
+    drop(s);
+    f.close().await;
+    let f = Fixture::open(&db).await;
+    assert_eq!(
+        key,
+        LocalRss::approve(&f.store, "media", "Series".into(), url, RssScope::All)
+            .await
+            .unwrap()
+    );
+    let rows = LocalRss::list(&f.store, "media").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0].scope, RssScope::Paused));
+    let s = MediaSchedule::open(&f.store, "media", &key).await.unwrap();
+    assert!(matches!(
+        s.refresh_rss(dir.path().into(), probe.clone(), &stop).await,
+        Err(Error::Disabled)
+    ));
+    s.set_rss_scope(RssScope::All).await.unwrap();
+    let library = f.store.library("media").unwrap();
+    let item = library.catalog().subscription(key.clone()).await.unwrap();
+    let mut config = item.subscription.config;
+    config.execution_node_id = "remote".into();
+    library
+        .catalog()
+        .update_subscription(id(), key, item.revision, config, true)
+        .await
+        .unwrap();
+    assert!(LocalRss::list(&f.store, "media").await.unwrap().is_empty());
+    assert!(matches!(
+        s.refresh_rss(dir.path().into(), probe, &stop).await,
+        Err(Error::Disabled)
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    drop(s);
+    drop(library);
+    f.close().await;
+}

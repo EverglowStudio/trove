@@ -75,7 +75,7 @@ pub enum Download {
 fn network(_: reqwest::Error) -> Error {
     Error::Evidence("media HTTP transfer failed")
 }
-fn safe_url(url: &Url) -> bool {
+pub(super) fn safe_url(url: &Url) -> bool {
     url.username().is_empty()
         && url.password().is_none()
         && url.fragment().is_none()
@@ -121,7 +121,13 @@ impl HttpFeed {
         state: &State,
         item: &SubscriptionItem,
     ) -> Result<()> {
-        if self.subscription != item.item_id {
+        if self.subscription != item.item_id
+            || (self.source == super::rss::SOURCE
+                && state
+                    .rss
+                    .as_ref()
+                    .is_none_or(|grant| grant.url != self.url.as_str()))
+        {
             return Err(Error::Disabled);
         }
         s.authorize_source(&self.source, state, item)
