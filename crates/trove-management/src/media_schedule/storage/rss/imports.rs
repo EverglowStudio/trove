@@ -40,9 +40,15 @@ enum Request {
     Failed,
 }
 
+// A wake is only a hint. Each driver rechecks its own ticket under its
+// store's subscription gate, after the editing transaction has finished.
+static GRANTS_CHANGED: Notify = Notify::const_new();
+
 impl Grant {
     pub(super) fn reset_requests(&mut self) {
-        self.manual_imports = None;
+        if self.manual_imports.take().is_some() {
+            GRANTS_CHANGED.notify_waiters();
+        }
         for choice in &mut self.imports {
             choice.ticket = id();
             choice.request = None;
@@ -343,6 +349,7 @@ impl MediaSchedule {
         stop: &CancellationToken,
     ) -> Result<RefreshReport> {
         self.import_ticket = Some(ticket.clone());
+        let mut changed = GRANTS_CHANGED.notified();
         let (url, series, choice) = self
             .change(|state, item, _| {
                 self.authorize_source(SOURCE, state, item)?;
@@ -356,7 +363,9 @@ impl MediaSchedule {
             })
             .await?;
         let feed = HttpFeed::new(&self, SOURCE, url, staging, probe)?;
-        let result = async {
+        let transfer = CancellationToken::new();
+        let run = async {
+            let stop = &transfer;
             self.store
                 .library(&self.workspace)?
                 .media()
@@ -394,8 +403,33 @@ impl MediaSchedule {
                 published: vec![download],
                 ..Default::default()
             })
-        }
-        .await;
+        };
+        let revoked = async {
+            loop {
+                changed.await;
+                changed = GRANTS_CHANGED.notified();
+                if let Err(error) = self
+                    .change(|state, item, _| self.authorize_source(SOURCE, state, item))
+                    .await
+                {
+                    break error;
+                }
+            }
+        };
+        tokio::pin!(run);
+        let result = tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                transfer.cancel();
+                run.await
+            }
+            result = &mut run => result,
+            error = revoked => {
+                transfer.cancel();
+                // Never drop an admitted write or a submitted catalog intent.
+                run.await.map_err(|_| error)
+            }
+        };
         if !stop.is_cancelled()
             && result.is_err()
             && !matches!(result, Err(Error::Closed | Error::Fenced))

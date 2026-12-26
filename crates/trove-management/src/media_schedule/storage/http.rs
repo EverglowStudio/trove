@@ -474,12 +474,16 @@ impl HttpFeed {
             if bytes.len() as u64 != end - offset + 1 {
                 return Err(Error::Evidence("short enclosure range"));
             }
+            let _gate = s.import_write_gate(claim, &key, stop).await?;
             reserve(&self.staging, bytes.len() as u64)?;
             file.write_all(&bytes).await?;
             file.flush().await?;
             offset = end + 1;
         }
-        file.sync_all().await?;
+        {
+            let _gate = s.import_write_gate(claim, &key, stop).await?;
+            file.sync_all().await?;
+        }
         if file.metadata().await?.len() != e.length {
             return Err(Error::Conflict);
         }

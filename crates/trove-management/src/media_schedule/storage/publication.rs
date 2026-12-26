@@ -239,6 +239,27 @@ impl MediaSchedule {
         Ok(Download::Published { file_id, clip_id })
     }
 
+    // A manual grant can be withdrawn while waiting on the network or
+    // verifier. Serialize each durable write with grant edits, so disable
+    // either wins admission or waits for the admitted write to drain.
+    pub(super) async fn import_write_gate(
+        &self,
+        claim: &Claim,
+        key: &str,
+        stop: &CancellationToken,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>> {
+        if self.import_ticket.is_none() {
+            return Ok(None);
+        }
+        let gate = self.store.subscription_gate.lock().await;
+        self.change_locked(|state, item, _| {
+            stopped(stop)?;
+            self.authorize_primary(state, item, key, claim)
+        })
+        .await?;
+        Ok(Some(gate))
+    }
+
     pub(super) async fn publish(
         &self,
         claim: &Claim,
@@ -265,6 +286,7 @@ impl MediaSchedule {
         }
         reserve(cas, claim.release.length)?;
         let _guard = files.acquire_use().await.map_err(|_| Error::Closed)?;
+        let write_gate = self.import_write_gate(claim, &key, stop).await?;
         let manifest = files
             .import_file_cancellable(path, stop.clone())
             .await
@@ -272,7 +294,10 @@ impl MediaSchedule {
         if manifest.size != claim.release.length {
             return Err(Error::Conflict);
         }
-        let _gate = self.store.subscription_gate.lock().await;
+        let _gate = match write_gate {
+            Some(gate) => gate,
+            None => self.store.subscription_gate.lock().await,
+        };
         let authorize = |state: &mut State, item: &SubscriptionItem, _: i64| {
             stopped(stop)?;
             self.authorize_primary(state, item, &key, claim)?;
