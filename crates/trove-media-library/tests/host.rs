@@ -22,7 +22,10 @@ use weft_media::{MediaError, WorkPriority};
 
 const META: &str = r#"export async function lookupMetadata(query,ctx) {
     const response=await ctx.http.getJson("/search",{query:{q:query.key.hints.title}});
-    return response.items.map(r=>({id:r.id,title:r.name}));
+    return response.items.map(r=>({id:r.id,title:r.name,authors:[
+        {external_id:"fixture-1",display_name:"Lee",role:"actor"},
+        {external_id:"fixture-1",display_name:"Lee",role:"director"}
+    ]}));
 }"#;
 const CATALOG: &str = r#"export async function catalog(query,ctx) {
     const response=await ctx.http.getJson("/catalog");

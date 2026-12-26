@@ -81,7 +81,7 @@ extension OnlinePlayerController {
         let details = rows.map { "\($0.providerId()) · \($0.externalId())\n\($0.title())\n\($0.summary() ?? "")" }
         let panel = UIAlertController(title: "Apply using library priorities?",
                                       message: details.joined(separator: "\n\n"), preferredStyle: .alert)
-        panel.addAction(UIAlertAction(title: "Apply", style: .default) { [weak self] _ in
+        panel.addAction(UIAlertAction(title: "Apply title and summary", style: .default) { [weak self] _ in
             guard let self else { return }
             Task {
                 do {
@@ -91,8 +91,33 @@ extension OnlinePlayerController {
                 } catch { self.message("Metadata was not applied") }
             }
         })
+        for row in rows where !row.authors().isEmpty {
+            panel.addAction(UIAlertAction(title: "Review credits · \(row.providerId())", style: .default) { [weak self] _ in
+                self?.reviewCredits(row)
+            })
+        }
         panel.addAction(UIAlertAction(title: "Library priorities", style: .default) { [weak self] _ in
             self?.showMetadataPriorities()
+        })
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func reviewCredits(_ row: TroveMediaCandidate) {
+        let credits = row.authors().map { "\($0.name) · \($0.role)" }.joined(separator: "\n")
+        let panel = UIAlertController(title: row.title(), message: "\(row.providerId()) · \(row.externalId())\n\n\(credits)",
+                                      preferredStyle: .alert)
+        panel.addAction(UIAlertAction(title: "Add these credits", style: .default) { [weak self] _ in
+            guard let self else { return }
+            Task {
+                do {
+                    guard try await self.playback.acceptAuthors(row: row) != nil else {
+                        self.message("No credits added. Check existing roles and field locks.")
+                        return
+                    }
+                    self.showMetadataFields()
+                } catch { self.message("Unable to confirm changes. Check credits before trying again.") }
+            }
         })
         panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         present(panel, animated: true)

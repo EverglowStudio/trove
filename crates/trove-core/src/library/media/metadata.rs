@@ -4,7 +4,7 @@ use catalog::projection::{WorkMetadataPatch, WorkMetadataPatchResult};
 use weft_core::items::{ItemPropertyMutation, ItemPropertyValue};
 
 mod authors;
-pub use authors::append_author_mutations;
+pub use authors::{AuthorBatch, append_author_mutations};
 mod candidate;
 pub mod scoring;
 pub use candidate::{EnrichmentAuthor, EnrichmentCandidatePatch, EnrichmentTag, field_rank};
@@ -351,7 +351,7 @@ impl<'a> MetadataRevision<'a> {
     }
 
     pub fn append(self, mutations: &mut Vec<ItemMutation>) -> Option<String> {
-        if self.origins.is_empty() {
+        if self.origins.is_empty() && self.record.authors.is_empty() {
             return None;
         }
         mutations.extend(self.origins);

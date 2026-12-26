@@ -189,7 +189,8 @@ impl EnrichmentEngine {
         }
 
         if decisions_by_work.values().flatten().any(|d| {
-            d.field_path == "summary" || (!request.pure_meta_only && d.field_path == "title")
+            d.field_path == "summary"
+                || (!request.pure_meta_only && matches!(d.field_path.as_str(), "title" | "authors"))
         }) {
             library
                 .media()
@@ -875,13 +876,14 @@ impl EnrichmentEngine {
                     Err(err) => return Err(catalog_err(err)),
                 };
 
-                append_revision(
+                plan_revision(
                     &work,
                     &patch,
-                    &mut planned,
+                    &planned,
                     &decisions_by_work[work_id],
                     candidates_by_id,
-                )?;
+                )?
+                .append(&mut planned.mutations);
                 report.locked_fields_skipped += planned.skipped_locked_fields.len();
                 let all_decision_paths: Vec<String> =
                     dec_writes.iter().map(|w| w.field_path.clone()).collect();
@@ -940,13 +942,14 @@ impl EnrichmentEngine {
                             .iter()
                             .find(|item| item.summary.id == work_id)
                             .ok_or(Error::Schema)?;
-                        append_revision(
+                        plan_revision(
                             work,
                             &sub_patch,
-                            &mut sub_planned,
+                            &sub_planned,
                             &decisions_by_work[&work_id],
                             candidates_by_id,
-                        )?;
+                        )?
+                        .append(&mut sub_planned.mutations);
                         if sub_planned.mutations.is_empty() {
                             continue;
                         }
@@ -1481,7 +1484,7 @@ impl EnrichmentEngine {
                 let (patch, dec_writes, tags, authors) =
                     build_lane_b_patch(&lane_b_decs, candidates_by_id)?;
                 let temp_prefix = format!("eb-{cas_attempt}-{idx}");
-                let mut planned = if let Some(refs) = patch.ext_set.get("references") {
+                let planned = if let Some(refs) = patch.ext_set.get("references") {
                     let row = lane_b_decs
                         .iter()
                         .find(|d| d.field_path == "ext.references")
@@ -1510,10 +1513,10 @@ impl EnrichmentEngine {
                         .await
                 }
                 .map_err(catalog_err)?;
-                append_revision(
+                let mut revision = plan_revision(
                     &work,
                     &patch,
-                    &mut planned,
+                    &planned,
                     &decisions_by_work[work_id],
                     candidates_by_id,
                 )?;
@@ -1550,19 +1553,15 @@ impl EnrichmentEngine {
                     if facts::is_field_locked(&locked, "authors") {
                         report.locked_fields_skipped += 1;
                         skipped_fields.push("authors".into());
-                    } else {
-                        append_author_mutations(
-                            library,
-                            work_id,
-                            source_provider,
-                            &authors,
-                            &temp_prefix,
-                            &mut muts,
-                        )
-                        .await?;
+                    } else if revision
+                        .append_authors(library, source_provider, &authors, &temp_prefix, &mut muts)
+                        .await
+                        .map_err(catalog_err)?
+                    {
                         applied_fields.push("authors".into());
                     }
                 }
+                revision.append(&mut muts);
                 if !muts.is_empty() {
                     let all_decision_paths: Vec<String> =
                         dec_writes.iter().map(|w| w.field_path.clone()).collect();
@@ -1799,16 +1798,21 @@ impl EnrichmentEngine {
                                 report.locked_fields_skipped += 1;
                                 all_skipped_fields.push("authors".into());
                             } else {
-                                append_author_mutations(
-                                    library,
-                                    &canonical_work_id,
-                                    &proposal.provider_id,
-                                    &authors,
-                                    "promo",
-                                    &mut rel_muts,
-                                )
-                                .await?;
-                                all_applied_fields.push("authors".into());
+                                let mut revision = MetadataRevision::new(&canonical_work);
+                                if revision
+                                    .append_authors(
+                                        library,
+                                        &proposal.provider_id,
+                                        &authors,
+                                        "promo",
+                                        &mut rel_muts,
+                                    )
+                                    .await
+                                    .map_err(catalog_err)?
+                                {
+                                    revision.append(&mut rel_muts);
+                                    all_applied_fields.push("authors".into());
+                                }
                             }
                         }
                         if !rel_muts.is_empty() {
@@ -2459,13 +2463,13 @@ pub(crate) async fn append_author_mutations(
 
 // Use only the two explicitly proposed scalar values. A body write may also
 // project a truncated summary, but undoing a scalar must never roll back a body.
-fn append_revision(
-    work: &Item,
+fn plan_revision<'a>(
+    work: &'a Item,
     patch: &WorkMetadataPatch,
-    planned: &mut PlannedWorkMetadataPatch,
+    planned: &PlannedWorkMetadataPatch,
     decisions: &[decision::Model],
     candidates: &BTreeMap<String, candidate::Model>,
-) -> Result<()> {
+) -> Result<MetadataRevision<'a>> {
     let mut revision = MetadataRevision::new(work);
     for (path, field, text) in [
         ("title", MetadataField::Title, patch.title.as_deref()),
@@ -2498,6 +2502,5 @@ fn append_revision(
             )
             .map_err(catalog_err)?;
     }
-    let _ = revision.append(&mut planned.mutations);
-    Ok(())
+    Ok(revision)
 }

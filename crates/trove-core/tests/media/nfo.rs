@@ -391,10 +391,11 @@ async fn import_people() {
         .await
         .unwrap();
     assert!(
-        !media
+        media
             .apply_metadata_authors(&work, NFO_PROVIDER, &patch.authors)
             .await
             .unwrap()
+            .is_none()
     );
     library
         .catalog()
@@ -409,17 +410,21 @@ async fn import_people() {
         )
         .await
         .unwrap();
+    let command = media
+        .apply_metadata_authors(&work, NFO_PROVIDER, &patch.authors)
+        .await
+        .unwrap()
+        .unwrap();
+    let batches = media.author_commands(&work).await.unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].command_id, command);
+    assert_eq!(batches[0].authors.len(), 2);
     assert!(
         media
             .apply_metadata_authors(&work, NFO_PROVIDER, &patch.authors)
             .await
             .unwrap()
-    );
-    assert!(
-        !media
-            .apply_metadata_authors(&work, NFO_PROVIDER, &patch.authors)
-            .await
-            .unwrap()
+            .is_none()
     );
     let credits = library
         .query(
@@ -443,6 +448,115 @@ async fn import_people() {
     );
     assert_eq!(credits.entries.len(), 2);
     assert_eq!(credits.entries[0].item.id, credits.entries[1].item.id);
+    library
+        .catalog()
+        .patch_work_metadata(
+            &work,
+            &WorkMetadataPatch {
+                lock_fields: vec!["authors".into()],
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        media.undo_metadata(&work, &command).await.unwrap().skipped,
+        ["authors"]
+    );
+    assert_eq!(media.people(&work).await.unwrap(), roles);
+    library
+        .catalog()
+        .patch_work_metadata(
+            &work,
+            &WorkMetadataPatch {
+                unlock_fields: vec!["authors".into()],
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    // Editing one assertion must not protect unrelated roles or erase the edit.
+    let edge = credits.entries[0].edge.as_ref().unwrap();
+    library
+        .apply(
+            uuid::Uuid::now_v7().to_string(),
+            None,
+            vec![trove_core::library::ItemMutation::SetEdgeName {
+                edge_id: edge.id.clone(),
+                name: "User edit".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let batches = media.author_commands(&work).await.unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].authors.len(), 1);
+    let undo = media.undo_metadata(&work, &command).await.unwrap();
+    assert_eq!(undo.restored, ["authors"]);
+    assert_eq!(undo.skipped, ["authors"]);
+    let remaining = media.people(&work).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining[0].role,
+        edge.properties[trove_core::library::catalog::ROLE_PROPERTY]
+            .as_str()
+            .unwrap()
+    );
+    let later = media
+        .apply_metadata_authors(&work, NFO_PROVIDER, &patch.authors)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(command, later);
+    assert!(
+        media
+            .undo_metadata(&work, &command)
+            .await
+            .unwrap()
+            .restored
+            .is_empty()
+    );
+    assert_eq!(media.people(&work).await.unwrap(), roles);
+    assert!(media.undo_metadata_authors(&work, &later).await.unwrap());
+    assert_eq!(media.people(&work).await.unwrap(), remaining);
+    assert!(
+        library
+            .get(remaining[0].person_id.clone())
+            .await
+            .unwrap()
+            .summary
+            .alive
+    );
+    // A genuinely ambiguous external identity must never be auto-merged.
+    use trove_core::library::catalog::{
+        EXTERNAL_ID_PROPERTY, ExternalId, PUBLIC_IDENTITY_TYPE, Record,
+    };
+    let person = library.get(remaining[0].person_id.clone()).await.unwrap();
+    let external =
+        ExternalId::from_key(person.properties[EXTERNAL_ID_PROPERTY].as_str().unwrap()).unwrap();
+    library
+        .catalog()
+        .create(
+            uuid::Uuid::now_v7().to_string(),
+            Record {
+                type_id: PUBLIC_IDENTITY_TYPE.into(),
+                title: "Another Lee".into(),
+                external_id: Some(external),
+                properties: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    let error = media
+        .apply_metadata_authors(&work, NFO_PROVIDER, &patch.authors)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("ambiguous author identity"));
+    assert_eq!(media.people(&work).await.unwrap(), remaining);
     assert_eq!(library.get(work).await.unwrap().summary.title, "Imported");
     drop(library);
     owner.close().await.unwrap();

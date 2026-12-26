@@ -53,6 +53,7 @@ pub(super) struct Revision {
     work_id: String,
     title: Option<Change>,
     summary: Option<Change>,
+    pub(super) authors: Vec<authors::AuthorChange>,
 }
 
 impl Revision {
@@ -61,6 +62,7 @@ impl Revision {
             work_id: work_id.into(),
             title: None,
             summary: None,
+            authors: vec![],
         }
     }
 
@@ -101,7 +103,11 @@ impl Revision {
 }
 
 impl MediaLibrary<'_> {
-    async fn revision(&self, work_id: &str, command_id: &str) -> Result<Revision, ConnectError> {
+    pub(super) async fn revision(
+        &self,
+        work_id: &str,
+        command_id: &str,
+    ) -> Result<Revision, ConnectError> {
         identifier(command_id)?;
         let page = self
             .0
@@ -158,7 +164,20 @@ impl MediaLibrary<'_> {
         field: MetadataField,
     ) -> Result<bool, ConnectError> {
         Ok(
-            !Box::pin(self.undo_fields(work_id, command_id, Some(field)))
+            !Box::pin(self.undo_fields(work_id, command_id, Some(field.name())))
+                .await?
+                .restored
+                .is_empty(),
+        )
+    }
+
+    pub async fn undo_metadata_authors(
+        &self,
+        work_id: &str,
+        command_id: &str,
+    ) -> Result<bool, ConnectError> {
+        Ok(
+            !Box::pin(self.undo_fields(work_id, command_id, Some("authors")))
                 .await?
                 .restored
                 .is_empty(),
@@ -169,7 +188,7 @@ impl MediaLibrary<'_> {
         &self,
         work_id: &str,
         command_id: &str,
-        only: Option<MetadataField>,
+        only: Option<&str>,
     ) -> Result<MetadataUndo, ConnectError> {
         let version = self.0.state().await?.applied_version;
         let revision = self.revision(work_id, command_id).await?;
@@ -188,7 +207,7 @@ impl MediaLibrary<'_> {
             ),
             ("summary", SUMMARY_ORIGIN, summary(&item), revision.summary),
         ] {
-            if only.is_some_and(|requested| requested.name() != field) {
+            if only.is_some_and(|requested| requested != field) {
                 continue;
             }
             let Some(change) = change else { continue };
@@ -228,6 +247,27 @@ impl MediaLibrary<'_> {
                 },
             });
             result.restored.push(field.into());
+        }
+        if only.is_none_or(|field| field == "authors") && !revision.authors.is_empty() {
+            if facts::is_field_locked(&locked, "authors") {
+                result.skipped.push("authors".into());
+            } else {
+                let count = revision.authors.len();
+                let owned = self
+                    .owned_author_edges(work_id, command_id, revision.authors)
+                    .await?;
+                if owned.len() < count {
+                    result.skipped.push("authors".into());
+                }
+                if !owned.is_empty() {
+                    result.restored.push("authors".into());
+                    mutations.extend(
+                        owned
+                            .into_iter()
+                            .map(|(edge_id, _)| ItemMutation::Unlink { edge_id }),
+                    );
+                }
+            }
         }
         if !mutations.is_empty() {
             Box::pin(self.0.catalog().patch_work_metadata_with_extra_mutations(

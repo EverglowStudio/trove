@@ -59,6 +59,12 @@ pub struct MediaCandidateAuthor {
     pub role: String,
 }
 
+#[cfg_attr(feature = "native-file-bindings", derive(uniffi::Record))]
+pub struct MediaAuthorBatch {
+    pub command_id: String,
+    pub authors: Vec<MediaCandidateAuthor>,
+}
+
 #[cfg_attr(feature = "native-file-bindings", derive(uniffi::Object))]
 pub struct TroveMediaCandidate {
     authority: Arc<MediaAuthority>,
@@ -181,7 +187,7 @@ impl TroveOnlinePlayback {
     pub async fn accept_authors(
         &self,
         row: Arc<TroveMediaCandidate>,
-    ) -> Result<bool, LibraryError> {
+    ) -> Result<Option<String>, LibraryError> {
         let owner = self.clone();
         super::catalog_task(move || async move {
             let _admission = owner.authority.enter().await?;
@@ -199,6 +205,49 @@ impl TroveOnlinePlayback {
                         .ok_or(LibraryError::InvalidInput)?,
                     &row.candidate.patch.authors,
                 )
+                .await?)
+        })
+        .await
+    }
+
+    /// Read batch IDs from the Work, including approvals from another client.
+    pub async fn author_commands(&self) -> Result<Vec<MediaAuthorBatch>, LibraryError> {
+        let owner = self.clone();
+        super::catalog_task(move || async move {
+            let _admission = owner.authority.enter().await?;
+            let work = owner.work.as_deref().ok_or(LibraryError::Unsupported)?;
+            let library = owner.library.core_library().0;
+            Ok(library
+                .media()
+                .author_commands(work)
+                .await?
+                .into_iter()
+                .map(|batch| MediaAuthorBatch {
+                    command_id: batch.command_id,
+                    authors: batch
+                        .authors
+                        .into_iter()
+                        .map(|person| MediaCandidateAuthor {
+                            name: person.name,
+                            role: person.role,
+                        })
+                        .collect(),
+                })
+                .collect())
+        })
+        .await
+    }
+
+    /// Revoke just the still-owned credits on this playback's Work.
+    pub async fn undo_authors(&self, command_id: String) -> Result<bool, LibraryError> {
+        let owner = self.clone();
+        super::catalog_task(move || async move {
+            let _admission = owner.authority.enter().await?;
+            let work = owner.work.as_deref().ok_or(LibraryError::Unsupported)?;
+            let library = owner.library.core_library().0;
+            Ok(library
+                .media()
+                .undo_metadata_authors(work, &command_id)
                 .await?)
         })
         .await

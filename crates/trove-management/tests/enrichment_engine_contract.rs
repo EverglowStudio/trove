@@ -5939,7 +5939,9 @@ async fn lane_a_body_preserves_selected_summary_credit_and_undo() {
 
 #[tokio::test]
 async fn lane_b_reuses_author_within_batch_across_splits_and_on_next_run() {
-    for split in [false, true] {
+    // Each atomic unit includes the Work, the author and an immutable revision.
+    // Two IDs must reject the unit and three must allow exactly one per batch.
+    for limit in [None, Some(2), Some(3)] {
         let dir = tempfile::tempdir().unwrap();
         let harness = TestHarness::open(dir.path()).await;
         let library = harness.library();
@@ -5969,8 +5971,8 @@ async fn lane_b_reuses_author_within_batch_across_splits_and_on_next_run() {
                     Some(&harness.management),
                     ApplyRequest {
                         run_id: preview.run_id,
-                        budget_limits: split.then_some(ChangeSummaryBudgetLimits {
-                            max_distinct_ids: 2,
+                        budget_limits: limit.map(|max_distinct_ids| ChangeSummaryBudgetLimits {
+                            max_distinct_ids,
                             ..Default::default()
                         }),
                         ..Default::default()
@@ -5978,19 +5980,39 @@ async fn lane_b_reuses_author_within_batch_across_splits_and_on_next_run() {
                 )
                 .await
                 .unwrap();
+            if limit == Some(2) {
+                assert_eq!(report.lane_b_batches_committed, 0);
+                assert_eq!(report.conflicted_works, works.len());
+                continue;
+            }
+            assert_eq!(report.conflicted_works, 0);
             assert_eq!(
                 report.lane_b_batches_committed,
-                if split { works.len() } else { 1 }
+                if limit.is_some() { works.len() } else { 1 }
             );
         }
         let mut writers = std::collections::BTreeSet::new();
         for work in &ids {
             let people = library.media().people(work).await.unwrap();
             let writers_for_work: Vec<_> = people.iter().filter(|p| p.role == "writer").collect();
+            if limit == Some(2) {
+                assert!(writers_for_work.is_empty());
+                assert!(
+                    library
+                        .media()
+                        .author_commands(work)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                continue;
+            }
             assert_eq!(writers_for_work.len(), 1);
             writers.insert(writers_for_work[0].person_id.clone());
         }
-        assert_eq!(writers.len(), 1);
+        if limit != Some(2) {
+            assert_eq!(writers.len(), 1);
+        }
         harness.close().await;
     }
 }
@@ -6124,8 +6146,10 @@ async fn shared_author_survives_lane_b_packing_and_per_work_undo() {
         assert_eq!(roles[1].role, "director");
         for role in roles {
             assert_eq!(
-                &role.person_id,
-                shared.get_or_insert_with(|| role.person_id.clone())
+                role.person_id.as_str(),
+                shared
+                    .get_or_insert_with(|| role.person_id.clone())
+                    .as_str()
             );
         }
     }
@@ -6143,6 +6167,41 @@ async fn shared_author_survives_lane_b_packing_and_per_work_undo() {
     assert_eq!(original.len(), 1);
     assert_eq!(original[0].name, "Original author");
     assert_eq!(media.people(&works[1]).await.unwrap().len(), 3);
-    assert!(library.get(shared.unwrap()).await.unwrap().summary.alive);
+    let person = shared.unwrap();
+    assert!(library.get(person.clone()).await.unwrap().summary.alive);
+    // A fresh lookup after the entire run must resolve a single persisted identity.
+    let extra = trove_core::library::media::metadata::EnrichmentAuthor {
+        external_id: Some("shared-lee".into()),
+        display_name: "Lee".into(),
+        role: "writer".into(),
+        aliases: vec![],
+        source_url: None,
+    };
+    let later = media
+        .apply_metadata_authors(&works[0], PROVIDER_A, &[extra])
+        .await
+        .unwrap()
+        .unwrap();
+    let batches = media.author_commands(&works[0]).await.unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].command_id, later);
+    assert_eq!(batches[0].authors.len(), 1);
+    assert_eq!(batches[0].authors[0].person_id, person);
+    assert_eq!(batches[0].authors[0].role, "writer");
+    assert!(
+        media
+            .undo_metadata(&works[0], &command)
+            .await
+            .unwrap()
+            .restored
+            .is_empty()
+    );
+    assert!(
+        media
+            .undo_metadata_authors(&works[0], &later)
+            .await
+            .unwrap()
+    );
+    assert_eq!(media.people(&works[0]).await.unwrap(), original);
     harness.close().await;
 }

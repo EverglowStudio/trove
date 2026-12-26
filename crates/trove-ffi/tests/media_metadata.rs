@@ -144,6 +144,52 @@ async fn selected_nfo_and_field_undo_on_native_playback() {
     assert_eq!(edited.summary.value.as_deref(), Some("My notes"));
     assert!(edited.summary.locked && edited.summary.command_id.is_none());
     assert!(edited.summary.provider.is_none() && edited.summary.revision.is_none());
+    let preview = TroveMediaPreview::local(
+        r#"{"id":"cast","apiVersion":1,"version":"1","entry":"main.js","permissions":{"network":[]},"capabilities":["lookupMetadata"],"lookupKeys":["title_hints"]}"#.into(),
+        Some(r#"export function lookupMetadata(){return [{id:"cast",title:"Original",authors:[{external_id:"lee",display_name:"Lee",role:"actor"},{external_id:"lee",display_name:"Lee",role:"director"}]}]}"#.into())
+    ).unwrap();
+    let grant = MediaPluginGrant {
+        digest: preview.info().digest,
+        instance: "desk".into(),
+        base: "https://example.invalid/".into(),
+        allow_local: false,
+        allow_post: false,
+        scraper_id: None,
+        access: None,
+    };
+    let key = browser
+        .install(preview, grant, "Original".into())
+        .await
+        .unwrap();
+    let row = browser
+        .lookup(key, "Original".into())
+        .await
+        .unwrap()
+        .remove(0);
+    let batch = playback.accept_authors(row.clone()).await.unwrap().unwrap();
+    assert!(
+        playback
+            .accept_authors(row.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let batches = playback.author_commands().await.unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].command_id, batch);
+    assert_eq!(
+        batches[0]
+            .authors
+            .iter()
+            .map(|a| (a.name.as_str(), a.role.as_str()))
+            .collect::<Vec<_>>(),
+        [("Lee", "actor"), ("Lee", "director")]
+    );
+    assert!(playback.undo_authors(batch.clone()).await.unwrap());
+    assert!(playback.author_commands().await.unwrap().is_empty());
+    assert!(!playback.undo_authors(batch.clone()).await.unwrap());
+    assert!(playback.accept_authors(row).await.unwrap().is_some());
+    assert!(!playback.undo_authors(batch.clone()).await.unwrap());
     assert!(
         playback
             .media()
@@ -154,6 +200,10 @@ async fn selected_nfo_and_field_undo_on_native_playback() {
             .is_none()
     );
     browser.close().await;
+    assert!(matches!(
+        playback.undo_authors(batch).await,
+        Err(LibraryError::Closed)
+    ));
     // Closing the browser revokes both the browser and existing playback handles.
     assert!(matches!(
         browser.metadata_priority().await,

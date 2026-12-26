@@ -22,10 +22,51 @@ extension OnlinePlayerController {
                 }
                 row("Title", .title, state.title)
                 row("Summary", .summary, state.summary)
+                panel.addAction(UIAlertAction(title: "Review added credits", style: .default) { [weak self] _ in
+                    self?.showCreditChanges()
+                })
                 panel.addAction(UIAlertAction(title: "Done", style: .cancel))
                 present(panel, animated: true)
             } catch { message("Unable to read metadata") }
         }
+    }
+
+    private func showCreditChanges() {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let batches = try await playback.authorCommands()
+                guard viewIfLoaded?.window != nil else { return }
+                guard !batches.isEmpty else { message("No added credits to undo"); return }
+                let panel = UIAlertController(title: "Added credits", message: "Select a group to review.", preferredStyle: .alert)
+                for batch in batches {
+                    guard let first = batch.authors.first else { continue }
+                    let more = batch.authors.count > 1 ? " +\(batch.authors.count - 1)" : ""
+                    panel.addAction(UIAlertAction(title: "\(first.name) · \(first.role)\(more)", style: .default) { [weak self] _ in
+                        self?.confirmUndoCredits(batch)
+                    })
+                }
+                panel.addAction(UIAlertAction(title: "Done", style: .cancel))
+                present(panel, animated: true)
+            } catch { message("Unable to read credits") }
+        }
+    }
+
+    private func confirmUndoCredits(_ batch: MediaAuthorBatch) {
+        let names = batch.authors.map { "\($0.name) · \($0.role)" }.joined(separator: "\n")
+        let panel = UIAlertController(title: "Undo these credits?", message: names, preferredStyle: .alert)
+        panel.addAction(UIAlertAction(title: "Undo credits", style: .destructive) { [weak self] _ in
+            guard let self else { return }
+            Task {
+                do {
+                    if try await self.playback.undoAuthors(commandId: batch.commandId) {
+                        self.showMetadataFields()
+                    } else { self.message("Credits changed or locked. Review them again.") }
+                } catch { self.message("Unable to confirm changes. Review the current credits.") }
+            }
+        })
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
     }
 
     private func editField(_ label: String, _ field: MediaMetadataField, _ item: MediaMetadataValue) {
