@@ -7,10 +7,10 @@ use std::path::Path;
 #[cfg(not(target_os = "ios"))]
 use std::time::Duration;
 use trove_core::library::{
-    ItemCommandIntent, ItemContentKind, ItemFile, ItemMutation, ItemRef, catalog::*,
-    media::MediaSource,
+    ItemCommandIntent, ItemContentKind, ItemFile, ItemIntentResult, ItemMutation, ItemRef,
+    catalog::*, media::MediaSource,
 };
-use weft_core::CancellationToken;
+use weft_core::{CancellationToken, items::LocalFileStatus};
 #[cfg(target_os = "ios")]
 const RESERVE: u64 = crate::scratch::DEFAULT_SAFETY_MARGIN_BYTES;
 #[cfg(not(target_os = "ios"))]
@@ -101,6 +101,12 @@ impl MediaSchedule {
         let decision = self
             .change(|state, item, now| {
                 self.authorize_source(&release.source, state, item)?;
+                let prefs = state.preferences.as_ref().ok_or(Error::Disabled)?;
+                if !prefs.includes(m.target.episode)
+                    || prefs.select(std::slice::from_ref(&release)).is_none()
+                {
+                    return Err(Error::Disabled);
+                }
                 let slot = state.slots.entry(key.clone()).or_default();
                 if slot.primary_blocked
                     || slot.hold.is_some()
@@ -111,11 +117,7 @@ impl MediaSchedule {
                 {
                     return Err(Error::Conflict);
                 }
-                let decision = slot.observe(
-                    state.preferences.as_ref().ok_or(Error::Disabled)?,
-                    &obs,
-                    now,
-                )?;
+                let decision = slot.observe(prefs, &obs, now)?;
                 if let Decision::Probe(probe) = decision {
                     return Ok(slot.confirm(&probe));
                 }
@@ -135,30 +137,103 @@ impl MediaSchedule {
         Ok(Some(claim))
     }
 
-    pub(super) async fn reconcile(&self, claim: &Claim, path: &Path) -> Result<Option<Download>> {
-        let library = self.store.library(&self.workspace)?;
-        let intent = intent(self, claim)?;
-        if let Some(receipt) = library
-            .command_intent_receipt(claim.command.clone(), intent)
-            .await
-            .map_err(catalog)?
-        {
-            self.finish(claim, Outcome::Published).await?;
-            if path.try_exists()? {
-                tokio::fs::remove_file(path).await?;
-            }
-            return Ok(Some(Download::Published {
-                file_id: receipt
-                    .mutation
-                    .created_items
-                    .get("file")
-                    .ok_or(Error::Schema)?
-                    .clone(),
-                clip_id: String::from_utf8(receipt.outcome).map_err(|_| Error::Schema)?,
-            }));
+    pub(super) fn authorize_primary(
+        &self,
+        state: &State,
+        item: &SubscriptionItem,
+        key: &str,
+        claim: &Claim,
+    ) -> Result<()> {
+        self.authorize_source(&claim.release.source, state, item)?;
+        if !state.preferences.as_ref().is_some_and(|p| {
+            p.includes(claim.target.episode)
+                && p.select(std::slice::from_ref(&claim.release)).is_some()
+        }) {
+            return Err(Error::Disabled);
         }
+        if state
+            .slots
+            .get(key)
+            .filter(|slot| !slot.primary_blocked)
+            .and_then(|slot| slot.pending.as_ref())
+            != Some(claim)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
 
+    pub(super) async fn publication_receipt(
+        &self,
+        claim: &Claim,
+    ) -> Result<Option<ItemIntentResult>> {
+        self.store
+            .library(&self.workspace)?
+            .command_intent_receipt(claim.command.clone(), intent(self, claim)?)
+            .await
+            .map_err(catalog)
+    }
+
+    pub(super) async fn reconcile(&self, claim: &Claim, path: &Path) -> Result<Option<Download>> {
+        if let Some(receipt) = self.publication_receipt(claim).await? {
+            return self
+                .complete_publication(claim, path, receipt, None)
+                .await
+                .map(Some);
+        }
         Ok(None)
+    }
+
+    // The Item receipt survives a crash between the catalog commit and local
+    // verification. Both paths must establish the same readable primary file.
+    pub(super) async fn complete_publication(
+        &self,
+        claim: &Claim,
+        path: &Path,
+        receipt: ItemIntentResult,
+        imported_hash: Option<&str>,
+    ) -> Result<Download> {
+        if !receipt.mutation.receipt.durable || !receipt.mutation.receipt.applied {
+            return Err(Error::Conflict);
+        }
+        let file_id = receipt
+            .mutation
+            .created_items
+            .get("file")
+            .ok_or(Error::Schema)?
+            .clone();
+        let clip_id = String::from_utf8(receipt.outcome).map_err(|_| Error::Schema)?;
+        let library = self.store.library(&self.workspace)?;
+        let owner = self.store.maintenance_owner()?;
+        let ready = owner
+            .item_mark_local_ready(library.space(), file_id.clone())
+            .await
+            .map_err(catalog)?;
+        if ready.item_id != file_id
+            || ready.status != LocalFileStatus::Ready
+            || ready.verified_bytes != claim.release.length
+            || imported_hash.is_some_and(|hash| hash != ready.hash)
+            || !library
+                .media()
+                .clip_files(&clip_id)
+                .await
+                .map_err(catalog)?
+                .iter()
+                .any(|file| {
+                    file.item_id == file_id
+                        && file.role == trove_core::library::media::MediaFileRole::Primary
+                        && file.local_ready
+                        && file.file.hash == ready.hash
+                        && file.file.size == ready.verified_bytes
+                })
+        {
+            return Err(Error::Evidence("published file is not locally readable"));
+        }
+        self.finish(claim, Outcome::Published).await?;
+        if path.try_exists()? {
+            tokio::fs::remove_file(path).await?;
+        }
+        Ok(Download::Published { file_id, clip_id })
     }
 
     pub(super) async fn publish(
@@ -197,22 +272,7 @@ impl MediaSchedule {
         let _gate = self.store.subscription_gate.lock().await;
         let authorize = |state: &mut State, item: &SubscriptionItem, _: i64| {
             stopped(stop)?;
-            self.authorize_source(&claim.release.source, state, item)?;
-            if !state.preferences.as_ref().is_some_and(|p| {
-                p.includes(claim.target.episode)
-                    && p.select(std::slice::from_ref(&claim.release)).is_some()
-            }) {
-                return Err(Error::Disabled);
-            }
-            if state
-                .slots
-                .get(&key)
-                .filter(|slot| !slot.primary_blocked)
-                .and_then(|slot| slot.pending.as_ref())
-                != Some(claim)
-            {
-                return Err(Error::Conflict);
-            }
+            self.authorize_primary(state, item, &key, claim)?;
             Ok((
                 item.subscription.title.clone(),
                 item.subscription.external_id.value.clone(),
@@ -248,7 +308,7 @@ impl MediaSchedule {
             ),
             properties: Default::default(),
             file: Some(ItemFile {
-                hash: manifest.hash,
+                hash: manifest.hash.clone(),
                 size: manifest.size,
                 media_type: "video/mp4".into(),
             }),
@@ -278,19 +338,9 @@ impl MediaSchedule {
             )
             .await
             .map_err(catalog)?;
-        let file_id = receipt
-            .mutation
-            .created_items
-            .get("file")
-            .ok_or(Error::Schema)?
-            .clone();
         drop(_gate);
-        self.finish(claim, Outcome::Published).await?;
-        tokio::fs::remove_file(path).await?;
-        Ok(Download::Published {
-            file_id,
-            clip_id: clip,
-        })
+        self.complete_publication(claim, path, receipt, Some(&manifest.hash))
+            .await
     }
 
     #[cfg(not(target_os = "ios"))]

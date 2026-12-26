@@ -51,7 +51,7 @@ impl MediaSchedule {
         store::finish(tx, result).await
     }
 
-    async fn change<T>(
+    pub(super) async fn change<T>(
         &self,
         edit: impl FnOnce(&mut State, &SubscriptionItem, i64) -> Result<T>,
     ) -> Result<T> {

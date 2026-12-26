@@ -166,6 +166,7 @@ async fn approved_loopback_feed_publishes_once() {
             .success()
     );
     let data = std::fs::read(path).unwrap();
+    let expected = data.clone();
     let library = TroveLibrary::initialize_local(
         dir.path().join("host").display().to_string(),
         "personal".into(),
@@ -381,6 +382,45 @@ async fn approved_loopback_feed_publishes_once() {
     assert_eq!(ui.refresh(id).await.unwrap().skipped, 6);
     assert_eq!(requests.load(Ordering::SeqCst), 4);
     serve.await.unwrap();
+
+    // With the feed gone, open the newly scheduled episode through Downloads.
+    let browser = TroveMediaBrowser::new(library.clone());
+    browser.downloads().await.unwrap();
+    assert_eq!(browser.snapshot().entries.len(), 2);
+    let mut found = false;
+    for index in 0..2 {
+        let saved = browser
+            .play(browser.snapshot().revision, index, "tablet".into())
+            .await
+            .unwrap();
+        if saved.clip_id() == result.clip_ids[0] {
+            assert!(saved.is_local());
+            assert!(!found);
+            found = true;
+            let session = saved.media();
+            let generation = session.snapshot().generation;
+            let mut actual = vec![0; expected.len()];
+            for (i, chunk) in actual.chunks_mut(256 << 10).enumerate() {
+                session
+                    .read_at(
+                        generation,
+                        (i * (256 << 10)) as u64,
+                        chunk.len() as u32,
+                        WorkPriority::Visible,
+                    )
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap()
+                    .copy_into(chunk)
+                    .unwrap();
+            }
+            assert_eq!(actual, expected);
+        }
+        assert!(saved.media().close().await.unwrap().first_error.is_none());
+    }
+    assert!(found);
+    browser.close().await;
     assert!(library.close().await.first_error.is_none());
 }
 

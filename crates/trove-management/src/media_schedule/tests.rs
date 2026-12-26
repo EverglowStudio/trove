@@ -606,8 +606,18 @@ async fn rss_resume_import_and_replay() {
     let rss = format!("<rss version=\"2.0\"><channel>{enclosure}{enclosure}</channel></rss>");
     let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
     let requests = hits.clone();
+    let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let interrupt_next = interrupt.clone();
+    let low = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let serve_low = low.clone();
+    let mut alternate = bytes.clone();
+    alternate[chunk - 1] ^= 1;
+    let expected_low = alternate.clone();
     let server = tokio::spawn(async move {
-        let mut interrupt = true;
+        let rss_low = rss
+            .replace("1080p", "720p")
+            .replace("release4", "release4-low")
+            .replace("/clip.mp4", "/low.mp4");
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -616,6 +626,11 @@ async fn rss_resume_import_and_replay() {
             }
             let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
             if request.starts_with("get /feed ") {
+                let rss = if serve_low.load(Ordering::SeqCst) {
+                    &rss_low
+                } else {
+                    &rss
+                };
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rss}",rss.len()).as_bytes()).await.unwrap();
                 continue;
             }
@@ -634,11 +649,15 @@ async fn rss_resume_import_and_replay() {
                 assert!(request.contains("if-match: \"r1\""));
             }
             socket.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{length}\r\nETag: \"r1\"\r\nConnection: close\r\n\r\n", end-start+1).as_bytes()).await.unwrap();
-            if start == chunk && interrupt {
-                interrupt = false;
+            if start == chunk && interrupt_next.swap(false, Ordering::SeqCst) {
                 continue;
             }
-            socket.write_all(&bytes[start..=end]).await.unwrap();
+            let data = if request.starts_with("get /low.mp4 ") {
+                &alternate
+            } else {
+                &bytes
+            };
+            socket.write_all(&data[start..=end]).await.unwrap();
         }
     });
     let db = format!("sqlite:{}", root.join("rss.db").display());
@@ -731,6 +750,9 @@ async fn rss_resume_import_and_replay() {
         .file
         .unwrap();
     assert_eq!(file.size, length as u64);
+    let rows = library.media().clip_files(&clip_id).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].local_ready);
     let local = f
         .owner
         .files()
@@ -797,17 +819,90 @@ async fn rss_resume_import_and_replay() {
     let local = MediaSchedule::open(&f.store, "media", &grant)
         .await
         .unwrap();
-    let portable = local
-        .refresh_rss(root.into(), VideoProbe::Portable, &stop)
+    let refresh = || local.refresh_rss(root.into(), VideoProbe::Portable, &stop);
+    local
+        .set_rss_filters(Some(1080), None, false)
         .await
         .unwrap();
-    assert!(portable.failed.is_empty(), "{:?}", portable.failed);
-    assert_eq!(portable.published.len(), 1);
+    interrupt.store(true, Ordering::SeqCst);
+    assert_eq!(refresh().await.unwrap().failed.len(), 1);
+    let old = local.pending().await.unwrap().pop().unwrap();
+    let old_path = root.join(format!("{}.part", old.command));
+    let busy = std::fs::File::open(&old_path).unwrap();
+    busy.try_lock().unwrap();
+    low.store(true, Ordering::SeqCst);
+    local.set_rss_filters(Some(720), None, false).await.unwrap();
+    assert!(matches!(refresh().await, Err(Error::Conflict)));
+    assert_eq!(local.pending().await.unwrap(), [old.clone()]);
+    drop(busy);
+    local.set_rss_scope(RssScope::Paused).await.unwrap();
+    assert!(matches!(refresh().await, Err(Error::Disabled)));
+    assert!(old_path.exists());
+    local.set_rss_scope(RssScope::All).await.unwrap();
+    interrupt.store(true, Ordering::SeqCst);
     let count = hits.lock().unwrap().len();
-    let replay = local
-        .refresh_rss(root.into(), VideoProbe::Portable, &stop)
+    assert_eq!(refresh().await.unwrap().failed.len(), 1);
+    assert!(!old_path.exists());
+    let current = local.pending().await.unwrap().pop().unwrap();
+    assert_ne!(current.command, old.command);
+    assert_eq!(current.release.height, 720);
+    assert_eq!(
+        &hits.lock().unwrap()[count..],
+        &[(0, 4095), (0, chunk - 1), (chunk, length - 1)]
+    );
+    let portable = refresh().await.unwrap();
+    assert!(portable.failed.is_empty(), "{:?}", portable.failed);
+    let [Download::Published { file_id, clip_id }] = portable.published.as_slice() else {
+        panic!()
+    };
+    let rows = library.media().clip_files(clip_id).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].local_ready);
+    assert_eq!(&rows[0].item_id, file_id);
+    let path = f
+        .owner
+        .files()
+        .unwrap()
+        .ready_path(&rows[0].file.hash)
         .await
         .unwrap();
+    assert!(std::fs::read(&path).unwrap() == expected_low);
+
+    // Recreate the crash window after apply_intent but before the local ledger
+    // commit. A missing blob must leave both the claim and the partial intact.
+    let part = root.join(format!("{}.part", current.command));
+    std::fs::write(&part, &expected_low).unwrap();
+    local
+        .change(|state, _, _| {
+            let slot = state.slots.get_mut(&current.target.key()?).unwrap();
+            assert_eq!(slot.published.take().as_ref(), Some(&current.command));
+            slot.pending = Some(current.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    local
+        .set_rss_filters(Some(1080), None, false)
+        .await
+        .unwrap();
+    low.store(false, Ordering::SeqCst);
+    let count = hits.lock().unwrap().len();
+    let hidden = root.join("held-blob");
+    std::fs::rename(&path, &hidden).unwrap();
+    assert!(refresh().await.is_err());
+    assert_eq!(local.pending().await.unwrap(), [current]);
+    assert!(part.exists());
+    assert!(!library.media().clip_files(clip_id).await.unwrap()[0].local_ready);
+    std::fs::rename(hidden, path).unwrap();
+    let recovered = refresh().await.unwrap();
+    assert_eq!(recovered.published, portable.published);
+    assert!(recovered.failed.is_empty());
+    assert!(local.pending().await.unwrap().is_empty());
+    assert!(!part.exists());
+    let rows = library.media().clip_files(clip_id).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].local_ready);
+    let replay = refresh().await.unwrap();
     assert_eq!(replay.skipped, 1);
     assert_eq!(hits.lock().unwrap().len(), count);
     drop(local);

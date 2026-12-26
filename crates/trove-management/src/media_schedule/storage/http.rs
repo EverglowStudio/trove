@@ -2,7 +2,9 @@
 //! Network locations are ephemeral and never enter the catalog or ledger.
 use super::publication::{reserve, stopped};
 use super::{MediaSchedule, State, SubscriptionItem};
-use crate::media_schedule::{Claim, Error, Release, ReleaseKind, Result, Target, check_key, id};
+use crate::media_schedule::{
+    Claim, Error, Release, ReleaseKind, Result, Target, Transfer, check_key, id,
+};
 use reqwest::{Client, Response, Url, header};
 use serde::Deserialize;
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
@@ -285,6 +287,89 @@ impl HttpFeed {
         }
     }
 
+    fn lock_partial(&self, claim: &Claim) -> Result<(PathBuf, std::fs::File)> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.staging.join(format!("{}.part", claim.command));
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .create(true)
+            .read(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW);
+        let file = options.open(&path)?;
+        file.try_lock().map_err(|_| Error::Conflict)?;
+        Ok((path, file))
+    }
+
+    // A filter edit can hide the original enclosure completely. Resolve its
+    // command before polling so even an absent release can be reconciled.
+    pub(super) async fn recover_rss(
+        &self,
+        s: &MediaSchedule,
+        stop: &CancellationToken,
+        target: Option<&Target>,
+    ) -> Result<Vec<Download>> {
+        let mut recovered = Vec::new();
+        if self.source != super::rss::SOURCE {
+            return Ok(recovered);
+        }
+        let pending = s
+            .change(|state, item, _| {
+                self.authorized(s, state, item)?;
+                Ok(state
+                    .slots
+                    .values()
+                    .filter_map(|slot| slot.pending.as_ref())
+                    .filter(|c| {
+                        c.release.source == self.source
+                            && c.expected == Transfer::Missing
+                            && !c.release.object.starts_with("bt-")
+                            && target.is_none_or(|t| t == &c.target)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        for claim in pending {
+            stopped(stop)?;
+            let (path, _lock) = self.lock_partial(&claim)?;
+            // Serialize a negative receipt and retirement with apply_intent,
+            // even when another caller supplied a different staging directory.
+            let gate = s.store.subscription_gate.lock().await;
+            if let Some(receipt) = s.publication_receipt(&claim).await? {
+                drop(gate);
+                recovered.push(s.complete_publication(&claim, &path, receipt, None).await?);
+                continue;
+            }
+            let key = claim.target.key()?;
+            let aborted = s
+                .change_locked(|state, item, _| {
+                    stopped(stop)?;
+                    self.authorized(s, state, item)?;
+                    let prefs = state.preferences.as_ref().ok_or(Error::Disabled)?;
+                    let slot = state.slots.get_mut(&key).ok_or(Error::Conflict)?;
+                    if slot.pending.as_ref() != Some(&claim) {
+                        return Err(Error::Conflict);
+                    }
+                    if prefs.includes(claim.target.episode)
+                        && prefs.select(std::slice::from_ref(&claim.release)).is_some()
+                    {
+                        return Ok(false);
+                    }
+                    slot.pending = None;
+                    slot.aborted = Some(claim.command.clone());
+                    Ok(true)
+                })
+                .await?;
+            drop(gate);
+            if aborted {
+                tokio::fs::remove_file(path).await?;
+            }
+        }
+        Ok(recovered)
+    }
+
     pub async fn download(
         &self,
         s: &MediaSchedule,
@@ -296,6 +381,20 @@ impl HttpFeed {
         if e.instance != self.instance || self.subscription != s.subscription {
             return Err(Error::Disabled);
         }
+        if let Some(done) = self.recover_rss(s, stop, Some(&m.target)).await?.pop() {
+            return Ok(done);
+        }
+        self.download_selected(s, e, m, stop).await
+    }
+
+    pub(super) async fn download_selected(
+        &self,
+        s: &MediaSchedule,
+        e: &FeedEntry,
+        m: &EpisodeMatch,
+        stop: &CancellationToken,
+    ) -> Result<Download> {
+        stopped(stop)?;
         let mut release = self.candidate(e, m);
         let eligible = s.eligible(m, &release).await?;
         if !eligible {
@@ -317,21 +416,12 @@ impl HttpFeed {
         tag: &str,
         stop: &CancellationToken,
     ) -> Result<Download> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let path = self.staging.join(format!("{}.part", claim.command));
-        let mut options = std::fs::OpenOptions::new();
-        options
-            .create(true)
-            .read(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW);
-        let file = options.open(&path)?;
-        file.try_lock().map_err(|_| Error::Conflict)?;
+        let (path, file) = self.lock_partial(claim)?;
         let mut file = tokio::fs::File::from_std(file);
         if let Some(done) = s.reconcile(claim, &path).await? {
             return Ok(done);
         }
+        let key = claim.target.key()?;
         let owner = s.store.maintenance_owner()?;
         let files = owner.files().map_err(|e| Error::Catalog(e.into()))?;
         let store = files.store();
@@ -343,6 +433,8 @@ impl HttpFeed {
         reserve(&self.staging, e.length - offset)?;
         reserve(cas, e.length)?;
         while offset < e.length {
+            s.change(|state, item, _| s.authorize_primary(state, item, &key, claim))
+                .await?;
             let end = (offset + CHUNK - 1).min(e.length - 1);
             let bytes = tokio::select! {
                 biased;

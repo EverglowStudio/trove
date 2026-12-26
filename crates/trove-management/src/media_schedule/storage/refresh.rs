@@ -97,6 +97,7 @@ impl HttpFeed {
         season: Option<u32>,
         stop: &CancellationToken,
     ) -> Result<RefreshReport> {
+        let published = self.recover_rss(s, stop, None).await?;
         let entries = self.poll(s, stop).await?;
         let series = s
             .change(|state, item, _| {
@@ -106,6 +107,7 @@ impl HttpFeed {
             .await?;
         let mut report = RefreshReport {
             discovered: entries.len(),
+            published,
             ..Default::default()
         };
         let mut matched = Vec::new();
@@ -153,7 +155,7 @@ impl HttpFeed {
                 report.failed.push(Error::Conflict);
                 continue;
             };
-            match self.download(s, &entry, &m, stop).await {
+            match self.download_selected(s, &entry, &m, stop).await {
                 Ok(Download::Skipped) => report.skipped += 1,
                 Ok(download) => report.published.push(download),
                 Err(Error::Closed) => return Err(Error::Closed),
