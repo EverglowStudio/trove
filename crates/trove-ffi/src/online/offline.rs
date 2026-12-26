@@ -5,9 +5,8 @@ use super::TroveOnlinePlayback;
 use super::tracks::Tracks;
 use crate::{LibraryError, LibraryMediaOpenTarget, TroveLibrary};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    fs, io,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -15,13 +14,14 @@ use trove_core::library::media::MediaFileRole;
 use trove_core::library::{ItemContentKind, ItemFile, ItemMutation, catalog::FILE_TYPE};
 use trove_management::scratch::{DEFAULT_SAFETY_MARGIN_BYTES, probe_verified_volume};
 use weft_core::{
-    files::{FileError, MAX_FILE_SIZE},
+    files::{FileError, MAX_FILE_SIZE, Manifest, OwnedFileWriter},
     items::LocalFileStatus,
-    managed_files::ManagedFileError,
+    managed_files::{ManagedFileError, ManagedFiles},
     task::Owned,
 };
 use weft_media::{
-    CancellationToken, MediaSession, READ_BLOCK_BYTES, ResourceKind, ResourceLease, WorkPriority,
+    CancellationToken, DOWNLOAD_WINDOW_BYTES, MediaSession, ResourceKind, ResourceLease,
+    WorkPriority,
 };
 
 type Outcome = Result<LibraryMediaOpenTarget, LibraryError>;
@@ -150,7 +150,9 @@ impl Save {
         let root = host.root().to_owned();
         let cas = host.cas_root().to_owned();
         let bytes = self.size;
-        let staged = blocking(move || Staged::create(&root, &cas, bytes)).await?;
+        let files = host.files();
+        let writer = files.clone();
+        let staged = blocking(move || Staged::create(&root, &cas, bytes, &writer)).await?;
         let staged = copy(
             staged,
             &self.session,
@@ -162,19 +164,10 @@ impl Save {
         self.lease.ensure_current()?;
         check_stop(&self.stop)?;
 
-        let cas = host.cas_root().to_owned();
-        blocking(move || require_space(&cas, bytes)).await?;
-        check_stop(&self.stop)?;
-        let files = host.files();
         let media_type = staged.media_type;
-        // Keep reclamation excluded until the verified hash has a durable owner.
+        // Keep reclamation excluded through both the handoff and durable ownership.
         let _file_use = files.acquire_use().await.map_err(storage)?;
-        let result = files
-            .import_file_cancellable(&staged.path, self.stop.clone())
-            .await;
-        let removed = blocking(move || staged.remove()).await;
-        let manifest = result.map_err(storage)?;
-        removed?;
+        let manifest = staged.seal(&files, &self.stop).await?;
         if manifest.size != self.size {
             return Err(LibraryError::Integrity);
         }
@@ -211,18 +204,15 @@ impl Save {
             let root = host.root().to_owned();
             let cas = host.cas_root().to_owned();
             let expected = body.len() as u64;
+            let writer = files.clone();
+            let stop = self.stop.clone();
             let stage = blocking(move || {
-                let mut temp = Staged::create(&root, &cas, expected)?;
-                temp.file.write_all(&body).map_err(io_error)?;
+                let mut temp = Staged::create(&root, &cas, expected, &writer)?;
+                temp.write(&body, &stop)?;
                 Ok(temp)
             })
             .await?;
-            let result = files
-                .import_file_cancellable(&stage.path, self.stop.clone())
-                .await;
-            let removed = blocking(move || stage.remove()).await;
-            let part = result.map_err(storage)?;
-            removed?;
+            let part = stage.seal(&files, &self.stop).await?;
             if part.size != expected {
                 return Err(LibraryError::Integrity);
             }
@@ -340,28 +330,43 @@ async fn copy(
     size: u64,
     stop: &CancellationToken,
 ) -> Result<Staged, LibraryError> {
+    let fetch = |offset: u64| {
+        let count = (size - offset).min(DOWNLOAD_WINDOW_BYTES as u64) as usize;
+        session.read_for_download(generation, offset, count)
+    };
+    check_stop(stop)?;
+    let mut buffer = fetch(0)?.wait_drained(stop).await?;
     let mut offset = 0;
-    while offset < size {
+    loop {
         check_stop(stop)?;
-        let count = (size - offset).min(READ_BLOCK_BYTES as u64) as usize;
-        let task = session.read_at(generation, offset, count, WorkPriority::AdjacentPrefetch)?;
-        let buffer = task.wait_drained(stop).await?;
-        check_stop(stop)?;
-        staged = blocking(move || {
+        let first = offset == 0;
+        offset += buffer.len() as u64;
+        let writing = stop.clone();
+        let write = blocking(move || {
             let bytes = buffer.bytes()?;
-            if bytes.len() != count {
-                return Err(LibraryError::Integrity);
-            }
-            if offset == 0 {
+            if first {
                 staged.media_type = container(bytes);
             }
-            staged.file.write_all(bytes).map_err(io_error)?;
+            staged.write(bytes, &writing)?;
             Ok(staged)
-        })
-        .await?;
-        offset += count as u64;
+        });
+        if offset == size {
+            return write.await;
+        }
+        // One outstanding request. The previous window stays charged until
+        // its writer finishes, including on a failed or withdrawn next read.
+        let next = fetch(offset)?;
+        let persist = async {
+            let result = write.await;
+            if result.is_err() {
+                stop.cancel();
+            }
+            result
+        };
+        let (written, fetched) = tokio::join!(persist, next.wait_drained(stop));
+        staged = written?;
+        buffer = fetched?;
     }
-    Ok(staged)
 }
 
 async fn blocking<T: Send + 'static>(
@@ -390,52 +395,98 @@ fn container(bytes: &[u8]) -> &'static str {
 
 struct Staged {
     media_type: &'static str,
-    file: File,
-    path: PathBuf,
+    writer: OwnedFileWriter,
+    scratch: Scratch,
 }
 
 impl Staged {
-    fn create(root: &Path, cas: &Path, size: u64) -> Result<Self, LibraryError> {
-        let same =
-            root.metadata().map_err(io_error)?.dev() == cas.metadata().map_err(io_error)?.dev();
-        require_space(
-            root,
-            if same {
-                size.checked_mul(2).ok_or(LibraryError::Busy)?
-            } else {
-                size
-            },
-        )?;
-        if !same {
-            require_space(cas, size)?;
-        }
-        let path = root.join(format!(".offline-{}.part", uuid::Uuid::now_v7()));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
+    fn create(
+        root: &Path,
+        cas: &Path,
+        size: u64,
+        files: &ManagedFiles,
+    ) -> Result<Self, LibraryError> {
+        require_capacity(root, cas, size)?;
+        let dir = root.join(format!(".offline-{}", uuid::Uuid::now_v7()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
             .map_err(io_error)?;
+        let scratch = Scratch(dir.join("video.part"));
+        let writer = files.create_owned_file(&scratch.0, size).map_err(storage)?;
+        // The recovery name may become a hard link to the published blob.
+        // Only the already-open private writer has write access from here.
+        fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o400)).map_err(io_error)?;
         Ok(Self {
-            file,
-            path,
             media_type: "application/octet-stream",
+            writer,
+            scratch,
         })
     }
 
-    fn remove(mut self) -> Result<(), LibraryError> {
-        fs::remove_file(&self.path).map_err(io_error)?;
-        self.path.clear();
-        Ok(())
+    fn write(&mut self, body: &[u8], stop: &CancellationToken) -> Result<(), LibraryError> {
+        self.writer.write(body, stop).map_err(|e| storage(e.into()))
+    }
+
+    async fn seal(
+        self,
+        files: &ManagedFiles,
+        stop: &CancellationToken,
+    ) -> Result<Manifest, LibraryError> {
+        let Self {
+            writer, scratch, ..
+        } = self;
+        let cas = files.store().root().to_owned();
+        let finish_stop = stop.clone();
+        let owned = blocking(move || {
+            require_space(&cas, 0)?;
+            writer.finish(&finish_stop).map_err(|e| storage(e.into()))
+        })
+        .await?;
+        let result = files
+            .seal_owned_stream_cancellable(owned, stop.clone())
+            .await;
+        let removed = blocking(move || scratch.remove()).await;
+        let manifest = result.map_err(storage)?;
+        removed?;
+        Ok(manifest)
     }
 }
 
-impl Drop for Staged {
+// Only a fresh private recovery name is removed, after the owned writer or
+// sealed candidate drops. Never reopen a possible CAS hard link for writing.
+struct Scratch(PathBuf);
+impl Scratch {
+    fn remove(mut self) -> Result<(), LibraryError> {
+        fs::remove_file(&self.0).map_err(io_error)?;
+        fs::remove_dir(self.0.parent().unwrap()).map_err(io_error)?;
+        self.0.clear();
+        Ok(())
+    }
+}
+impl Drop for Scratch {
     fn drop(&mut self) {
-        if !self.path.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.path);
+        if let Some(parent) = self.0.parent() {
+            let _ = fs::remove_file(&self.0);
+            let _ = fs::remove_dir(parent);
         }
     }
+}
+
+fn require_capacity(root: &Path, cas: &Path, size: u64) -> Result<(), LibraryError> {
+    let same = root.metadata().map_err(io_error)?.dev() == cas.metadata().map_err(io_error)?.dev();
+    require_space(
+        root,
+        if same {
+            size.checked_mul(2).ok_or(LibraryError::Busy)?
+        } else {
+            size
+        },
+    )?;
+    if !same {
+        require_space(cas, size)?;
+    }
+    Ok(())
 }
 
 fn require_space(path: &Path, bytes: u64) -> Result<(), LibraryError> {
@@ -485,7 +536,7 @@ mod tests {
     fn space_failure_never_creates_a_candidate() {
         let root = tempfile::tempdir().unwrap();
         assert!(matches!(
-            Staged::create(root.path(), root.path(), u64::MAX),
+            require_capacity(root.path(), root.path(), u64::MAX),
             Err(LibraryError::Busy)
         ));
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
@@ -499,15 +550,18 @@ mod tests {
     async fn full_blocks_and_short_tail_are_written_in_order() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("input");
-        let bytes: Vec<_> = (0..READ_BLOCK_BYTES * 2 + 17)
+        let bytes: Vec<_> = (0..DOWNLOAD_WINDOW_BYTES * 2 + 17)
             .map(|n| (n % 251) as u8)
             .collect();
         fs::write(&source, &bytes).unwrap();
         let session = MediaSession::open(Arc::new(LocalFileSource::open(source).unwrap())).unwrap();
         let snapshot = session.snapshot();
         let size = snapshot.source.size;
-        let staged = Staged::create(root.path(), root.path(), size).unwrap();
-        let path = staged.path.clone();
+        let cas = root.path().join("cas");
+        let files = ManagedFiles::new(weft_core::files::FileStore::open(&cas).unwrap());
+        let staged = Staged::create(root.path(), &cas, size, &files).unwrap();
+        let path = staged.scratch.0.clone();
+        assert!(fs::metadata(&path).unwrap().permissions().readonly());
         let done = copy(
             staged,
             &session,
@@ -518,8 +572,15 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fs::read(&path).unwrap(), bytes);
-        done.remove().unwrap();
+        let manifest = done.seal(&files, &CancellationToken::new()).await.unwrap();
+        assert_eq!(manifest.size, size);
+        assert_eq!(
+            fs::read(files.store().ready_path(&manifest.hash).unwrap()).unwrap(),
+            bytes
+        );
         assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
+        files.close().await.unwrap();
         assert_eq!(session.snapshot().budget.resources, 0);
         assert!(session.close().await.unwrap().first_error.is_none());
     }
@@ -572,8 +633,10 @@ mod tests {
             release: CancellationToken::new(),
         });
         let session = MediaSession::open(pending.clone()).unwrap();
-        let staged = Staged::create(root.path(), root.path(), 16).unwrap();
-        let path = staged.path.clone();
+        let cas = root.path().join("cas");
+        let files = ManagedFiles::new(weft_core::files::FileStore::open(&cas).unwrap());
+        let staged = Staged::create(root.path(), &cas, 16, &files).unwrap();
+        let path = staged.scratch.0.clone();
         let stop = CancellationToken::new();
         let work = copy(staged, &session, session.snapshot().generation, 16, &stop);
         let observer = async {
@@ -591,6 +654,8 @@ mod tests {
         .unwrap();
         assert!(matches!(result, Err(LibraryError::Cancelled)));
         assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
+        files.close().await.unwrap();
         assert_eq!(session.snapshot().budget.resources, 0);
         assert!(session.close().await.unwrap().first_error.is_none());
     }
