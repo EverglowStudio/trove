@@ -5440,7 +5440,7 @@ fn action_center_persist_failed_retains_error_and_unresolved_commands() {
 }
 
 #[test]
-fn item_version_u64_max_peer_id_round_trips_losslessly_as_decimal_string_and_accepts_integers() {
+fn item_version_u64_max_peer_id_round_trips_losslessly_as_decimal_string_only() {
     let max_ver = vec![
         ItemPeerVersion {
             peer_id: u64::MAX,
@@ -5492,33 +5492,31 @@ fn item_version_u64_max_peer_id_round_trips_losslessly_as_decimal_string_and_acc
         serde_json::from_str(&intent_json).expect("deserialize RateWork");
     assert_eq!(intent_back, intent);
 
-    // Backward-compatible numeric u64 deserialization:
-    let legacy_numeric_json = serde_json::json!({
-        "kind": "rate_work",
-        "command_id": "cmd-legacy",
-        "work_id": "work-legacy",
-        "binding_id": null,
-        "expected_version": [{ "peer_id": u64::MAX, "counter": 7 }],
-        "previous_rating100": null,
-        "input": { "kind": "clear" },
-        "active_filter_may_exclude": false
-    })
-    .to_string();
-    let legacy_intent: ActionIntent =
-        serde_json::from_str(&legacy_numeric_json).expect("deserialize numeric peer_id");
-    match legacy_intent {
-        ActionIntent::RateWork {
-            expected_version, ..
-        } => {
-            assert_eq!(
-                expected_version,
-                Some(vec![ItemPeerVersion {
-                    peer_id: u64::MAX,
-                    counter: 7,
-                }])
-            );
-        }
-        other => panic!("unexpected intent: {other:?}"),
+    // A malformed peer must invalidate the whole frontier, including optional versions.
+    for invalid in [
+        serde_json::json!(0),
+        serde_json::json!(u64::MAX),
+        serde_json::json!(null),
+        serde_json::json!(""),
+        serde_json::json!("01"),
+        serde_json::json!("+1"),
+        serde_json::json!("-1"),
+        serde_json::json!("1.0"),
+        serde_json::json!(" 1"),
+        serde_json::json!("18446744073709551616"),
+    ] {
+        let mut bad_intent = intent_val.clone();
+        bad_intent["expected_version"][1]["peer_id"] = invalid.clone();
+        assert!(
+            serde_json::from_value::<ActionIntent>(bad_intent).is_err(),
+            "{invalid}"
+        );
+        let mut bad_token = token_val.clone();
+        bad_token["confirmed_version"][1]["peer_id"] = invalid.clone();
+        assert!(
+            serde_json::from_value::<UndoToken>(bad_token).is_err(),
+            "{invalid}"
+        );
     }
 
     // 2. InspectorDetail + Connection SyncCommitState

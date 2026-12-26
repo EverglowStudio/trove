@@ -10544,21 +10544,11 @@ var import_react7 = __toESM(require_react(), 1);
 // packages/components/src/SidebarNav.tsx
 var import_react8 = __toESM(require_react(), 1);
 // packages/panels/src/types.ts
-var MAX_U64 = 18446744073709551615n;
 function normalizePeerId(peerId) {
-  if (typeof peerId === "string") {
-    return peerId;
+  if (typeof peerId !== "string" || !/^(0|[1-9][0-9]{0,19})$/.test(peerId) || BigInt(peerId) > 18446744073709551615n) {
+    throw new RangeError("Expected canonical decimal u64 peer_id");
   }
-  if (typeof peerId === "bigint") {
-    if (peerId < 0n || peerId > MAX_U64) {
-      throw new RangeError(`peer_id out of u64 range: ${peerId.toString()}`);
-    }
-    return peerId.toString(10);
-  }
-  if (!Number.isSafeInteger(peerId) || peerId < 0) {
-    throw new RangeError(`Numeric peer_id (${peerId}) is not a non-negative safe integer; pass a decimal string or bigint`);
-  }
-  return String(peerId);
+  return peerId;
 }
 function normalizeItemPeerVersion(entry) {
   return {
@@ -14618,18 +14608,9 @@ function normalizeVersionFrontier(version) {
     return [];
   const normalized = [];
   for (const entry of version) {
-    if (!entry || typeof entry !== "object")
-      continue;
-    const rawPeer = entry.peer_id;
-    let peerId;
-    if (typeof rawPeer === "string" && /^\d+$/.test(rawPeer)) {
-      peerId = rawPeer;
-    } else if (typeof rawPeer === "bigint" && rawPeer >= 0n) {
-      peerId = rawPeer.toString(10);
-    } else if (typeof rawPeer === "number" && Number.isSafeInteger(rawPeer) && rawPeer >= 0) {
-      peerId = String(rawPeer);
-    } else {
-      continue;
+    const peerId = entry?.peer_id;
+    if (typeof peerId !== "string" || !/^(0|[1-9][0-9]{0,19})$/.test(peerId) || BigInt(peerId) > 18446744073709551615n) {
+      throw new RangeError("Expected canonical decimal u64 peer_id");
     }
     const counter = Number.isSafeInteger(entry.counter) && entry.counter >= 0 ? entry.counter : 0;
     normalized.push(Object.freeze({ peer_id: peerId, counter }));

@@ -9,6 +9,7 @@ import {
   createExtensionPanelBridge,
   formatJobTargetKey,
   markBridgeStateJobsStale,
+  normalizeVersionFrontier,
   projectBatchSummaryToViewThisBatch,
   projectBridgeJobToJobRowState,
   projectBridgeStateToActivitySnapshot,
@@ -1339,6 +1340,14 @@ function makeD01BridgeState({ disconnected = false, extendedCapabilities = true 
     },
   };
 }
+
+test("version frontier rejects mixed peer formats without dropping a peer", () => {
+  const valid = [{ peer_id: "18446744073709551615", counter: 1 }, { peer_id: "0", counter: 2 }];
+  assert.deepEqual(normalizeVersionFrontier(valid), valid);
+  for (const peer_id of [42, 42n, null, "", "+1", "-1", "01", "1.0", "18446744073709551616"]) {
+    assert.throws(() => normalizeVersionFrontier([...valid, { peer_id, counter: 3 }]), RangeError);
+  }
+});
 
 // ===========================================================================
 // 1. ZERO WASM & MV3 CSP Static Verification

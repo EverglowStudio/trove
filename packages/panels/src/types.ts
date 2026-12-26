@@ -192,40 +192,14 @@ export type {
 // Frontend input normalization helpers (PeerId / ItemVersion / UndoToken)
 // ---------------------------------------------------------------------------
 
-export type PeerIdInput = string | bigint | number;
-
-export interface ItemPeerVersionInput {
-  readonly peer_id: PeerIdInput;
-  readonly counter: number;
+export function normalizePeerId(peerId: PeerIdString): PeerIdString {
+  if (typeof peerId !== "string" || !/^(0|[1-9][0-9]{0,19})$/.test(peerId) || BigInt(peerId) > 18446744073709551615n) {
+    throw new RangeError("Expected canonical decimal u64 peer_id");
+  }
+  return peerId;
 }
 
-export type ItemVersionInput = readonly ItemPeerVersionInput[];
-
-const MAX_U64 = 18446744073709551615n;
-
-/**
- * Convert a peer ID (`string | bigint | number`) into a lossless decimal string
- * matching `trove-ui`'s `u64` wire representation.
- */
-export function normalizePeerId(peerId: PeerIdInput): PeerIdString {
-  if (typeof peerId === "string") {
-    return peerId;
-  }
-  if (typeof peerId === "bigint") {
-    if (peerId < 0n || peerId > MAX_U64) {
-      throw new RangeError(`peer_id out of u64 range: ${peerId.toString()}`);
-    }
-    return peerId.toString(10);
-  }
-  if (!Number.isSafeInteger(peerId) || peerId < 0) {
-    throw new RangeError(
-      `Numeric peer_id (${peerId}) is not a non-negative safe integer; pass a decimal string or bigint`,
-    );
-  }
-  return String(peerId);
-}
-
-export function normalizeItemPeerVersion(entry: ItemPeerVersionInput): ItemPeerVersion {
+export function normalizeItemPeerVersion(entry: ItemPeerVersion): ItemPeerVersion {
   return {
     peer_id: normalizePeerId(entry.peer_id),
     counter: entry.counter,
@@ -236,7 +210,7 @@ export function normalizeItemPeerVersion(entry: ItemPeerVersionInput): ItemPeerV
  * Normalize an `ItemVersion` frontier so every `peer_id` is a lossless decimal string.
  */
 export function normalizeItemVersion(
-  version: ItemVersionInput | null | undefined,
+  version: ItemVersion | null | undefined,
 ): ItemVersion {
   if (!version || version.length === 0) {
     return [];

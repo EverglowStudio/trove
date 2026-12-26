@@ -869,21 +869,13 @@ describe("ViewEditorPanel", () => {
   it("preserves lossless u64::MAX peer_id across ActionBarPanel Undo, InspectorPanel rating, and ViewEditorPanel conflict rebase/save (P1 #20)", () => {
     const U64_MAX = "18446744073709551615";
 
-    // Helper accepts decimal string, bigint, and safe integers; rejects precision-lost JS numbers
-    expect(
-      normalizeItemVersion([
-        { peer_id: U64_MAX, counter: 1 },
-        { peer_id: 18446744073709551615n, counter: 2 },
-        { peer_id: 42, counter: 3 },
-      ]),
-    ).toEqual([
-      { peer_id: U64_MAX, counter: 1 },
-      { peer_id: U64_MAX, counter: 2 },
-      { peer_id: "42", counter: 3 },
-    ]);
-    expect(() =>
-      normalizeItemVersion([{ peer_id: Number(18446744073709551615n), counter: 1 }]),
-    ).toThrow(RangeError);
+    const valid = [{ peer_id: U64_MAX, counter: 1 }, { peer_id: "0", counter: 2 }];
+    expect(normalizeItemVersion(valid)).toEqual(valid);
+    for (const invalid of [42, 42n, Number(U64_MAX), "", "+1", "-1", "01", "1.0", "18446744073709551616"]) {
+      expect(() =>
+        normalizeItemVersion([...valid, { peer_id: invalid as string, counter: 3 }]),
+      ).toThrow(RangeError);
+    }
 
     // 1. ActionBarPanel Undo lossless JSON round-trip with u64::MAX peer_id
     const actionIntents: ActionIntent[] = [];

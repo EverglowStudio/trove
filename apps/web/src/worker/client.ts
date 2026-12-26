@@ -23,7 +23,7 @@ import type {
   ConnectionSnapshot,
   InspectorIntent,
   InspectorSnapshot,
-  ItemVersionInput,
+  ItemVersion,
   LayoutChrome,
   LayoutRect,
   ListColumnPreferences,
@@ -1497,7 +1497,7 @@ export class TroveUiWorkerClient {
   rateWork(
     workId: string,
     stars: StarRating,
-    expectedVersion?: ItemVersionInput | null,
+    expectedVersion?: ItemVersion | null,
     options: {
       readonly commandId?: string;
       readonly bindingId?: string | null;
@@ -1522,7 +1522,7 @@ export class TroveUiWorkerClient {
    */
   clearWorkRating(
     workId: string,
-    expectedVersion?: ItemVersionInput | null,
+    expectedVersion?: ItemVersion | null,
     options: {
       readonly commandId?: string;
       readonly bindingId?: string | null;

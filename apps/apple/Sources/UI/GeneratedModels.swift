@@ -66,12 +66,11 @@ enum TroveGeneratedModels {
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            if let s = try? c.decode(String.self, forKey: .peerId) {
-                peerId = s
-            } else if let u = try? c.decode(UInt64.self, forKey: .peerId) {
-                peerId = String(u)
-            } else {
-                peerId = String(try c.decode(Int64.self, forKey: .peerId))
+            peerId = try c.decode(String.self, forKey: .peerId)
+            guard let id = UInt64(peerId), String(id) == peerId else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .peerId, in: c, debugDescription: "Expected canonical decimal u64 peer_id"
+                )
             }
             counter = try c.decode(UInt32.self, forKey: .counter)
         }

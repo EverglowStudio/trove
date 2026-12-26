@@ -4471,11 +4471,15 @@ final class WorkspaceUIKitContracts: XCTestCase {
     }
 
     func testInspectorDecisionRequiresExplicitRatingAndPreservesUnsignedPeerIdentity() throws {
-        let json = #"{"admission":"applied","facts":[{"kind":"write_prepared","frozen":{"previous_rating100":null,"target_id":"A","expected_version":[{"peer_id":18446744073709551615,"counter":23}],"action_key":"work.rate","params":{"stars":5}}}]}"#
+        let json = #"{"admission":"applied","facts":[{"kind":"write_prepared","frozen":{"previous_rating100":null,"target_id":"A","expected_version":[{"peer_id":"18446744073709551615","counter":23}],"action_key":"work.rate","params":{"stars":5}}}]}"#
         let decision = try UiJson.decode(InspectorWriteDecision.self, from: json)
         guard case let .writePrepared(frozen) = decision.facts[0] else { return XCTFail("Expected write") }
         XCTAssertNil(frozen.previousRating100)
         XCTAssertEqual(frozen.expectedVersion, [ItemPeerVersion(peerId: "18446744073709551615", counter: 23)])
+        for invalid in ["1", "18446744073709551615", "null", "\"\"", #""01""#, #""+1""#, #""-1""#, #""18446744073709551616""#] {
+            let malformed = json.replacingOccurrences(of: #""18446744073709551615""#, with: invalid)
+            XCTAssertThrowsError(try UiJson.decode(InspectorWriteDecision.self, from: malformed), invalid)
+        }
         let missing = json.replacingOccurrences(of: #""previous_rating100":null,"#, with: "")
         XCTAssertThrowsError(try UiJson.decode(InspectorWriteDecision.self, from: missing))
     }
