@@ -116,7 +116,7 @@ class WebBindings(unittest.TestCase):
                 for name in ("TroveLibrary", "TroveUiApp"):
                     with self.subTest(smoke=smoke, missing=name), self.assertRaisesRegex(RuntimeError, name):
                         web.check_web_exports(api.replace(name, name + "Image"))
-                for symbol in ("TroveMediaBrowser", "onlineMedia", "revokeOnlineMedia",
+                for symbol in ("TroveMediaBrowser", "TroveMediaPairing", "onlineMedia", "revokeOnlineMedia",
                                "TroveNasImports", "pairedImports", "NasImportPage",
                                "TroveMetalPresenter", "TroveDisplayCriteria", "MediaRenderReport"):
                     with self.subTest(smoke=smoke, symbol=symbol), self.assertRaisesRegex(RuntimeError, symbol):

@@ -146,7 +146,7 @@ def unique(data: dict, name: str) -> dict:
 APPLE_BINDING_FEATURE = "apple-bindings"
 APPLE_MEDIA_TYPES = (
     "TroveMetalPresenter", "TroveDisplayCriteria", "MediaRenderReport",
-    "TroveMediaBrowser", "TroveNasImports", "NasImportPage",
+    "TroveMediaBrowser", "TroveMediaPairing", "TroveNasImports", "NasImportPage",
     "TroveMediaPreview", "TroveMediaIndex", "TroveOnlinePlayback", "TroveSubscriptions",
     "TroveOfflineDownload", "TroveMediaCandidate", "TroveCommentMatch",
 )

@@ -511,7 +511,7 @@ class ElectronBindingsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             electron_bindings.verify_node_exports(self.package, smoke=False)
 
-        for symbol in ("copyInto", "onlineMedia", "revokeOnlineMedia", "TroveMediaBrowser",
+        for symbol in ("copyInto", "onlineMedia", "revokeOnlineMedia", "TroveMediaBrowser", "TroveMediaPairing",
                        "pairedImports", "TroveNasImports", "NasImportPage",
                        "TroveMetalPresenter", "TroveDisplayCriteria", "MediaRenderReport"):
             dts_path.write_text(original_dts + f"\nexport function {symbol}(): void;\n")
@@ -522,7 +522,7 @@ class ElectronBindingsTests(unittest.TestCase):
         # Missing feature symbol in generated `native/node.rs` -> fails!
         node_rs = self.package / "native/node.rs"
         original_rs = node_rs.read_text()
-        for symbol in ("TroveMetalPresenter", "TroveMediaBrowser", "TroveNasImports", "online_media", "paired_imports"):
+        for symbol in ("TroveMetalPresenter", "TroveMediaBrowser", "TroveMediaPairing", "TroveNasImports", "online_media", "paired_imports"):
             node_rs.write_text(original_rs + f"\nuse trove_ffi::{symbol};\n")
             with self.subTest(symbol=symbol), self.assertRaisesRegex(RuntimeError, symbol):
                 electron_bindings.verify_node_exports(self.package, smoke=False)
