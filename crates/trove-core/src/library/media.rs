@@ -1,5 +1,7 @@
 //! Online media and playback in the existing Trove Item space.
 mod browse;
+mod files;
+pub use files::{MediaFile, MediaFileRole};
 mod preferences;
 mod search;
 pub use browse::{ContinuePage, ContinueRow, MediaClip, MediaPerson};
@@ -135,7 +137,8 @@ impl MediaLibrary<'_> {
             .await?;
         self.initialize_metadata().await?;
         self.initialize_preferences().await?;
-        self.initialize_browse().await
+        self.initialize_browse().await?;
+        self.initialize_files().await
     }
 
     async fn write(
@@ -387,28 +390,6 @@ impl MediaLibrary<'_> {
             }
         }
         Ok(result)
-    }
-
-    /// Attach an imported File through the existing representation relation.
-    pub async fn bind_file(&self, clip_id: &str, file_id: &str) -> Result<(), ConnectError> {
-        let state = self.0.state().await?;
-        self.clip_key(clip_id).await?;
-        let file = self.0.get(file_id.into()).await?;
-        if file.summary.file.is_none() || !file.summary.types.iter().any(|t| t == FILE_TYPE) {
-            return Err(ConnectError::invalid_argument("expected a catalog file"));
-        }
-        let mut batch = vec![];
-        self.connect(
-            &mut batch,
-            ARTIFACT_FILE_RELATION,
-            &ItemRef::Id(clip_id.into()),
-            &ItemRef::Id(file_id.into()),
-        )
-        .await?;
-        if !batch.is_empty() {
-            self.write(state, batch).await?;
-        }
-        Ok(())
     }
 
     async fn favorite_edges(&self, work_id: &str) -> Result<Vec<ItemEntry>, ConnectError> {

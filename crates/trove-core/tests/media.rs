@@ -226,27 +226,18 @@ fn scenario<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<B
     Box::pin(make())
 }
 
-async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
+async fn serve(
+    owner_a: &std::sync::Arc<Owner>,
+    lib_a: &Library,
+) -> (
+    weft_core::proto::weft::items::v1::PairRequest,
+    weft_core::CancellationToken,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
     use weft_core::{
         CancellationToken, lan,
         proto::weft::items::v1::{ItemSpaceKey, PairRequest},
     };
-    let dir = tempfile::tempdir().unwrap();
-    let owner_b = Owner::open(&format!(
-        "sqlite:{}",
-        dir.path().join("mobile.db").display()
-    ))
-    .await
-    .unwrap();
-    let lib_a = Library::local(owner_a.clone(), "medias");
-    let lib_b = Library::local(owner_b.clone(), "medias");
-    let a = lib_a.media();
-    let b = lib_b.media();
-    a.initialize().await.unwrap();
-    let binding = a.register(&source(), "Episode").await.unwrap();
-    let clip = &binding.clip_id;
-    let phone = a.start(clip, "phone", Resume).await.unwrap();
-    a.save(&phone, 1, 60000, false).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let token = uuid::Uuid::now_v7().to_string();
@@ -268,11 +259,11 @@ async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
         stop.clone(),
         lan::AccessConfig::new(&token).unwrap(),
     ));
-    let mut pair = PairRequest {
+    let pair = PairRequest {
         pairing_id: "media-merge".into(),
         scope: Some(ItemSpaceKey {
             app_id: lib_a.space().app_id,
-            workspace_id: "medias".into(),
+            workspace_id: lib_a.space().workspace_id,
             ..Default::default()
         })
         .into(),
@@ -282,6 +273,28 @@ async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
         enabled: true,
         ..Default::default()
     };
+
+    (pair, stop, server)
+}
+
+async fn sync_playback(owner_a: std::sync::Arc<Owner>) {
+    let dir = tempfile::tempdir().unwrap();
+    let owner_b = Owner::open(&format!(
+        "sqlite:{}",
+        dir.path().join("mobile.db").display()
+    ))
+    .await
+    .unwrap();
+    let lib_a = Library::local(owner_a.clone(), "medias");
+    let lib_b = Library::local(owner_b.clone(), "medias");
+    let a = lib_a.media();
+    let b = lib_b.media();
+    a.initialize().await.unwrap();
+    let binding = a.register(&source(), "Episode").await.unwrap();
+    let clip = &binding.clip_id;
+    let phone = a.start(clip, "phone", Resume).await.unwrap();
+    a.save(&phone, 1, 60000, false).await.unwrap();
+    let (mut pair, stop, server) = serve(&owner_a, &lib_a).await;
     owner_b.item_pair(pair.clone()).await.unwrap();
 
     converge(&lib_a, &lib_b).await;
@@ -508,3 +521,6 @@ async fn sync_catalog(
     assert_eq!(b.resume(clip).await.unwrap(), before);
     assert_eq!(a.resume(clip).await.unwrap(), before);
 }
+
+#[path = "media/files.rs"]
+mod files;
