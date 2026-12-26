@@ -111,6 +111,12 @@ final class ViewPaneToolbar: UIView {
         searchField.clearButtonMode = .whileEditing
         searchField.isHidden = true
         searchField.accessibilityIdentifier = "trove.view.search-input"
+        #if TROVE_UI_SMOKE
+        // Keep the typed fixture query intact when Catalyst commits edits on focus loss.
+        searchField.autocapitalizationType = .none
+        searchField.autocorrectionType = .no
+        searchField.spellCheckingType = .no
+        #endif
 
         searchExitButton.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
         searchExitButton.accessibilityLabel = "Exit Search"

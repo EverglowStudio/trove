@@ -20,6 +20,14 @@ private struct Failure: Error, CustomStringConvertible {
 
 @MainActor
 final class SearchAndRateTests: XCTestCase {
+    private func attach(_ name: String, _ type: String, _ bytes: Data) {
+        // The sandboxed runner cannot publish files in the host's private run directory.
+        let item = XCTAttachment(data: bytes, uniformTypeIdentifier: type)
+        item.name = name
+        item.lifetime = .keepAlways
+        add(item)
+    }
+
     func testSearchAndRate() throws {
         guard let path = ProcessInfo.processInfo.environment["TROVE_SMOKE_DIR"] else { throw Failure("Missing directory") }
         let root = URL(fileURLWithPath: path)
@@ -30,7 +38,9 @@ final class SearchAndRateTests: XCTestCase {
         var priorPID: Int?
         for number in 1...2 {
             let launch = SmokeLaunch(root: root, workspace: plan.workspace_id, launch: number)
-            let driver = Driver(run: launch, plan: plan, works: works, deadline: deadline)
+            let driver = Driver(run: launch, plan: plan, works: works, deadline: deadline) { name, data in
+                self.attach(name, "public.json", data)
+            }
             guard driver.app.state == .notRunning else { throw Failure("Smoke app already running") }
             let home = root.appendingPathComponent("home").path
             driver.app.launchEnvironment = ["HOME": home, "CFFIXED_USER_HOME": home]
@@ -40,20 +50,15 @@ final class SearchAndRateTests: XCTestCase {
                 try driver.start(previous: priorPID)
                 priorPID = driver.pid
                 try driver.exercise()
+                try driver.quit()
             } catch {
-                let firstFailure = root.appendingPathComponent("mac-failure.txt")
-                try? Data(String(describing: error).utf8).write(to: firstFailure, options: .withoutOverwriting)
+                attach("mac-failure.txt", "public.plain-text", Data(String(describing: error).utf8))
                 if driver.app.state == .runningForeground {
-                    let screenshot = driver.app.screenshot()
-                    try? screenshot.pngRepresentation.write(to: root.appendingPathComponent("failure.png"), options: .withoutOverwriting)
-                    let shot = XCTAttachment(screenshot: screenshot)
-                    shot.lifetime = .keepAlways
-                    add(shot)
-                    try? driver.quit()
+                    attach("failure.png", "public.png", driver.app.screenshot().pngRepresentation)
+                    if !driver.quitRequested { try? driver.quit() }
                 }
                 throw error
             }
-            try driver.quit()
         }
     }
 }
@@ -71,13 +76,18 @@ private final class Driver {
     let plan: Plan
     let works: [String: String]
     let deadline: ContinuousClock.Instant
-    var pid = 0
+    private let publish: (String, Data) -> Void
+    private(set) var quitRequested = false
+    private(set) var pid = 0
+    private var lastUI: [String] = []
     private var until: ContinuousClock.Instant = .now
     private var last: Record = [:]
     private var commandID: String?
     private var originalReason: String?
 
-    init(run: SmokeLaunch, plan: Plan, works: [String: String], deadline: ContinuousClock.Instant) {
+    init(run: SmokeLaunch, plan: Plan, works: [String: String], deadline: ContinuousClock.Instant,
+         publish: @escaping (String, Data) -> Void) {
+        self.publish = publish
         self.run = run
         self.plan = plan
         self.works = works
@@ -85,6 +95,7 @@ private final class Driver {
     }
 
     private func begin() {
+        lastUI = []
         until = min(.now.advanced(by: .seconds(10)), deadline)
     }
 
@@ -96,7 +107,7 @@ private final class Driver {
             if let result = try check() { return result }
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.08))
         }
-        throw Failure("Timed out waiting for \(message), last facts \(last)")
+        throw Failure("Timed out waiting for \(message), last UI \(lastUI), last facts \(last)")
     }
 
     private func element(_ id: String) -> XCUIElement {
@@ -108,7 +119,8 @@ private final class Driver {
     }
 
     private func text(_ item: XCUIElement) -> String {
-        ((item.value as? String) ?? item.label).trimmingCharacters(in: .whitespacesAndNewlines)
+        // UIKit static text is exposed as the AX label. Catalyst returns an empty AX value.
+        item.label.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func read(_ name: String) throws -> Record? {
@@ -147,8 +159,7 @@ private final class Driver {
         result["action"] = action
         result["launch"] = run.launch
         result["pid"] = pid
-        let file = run.root.appendingPathComponent("step-\(step.step).json")
-        try JSONSerialization.data(withJSONObject: result).write(to: file, options: .atomic)
+        publish("step-\(step.step).json", try JSONSerialization.data(withJSONObject: result))
     }
 
     func start(previous: Int?) throws {
@@ -241,6 +252,7 @@ private final class Driver {
                   title.exists, rating.exists, title.isHittable, rating.isHittable, usable(star) else { return nil }
             let shown = text(title)
             let value = text(rating)
+            lastUI = [shown, value]
             guard shown == name else { return nil }
             var ui: Record = ["title": shown]
             if rated && name == plan.target {
@@ -256,7 +268,8 @@ private final class Driver {
     }
 
     func exercise() throws {
-        if run.launch == 1 { begin() }
+        // Reopening checks search, the target and its neighbor independently under the same case deadline.
+        begin()
         let input = element("trove.view.search-input")
         input.click()
         input.typeText(plan.query)
@@ -266,6 +279,7 @@ private final class Driver {
                 throw Failure("Unexpected command before selection")
             }
             let visible = rows.map { text($0) }
+            lastUI = visible
             return visible.sorted() == plan.titles.sorted() ? (state, visible) : nil
         }
         if run.launch == 1 {
@@ -286,9 +300,11 @@ private final class Driver {
                 throw Failure("Rating \(commandID) initially unknown: \(originalReason). \(error)")
             }
         } else {
+            begin()
             try select(plan.target)
             let (state, restored) = try detail(plan.target, rated: true)
             var ui = restored
+            begin()
             try select(plan.neighbor)
             let (_, adjacent) = try detail(plan.neighbor, rated: true)
             ui["titles"] = titles
@@ -300,8 +316,11 @@ private final class Driver {
 
     func quit() throws {
         guard app.state == .runningForeground else { throw Failure("Smoke app lost foreground before quit") }
+        quitRequested = true
         app.typeKey("q", modifierFlags: .command)
-        let exited = app.wait(for: .notRunning, timeout: 10)
+        let remaining = ContinuousClock.now.duration(to: deadline).components
+        let seconds = Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18
+        let exited = app.wait(for: .notRunning, timeout: min(10, max(0, seconds)))
         let ui = try read("quit")?["ui_clean"] as? Bool == true
         let library = try read("library")
         let clean = library?["library_clean"] as? Bool == true
