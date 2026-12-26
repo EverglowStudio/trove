@@ -58,6 +58,65 @@ async fn seed_clip(h: &support::Harness, library: &Library, fixtures: &std::path
     clip
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn library_close_drains_unconfirmed_pairing() {
+    use std::time::Duration;
+    use tokio::{io::AsyncReadExt, time::timeout};
+
+    let h = support::Harness::open().await;
+    let local = TroveLibrary::from_host(h.host.clone(), WORKSPACE.into(), LibraryLocation::Local)
+        .await
+        .unwrap();
+    let browser = TroveMediaBrowser::new(local.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let public = serde_json::json!({
+        "workspace_id": WORKSPACE, "pairing_id": "new",
+        "base_url": format!("https://{}", listener.local_addr().unwrap()),
+        "trusted_cert_pem": rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap().cert.pem()
+    });
+    let approval = browser.preview_pairing(public.to_string()).unwrap();
+    let work = tokio::spawn(async move { approval.confirm(LIBRARY.into()).await });
+    let (mut socket, _) = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // Read a real ClientHello but withhold the server flight. Keep the media shelf alive.
+    assert_eq!(
+        timeout(Duration::from_secs(2), socket.read_u8())
+            .await
+            .unwrap()
+            .unwrap(),
+        22
+    );
+    let report = timeout(Duration::from_secs(2), local.close())
+        .await
+        .unwrap();
+    support::drained(&report, false);
+    let result = timeout(Duration::from_secs(1), work)
+        .await
+        .expect("Library closed with a live TLS probe")
+        .unwrap();
+    assert_eq!(result, Err(LibraryError::Cancelled));
+    let mut bytes = Vec::new();
+    timeout(Duration::from_secs(1), socket.read_to_end(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        h.host
+            .files()
+            .owner()
+            .paired_record("trove", WORKSPACE, "new")
+            .await
+            .unwrap_err()
+            .code,
+        weft_core::ErrorCode::NotFound
+    );
+    browser.close().await;
+    drop((browser, local));
+    h.close().await;
+}
+
 async fn first_pair(
     browser: &TroveMediaBrowser,
     pair: &super::Pair,
