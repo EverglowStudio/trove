@@ -1,6 +1,7 @@
 //! Online media and playback in the existing Trove Item space.
 mod browse;
 mod preferences;
+mod search;
 pub use browse::{ContinuePage, ContinueRow, MediaClip, MediaPerson};
 pub use preferences::PluginReference;
 mod metadata;
