@@ -56,7 +56,8 @@ final class NativeVideoBackend {
         session: TroveMediaSession, surface: VideoSurface.SurfaceView, onError: @escaping (Error) -> Void,
         present: ((width: UInt32, height: UInt32, scale: Double), UInt32) async throws -> TroveMetalPresenter
     ) async throws -> NativeVideoBackend {
-        let channels = try MediaAudioRoute.activate()
+        let channels = try await MediaAudioRoute.shared.activate()
+        try Task.checkCancellation()
         let presenter = try await present(surface.pixelDimensions, channels)
         guard let pointer = UnsafeRawPointer(bitPattern: UInt(presenter.retainedLayer())) else {
             try await presenter.close().requireSuccess()

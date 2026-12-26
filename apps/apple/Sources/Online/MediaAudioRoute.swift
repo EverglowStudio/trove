@@ -1,9 +1,14 @@
 import AVFAudio
 
-@MainActor
-enum MediaAudioRoute {
+/// Serialize blocking audio hardware negotiation away from the UI executor.
+actor MediaAudioRoute {
+    static let shared = MediaAudioRoute()
+
+    private init() {}
+
     /// Request a layout on the active route. Only the measured channel count goes to Rust.
-    static func activate() throws -> UInt32 {
+    func activate() throws -> UInt32 {
+        try Task.checkCancellation()
         #if targetEnvironment(macCatalyst)
         // The Mac presenter currently opens a stereo CoreAudio stream.
         return 2
