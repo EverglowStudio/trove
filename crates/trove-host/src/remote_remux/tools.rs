@@ -1,9 +1,9 @@
 use super::{Result, failure::failure};
 use std::path::PathBuf;
 use trove_core::library::remux::{PreviewFailureCode as Code, VideoProducer};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 use trove_core::library::remux::{ToolFingerprint, VideoToolIdentity};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 use weft_media_derive::ToolPaths;
 use weft_media_derive::{ToolIdentity, VideoHwAccel};
 
@@ -18,18 +18,18 @@ pub struct TrustedVideoTools {
 
 #[derive(Clone)]
 pub(super) struct CheckedTools {
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     pub executable: PathBuf,
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     pub paths: ToolPaths,
     pub identity: ToolIdentity,
     pub producer: VideoProducer,
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     worker_digest: blake3::Hash,
 }
 
 impl TrustedVideoTools {
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     pub(super) fn validate(&self) -> Result<()> {
         if [&self.worker_executable, &self.ffmpeg, &self.ffprobe]
             .iter()
@@ -43,7 +43,7 @@ impl TrustedVideoTools {
         Ok(())
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     pub(super) fn inspect(self) -> Result<CheckedTools> {
         self.validate()?;
         let before = worker_hash(&self.worker_executable)?;
@@ -78,7 +78,7 @@ impl TrustedVideoTools {
 
 impl CheckedTools {
     /// Blocking inspection remains owned by the accepted operation until joined.
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     pub(super) async fn revalidate(&self) -> Result<()> {
         let expected = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -99,13 +99,13 @@ impl CheckedTools {
         .map_err(|_| failure(Code::Worker))?
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub(super) async fn revalidate(&self) -> Result<()> {
         Err(failure(Code::Unsupported))
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 pub(crate) fn producer(identity: &ToolIdentity) -> Result<VideoProducer> {
     let ToolIdentity::Ffmpeg { ffmpeg, ffprobe } = identity else {
         return Err(failure(Code::Unsupported));
@@ -128,7 +128,7 @@ pub(crate) fn producer(identity: &ToolIdentity) -> Result<VideoProducer> {
     Ok(producer)
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn worker_hash(path: &std::path::Path) -> Result<blake3::Hash> {
     use std::{io::Read, os::unix::fs::MetadataExt};
     let mut file = std::fs::File::open(path).map_err(|_| failure(Code::Io))?;

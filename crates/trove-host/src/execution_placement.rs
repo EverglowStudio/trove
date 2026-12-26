@@ -59,14 +59,14 @@ impl ExecutionPlacement {
                 owner,
                 ingest,
                 remux,
-                #[cfg(not(target_os = "ios"))]
+                #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
                 processing_peer: None,
             }),
         }
     }
 
     /// Prefer a configured paired processing machine whenever it grants an idle slot.
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     pub fn with_processing_peer(mut self, peer: weft_core::client::Client) -> Self {
         Arc::make_mut(&mut self.processor).processing_peer = Some(Arc::new(
             crate::processing_worker::ProcessingPeer::new(peer),

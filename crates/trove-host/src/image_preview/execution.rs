@@ -6,7 +6,7 @@ use weft_media_derive::{DerivationOutcome, Error, Result, WorkerConfig};
 /// Shared image execution barrier for image pipeline, Thumbnail and Tile, including actual image facts.
 /// The caller owns this future until it settles, including after cancellation.
 /// Resources and the publication request come from the existing host.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 pub async fn run_derivation(
     ingest: Arc<IngestRuntime>,
     submitted: SubmitJob,
@@ -34,7 +34,7 @@ pub async fn run_derivation(
 }
 
 /// iOS never starts a media worker or an external image tool.
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 pub async fn run_derivation(
     _ingest: Arc<IngestRuntime>,
     _submitted: SubmitJob,

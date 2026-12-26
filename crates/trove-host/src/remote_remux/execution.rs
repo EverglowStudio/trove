@@ -3,18 +3,18 @@ use std::sync::Arc;
 use trove_core::library::remux::{
     PreviewFailureCode as Code, RemoteRemuxRequest, RemoteRemuxResult, VideoProbeReceipt,
 };
-#[cfg(any(not(target_os = "ios"), test))]
+#[cfg(any(not(any(target_os = "ios", target_os = "tvos")), test))]
 use trove_core::library::remux::{VideoStreamInfo, VideoStreamKind};
 use weft_core::{CancellationToken, service::Owner};
 use weft_ingest::IngestRuntime;
 use weft_media_derive::{Container, DerivationRequest, Operation};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 use weft_media_derive::{VideoSourceInfo, WorkerConfig};
 
 pub(super) struct Input {
     pub owner: Arc<Owner>,
     pub ingest: Arc<IngestRuntime>,
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     pub config: WorkerConfig,
     pub tools: CheckedTools,
     pub request: RemoteRemuxRequest,
@@ -86,7 +86,7 @@ impl Input {
         failure::combine(failure::combine(result, tools), original)
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     async fn probe(&self, stop: &CancellationToken) -> Result<VideoProbeReceipt> {
         check_cancel(stop)?;
         let run = weft_media_derive::start_video_probe(
@@ -105,12 +105,12 @@ impl Input {
         self.receipt(result)
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     async fn probe(&self, _stop: &CancellationToken) -> Result<VideoProbeReceipt> {
         Err(failure(Code::Unsupported))
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     fn receipt(&self, info: VideoSourceInfo) -> Result<VideoProbeReceipt> {
         if info.source != verify::source(self.request.source()) || info.tools != self.tools.identity
         {
@@ -126,7 +126,7 @@ impl Input {
         Ok(receipt)
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     async fn derive(
         &self,
         submitted: weft_ingest::SubmitJob,
@@ -148,7 +148,7 @@ impl Input {
         .map_err(failure::derivation)
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     async fn derive(
         &self,
         _submitted: weft_ingest::SubmitJob,
@@ -166,7 +166,7 @@ fn check_cancel(stop: &CancellationToken) -> Result<()> {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn cancelled<T>(result: weft_media_derive::Result<T>) -> weft_media_derive::Result<T> {
     match result {
         Ok(_) => Err(weft_media_derive::Error::Cancelled),
@@ -174,7 +174,7 @@ fn cancelled<T>(result: weft_media_derive::Result<T>) -> weft_media_derive::Resu
     }
 }
 
-#[cfg(any(not(target_os = "ios"), test))]
+#[cfg(any(not(any(target_os = "ios", target_os = "tvos")), test))]
 fn stream(value: weft_media_derive::VideoStreamInfo) -> VideoStreamInfo {
     use weft_media_derive::VideoStreamKind as Kind;
     VideoStreamInfo {

@@ -74,7 +74,7 @@ impl ImagePreview {
     }
 
     /// The NAS host supplies its existing drain gate before registering the service.
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     pub fn start_with_admission(
         owner: Arc<Owner>,
         ingest: Arc<IngestRuntime>,
@@ -102,7 +102,7 @@ impl ImagePreview {
         }))
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub fn start_with_admission(
         _owner: Arc<Owner>,
         _ingest: Arc<IngestRuntime>,

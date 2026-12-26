@@ -10,7 +10,7 @@ pub mod mount;
 #[cfg(feature = "nas")]
 pub mod nas_rollout;
 pub mod nofile;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 pub mod processing_worker;
 pub mod product_runtime;
 pub mod progress;

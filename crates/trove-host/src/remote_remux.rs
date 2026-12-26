@@ -3,12 +3,12 @@
 mod execution;
 mod failure;
 mod operation;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 mod prepared;
 mod rpc;
 mod tools;
 mod verify;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 pub(crate) use tools::producer;
 
 pub use failure::host_error;
@@ -40,9 +40,9 @@ pub struct RemoteRemux {
     owner: Arc<Owner>,
     ingest: Arc<IngestRuntime>,
     lan_management: Option<Weak<Management>>,
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     cas_root: PathBuf,
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     scratch_root: PathBuf,
     startup: Startup,
     state: Arc<Mutex<State>>,
@@ -62,7 +62,7 @@ impl RemoteRemux {
     }
 
     /// The NAS host supplies its existing drain gate for new LAN requests.
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     pub fn start_with_admission(
         owner: Arc<Owner>,
         ingest: Arc<IngestRuntime>,
@@ -90,7 +90,7 @@ impl RemoteRemux {
         }))
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub fn start_with_admission(
         _owner: Arc<Owner>,
         _ingest: Arc<IngestRuntime>,
@@ -179,7 +179,7 @@ impl RemoteRemux {
         let input = execution::Input {
             owner: self.owner.clone(),
             ingest: self.ingest.clone(),
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
             config: weft_media_derive::WorkerConfig {
                 cas_root: self.cas_root.clone(),
                 scratch_root: self.scratch_root.clone(),

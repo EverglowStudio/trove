@@ -17,7 +17,7 @@ use weft_ingest::IngestRuntime;
 pub(super) struct Processor {
     pub(super) owner: Arc<Owner>,
     pub(super) ingest: Arc<IngestRuntime>,
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     pub(super) processing_peer: Option<Arc<crate::processing_worker::ProcessingPeer>>,
     pub(super) remux: Option<Arc<crate::remote_remux::RemoteRemux>>,
 }
@@ -38,7 +38,7 @@ impl PlacementProcessor for Processor {
 impl Processor {
     pub(super) fn check_capability(&self, processing: &Processing) -> Result<()> {
         if matches!(processing, Processing::Mp4StreamCopy { .. })
-            && (cfg!(target_os = "ios") || self.remux.is_none())
+            && (cfg!(any(target_os = "ios", target_os = "tvos")) || self.remux.is_none())
         {
             return Err(rpc(weft_core::ConnectError::unimplemented(
                 "placement requires enabled single-input remux",
@@ -129,7 +129,7 @@ impl Processor {
         }
         // A crash after recording Fixed may leave its received scratch candidate.
         // Reopening an already Fixed placement performs the same cleanup.
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         if let Some(remux) = &self.remux {
             let path = remux.candidate_directory(&key.job.command_id);
             match tokio::fs::remove_dir_all(path).await {

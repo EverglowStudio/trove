@@ -1,7 +1,7 @@
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 use super::failure::failure;
 use std::path::PathBuf;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 use trove_core::library::preview::{PreviewFailure, PreviewFailureCode as Code};
 use weft_media_derive::{ToolIdentity, ToolPaths};
 
@@ -21,7 +21,7 @@ pub(super) struct CheckedTools {
 }
 
 impl TrustedImageTools {
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     pub(super) fn validate(&self) -> Result<(), PreviewFailure> {
         if [&self.worker_executable, &self.vips, &self.vipsheader]
             .iter()
@@ -32,7 +32,7 @@ impl TrustedImageTools {
         Ok(())
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     pub(super) fn inspect(self) -> Result<CheckedTools, PreviewFailure> {
         use super::failure::derivation;
         use std::os::unix::fs::PermissionsExt;

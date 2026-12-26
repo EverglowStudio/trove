@@ -31,7 +31,7 @@ impl Processor {
                 source_item_id: original.item_id.clone(),
                 expected: original.file.clone(),
             };
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
             let remote_request = {
                 use crate::processing_worker::Candidate;
                 let path = service.candidate_directory(&key.job.command_id);
@@ -60,7 +60,7 @@ impl Processor {
                     .transpose()
                     .map_err(media)?
             };
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
             let remote_request: Option<RemuxRequest> = None;
             let request = match remote_request {
                 Some(request) => request,
@@ -131,7 +131,7 @@ impl Processor {
                     return Err(Error::Conflict);
                 }
                 let service = self.remux.as_ref().ok_or(Error::Schema)?;
-                #[cfg(not(target_os = "ios"))]
+                #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
                 let remote_ready = if let Some(candidate) =
                     crate::processing_worker::Candidate::load(
                         &service.candidate_directory(&key.job.command_id),
@@ -159,7 +159,7 @@ impl Processor {
                 } else {
                     None
                 };
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", target_os = "tvos"))]
                 let remote_ready: Option<ReadyRemux> = None;
                 let ready = match remote_ready {
                     Some(ready) => ready,
