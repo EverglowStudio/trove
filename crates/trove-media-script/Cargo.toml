@@ -12,3 +12,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "time"] }
 tokio-util = "0.7"
+
+# rquickjs-sys ships prebuilt Apple bindings only for macOS.
+# Cross builds need Xcode libclang and the matching SDK sysroot for bindgen.
+[target.'cfg(any(target_os = "ios", target_os = "tvos"))'.dependencies]
+rquickjs = { version = "0.14", features = ["bindgen"] }
