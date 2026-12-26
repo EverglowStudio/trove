@@ -1,6 +1,10 @@
 //! Native browser projections. UI handles contain no media URL, credentials or byte payload.
 pub mod metadata;
+#[cfg(target_vendor = "apple")]
+pub mod metal;
 pub use metadata::*;
+#[cfg(target_vendor = "apple")]
+pub use metal::*;
 pub mod offline;
 mod saved;
 pub mod scraping;

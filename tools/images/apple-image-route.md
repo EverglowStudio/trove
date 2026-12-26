@@ -4,7 +4,7 @@ The media UI owns the integrated image route and its lifecycle. The implementati
 lives in [MediaModel](../../apps/apple/Sources/MediaModel.swift); build and validation
 instructions are in [the Apple guide](../../apps/apple/README.md).
 
-The shared `Weft/apple/WeftMedia` / `WeftMediaApple` product remains independent
+The shared `weft-liberika` player remains independent
 of Trove. The image pipeline and ImageIO adapter stay in Trove's `Sources/Images`.
 The image FFI module is included in the generated Apple/Web bindings. Apple's `native-file-bindings` feature exposes
 `openFile`; the image module needs no additional platform feature. The following

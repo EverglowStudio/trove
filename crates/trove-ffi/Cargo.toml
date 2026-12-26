@@ -52,6 +52,16 @@ web-sys = { version = "0.3", optional = true, features = [
     "WorkerGlobalScope", "WorkerNavigator",
 ] }
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+weft-liberika.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+weft-liberika = { workspace = true, features = ["desktop-probes"] }
+
+[[example]]
+name = "media_preview"
+required-features = ["native-file-bindings"]
+
 [target.'cfg(unix)'.dependencies]
 trove-media-library = { path = "../trove-media-library" }
 sha2 = "=0.10.9"

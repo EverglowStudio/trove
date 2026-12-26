@@ -1341,7 +1341,7 @@ impl MediaStageSession {
         {
             return;
         }
-        // Play alone leaves mpv at EOF. Wait for the seek command to advance
+        // Play alone leaves the renderer at EOF. Wait for the seek command to advance
         // the backend generation before unpausing it.
         if self.playback_state == PlaybackState::Ended {
             self.seek(0, cx);

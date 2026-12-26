@@ -89,10 +89,7 @@ passed media UI runtime results**.
 | Selected files | Four rows and real image thumbnails per UI page | Same | Video/archive thumbnails remain file icons; no directory source |
 | Video | Existing Web video backend and track/rate/seek/close UI; selected WebVTT sidecars | Existing Apple video AVFoundation controls | Codec/container support remains the actual backend matrix; original MKV is not claimed supported by Apple |
 
-The table above preserves the original media UI preparation scope. Apple now uses
-the libmpv/ANGLE path; the minimum Catalyst/Simulator loop and remaining video
-matrix are recorded in the [current Apple video notes](../../apps/apple/VIDEO.md).
-Historical AVFoundation results are not reused as libmpv playback evidence.
+The table above preserves the original media UI preparation scope. Apple uses the Rust playback path documented in the [current video notes](../../apps/apple/VIDEO.md).
 
 The image pipeline admits whole images only within 8 MiB encoded input and 4,194,304 stored
 pixels. Per-session accounting is not a browser/app process memory bound;

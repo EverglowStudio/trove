@@ -3342,7 +3342,7 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
     deliver_work!(
         stage,
         ack_id,
-        r#"{"kind":"backend_closed","acknowledged":false,"error":"mpv unack"}"#.into(),
+        r#"{"kind":"backend_closed","acknowledged":false,"error":"renderer unack"}"#.into(),
         "complete stage work"
     );
     let _ = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
@@ -3355,7 +3355,7 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
         .expect("unacknowledged BackendClosed MUST NOT block in close()");
     assert!(!unack_report.clean);
     assert!(
-        unack_report.errors.iter().any(|e| e.contains("mpv unack")),
+        unack_report.errors.iter().any(|e| e.contains("renderer unack")),
         "unexpected unack report: {unack_report:?}"
     );
     assert!(

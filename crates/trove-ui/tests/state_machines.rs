@@ -5695,9 +5695,9 @@ fn media_stage_unacknowledged_backend_close_skips_blocking_reader_close() {
         other => panic!("expected AwaitBackendClose, got {other:?}"),
     };
 
-    // Deserialize wire JSON with `acknowledged: false` and string error `"mpv unack"`.
+    // Deserialize wire JSON with `acknowledged: false` and string error `"renderer unack"`.
     let unack_reply: MediaStageReply = serde_json::from_str(
-        r#"{"kind":"backend_closed","acknowledged":false,"error":"mpv unack"}"#,
+        r#"{"kind":"backend_closed","acknowledged":false,"error":"renderer unack"}"#,
     )
     .expect("deserialize BackendClosed with acknowledged=false and string error");
     let r4 = store.receive(ack_id, unack_reply);
@@ -5721,7 +5721,7 @@ fn media_stage_unacknowledged_backend_close_skips_blocking_reader_close() {
                 report
                     .backend_errors
                     .iter()
-                    .any(|e| e.message.contains("mpv unack"))
+                    .any(|e| e.message.contains("renderer unack"))
             );
             assert!(report.backend_errors.iter().any(|e| {
                 e.message

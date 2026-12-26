@@ -91,7 +91,6 @@ MSE's re-observation of that exact retained failure is not a new cleanup error.
 The media error stays in Rust's final report. These local receipts do not recover
 errors already collapsed inside the existing Weft MSE/input scalar close APIs,
 and do not establish total browser/GPU drain or a new Web playback backend.
-The libmpv integration changes here are source-only until the central regenerated-WASM checks.
 
 `VideoSurface` delegates to the Weft platform adapter and executes full requests
 from Rust. No business state, command queue, codec decoder or playback clock is

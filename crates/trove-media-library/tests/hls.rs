@@ -1,4 +1,4 @@
-// Installed alongside host.rs in the isolated decoder integration snapshot.
+#![cfg(target_os = "macos")]
 include!("host.rs");
 
 use std::{collections::BTreeMap, path::Path, process::Command};
@@ -212,11 +212,13 @@ async fn serve(objects: BTreeMap<String, Object>) -> Server {
     }
 }
 
+#[ignore = "requires the generated media fixtures"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_hls_decode_mpegts() {
     decode("mpegts").await;
 }
 
+#[ignore = "requires the generated media fixtures"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_hls_decode_fmp4() {
     decode("fmp4").await;
@@ -280,6 +282,7 @@ async fn decode(kind: &'static str) {
 // Compare the ranged transport against direct AVIO over the same bytes.
 // In particular, MPEG-TS keyframe recovery must not depend on the source.
 #[cfg(unix)]
+#[ignore = "requires the generated media fixtures"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hls_transport_parity() {
     let Samples { objects, .. } = tokio::task::spawn_blocking(|| samples(&["mpegts", "fmp4"]))
@@ -343,6 +346,7 @@ async fn hls_transport_parity() {
 // Exercise the actual offscreen Metal presenter. The audio gain applies only
 // to this player, before opening any media. The system output is unchanged.
 #[cfg(target_os = "macos")]
+#[ignore = "requires the generated media fixtures"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hls_presenter_seek() {
     use tokio::time::{sleep, timeout};

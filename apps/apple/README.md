@@ -85,7 +85,7 @@ python3 tools/apple.py --offline build --platform catalyst
 Run these from the Trove root, serialized with other builds using this cache.
 `bindings` builds the actual Weft `tools/weft-bindgen`, then invokes `artifacts
 build --target apple --release --cargo-feature native-file-bindings --managed-layout` for `aarch64-apple-ios-sim` and
-`aarch64-apple-ios-macabi`. Optional `bindings --device-slice` adds physical iOS.
+`aarch64-apple-ios-macabi`. Supply one `--target` per requested slice, including aarch64-apple-ios for physical iOS.
 Offline mode uses only cached dependencies; it never installs a missing target.
 The generator is not copied or replaced by a prebuilt probe. Web host Web generation
 imports the same `tools/apple_sources.py` resolver.
@@ -103,7 +103,7 @@ graph, runtime/macros/generator and UniFFI gitlink, exact Rust inputs and genera
 package hashes. Swift sources, Tuist manifests and orchestration scripts are
 separately hashed during the app build. A mismatch records specific input paths
 and fails; Tuist `Derived/` files are generated output, not source input.
-Use `bindings --tvos` to include Apple TV device and simulator slices. Build
+Use `bindings --target aarch64-apple-tvos --target aarch64-apple-tvos-sim` for both TV slices. Build
 the TV host with `build --platform tvos-simulator` or `build --platform tvos`.
 The app consumes a single generated package for all destinations.
 

@@ -1,7 +1,7 @@
-// Installed into an isolated integration snapshot by the workspace media runner.
-// The normal Trove build does not depend on an unverified decoder artifact.
+#![cfg(target_os = "macos")]
 include!("host.rs");
 
+#[ignore = "requires the generated media fixtures"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_decode() {
     let root = PathBuf::from(std::env::var_os("TROVE_MEDIA_FIXTURES").unwrap());

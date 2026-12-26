@@ -1,15 +1,13 @@
-// Run in the isolated host snapshot with weft-liberika and the same erika
-// path dependency (default-features = false). Use ERIKA_VIDEO_DECODE_THREADS=1
-// and --test-threads=1. No system audio output or display is needed.
-use erika::{
-    ffmpeg::{FfmpegError, MediaProbe},
-    playback::{PlaybackError, PlaybackSessionConfig, VideoDecodePreference, VideoPlaybackEngine},
-    subtitle::SubtitleTextFormat,
-};
+#![cfg(target_os = "macos")]
 use std::{
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
+};
+use weft_liberika::erika::{
+    ffmpeg::{FfmpegError, MediaProbe},
+    playback::{PlaybackError, PlaybackSessionConfig, VideoDecodePreference, VideoPlaybackEngine},
+    subtitle::SubtitleTextFormat,
 };
 use weft_liberika::{decode_session, register_session};
 use weft_media::{LocalFileSource, MediaError, MediaPhase, MediaSession};
@@ -109,16 +107,19 @@ async fn movie(name: &'static str, seek_us: u64) -> (u64, u64) {
     (report.first.luma_sum, report.seeked.luma_sum)
 }
 
+#[ignore = "requires the generated media fixtures"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn av_decode_hevc_4k() {
     movie("hevc-4k.mp4", 500_000).await;
 }
 
+#[ignore = "requires the generated media fixtures"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn av_decode_high10() {
     movie("high10.mp4", 1_000_000).await;
 }
 
+#[ignore = "requires the generated media fixtures"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn av_decode_tail_index_and_misleading_extension() {
     let a = movie("tail-index.mp4", 1_500_000).await;
@@ -216,6 +217,7 @@ fn sample(engine: &mut VideoPlaybackEngine, target: Duration, hz: u32, cue: Opti
     );
 }
 
+#[ignore = "requires the generated media fixtures"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn av_decode_tracks_and_chinese_ass() {
     let owner = session("multi-ass.mkv");
@@ -257,6 +259,7 @@ async fn av_decode_tracks_and_chinese_ass() {
     result.unwrap();
 }
 
+#[ignore = "requires the generated media fixtures"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn av_decode_rejects_missing_index_and_recovers() {
     let owner = session("corrupt.mp4");
