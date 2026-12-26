@@ -3,12 +3,17 @@ use super::{MediaSchedule, State, SubscriptionItem};
 use crate::media_schedule::{
     Claim, Decision, Error, Observation, Outcome, Release, Result, Transfer,
 };
-use std::{path::Path, time::Duration};
+use std::path::Path;
+#[cfg(not(target_os = "ios"))]
+use std::time::Duration;
 use trove_core::library::{
     ItemCommandIntent, ItemContentKind, ItemFile, ItemMutation, ItemRef, catalog::*,
     media::MediaSource,
 };
 use weft_core::CancellationToken;
+#[cfg(target_os = "ios")]
+const RESERVE: u64 = crate::scratch::DEFAULT_SAFETY_MARGIN_BYTES;
+#[cfg(not(target_os = "ios"))]
 const RESERVE: u64 = 40 * 1024 * 1024 * 1024;
 
 fn catalog(e: weft_core::ConnectError) -> Error {
@@ -160,7 +165,7 @@ impl MediaSchedule {
         &self,
         claim: &Claim,
         path: &Path,
-        ffprobe: &Path,
+        verifier: &crate::media_schedule::VideoProbe,
         stop: &CancellationToken,
     ) -> Result<Download> {
         let key = claim.target.key()?;
@@ -171,7 +176,15 @@ impl MediaSchedule {
         let store = files.store();
         let cas = store.root();
         stopped(stop)?;
-        Self::validate_video(ffprobe, path, stop).await?;
+        use crate::media_schedule::VideoProbe;
+        match verifier {
+            #[cfg(not(target_os = "ios"))]
+            VideoProbe::External(ffprobe) => Self::validate_video(ffprobe, path, stop).await?,
+            #[cfg(any(target_os = "ios", test))]
+            VideoProbe::Portable => {
+                crate::media_schedule::mp4::validate(path, claim.release.length, stop).await?
+            }
+        }
         reserve(cas, claim.release.length)?;
         let _guard = files.acquire_use().await.map_err(|_| Error::Closed)?;
         let manifest = files
@@ -281,6 +294,7 @@ impl MediaSchedule {
         })
     }
 
+    #[cfg(not(target_os = "ios"))]
     async fn validate_video(ffprobe: &Path, path: &Path, stop: &CancellationToken) -> Result<()> {
         use std::process::Stdio;
         use tokio::io::AsyncReadExt;

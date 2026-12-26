@@ -42,7 +42,7 @@ pub struct HttpFeed {
     subscription: String,
     source: String,
     staging: PathBuf,
-    ffprobe: PathBuf,
+    verifier: crate::media_schedule::VideoProbe,
     instance: String,
 }
 
@@ -91,10 +91,11 @@ impl HttpFeed {
         source: &str,
         url: Url,
         staging: PathBuf,
-        ffprobe: PathBuf,
+        verifier: impl Into<crate::media_schedule::VideoProbe>,
     ) -> Result<Self> {
+        let verifier = verifier.into();
         check_key(source)?;
-        if !safe_url(&url) || !staging.is_absolute() || !ffprobe.is_absolute() {
+        if !safe_url(&url) || !staging.is_absolute() || !verifier.valid() {
             return Err(Error::Invalid("unauthorized media feed or host path"));
         }
         let client = Client::builder()
@@ -110,7 +111,7 @@ impl HttpFeed {
             subscription: schedule.subscription.clone(),
             source: source.into(),
             staging,
-            ffprobe,
+            verifier,
             instance: id(),
         })
     }
@@ -179,7 +180,7 @@ impl HttpFeed {
             };
             if enc.mime != "video/mp4"
                 || enc.length == 0
-                || enc.length > weft_core::files::MAX_FILE_SIZE
+                || !self.verifier.accepts_size(enc.length)
                 || guid.trim().is_empty()
             {
                 continue;
@@ -354,6 +355,6 @@ impl HttpFeed {
         if file.metadata().await?.len() != e.length {
             return Err(Error::Conflict);
         }
-        s.publish(claim, &path, &self.ffprobe, stop).await
+        s.publish(claim, &path, &self.verifier, stop).await
     }
 }

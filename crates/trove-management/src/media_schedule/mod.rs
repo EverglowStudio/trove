@@ -1,5 +1,7 @@
 //! Local media decisions for a Catalog subscription. The transfer owner must
 //! reconcile durable commands by ID before starting or resuming any I/O.
+#[cfg(any(target_os = "ios", test))]
+mod mp4;
 mod policy;
 mod storage;
 #[cfg(test)]
@@ -17,6 +19,47 @@ pub use storage::{
     refresh::RefreshReport,
     rss::{LocalRss, RssScope},
 };
+
+/// Native verifier selected by the Host. External commands are unavailable on iOS.
+pub enum VideoProbe {
+    #[cfg(not(target_os = "ios"))]
+    External(std::path::PathBuf),
+    #[cfg(any(target_os = "ios", test))]
+    Portable,
+}
+
+impl From<std::path::PathBuf> for VideoProbe {
+    fn from(path: std::path::PathBuf) -> Self {
+        #[cfg(not(target_os = "ios"))]
+        {
+            Self::External(path)
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let _ = path;
+            Self::Portable
+        }
+    }
+}
+
+impl VideoProbe {
+    fn accepts_size(&self, size: u64) -> bool {
+        match self {
+            #[cfg(not(target_os = "ios"))]
+            Self::External(_) => size <= weft_core::files::MAX_FILE_SIZE,
+            #[cfg(any(target_os = "ios", test))]
+            Self::Portable => size <= mp4::MAX_BYTES,
+        }
+    }
+    fn valid(&self) -> bool {
+        match self {
+            #[cfg(not(target_os = "ios"))]
+            Self::External(path) => path.is_absolute(),
+            #[cfg(any(target_os = "ios", test))]
+            Self::Portable => true,
+        }
+    }
+}
 
 const WAIT_MS: i64 = 30 * 60 * 1000;
 

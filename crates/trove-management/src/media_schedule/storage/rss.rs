@@ -216,7 +216,7 @@ impl MediaSchedule {
     pub async fn refresh_rss(
         &self,
         staging: PathBuf,
-        probe: PathBuf,
+        probe: impl Into<crate::media_schedule::VideoProbe>,
         stop: &CancellationToken,
     ) -> Result<RefreshReport> {
         let url = self

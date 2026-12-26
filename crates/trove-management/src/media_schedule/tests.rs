@@ -783,6 +783,34 @@ async fn rss_resume_import_and_replay() {
             (chunk, length - 1)
         ]
     );
+    // Replay the same enclosure through a separate manual local grant and
+    // the exact verifier selected by iOS, without supplying an executable.
+    let grant = LocalRss::approve(
+        &f.store,
+        "media",
+        "Creator".into(),
+        format!("{origin}/feed"),
+        RssScope::All,
+    )
+    .await
+    .unwrap();
+    let local = MediaSchedule::open(&f.store, "media", &grant)
+        .await
+        .unwrap();
+    let portable = local
+        .refresh_rss(root.into(), VideoProbe::Portable, &stop)
+        .await
+        .unwrap();
+    assert!(portable.failed.is_empty(), "{:?}", portable.failed);
+    assert_eq!(portable.published.len(), 1);
+    let count = hits.lock().unwrap().len();
+    let replay = local
+        .refresh_rss(root.into(), VideoProbe::Portable, &stop)
+        .await
+        .unwrap();
+    assert_eq!(replay.skipped, 1);
+    assert_eq!(hits.lock().unwrap().len(), count);
+    drop(local);
     drop((library, s));
     f.close().await;
     server.abort();
@@ -1051,10 +1079,22 @@ async fn local_rss_grant_is_bound_to_endpoint_revision_and_executor() {
     let library = f.store.library("media").unwrap();
     let item = library.catalog().subscription(key.clone()).await.unwrap();
     let mut config = item.subscription.config;
+    config.enabled = false;
+    let paused = library
+        .catalog()
+        .update_subscription(id(), key.clone(), item.revision, config.clone(), false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.refresh_rss(dir.path().into(), probe.clone(), &stop).await,
+        Err(Error::Disabled)
+    ));
+    s.relinquish().await.unwrap();
+    config.enabled = true;
     config.execution_node_id = "remote".into();
     library
         .catalog()
-        .update_subscription(id(), key, item.revision, config, true)
+        .update_subscription(id(), key, paused.revision, config, true)
         .await
         .unwrap();
     assert!(LocalRss::list(&f.store, "media").await.unwrap().is_empty());
@@ -1070,4 +1110,73 @@ async fn local_rss_grant_is_bound_to_endpoint_revision_and_executor() {
     drop(s);
     drop(library);
     f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg to synthesize video and audio fixtures"]
+async fn portable_mp4_probe_checks_video_duration_size_samples_and_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.mp4");
+    let stop = weft_core::CancellationToken::new();
+    let make = |source: &str, codec: &str| {
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    source,
+                    "-t",
+                    "1",
+                    "-threads",
+                    "1",
+                    "-c",
+                    codec,
+                    "-movflags",
+                    "+faststart"
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::read(&path).unwrap()
+    };
+    let audio = make("sine=frequency=400", "aac");
+    assert!(
+        mp4::validate(&path, audio.len() as u64, &stop)
+            .await
+            .is_err()
+    );
+    for codec in ["mpeg4", "libx264"] {
+        let bytes = make("color=blue:s=64x64:r=10", codec);
+        let len = bytes.len() as u64;
+        mp4::validate(&path, len, &stop).await.unwrap();
+        assert!(mp4::validate(&path, len + 1, &stop).await.is_err());
+        assert!(
+            mp4::validate(&path, mp4::MAX_BYTES + 1, &stop)
+                .await
+                .is_err()
+        );
+        for (tag, field) in [(b"mdhd", 20), (b"stco", 12), (b"stts", 16)] {
+            let mut corrupt = bytes.clone();
+            let pos = bytes.windows(4).position(|v| v == tag).unwrap() + field;
+            corrupt[pos..pos + 4].fill(0);
+            std::fs::write(&path, &corrupt).unwrap();
+            assert!(
+                mp4::validate(&path, len, &stop).await.is_err(),
+                "accepted {tag:?}"
+            );
+        }
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(mp4::validate(&path, len - 1, &stop).await.is_err());
+    }
+    stop.cancel();
+    assert!(matches!(
+        mp4::validate(&path, 512, &stop).await,
+        Err(Error::Closed)
+    ));
 }

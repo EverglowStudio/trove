@@ -39,7 +39,7 @@ pub struct LoopbackTorrent {
     source: String,
     seed: PathBuf,
     staging: PathBuf,
-    ffprobe: PathBuf,
+    verifier: crate::media_schedule::VideoProbe,
     metainfo: Vec<u8>,
     revision: String,
     length: u64,
@@ -52,8 +52,9 @@ impl LoopbackTorrent {
         source: &str,
         seed: PathBuf,
         staging: PathBuf,
-        ffprobe: PathBuf,
+        verifier: impl Into<crate::media_schedule::VideoProbe>,
     ) -> Result<Self> {
+        let verifier = verifier.into();
         check_key(source)?;
         let name = seed
             .file_name()
@@ -64,7 +65,7 @@ impl LoopbackTorrent {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             || !seed.is_absolute()
-            || !ffprobe.is_absolute()
+            || !verifier.valid()
             || !staging.is_absolute()
             || !seed.symlink_metadata()?.is_file()
             || !staging.symlink_metadata()?.is_dir()
@@ -72,7 +73,7 @@ impl LoopbackTorrent {
             return Err(Error::Invalid("invalid loopback media paths"));
         }
         let length = seed.metadata()?.len();
-        if length == 0 || length > weft_core::files::MAX_FILE_SIZE {
+        if length == 0 || !verifier.accepts_size(length) {
             return Err(Error::Capacity);
         }
         let mut generated = create_torrent(
@@ -100,7 +101,7 @@ impl LoopbackTorrent {
             source: source.into(),
             seed,
             staging,
-            ffprobe,
+            verifier,
             metainfo,
             revision,
             length,
@@ -169,7 +170,7 @@ impl LoopbackTorrent {
             Ok::<_, Error>(guard)
         })
         .await??;
-        let result = s.publish(&claim, &path, &self.ffprobe, stop).await?;
+        let result = s.publish(&claim, &path, &self.verifier, stop).await?;
         tokio::fs::remove_dir(destination).await?;
         Ok(result)
     }

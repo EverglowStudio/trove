@@ -203,6 +203,9 @@ impl TroveSubscriptions {
     /// The only network action. A missing trusted verifier fails before polling.
     pub async fn refresh(&self, id: String) -> Result<MediaRefresh, LibraryError> {
         let (store, root) = self.local()?;
+        #[cfg(target_os = "ios")]
+        let probe = trove_management::media_schedule::VideoProbe::Portable;
+        #[cfg(not(target_os = "ios"))]
         let probe = [
             "/opt/homebrew/bin/ffprobe",
             "/usr/local/bin/ffprobe",
