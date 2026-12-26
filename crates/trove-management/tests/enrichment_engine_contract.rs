@@ -767,6 +767,23 @@ async fn full_pipeline_sidecar_zip_continuation_and_fetch_cache_isolation() {
     let harness = TestHarness::open(dir.path()).await;
     let library = harness.library();
 
+    // Finish the scan and cache checks before polling a full promotion transaction.
+    let (engine, request) = prepare_sidecar_promotion(dir.path(), &harness, &library).await;
+    let applied = engine
+        .apply(&library, Some(&harness.management), request)
+        .await
+        .unwrap();
+    assert_eq!(applied.promoted_works, 3);
+    assert_eq!(applied.conflicted_works, 0);
+    verify_sidecar_publication(&library).await;
+    harness.close().await;
+}
+
+async fn prepare_sidecar_promotion(
+    root: &std::path::Path,
+    harness: &TestHarness,
+    library: &Library,
+) -> (EnrichmentEngine, ApplyRequest) {
     // Work 1: companion `.nfo` sidecar + `ext.clues` for provider-a lookup.
     let nfo_bytes = br#"<?xml version="1.0" encoding="UTF-8"?>
 <movie>
@@ -775,13 +792,13 @@ async fn full_pipeline_sidecar_zip_continuation_and_fetch_cache_isolation() {
   <tag>offline-tag</tag>
 </movie>"#;
     let nfo_file = harness
-        .import_bytes(dir.path(), "w1.nfo", "application/xml", nfo_bytes)
+        .import_bytes(root, "w1.nfo", "application/xml", nfo_bytes)
         .await;
     let media1 = harness
-        .import_bytes(dir.path(), "w1.mp4", "video/mp4", b"media-one-bytes")
+        .import_bytes(root, "w1.mp4", "video/mp4", b"media-one-bytes")
         .await;
     let w1 = seed_source_work(
-        &library,
+        library,
         "local",
         "trove.local",
         "Raw Local W1",
@@ -816,10 +833,10 @@ async fn full_pipeline_sidecar_zip_continuation_and_fetch_cache_isolation() {
         ("ComicInfo.xml", comic_xml),
     ]);
     let cbz_file = harness
-        .import_bytes(dir.path(), "w2.cbz", "application/zip", &cbz_bytes)
+        .import_bytes(root, "w2.cbz", "application/zip", &cbz_bytes)
         .await;
     let w2 = seed_source_work(
-        &library,
+        library,
         "local",
         "trove.local",
         "Raw Archive W2",
@@ -833,10 +850,10 @@ async fn full_pipeline_sidecar_zip_continuation_and_fetch_cache_isolation() {
 
     // Work 3: third query in same batch so tight `max_response_bytes` forces `truncated` continuation!
     let media3 = harness
-        .import_bytes(dir.path(), "w3.mp4", "video/mp4", b"media-three-bytes")
+        .import_bytes(root, "w3.mp4", "video/mp4", b"media-three-bytes")
         .await;
     let w3 = seed_source_work(
-        &library,
+        library,
         "local",
         "trove.local",
         "Raw Local W3",
@@ -986,7 +1003,7 @@ async fn full_pipeline_sidecar_zip_continuation_and_fetch_cache_isolation() {
     // 1. Scan (pure offline) picks up `.nfo` companion AND embedded `.cbz` `ComicInfo.xml`!
     let scan = engine
         .scan(
-            &library,
+            library,
             ScanRequest {
                 work_ids: vec![w1.work_id.clone(), w2.work_id.clone(), w3.work_id.clone()],
                 ..Default::default()
@@ -1041,7 +1058,7 @@ async fn full_pipeline_sidecar_zip_continuation_and_fetch_cache_isolation() {
     // 4. Auth-scope isolation + narrow `covered_fields` miss vs superset hit on Account A vs Account B!
     let scan_iso = engine
         .scan(
-            &library,
+            library,
             ScanRequest {
                 work_ids: vec![w1.work_id.clone()],
                 ..Default::default()
@@ -1138,7 +1155,7 @@ async fn full_pipeline_sidecar_zip_continuation_and_fetch_cache_isolation() {
     //    that get promoted cleanly to provider-a AND land metadata/body/tags!).
     let preview = engine
         .preview(
-            &library,
+            library,
             PreviewRequest {
                 run_id: scan.run_id.clone(),
                 accept_threshold: AcceptThreshold::Strong,
@@ -1151,28 +1168,22 @@ async fn full_pipeline_sidecar_zip_continuation_and_fetch_cache_isolation() {
     assert_eq!(preview.conflicts.len(), 0);
     assert_eq!(preview.lane_b_promotions.len(), 3);
 
-    let applied = engine
-        .apply(
-            &library,
-            Some(&harness.management),
-            ApplyRequest {
-                run_id: scan.run_id.clone(),
-                pure_meta_only: false,
-                promotion_artifact_maps: BTreeMap::from([(
-                    w1.work_id.clone(),
-                    BTreeMap::from([
-                        (w1.artifact_ids[0].clone(), "media:1001:primary".into()),
-                        (w1.artifact_ids[1].clone(), "media:1001:nfo".into()),
-                    ]),
-                )]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(applied.promoted_works, 3);
-    assert_eq!(applied.conflicted_works, 0);
+    let request = ApplyRequest {
+        run_id: scan.run_id,
+        pure_meta_only: false,
+        promotion_artifact_maps: BTreeMap::from([(
+            w1.work_id.clone(),
+            BTreeMap::from([
+                (w1.artifact_ids[0].clone(), "media:1001:primary".into()),
+                (w1.artifact_ids[1].clone(), "media:1001:nfo".into()),
+            ]),
+        )]),
+        ..Default::default()
+    };
+    (engine, request)
+}
 
+async fn verify_sidecar_publication(library: &Library) {
     // Verify canonical work `work:1001` exists with landed Official title, body, and ext!
     let canon_1001 = library
         .catalog()
@@ -1202,8 +1213,6 @@ async fn full_pipeline_sidecar_zip_continuation_and_fetch_cache_isolation() {
         .unwrap()
         .expect("long body must be persisted");
     assert!(body_text.starts_with("Long body for One."));
-
-    harness.close().await;
 }
 
 // =============================================================================
