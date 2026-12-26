@@ -524,3 +524,6 @@ async fn sync_catalog(
 
 #[path = "media/files.rs"]
 mod files;
+
+#[path = "media/identity.rs"]
+mod identity;

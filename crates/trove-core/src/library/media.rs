@@ -108,6 +108,8 @@ fn resolve(reference: ItemRef, result: &ItemMutationResult) -> String {
 }
 
 impl MediaLibrary<'_> {
+    /// Install once per workspace. A joining replica must receive the
+    /// workspace's schema commands before replaying them locally.
     pub async fn initialize(&self) -> Result<(), ConnectError> {
         self.0.catalog().initialize().await?;
         let mut schema = SchemaSet::new("trove:media:schema:v1");
@@ -208,9 +210,15 @@ impl MediaLibrary<'_> {
             .catalog()
             .lookup(Some(kind.into()), id.clone(), String::new(), 2)
             .await?;
-        // Concurrent first favorites can create equivalent collection roots.
-        // Reads and removals cover all roots. New links need only one.
-        if kind != COLLECTION_TYPE && (page.entries.len() > 1 || page.has_more) {
+        // Two offline registrations can mint different UUIDs for one exact
+        // provider key. Catalog lookup orders by public Item ID on all peers.
+        // Route new writes to the first match without deleting either history.
+        // Person aliases still require explicit disambiguation.
+        if !matches!(
+            kind,
+            COLLECTION_TYPE | WORK_TYPE | ARTIFACT_TYPE | SOURCE_LOCATION_TYPE
+        ) && (page.entries.len() > 1 || page.has_more)
+        {
             return Err(ConnectError::failed_precondition(
                 "ambiguous media identity",
             ));
