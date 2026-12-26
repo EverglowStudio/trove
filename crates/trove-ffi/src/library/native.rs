@@ -166,7 +166,7 @@ async fn initialize_local_schema(host: &TroveHost, workspace: &str) -> Result<()
     {
         return Err(LibraryError::Storage);
     }
-    // Replicas must share the media schema journal before their first offline playback.
+    // Provision media declarations for offline playback on this replica.
     library.media().initialize().await?;
     Ok(())
 }
@@ -492,7 +492,11 @@ impl Native {
 mod media_replica_init {
     use super::{Arc, Duration, LibraryLocation, TroveHost, TroveLibrary, config};
     use futures::StreamExt;
-    use trove_core::library::{Library, media::MediaSource};
+    use trove_core::library::{
+        Library,
+        catalog::{Record, WORK_TYPE},
+        media::MediaSource,
+    };
     use weft_core::{
         CancellationToken, lan,
         proto::weft::items::v1::{ItemSpaceKey, PairRequest, PeerRequest},
@@ -578,9 +582,46 @@ mod media_replica_init {
         )
         .await
         .unwrap();
-        assert_eq!(sync(&origin, &host).await, "Aborted");
-        assert_eq!(library.state().await.unwrap(), before);
-        drop(library);
+        let source = Library::local(origin.native_host().unwrap().files().owner(), WORKSPACE);
+        let provisioned = source.state().await.unwrap();
+        assert!(provisioned.item_count > before.item_count);
+        assert_eq!(sync(&origin, &host).await, "");
+        let synced = library.state().await.unwrap();
+        assert_eq!(
+            synced.applied_version,
+            source.state().await.unwrap().applied_version
+        );
+        assert_eq!(synced.item_count, provisioned.item_count);
+        // Pairing supplied the missing media declarations and their receipts.
+        for _ in 0..2 {
+            library.media().initialize().await.unwrap();
+            assert_eq!(library.state().await.unwrap(), synced);
+        }
+
+        // A reused command ID with different content must still fail on every retry.
+        for (replica, title) in [(&source, "Origin"), (&library, "Local")] {
+            replica
+                .catalog()
+                .create(
+                    "fixture:conflicting-work".into(),
+                    Record {
+                        type_id: WORK_TYPE.into(),
+                        title: title.into(),
+                        external_id: None,
+                        properties: Default::default(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let local = library.state().await.unwrap();
+        let remote = source.state().await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(sync(&origin, &host).await, "Aborted");
+            assert_eq!(library.state().await.unwrap(), local);
+            assert_eq!(source.state().await.unwrap(), remote);
+        }
+        drop((library, source));
         assert!(existing.close().await.first_error.is_none());
         assert!(origin.close().await.first_error.is_none());
     }
