@@ -220,8 +220,8 @@ impl Episode {
         if self.folder() == Some(true) {
             return Err(Error::Unsupported);
         }
-        let url = match &self.stream {
-            Some(url) => url.clone(),
+        let (url, download) = match &self.stream {
+            Some(url) => (url.clone(), None),
             None => {
                 let stream = plugin
                     .call("resolveStream", json!({"key": self.key}))
@@ -229,12 +229,12 @@ impl Episode {
                 if let Some(directory) = &plugin.package.directory {
                     directory.resolve(&plugin.http, &self.key, stream).await?
                 } else {
-                    plugin.http.media_address(string(&stream, "url")?)?
+                    (plugin.http.media_address(string(&stream, "url")?)?, None)
                 }
             }
         };
         let source_id = format!("{}:{}", plugin.instance, self.key);
-        let session = plugin.http.media(url, &source_id).await?;
+        let session = plugin.http.media(url, &source_id, download).await?;
         let SourceIdentity::Versioned { version, .. } = session.snapshot().source.identity else {
             return Err(Error::Unversioned);
         };

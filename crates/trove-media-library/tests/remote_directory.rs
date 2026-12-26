@@ -5,10 +5,11 @@ use tokio::{
     net::TcpListener,
 };
 use trove_media_library::{Approval, Credential, Error, Package, Source};
-use weft_media::WorkPriority;
+use weft_media::{MediaError, MediaSession, ReadTask, WorkPriority};
 
 const SCRIPT: &str = r#"
 export async function catalog({title},ctx) {
+    if (title === "renew") return {items:[{key:"file:d:item",title:"movie",folder:false}]};
     if (title) return ctx.http.postJson(title,{body:{}});
     const account = await ctx.http.postJson("/info",{body:{}});
     const page = await ctx.http.postJson("/list",{body:{}});
@@ -53,7 +54,50 @@ fn drive(base: &str, post: bool) -> Arc<Source> {
 }
 
 async fn reply(listener: &TcpListener, expected: &str, body: &str, range: bool) {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    respond(
+        listener,
+        expected,
+        body,
+        if range {
+            "206 Partial Content\r\nETag: \"one\"\r\nContent-Range: bytes 0-0/1"
+        } else {
+            "200 OK"
+        },
+        None,
+    )
+    .await;
+}
+
+async fn respond(
+    listener: &TcpListener,
+    expected: &str,
+    body: &str,
+    status: &str,
+    conditional: Option<&str>,
+) {
+    let mut socket = request(listener, expected, conditional).await;
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+}
+
+async fn request(
+    listener: &TcpListener,
+    expected: &str,
+    conditional: Option<&str>,
+) -> tokio::net::TcpStream {
+    let (mut socket, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
         request.push(socket.read_u8().await.unwrap());
@@ -65,27 +109,25 @@ async fn reply(listener: &TcpListener, expected: &str, body: &str, range: bool) 
         .lines()
         .find_map(|s| s.strip_prefix("content-length: "))
     {
-        socket
-            .read_exact(&mut vec![0; length.parse().unwrap()])
-            .await
-            .unwrap();
+        let mut body = vec![0; length.parse().unwrap()];
+        socket.read_exact(&mut body).await.unwrap();
+        if expected == "post /download " {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"drive_id":"d","file_id":"item","expire_sec":60})
+            );
+        }
     }
-    let status = if range {
-        assert!(request.contains("range: bytes=0-0"));
-        "206 Partial Content\r\nETag: \"one\"\r\nContent-Range: bytes 0-0/1"
-    } else {
-        "200 OK"
-    };
+    if expected.starts_with("get ") {
+        assert!(request.contains(&format!(
+            "range: bytes={}\r\n",
+            conditional.unwrap_or("0-0")
+        )));
+        if conditional.is_some() {
+            assert!(request.contains("if-match: \"one\"\r\n"));
+        }
+    }
     socket
-        .write_all(
-            format!(
-                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -316,4 +358,138 @@ async fn fingerprints_are_explicit_validated_and_package_scoped() {
             .await,
         Err(Error::Invalid)
     );
+}
+
+const SAME: &str = "206 Partial Content\r\nETag: \"one\"\r\nContent-Range: bytes 0-0/3";
+
+async fn issue(listener: &TcpListener, token: &str) {
+    let url = format!("http://{}/bytes?t={token}", listener.local_addr().unwrap());
+    reply(
+        listener,
+        "post /download ",
+        &json!({"url":url}).to_string(),
+        false,
+    )
+    .await;
+}
+
+async fn expired(listener: &TcpListener) -> (Arc<Source>, Arc<MediaSession>, ReadTask) {
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let source = drive(&base, true);
+    let file = &source.catalog("renew", None).await.unwrap().items[0];
+    let (opened, ()) = tokio::join!(file.open(), async {
+        issue(listener, "old").await;
+        respond(listener, "get /bytes?t=old ", "x", SAME, None).await;
+    });
+    let session = opened.unwrap().session;
+    let read = session
+        .read_at(session.snapshot().generation, 1, 2, WorkPriority::Visible)
+        .unwrap();
+    respond(
+        listener,
+        "get /bytes?t=old ",
+        "",
+        "403 Forbidden",
+        Some("1-2"),
+    )
+    .await;
+    (source, session, read)
+}
+
+#[tokio::test]
+async fn expired_original_recovers_with_the_same_revision() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_source, session, read) = expired(&listener).await;
+    issue(&listener, "new").await;
+    respond(&listener, "get /bytes?t=new ", "x", SAME, Some("0-0")).await;
+    respond(
+        &listener,
+        "get /bytes?t=new ",
+        "yz",
+        "206 Partial Content\r\nETag: \"one\"\r\nContent-Range: bytes 1-2/3",
+        Some("1-2"),
+    )
+    .await;
+    let result = read.wait().await.unwrap();
+    assert_eq!(result.bytes().unwrap(), b"yz");
+    drop(result);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn renewed_original_requires_the_pinned_revision_and_size_before_retry() {
+    for status in [
+        "206 Partial Content\r\nETag: \"two\"\r\nContent-Range: bytes 0-0/3",
+        "206 Partial Content\r\nContent-Range: bytes 0-0/3",
+        "206 Partial Content\r\nETag: \"one\"\r\nContent-Range: bytes 0-0/4",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_source, session, read) = expired(&listener).await;
+        issue(&listener, "new").await;
+        respond(&listener, "get /bytes?t=new ", "y", status, Some("0-0")).await;
+        drop(listener);
+        assert!(matches!(read.wait().await, Err(MediaError::SourceChanged)));
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn renewed_original_retries_only_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_source, session, read) = expired(&listener).await;
+    issue(&listener, "new").await;
+    respond(&listener, "get /bytes?t=new ", "x", SAME, Some("0-0")).await;
+    respond(
+        &listener,
+        "get /bytes?t=new ",
+        "",
+        "401 Unauthorized",
+        Some("1-2"),
+    )
+    .await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), read.wait())
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(MediaError::Io)));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_and_disable_drain_pending_renewal() {
+    for disable in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (source, session, read) = expired(&listener).await;
+        let _pending = request(&listener, "post /download ", None).await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            if disable {
+                source.disable().await;
+            } else {
+                read.cancel();
+            }
+            assert!(matches!(read.wait().await, Err(MediaError::Cancelled)));
+            session.close().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn renewal_rejects_another_origin_without_contacting_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_source, session, read) = expired(&listener).await;
+    let url = format!("http://{}/bytes?t=new", other.local_addr().unwrap());
+    reply(
+        &listener,
+        "post /download ",
+        &json!({"url":url}).to_string(),
+        false,
+    )
+    .await;
+    tokio::select! {
+        _ = other.accept() => panic!("contacted a different origin"),
+        result = read.wait() => assert!(result.is_err()),
+    }
+    session.close().await.unwrap();
 }

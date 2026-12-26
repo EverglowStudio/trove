@@ -363,6 +363,7 @@ impl Transport {
         self: &Arc<Self>,
         url: Url,
         source_id: &str,
+        download: Option<directory::Download>,
     ) -> Result<Arc<MediaSession>> {
         if url
             .path()
@@ -402,13 +403,20 @@ impl Transport {
                 source_id: source_id.to_owned(),
                 version: version.clone(),
             },
-            channel: ReadChannel::Pinned,
+            channel: if download.is_some() {
+                ReadChannel::Renewable {
+                    channel_id: source_id.to_owned(),
+                }
+            } else {
+                ReadChannel::Pinned
+            },
             representation: Representation::Original,
             size,
         };
         let upstream = Arc::new(Remote {
             http: self.clone(),
-            url,
+            url: RwLock::new(url),
+            renewal: download.map(|request| Box::new((request, desc.clone()))),
             version,
         });
         let source = VersionedRangeSource::new(desc, upstream).map_err(|_| Error::Invalid)?;
@@ -418,8 +426,17 @@ impl Transport {
 
 struct Remote {
     http: Arc<Transport>,
-    url: Url,
+    url: RwLock<Url>,
+    renewal: Option<Box<(directory::Download, SourceDescriptor)>>,
     version: String,
+}
+
+fn media_error(error: Error) -> MediaError {
+    match error {
+        Error::Disabled => MediaError::Cancelled,
+        Error::Budget | Error::Invalid => MediaError::Integrity,
+        _ => MediaError::Io,
+    }
 }
 
 impl RangeUpstream for Remote {
@@ -432,12 +449,47 @@ impl RangeUpstream for Remote {
         Box::pin(async move {
             tokio::select! {
                 biased;
-                _=cancel.cancelled()=>Err(MediaError::Cancelled),
-                result=self.http.range(&self.url,offset,length,Some(&self.version))=>result.map_err(|e|match e {
-                    Error::Disabled=>MediaError::Cancelled,
-                    Error::Budget|Error::Invalid=>MediaError::Integrity,
-                    _=>MediaError::Io,
-                }),
+                _ = cancel.cancelled() => Err(MediaError::Cancelled),
+                result = async {
+                    let url = self.url.read().await.clone();
+                    self.http.range(&url, offset, length, Some(&self.version)).await
+                } => result.map_err(media_error),
+            }
+        })
+    }
+
+    fn renew(
+        &self,
+        cancel: weft_media::CancellationToken,
+    ) -> BoxFuture<'_, MediaResult<SourceDescriptor>> {
+        Box::pin(async move {
+            let (download, descriptor) = self.renewal.as_deref().ok_or(MediaError::Unsupported)?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(MediaError::Cancelled),
+                _ = self.http.cancel.cancelled() => Err(MediaError::Cancelled),
+                result = async {
+                    let url = download.fetch(&self.http).await.map_err(media_error)?;
+                    if url.origin() != self.url.read().await.origin() {
+                        return Err(MediaError::SourceChanged);
+                    }
+                    // Validate before publishing the new address to concurrent readers.
+                    let probe = self.http.range(&url, 0, 1, Some(&self.version)).await.map_err(media_error)?;
+                    if probe.status != 206
+                        || probe.revision.as_ref() != Some(&self.version)
+                        || probe.content_range != Some(format!("bytes 0-0/{}", descriptor.size))
+                        || probe.content_length != Some(1)
+                        || probe.bytes.len() != 1
+                    {
+                        return Err(MediaError::SourceChanged);
+                    }
+                    let mut current = self.url.write().await;
+                    if cancel.is_cancelled() || self.http.cancel.is_cancelled() {
+                        return Err(MediaError::Cancelled);
+                    }
+                    *current = url;
+                    Ok(descriptor.clone())
+                } => result,
             }
         })
     }

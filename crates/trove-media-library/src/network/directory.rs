@@ -96,6 +96,34 @@ fn drive(data: &Value) -> Result<Value> {
     Ok(json!({"items":items,"next_marker":marker}))
 }
 
+// Only retain the validated, file-bound POST. Renewal never re-enters script code.
+pub(crate) struct Download {
+    endpoint: Url,
+    body: Value,
+}
+
+impl Download {
+    pub(super) async fn fetch(&self, http: &Transport) -> Result<Url> {
+        let response = http
+            .value(http.client.post(self.endpoint.clone()).json(&self.body))
+            .await?;
+        let raw = crate::string(&response, "url")?;
+        let url = Url::parse(raw).map_err(|_| Error::Invalid)?;
+        if url.origin() != http.base.origin() && url.host_str() == http.base.host_str() {
+            return Err(Error::Denied);
+        }
+        original(http.media_address(url.as_str())?)
+    }
+}
+
+// A signed original is never interpreted as a playlist of further requests.
+fn original(url: Url) -> Result<Url> {
+    if url.path().to_ascii_lowercase().ends_with(".m3u8") {
+        return Err(Error::Unsupported);
+    }
+    Ok(url)
+}
+
 impl Directory {
     pub(crate) fn validate(&self) -> Result<()> {
         let paths = match self {
@@ -138,8 +166,13 @@ impl Directory {
         }
     }
 
-    pub(crate) async fn resolve(&self, http: &Transport, key: &str, plan: Value) -> Result<Url> {
-        let url = match self {
+    pub(crate) async fn resolve(
+        &self,
+        http: &Transport,
+        key: &str,
+        plan: Value,
+    ) -> Result<(Url, Option<Download>)> {
+        match self {
             Self::Mount { files, .. } => {
                 let url = http.address(crate::string(&plan, "url")?)?;
                 if url.query().is_some()
@@ -149,7 +182,7 @@ impl Directory {
                 {
                     return Err(Error::Denied);
                 }
-                url
+                Ok((original(url)?, None))
             }
             Self::Drive { download, .. } => {
                 let endpoint = endpoint(http, download)?;
@@ -168,19 +201,12 @@ impl Directory {
                 {
                     return Err(Error::Denied);
                 }
-                let response = http.value(http.client.post(endpoint).json(body)).await?;
-                let raw = crate::string(&response, "url")?;
-                let url = Url::parse(raw).map_err(|_| Error::Invalid)?;
-                if url.origin() != http.base.origin() && url.host_str() == http.base.host_str() {
-                    return Err(Error::Denied);
-                }
-                http.media_address(url.as_str())?
+                let download = Download {
+                    endpoint,
+                    body: body.clone(),
+                };
+                Ok((download.fetch(http).await?, Some(download)))
             }
-        };
-        // A signed original is never interpreted as a playlist of further requests.
-        if url.path().to_ascii_lowercase().ends_with(".m3u8") {
-            return Err(Error::Unsupported);
         }
-        Ok(url)
     }
 }

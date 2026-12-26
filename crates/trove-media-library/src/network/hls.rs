@@ -181,8 +181,9 @@ impl Transport {
         let id = blake3::hash(url.as_str().as_bytes()).to_hex().to_string();
         let upstream = Remote {
             http: self.clone(),
-            url: url.clone(),
+            url: url.clone().into(),
             version: version.clone(),
+            renewal: None,
         };
         VersionedRangeSource::new(descriptor(id, version, size), Arc::new(upstream))
             .map(Arc::new)
@@ -511,7 +512,7 @@ mod tests {
 
         async fn open(&self) -> Result<Arc<MediaSession>> {
             let url = self.http.media_address("vod/list.m3u8?access=opaque")?;
-            self.http.media(url, "episode").await
+            self.http.media(url, "episode", None).await
         }
 
         async fn finish(self) {
