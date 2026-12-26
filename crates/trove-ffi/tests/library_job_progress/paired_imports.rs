@@ -1,4 +1,4 @@
-use super::{MANAGEMENT, WORKSPACE, pair_with_consumer};
+use super::{MANAGEMENT, WORKSPACE, pair_with_consumer, support};
 use futures::StreamExt;
 use std::{path::PathBuf, time::Duration};
 use tokio::{
@@ -12,10 +12,6 @@ use trove_ffi::{
 };
 use trove_management::media_schedule::{ImportState, LocalRss, MediaSchedule, RssScope};
 use weft_core::CancellationToken;
-
-#[allow(dead_code)]
-#[path = "../library_media_support/mod.rs"]
-mod support;
 
 async fn serve(listener: TcpListener, data: Vec<u8>, discovery_only: bool) {
     let addr = listener.local_addr().unwrap();

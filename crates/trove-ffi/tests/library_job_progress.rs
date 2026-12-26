@@ -6,6 +6,10 @@ mod paired_media;
 #[path = "library_job_progress/paired_imports.rs"]
 mod paired_imports;
 
+#[allow(dead_code)]
+#[path = "library_media_support/mod.rs"]
+mod support;
+
 use futures::StreamExt;
 use std::{
     sync::{

@@ -1,4 +1,4 @@
-use super::{LIBRARY, MANAGEMENT, WORKSPACE, serve_peer};
+use super::{LIBRARY, MANAGEMENT, WORKSPACE, serve_peer, support};
 use trove_core::library::{
     ItemContentKind, ItemMutation, Library,
     catalog::FILE_TYPE,
@@ -8,10 +8,6 @@ use trove_ffi::{
     LibraryError, LibraryLocation, MediaError, TroveLibrary, TroveMediaBrowser, WorkPriority,
 };
 use weft_core::proto::weft::items::v1::{ItemSpaceKey, PairRequest};
-
-#[allow(dead_code)]
-#[path = "../library_media_support/mod.rs"]
-mod support;
 
 async fn seed_clip(
     h: &support::Harness,
