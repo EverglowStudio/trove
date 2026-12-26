@@ -386,7 +386,7 @@ async fn accepted_episode_blocks_seal_between_nas_scans_until_revoked() {
     let candidate = candidates().await.unwrap().pop().unwrap();
     assert_eq!(candidate.state, ImportState::Available);
     let idle = m.begin_drain(30_000).await.unwrap();
-    assert!(idle.ready);
+    ready(m, &idle.token).await;
     m.resume_drain(idle.token).await.unwrap();
 
     // Keep the consumer live but do not run its next scan before the drain.
@@ -413,7 +413,18 @@ async fn accepted_episode_blocks_seal_between_nas_scans_until_revoked() {
     .await
     .unwrap();
     drop(rpc);
-    let drain = m.begin_drain(30_000).await.unwrap();
+    // The first snapshot counts work admitted before the fence. Verify that
+    // the ticket alone still prevents sealing once those tasks have settled.
+    let mut drain = m.begin_drain(30_000).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while drain.active != 0 {
+            assert_eq!((drain.queued, drain.ready), (1, false));
+            tokio::task::yield_now().await;
+            drain = m.drain_status(drain.token.clone()).await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!((drain.active, drain.queued, drain.ready), (0, 1, false));
     assert!(matches!(
         m.seal_drain(drain.token.clone()).await,
@@ -428,7 +439,7 @@ async fn accepted_episode_blocks_seal_between_nas_scans_until_revoked() {
         Err(Error::Disabled)
     ));
     let idle = m.begin_drain(30_000).await.unwrap();
-    assert_eq!((idle.queued, idle.ready), (0, true));
+    ready(m, &idle.token).await;
     assert!(m.seal_drain(idle.token).await.unwrap().ready);
     f.close().await;
 }
