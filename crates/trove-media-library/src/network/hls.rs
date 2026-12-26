@@ -255,6 +255,10 @@ impl Transport {
 }
 
 impl MediaSource for Vod {
+    fn assembles_segments(&self) -> bool {
+        true
+    }
+
     fn reuse_decoder_blocks(&self) -> bool {
         true
     }
@@ -303,18 +307,46 @@ impl MediaSource for Vod {
             };
             if let Some(next) = pair {
                 let part = &self.parts[first];
-                let (left, right) = tokio::join!(
-                    part.source.read_at(
-                        offset - part.start,
-                        (next.start - offset) as usize,
-                        cancel.clone()
-                    ),
-                    next.source
-                        .read_at(0, (end - next.start) as usize, cancel.clone())
-                );
+                let pair_stop = CancellationToken::new();
+                let failure = std::sync::OnceLock::new();
+                let piece = async |source: &VersionedRangeSource, at, count| {
+                    source
+                        .read_at(at, count, pair_stop.clone())
+                        .await
+                        .inspect_err(|error| {
+                            let _ = failure.set(error.clone());
+                            pair_stop.cancel();
+                        })
+                };
+                let (left, right) = {
+                    let both = async {
+                        tokio::join!(
+                            piece(
+                                &part.source,
+                                offset - part.start,
+                                (next.start - offset) as usize
+                            ),
+                            piece(&next.source, 0, (end - next.start) as usize),
+                        )
+                    };
+                    tokio::pin!(both);
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            pair_stop.cancel();
+                            let _ = both.await;
+                            return Err(MediaError::Cancelled);
+                        }
+                        result = &mut both => result,
+                    }
+                };
+                if let Some(error) = failure.into_inner() {
+                    return Err(error);
+                }
                 let (left, right) = (left?, right?);
                 self.playlist.read_at(0, 1, cancel).await?;
-                bytes = left.bytes.into();
+                bytes.reserve_exact(length);
+                bytes.extend_from_slice(&left.bytes);
                 bytes.extend_from_slice(&right.bytes);
                 return Ok(SourceRead {
                     source: self.descriptor(),
@@ -446,6 +478,7 @@ mod tests {
         SlowProbe,
         Recover,
         ChangeAfterRetry,
+        BusyAndReplaced,
     }
 
     struct Fixture {
@@ -513,6 +546,12 @@ mod tests {
                         done.notify_one();
                         continue;
                     }
+                    if fault == Fault::BusyAndReplaced && conditional && path == "/vod/a.m4s" {
+                        socket.get_mut().write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        ).await.unwrap();
+                        continue;
+                    }
                     if matches!(fault, Fault::Recover | Fault::ChangeAfterRetry)
                         && conditional
                         && path == "/vod/a.m4s"
@@ -532,7 +571,9 @@ mod tests {
                     }
                     let status = match fault {
                         Fault::Whole if segment => "200 OK",
-                        Fault::Precondition if segment => "412 Precondition Failed",
+                        Fault::Precondition | Fault::BusyAndReplaced if segment => {
+                            "412 Precondition Failed"
+                        }
                         Fault::Unsatisfiable if segment => "416 Range Not Satisfiable",
                         _ => "206 Partial Content",
                     };
@@ -706,6 +747,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changed_fragment_stops_and_drains_its_retrying_neighbor() {
+        let server = Fixture::start(MP4, Fault::BusyAndReplaced).await;
+        let session = server.open().await.unwrap();
+        let result = timeout(Duration::from_secs(3), read(&session, 6, 4))
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(MediaError::SourceChanged)));
+        let _ = session.close().await;
+        assert_eq!(session.snapshot().budget, Default::default());
+        server.finish().await;
+    }
+
+    #[tokio::test]
     async fn close_drops_the_in_flight_segment_request() {
         let server = Fixture::start(MP4, Fault::Stall).await;
         let session = server.open().await.unwrap();
@@ -714,9 +768,11 @@ mod tests {
             .unwrap();
         timeout(Duration::from_secs(3), async {
             server.started.notified().await;
+            let charged = session.snapshot().budget.compressed_bytes;
             session.close().await.unwrap();
             assert!(read.wait().await.is_err());
             server.drained.notified().await;
+            assert_eq!(charged, (READ_BLOCK_BYTES + 4 + 4) as u64);
         })
         .await
         .unwrap();
