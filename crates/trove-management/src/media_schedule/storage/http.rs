@@ -170,10 +170,11 @@ impl HttpFeed {
     ) -> Result<()> {
         if self.subscription != item.item_id
             || (self.source == super::rss::SOURCE
-                && state
-                    .rss
-                    .as_ref()
-                    .is_none_or(|grant| grant.url != self.url.as_str()))
+                && (s.rss_epoch.is_none()
+                    || state
+                        .rss
+                        .as_ref()
+                        .is_none_or(|grant| grant.url != self.url.as_str())))
         {
             return Err(Error::Disabled);
         }

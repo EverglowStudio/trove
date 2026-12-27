@@ -1562,3 +1562,5 @@ mod torrent_load;
 
 mod editions;
 mod selection;
+
+mod rss_authority;

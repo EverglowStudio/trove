@@ -19,11 +19,13 @@ const TABLE: &str = "trove_media_schedule";
 
 /// One durable decision stream per workspace and Catalog subscription.
 /// Opening a synchronized subscription never authorizes local execution.
+#[derive(Clone)]
 pub struct MediaSchedule {
     store: ManagementStore,
     workspace: String,
     subscription: String,
     import_ticket: Option<String>,
+    rss_epoch: Option<String>,
     #[cfg(test)]
     pub(super) after_import_marker: Option<fn(&weft_core::CancellationToken) -> Result<()>>,
     #[cfg(test)]
@@ -45,6 +47,7 @@ impl MediaSchedule {
             workspace: workspace.to_owned(),
             subscription: subscription.to_owned(),
             import_ticket: None,
+            rss_epoch: None,
             #[cfg(test)]
             after_import_marker: None,
             #[cfg(test)]

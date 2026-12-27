@@ -50,7 +50,10 @@ pub(in crate::media_schedule) struct Grant {
     pub(super) url: String,
     // None is an explicit absence of local scheduling consent.
     next_poll_ms: Option<i64>,
-    baseline_pending: bool,
+    // An empty completed scan is still a baseline. A later selection
+    // must not re-arm it or reuse an earlier check's local authority.
+    catalog_seen: bool,
+    epoch: String,
     highest: BTreeMap<u32, u32>,
     calendar: Vec<RssEpisode>,
     manual_imports: Option<String>,
@@ -120,8 +123,19 @@ fn binding<'a>(state: &'a State, item: &SubscriptionItem) -> Result<&'a Grant> {
     Ok(grant)
 }
 
-pub(super) fn authorized(state: &State, item: &SubscriptionItem) -> Result<()> {
-    binding(state, item)?;
+pub(super) fn authorized(
+    schedule: &MediaSchedule,
+    state: &State,
+    item: &SubscriptionItem,
+) -> Result<()> {
+    let grant = binding(state, item)?;
+    if schedule
+        .rss_epoch
+        .as_ref()
+        .is_some_and(|epoch| *epoch != grant.epoch)
+    {
+        return Err(Error::Disabled);
+    }
     if !state
         .preferences
         .as_ref()
@@ -257,7 +271,8 @@ impl LocalRss {
                 state.revision = item.revision;
                 state.rss = Some(Grant {
                     url,
-                    baseline_pending: prefs.needs_baseline(),
+                    catalog_seen: false,
+                    epoch: id(),
                     next_poll_ms: None,
                     highest: Default::default(),
                     calendar: vec![],
@@ -377,13 +392,13 @@ pub(super) fn record(
     grant
         .calendar
         .sort_by_key(|r| std::cmp::Reverse(r.published_at_ms.unwrap_or(r.first_seen_ms)));
-    if grant.baseline_pending {
+    if !grant.catalog_seen {
         state
             .preferences
             .as_mut()
             .ok_or(Error::Schema)?
             .set_baselines(&grant.highest);
-        grant.baseline_pending = false;
+        grant.catalog_seen = true;
     }
     Ok(())
 }
@@ -546,7 +561,6 @@ impl MediaSchedule {
             edit(prefs, &grant.known())?;
             prefs.keep_watermarks(&old);
             if *prefs != old {
-                grant.baseline_pending = prefs.needs_baseline() && grant.highest.is_empty();
                 grant.next_poll_ms = None;
                 grant.reset_requests();
             }
@@ -634,7 +648,7 @@ impl MediaSchedule {
         stop: &CancellationToken,
         scheduled: bool,
     ) -> Result<RefreshReport> {
-        let url = self
+        let (url, epoch) = self
             .change(|state, item, now| {
                 self.authorize_source(SOURCE, state, item)?;
                 super::publication::stopped(stop)?;
@@ -645,7 +659,7 @@ impl MediaSchedule {
                 if grant.next_poll_ms.is_some() {
                     grant.next_poll_ms = Some(now.saturating_add(RSS_INTERVAL_MS));
                 }
-                endpoint(&grant.url)
+                Ok((endpoint(&grant.url)?, grant.epoch.clone()))
             })
             .await?;
         self.store
@@ -654,8 +668,12 @@ impl MediaSchedule {
             .initialize()
             .await
             .map_err(catalog)?;
-        HttpFeed::new(self, SOURCE, url, staging, probe)?
-            .refresh(self, None, stop)
+        let mut check = self.clone();
+        check.rss_epoch = Some(epoch);
+        let feed = HttpFeed::new(&check, SOURCE, url, staging, probe)?;
+        let transfer = CancellationToken::new();
+        check
+            .run_granted(stop, &transfer, feed.refresh(&check, None, &transfer))
             .await
     }
 }

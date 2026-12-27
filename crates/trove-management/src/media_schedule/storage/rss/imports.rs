@@ -53,9 +53,9 @@ static GRANTS_CHANGED: Notify = Notify::const_new();
 
 impl Grant {
     pub(super) fn reset_requests(&mut self) {
-        if self.manual_imports.take().is_some() {
-            GRANTS_CHANGED.notify_waiters();
-        }
+        self.manual_imports = None;
+        self.epoch = id();
+        GRANTS_CHANGED.notify_waiters();
         for choice in &mut self.imports {
             choice.ticket = id();
             choice.request = None;
@@ -73,7 +73,7 @@ impl Grant {
     }
 
     fn enabled(&self) -> bool {
-        self.manual_imports.is_some() && self.next_poll_ms.is_none() && !self.baseline_pending
+        self.manual_imports.is_some() && self.next_poll_ms.is_none() && self.catalog_seen
     }
 
     fn current(&self, ticket: &str) -> Result<&Choice> {
@@ -333,6 +333,49 @@ impl LocalRss {
 }
 
 impl MediaSchedule {
+    // Register the wake before checking durable consent. A disable/enable
+    // round trip invalidates the previous epoch even with identical rules.
+    pub(super) async fn run_granted(
+        &self,
+        stop: &CancellationToken,
+        transfer: &CancellationToken,
+        run: impl Future<Output = Result<RefreshReport>>,
+    ) -> Result<RefreshReport> {
+        let revoked = async {
+            loop {
+                let changed = GRANTS_CHANGED.notified();
+                if let Err(error) = self
+                    .change(|state, item, _| {
+                        self.local_executor(item)?;
+                        // A submission marker forbids another transfer but
+                        // still requires receipt reconciliation. Only the
+                        // original grant generation controls the watcher.
+                        authorized(self, state, item)
+                    })
+                    .await
+                {
+                    break error;
+                }
+                changed.await;
+            }
+        };
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                transfer.cancel();
+                run.await
+            }
+            error = revoked => {
+                transfer.cancel();
+                // Preserve any completed publication. Never drop an admitted
+                // write or resubmit an uncertain catalog operation.
+                run.await.map_err(|_| error)
+            }
+            result = &mut run => result,
+        }
+    }
+
     /// Explicit local consent for individual requests without scheduling a
     /// whole-feed poll. Scope and filter edits revoke this consent.
     pub async fn set_rss_imports(&self, enabled: bool) -> Result<()> {
@@ -506,8 +549,7 @@ impl MediaSchedule {
         probe: impl Into<VideoProbe>,
         stop: &CancellationToken,
     ) -> Result<RefreshReport> {
-        let mut changed = GRANTS_CHANGED.notified();
-        let (url, series, choice, recovery) = self
+        let (url, series, choice, recovery, epoch) = self
             .change(|state, item, now| {
                 self.authorize_source(SOURCE, state, item)?;
                 super::super::publication::stopped(stop)?;
@@ -521,10 +563,12 @@ impl MediaSchedule {
                     item.subscription.title.clone(),
                     choice.clone(),
                     choice.recovery(state)?.cloned(),
+                    grant.epoch.clone(),
                 ))
             })
             .await?;
         self.import_ticket = Some(ticket.clone());
+        self.rss_epoch = Some(epoch);
         let feed = HttpFeed::new(&self, SOURCE, url, staging, probe)?;
         let transfer = CancellationToken::new();
         let run = async {
@@ -575,32 +619,7 @@ impl MediaSchedule {
                 ..Default::default()
             })
         };
-        let revoked = async {
-            loop {
-                changed.await;
-                changed = GRANTS_CHANGED.notified();
-                if let Err(error) = self
-                    .change(|state, item, _| self.authorize_source(SOURCE, state, item))
-                    .await
-                {
-                    break error;
-                }
-            }
-        };
-        tokio::pin!(run);
-        let result = tokio::select! {
-            biased;
-            _ = stop.cancelled() => {
-                transfer.cancel();
-                run.await
-            }
-            result = &mut run => result,
-            error = revoked => {
-                transfer.cancel();
-                // Never drop an admitted write or a submitted catalog intent.
-                run.await.map_err(|_| error)
-            }
-        };
+        let result = self.run_granted(stop, &transfer, run).await;
         if !stop.is_cancelled()
             && result.is_err()
             && !matches!(result, Err(Error::Closed | Error::Fenced))

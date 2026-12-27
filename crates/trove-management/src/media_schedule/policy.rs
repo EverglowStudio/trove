@@ -101,10 +101,6 @@ impl Preferences {
             || self.seasons.values().any(|s| s.scope != Scope::Off)
     }
 
-    pub(super) fn needs_baseline(&self) -> bool {
-        self.series.scope == Scope::New || self.seasons.values().any(|s| s.scope == Scope::New)
-    }
-
     /// Freeze all new-only ranges in place. Never reset explicit picks or
     /// unrelated overrides when the first catalog arrives.
     pub(super) fn set_baselines(&mut self, highest: &BTreeMap<u32, u32>) {

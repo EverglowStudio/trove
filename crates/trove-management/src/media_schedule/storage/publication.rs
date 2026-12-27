@@ -74,7 +74,7 @@ impl MediaSchedule {
     ) -> Result<()> {
         self.local_executor(item)?;
         if source == super::rss::SOURCE {
-            super::rss::authorized(state, item)?;
+            super::rss::authorized(self, state, item)?;
             if let Some(ticket) = &self.import_ticket {
                 self.check_import(state, item, ticket)?;
             }
