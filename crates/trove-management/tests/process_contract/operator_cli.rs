@@ -1051,7 +1051,7 @@ async fn media_feed_admin_is_local_explicit_and_calendar_only() {
     );
     served.unwrap();
     assert_eq!(json_output(refresh)["subscription"], id);
-    let candidates = || LocalRss::import_candidates(store, "media");
+    let candidates = || MediaSchedule::import_candidates(store, "media");
     let rows = candidates().await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].state, ImportState::Available);

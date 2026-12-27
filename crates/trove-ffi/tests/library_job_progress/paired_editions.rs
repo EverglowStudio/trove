@@ -127,7 +127,9 @@ async fn paired_manual_import_selects_only_v2_of_the_same_episode() {
         Err(LibraryError::NotReady)
     );
 
-    let queued = LocalRss::import_candidates(store, WORKSPACE).await.unwrap();
+    let queued = MediaSchedule::import_candidates(store, WORKSPACE)
+        .await
+        .unwrap();
     assert_eq!(queued.len(), 2);
     assert!(queued.iter().all(|row| row.subscription == sub));
     let original = queued
@@ -153,7 +155,9 @@ async fn paired_manual_import_selects_only_v2_of_the_same_episode() {
         service.clone().request(published.revision, index).await,
         Err(LibraryError::NotReady)
     );
-    let after = LocalRss::import_candidates(store, WORKSPACE).await.unwrap();
+    let after = MediaSchedule::import_candidates(store, WORKSPACE)
+        .await
+        .unwrap();
     assert_eq!(after.len(), 2);
     assert!(after.contains(original));
     assert!(

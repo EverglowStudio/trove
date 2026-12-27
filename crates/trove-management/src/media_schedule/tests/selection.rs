@@ -35,14 +35,14 @@ async fn additional_picks_preserve_the_new_episode_baseline_and_prior_seasons() 
     assert!(!p.includes(episode(2, 4)));
     assert!(schedule.pending().await.unwrap().is_empty());
     assert!(
-        LocalRss::import_candidates(&f.store, "media")
+        MediaSchedule::import_candidates(&f.store, "media")
             .await
             .unwrap()
             .is_empty()
     );
     schedule.add_rss_episodes(1, vec![2]).await.unwrap();
     assert!(
-        LocalRss::import_candidates(&f.store, "media")
+        MediaSchedule::import_candidates(&f.store, "media")
             .await
             .unwrap()
             .is_empty()

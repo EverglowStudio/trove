@@ -1,12 +1,15 @@
 //! A local grant allows a NAS owner to list one collection. A synchronized
 //! subscription, an RSS grant and a matching filename grant no read authority.
+mod imports;
 mod mapping;
+mod transfer;
 use super::{MediaSchedule, State, SubscriptionItem, rss};
 use crate::media_schedule::valid_edition;
 use crate::{
     Error, ManagementStore, Result,
     media_schedule::{Episode, EpisodeMatch, LocalRss, id},
 };
+pub(super) use imports::{candidates, collect_pending, request};
 pub(crate) use mapping::{Correction, Segment};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,6 +17,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::Notify;
+pub use transfer::{DirectoryContent, DirectoryLocator};
 use trove_core::library::catalog::ExternalId;
 use weft_core::CancellationToken;
 
@@ -84,6 +88,7 @@ pub(in crate::media_schedule) struct Grant {
     attempt: Option<String>,
     scan: Option<mapping::Scan>,
     corrections: BTreeMap<String, Correction>,
+    imports: imports::Imports,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,6 +180,7 @@ impl LocalDirectory {
                     attempt: None,
                     scan: None,
                     corrections: BTreeMap::new(),
+                    imports: Default::default(),
                 });
                 Ok(())
             })
@@ -232,6 +238,7 @@ impl MediaSchedule {
                 grant.next_ms = enabled.then_some(now);
                 grant.attempt = None;
                 grant.scan = None;
+                grant.imports.disable(&state.slots)?;
             }
             Ok(())
         })
@@ -314,6 +321,7 @@ impl MediaSchedule {
             grant.next_ms = Some(started.saturating_add(PERIOD_MS));
             grant.attempt = None;
             grant.scan = Some(scan);
+            grant.refresh_imports(&index, &state.slots)?;
             Ok(index)
         })
         .await

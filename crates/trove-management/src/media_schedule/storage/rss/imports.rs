@@ -1,4 +1,5 @@
 //! NAS requests refer only to locally observed, unambiguous calendar entries.
+use super::super::manual::{Order, Request};
 use super::*;
 use crate::media_schedule::{
     Claim, EpisodeMatch, FeedEntry, Release, Target, Transfer, VideoProbe,
@@ -35,17 +36,8 @@ pub(super) struct Choice {
     feed_key: String,
     release: Release,
     fingerprint: String,
-    ticket: String,
+    order: Order,
     seen_ms: i64,
-    request: Option<Request>,
-    // Once submitted, only the original command may be reconciled.
-    publication: Option<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum Request {
-    Pending,
-    Failed,
 }
 
 // A wake is only a hint. Each driver rechecks its own ticket under its
@@ -56,7 +48,7 @@ impl Grant {
     pub(super) fn awaiting_receipt(&self) -> bool {
         self.imports
             .iter()
-            .any(|choice| choice.publication.is_some())
+            .any(|choice| choice.order.publication.is_some())
     }
 
     pub(super) fn reset_requests(&mut self) {
@@ -66,20 +58,17 @@ impl Grant {
         for choice in &mut self.imports {
             // Revoke reads immediately. A submission marker is an obligation
             // to look up the original receipt, not consent to fetch again.
-            if choice.publication.is_some() {
+            if choice.order.publication.is_some() {
                 continue;
             }
-            choice.ticket = id();
-            choice.request = None;
-            choice.publication = None;
+            choice.order = Order::new();
         }
     }
 
     pub(in crate::media_schedule::storage) fn acknowledge(&mut self, target: &Target) {
         for choice in &mut self.imports {
             if choice.target == *target {
-                choice.request = None;
-                choice.publication = None;
+                choice.order.acknowledge();
             }
         }
     }
@@ -91,7 +80,7 @@ impl Grant {
     fn current(&self, ticket: &str) -> Result<&Choice> {
         self.imports
             .iter()
-            .find(|c| c.ticket == ticket)
+            .find(|c| c.order.ticket == ticket)
             .ok_or(Error::Disabled)
     }
 }
@@ -144,7 +133,7 @@ impl HttpFeed {
         // original ticket even if the enclosure disappears or becomes ambiguous.
         let mut choices = Vec::new();
         for choice in &grant.imports {
-            if choice.publication.is_some() {
+            if choice.order.publication.is_some() {
                 if let Some(editions) = entries.get_mut(&choice.target.episode) {
                     editions.remove(choice.target.edition.as_str());
                 }
@@ -171,13 +160,12 @@ impl HttpFeed {
                     target: m.target.clone(),
                     release: Self::candidate(SOURCE, entry, m),
                     fingerprint,
-                    ticket: id(),
+                    order: Order::new(),
                     seen_ms: now,
-                    request: None,
-                    publication: None,
                 });
-            if choice.request.is_none() && now.saturating_sub(choice.seen_ms) > CHOICE_TTL_MS {
-                choice.ticket = id();
+            if choice.order.request.is_none() && now.saturating_sub(choice.seen_ms) > CHOICE_TTL_MS
+            {
+                choice.order.ticket = id();
             }
             choice.seen_ms = now;
             if state
@@ -185,7 +173,7 @@ impl HttpFeed {
                 .get(&m.target.key()?)
                 .is_some_and(|slot| slot.published.is_some())
             {
-                choice.request = None;
+                choice.order.request = None;
             }
             choices.push(choice);
         }
@@ -196,7 +184,7 @@ impl HttpFeed {
 
 impl Choice {
     fn recovery<'a>(&self, state: &'a State) -> Result<Option<&'a Claim>> {
-        let Some(command) = &self.publication else {
+        let Some(command) = &self.order.publication else {
             return Ok(None);
         };
         let claim = state
@@ -236,9 +224,9 @@ impl Choice {
         let slot = state.slots.get(&self.target.key()?);
         let status = if slot.is_some_and(|slot| slot.published.is_some()) {
             ImportState::Published
-        } else if self.request == Some(Request::Pending) {
+        } else if self.order.request == Some(Request::Pending) {
             ImportState::Pending
-        } else if self.request == Some(Request::Failed) {
+        } else if self.order.request == Some(Request::Failed) {
             ImportState::Failed
         } else if now < self.seen_ms || now.saturating_sub(self.seen_ms) > CHOICE_TTL_MS {
             return Err(Error::Disabled);
@@ -251,22 +239,22 @@ impl Choice {
             season: episode.season,
             number: episode.number,
             edition: self.target.edition.clone(),
-            ticket: self.ticket.clone(),
+            ticket: self.order.ticket.clone(),
             state: status,
         })
     }
 }
 
-impl LocalRss {
+impl MediaSchedule {
     pub async fn import_candidates(
         store: &ManagementStore,
         workspace: &str,
     ) -> Result<Vec<ImportCandidate>> {
         let mut result = Vec::new();
-        Self::visit(store, workspace, |_, state, item, grant, now| {
+        LocalRss::visit(store, workspace, |_, state, item, grant, now| {
             for choice in &grant.imports {
                 // Receipts outside the bounded calendar belong only to the driver.
-                if choice.publication.is_some()
+                if choice.order.publication.is_some()
                     && !grant
                         .calendar
                         .iter()
@@ -288,6 +276,7 @@ impl LocalRss {
             Ok(())
         })
         .await?;
+        directory::candidates(store, workspace, &mut result, CALENDAR_LIMIT).await?;
         Ok(result)
     }
 
@@ -298,7 +287,7 @@ impl LocalRss {
     pub(super) async fn pending_imports(
         store: &ManagementStore,
         workspace: &str,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<(String, NasRefresh)>> {
         let hint = store
             .poll_connection
             .query_one(
@@ -343,22 +332,26 @@ impl LocalRss {
     async fn collect_pending(
         store: &ManagementStore,
         workspace: &str,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<(String, NasRefresh)>> {
         let mut pending = Vec::new();
-        Self::visit(store, workspace, |s, state, item, grant, now| {
+        LocalRss::visit(store, workspace, |s, state, item, grant, now| {
             for choice in &grant.imports {
-                if choice.request == Some(Request::Pending)
+                if choice.order.request == Some(Request::Pending)
                     && (choice.recovery(state)?.is_some()
                         || choice
                             .candidate(state, item, now)
                             .is_ok_and(|c| c.state == ImportState::Pending))
                 {
-                    pending.push((s.subscription.clone(), choice.ticket.clone()));
+                    pending.push((
+                        s.subscription.clone(),
+                        NasRefresh::Import(choice.order.ticket.clone()),
+                    ));
                 }
             }
             Ok(())
         })
         .await?;
+        directory::collect_pending(store, workspace, &mut pending).await?;
         Ok(pending)
     }
 }
@@ -488,24 +481,33 @@ impl MediaSchedule {
     }
 
     pub async fn request_episode(&self, ticket: &str) -> Result<ImportCandidate> {
-        self.change(|state, item, now| {
-            self.authorize_source(SOURCE, state, item)?;
-            let mut candidate = binding(state, item)?
-                .current(ticket)?
-                .candidate(state, item, now)?;
-            if candidate.state == ImportState::Available {
-                let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
-                let choice = grant
-                    .imports
-                    .iter_mut()
-                    .find(|c| c.ticket == ticket)
-                    .ok_or(Error::Disabled)?;
-                choice.request = Some(Request::Pending);
-                candidate.state = ImportState::Pending;
-            }
-            Ok(candidate)
-        })
-        .await
+        let candidate = self
+            .change(|state, item, now| {
+                if state.directory.is_some() {
+                    self.local_executor(item)?;
+                    return directory::request(state, item, ticket);
+                }
+                self.authorize_source(SOURCE, state, item)?;
+                let mut candidate = binding(state, item)?
+                    .current(ticket)?
+                    .candidate(state, item, now)?;
+                if candidate.state == ImportState::Available {
+                    let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
+                    let choice = grant
+                        .imports
+                        .iter_mut()
+                        .find(|c| c.order.ticket == ticket)
+                        .ok_or(Error::Disabled)?;
+                    choice.order.request = Some(Request::Pending);
+                    candidate.state = ImportState::Pending;
+                }
+                Ok(candidate)
+            })
+            .await?;
+        if candidate.state == ImportState::Pending {
+            self.store.directory_reads.changed.notify_one();
+        }
+        Ok(candidate)
     }
 
     pub(in crate::media_schedule::storage) fn check_import(
@@ -515,7 +517,7 @@ impl MediaSchedule {
         ticket: &str,
     ) -> Result<()> {
         let choice = binding(state, item)?.current(ticket)?;
-        if choice.publication.is_some()
+        if choice.order.publication.is_some()
             || choice.candidate(state, item, self.store.now_ms())?.state != ImportState::Pending
         {
             return Err(Error::Disabled);
@@ -529,15 +531,18 @@ impl MediaSchedule {
         claim: &Claim,
     ) -> Result<()> {
         if let Some(ticket) = &self.import_ticket {
+            if let Some(grant) = state.directory.as_mut() {
+                return grant.mark_submitting(ticket, claim);
+            }
             let choice = state
                 .rss
                 .as_mut()
-                .and_then(|grant| grant.imports.iter_mut().find(|c| c.ticket == *ticket))
+                .and_then(|grant| grant.imports.iter_mut().find(|c| c.order.ticket == *ticket))
                 .ok_or(Error::Disabled)?;
             if choice.target != claim.target || choice.release.object != claim.release.object {
                 return Err(Error::Conflict);
             }
-            choice.publication = Some(claim.command.clone());
+            choice.order.publication = Some(claim.command.clone());
         }
         Ok(())
     }
@@ -563,16 +568,18 @@ impl MediaSchedule {
         // Retire only this exact request and claim, without resubmitting.
         self.change_locked(|state, item, _| {
             let choice = binding(state, item)?.current(ticket)?;
-            if choice.request != Some(Request::Pending) || choice.recovery(state)? != Some(claim) {
+            if choice.order.request != Some(Request::Pending)
+                || choice.recovery(state)? != Some(claim)
+            {
                 return Err(Error::Conflict);
             }
             let choice = state
                 .rss
                 .as_mut()
-                .and_then(|grant| grant.imports.iter_mut().find(|c| c.ticket == ticket))
+                .and_then(|grant| grant.imports.iter_mut().find(|c| c.order.ticket == ticket))
                 .ok_or(Error::Disabled)?;
-            choice.publication = None;
-            choice.request = Some(Request::Failed);
+            choice.order.publication = None;
+            choice.order.request = Some(Request::Failed);
             let slot = state
                 .slots
                 .get_mut(&claim.target.key()?)
@@ -602,7 +609,7 @@ impl MediaSchedule {
                 let grant = binding(state, item)?;
                 let choice = grant.current(&ticket)?;
                 let recovery = choice.recovery(state)?.cloned();
-                if choice.request != Some(Request::Pending)
+                if choice.order.request != Some(Request::Pending)
                     || (recovery.is_none()
                         && choice.candidate(state, item, now)?.state != ImportState::Pending)
                 {
@@ -686,11 +693,11 @@ impl MediaSchedule {
                 if let Some(choice) = state
                     .rss
                     .as_mut()
-                    .and_then(|g| g.imports.iter_mut().find(|c| c.ticket == ticket))
-                    && choice.publication.is_none()
-                    && choice.request == Some(Request::Pending)
+                    .and_then(|g| g.imports.iter_mut().find(|c| c.order.ticket == ticket))
+                    && choice.order.publication.is_none()
+                    && choice.order.request == Some(Request::Pending)
                 {
-                    choice.request = Some(Request::Failed);
+                    choice.order.request = Some(Request::Failed);
                 }
                 Ok(())
             })

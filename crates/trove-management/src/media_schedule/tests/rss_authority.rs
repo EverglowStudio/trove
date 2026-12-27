@@ -139,7 +139,7 @@ async fn completed_empty_baseline_survives_editing_another_season() {
         result.unwrap();
         let rows = LocalRss::list(&f.store, "media").await.unwrap();
         assert_eq!(rows[0].calendar[0].published_at_ms, Some(1000));
-        let choices = LocalRss::import_candidates(&f.store, "media")
+        let choices = MediaSchedule::import_candidates(&f.store, "media")
             .await
             .unwrap();
         assert_eq!(

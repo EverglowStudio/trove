@@ -135,7 +135,7 @@ impl Feeds {
             assert_eq!(paths, ["/a", "/b"]);
         }
         assert!(s.pending().await.unwrap().is_empty());
-        LocalRss::import_candidates(&f.store, "media")
+        MediaSchedule::import_candidates(&f.store, "media")
             .await
             .unwrap()
     }
@@ -199,7 +199,7 @@ async fn manual_priority_applies_after_quality_and_rejects_ambiguous_enclosures(
         s.request_episode(&valid).await,
         Err(Error::Disabled)
     ));
-    assert_eq!(LocalRss::queued_imports(&f.store).await.unwrap(), 0);
+    assert_eq!(MediaSchedule::queued_imports(&f.store).await.unwrap(), 0);
     drop(s);
     f.close().await;
 }
@@ -225,7 +225,7 @@ async fn preferring_another_feed_revokes_pending_ticket_and_publishes_only_its_e
         s.request_episode(&old).await.unwrap().state,
         ImportState::Pending
     );
-    assert_eq!(LocalRss::queued_imports(&f.store).await.unwrap(), 1);
+    assert_eq!(MediaSchedule::queued_imports(&f.store).await.unwrap(), 1);
     s.edit_rss_source(
         vec![a.clone(), b.clone()],
         RssSourceEdit::Prefer { key: b.clone() },
@@ -240,9 +240,9 @@ async fn preferring_another_feed_revokes_pending_ticket_and_publishes_only_its_e
         .map(|source| source.key)
         .collect::<Vec<_>>();
     assert_eq!(order, [b, a]);
-    assert_eq!(LocalRss::queued_imports(&f.store).await.unwrap(), 0);
+    assert_eq!(MediaSchedule::queued_imports(&f.store).await.unwrap(), 0);
     assert!(
-        LocalRss::import_candidates(&f.store, "media")
+        MediaSchedule::import_candidates(&f.store, "media")
             .await
             .unwrap()
             .is_empty()
@@ -282,7 +282,7 @@ async fn preferring_another_feed_revokes_pending_ticket_and_publishes_only_its_e
         s.request_episode(&ticket).await.unwrap().state,
         ImportState::Published
     );
-    assert_eq!(LocalRss::queued_imports(&f.store).await.unwrap(), 0);
+    assert_eq!(MediaSchedule::queued_imports(&f.store).await.unwrap(), 0);
     assert!(s.pending().await.unwrap().is_empty());
     let files = f
         .store
@@ -337,7 +337,7 @@ async fn removing_a_source_cancels_the_entire_prior_observation_even_after_reapp
     .unwrap();
     assert!(matches!(result, Err(Error::Disabled)));
     assert!(
-        LocalRss::import_candidates(&f.store, "media")
+        MediaSchedule::import_candidates(&f.store, "media")
             .await
             .unwrap()
             .is_empty()
@@ -448,7 +448,7 @@ async fn each_feed_keeps_its_own_origin_even_when_both_are_approved() {
     assert_eq!(from_left, ["/a"]);
     assert_eq!(from_right, ["/b"]);
     assert!(
-        LocalRss::import_candidates(&f.store, "media")
+        MediaSchedule::import_candidates(&f.store, "media")
             .await
             .unwrap()
             .is_empty()
@@ -544,7 +544,7 @@ async fn filter_relaxation_needs_a_fresh_priority_decision_before_manual_import(
     s.set_rss_filters(None, None, false).await.unwrap();
     s.set_rss_imports(true).await.unwrap();
     assert!(s.request_episode(&old).await.is_err());
-    let cached = LocalRss::import_candidates(&f.store, "media")
+    let cached = MediaSchedule::import_candidates(&f.store, "media")
         .await
         .unwrap();
     assert!(

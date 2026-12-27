@@ -155,3 +155,9 @@ async fn rolling_media_publish_after_handoff() {
 async fn rolling_media_directory_handoff() {
     test_media_handoff::directory::run().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires empty local TROVE_TEST_DATABASE_URL_FILE, trusted Weft video tools, TROVE_MEDIA_FIXTURES and 40 GiB free"]
+async fn rolling_media_directory_publication() {
+    test_media_handoff::directory_publication::run().await;
+}

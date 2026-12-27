@@ -50,6 +50,14 @@ enum Command {
         workspace_id: String,
         subscription: String,
     },
+    EnableDirectoryImports {
+        workspace_id: String,
+        subscription: String,
+    },
+    DisableDirectoryImports {
+        workspace_id: String,
+        subscription: String,
+    },
     InspectDirectory {
         workspace_id: String,
         subscription: String,
@@ -231,6 +239,33 @@ pub(super) async fn admin(
                 "enable_directory"
             } else {
                 "disable_directory"
+            }
+            .into();
+        }
+        Command::EnableDirectoryImports {
+            ref workspace_id,
+            ref subscription,
+        }
+        | Command::DisableDirectoryImports {
+            ref workspace_id,
+            ref subscription,
+        } => {
+            let schedule = MediaSchedule::open(store, workspace_id, subscription).await?;
+            let enabled = matches!(command, Command::EnableDirectoryImports { .. });
+            active()?;
+            schedule.set_directory_imports(enabled).await?;
+            active()?;
+            reply.subscription = subscription.clone();
+            reply.scope = if enabled {
+                "directory_episode_on_request"
+            } else {
+                "directory_index_only"
+            }
+            .into();
+            reply.action = if enabled {
+                "enable_directory_imports"
+            } else {
+                "disable_directory_imports"
             }
             .into();
         }

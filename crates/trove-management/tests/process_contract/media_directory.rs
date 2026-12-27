@@ -104,3 +104,78 @@ async fn media_feed_admin_corrects_one_revision_without_exposing_or_importing_it
     drop(s);
     assert!(h.finish().await.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn directory_import_consent_is_explicit_before_first_scan_and_never_fetches() {
+    let h = Harness::open().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let admin = |input: Value| {
+        let h = &h;
+        let origin = &origin;
+        async move {
+            let approves = input["action"] == "approve_directory";
+            let out = h
+                .cli(
+                    &["media-feed", "--stdin"],
+                    &serde_json::to_vec(&input).unwrap(),
+                )
+                .await;
+            for data in [&out.stdout, &out.stderr] {
+                let text = String::from_utf8_lossy(data);
+                assert!(!text.contains("private-marker"));
+                assert!(approves || !text.contains(origin.as_str()));
+            }
+            out
+        }
+    };
+    let approved = json_output(
+        admin(json!({
+            "action":"approve_directory", "workspace_id":"media", "title":"private-marker",
+            "url":format!("{origin}/private-marker/"), "allow_local":true
+        }))
+        .await,
+    );
+    let id = approved["subscription"].as_str().unwrap();
+    let schedule = MediaSchedule::open(&h.management.store, "media", id)
+        .await
+        .unwrap();
+    let op = |action: &str| json!({"action":action,"workspace_id":"media","subscription":id});
+    let enable = "enable_directory_imports";
+    let disable = "disable_directory_imports";
+    for action in [enable, disable] {
+        let mut invalid = op(action);
+        invalid["ticket"] = json!("private-marker");
+        assert!(!admin(invalid).await.status.success());
+    }
+
+    for (action, scope) in [
+        (enable, "directory_episode_on_request"),
+        (disable, "directory_index_only"),
+        (enable, "directory_episode_on_request"),
+    ] {
+        assert_eq!(
+            json_output(admin(op(action)).await),
+            json!({"action":action,"subscription":id,"scope":scope})
+        );
+        assert!(schedule.directory_index().await.unwrap().is_none());
+        assert!(schedule.pending().await.unwrap().is_empty());
+    }
+
+    json_output(admin(op("disable_directory")).await);
+    assert!(!admin(op(enable)).await.status.success());
+    assert!(!admin(op("inspect_directory")).await.status.success());
+    assert_eq!(
+        json_output(admin(op("enable_directory")).await)["scope"],
+        "directory_index_only"
+    );
+    assert!(schedule.directory_index().await.unwrap().is_none());
+    assert!(schedule.pending().await.unwrap().is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    drop(schedule);
+    assert!(h.finish().await.is_none());
+}

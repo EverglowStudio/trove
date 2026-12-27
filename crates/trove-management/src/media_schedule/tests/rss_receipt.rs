@@ -104,7 +104,7 @@ async fn manual_submission(interrupted: bool, revoke: bool) {
     let schedule = MediaSchedule::open(&f.store, "media", &key).await.unwrap();
     let stop = CancellationToken::new();
     schedule.refresh_rss_calendar(&stop).await.unwrap();
-    let ticket = LocalRss::import_candidates(&f.store, "media")
+    let ticket = MediaSchedule::import_candidates(&f.store, "media")
         .await
         .unwrap()
         .pop()
@@ -161,7 +161,7 @@ async fn manual_submission(interrupted: bool, revoke: bool) {
         schedule.set_rss_scope(RssScope::Paused).await,
         Err(Error::Conflict)
     ));
-    assert_eq!(LocalRss::queued_imports(&f.store).await.unwrap(), 1);
+    assert_eq!(MediaSchedule::queued_imports(&f.store).await.unwrap(), 1);
     if revoke {
         schedule.set_rss_imports(false).await.unwrap();
         assert!(schedule.request_episode(&ticket).await.is_err());
@@ -169,7 +169,7 @@ async fn manual_submission(interrupted: bool, revoke: bool) {
             matches!(schedule.set_rss_automatic(true).await, Err(Error::Conflict)),
             "automatic checks admitted before marker settlement"
         );
-        assert_eq!(LocalRss::queued_imports(&f.store).await.unwrap(), 1);
+        assert_eq!(MediaSchedule::queued_imports(&f.store).await.unwrap(), 1);
     }
     if interrupted {
         server.await.unwrap();
@@ -197,7 +197,7 @@ async fn manual_submission(interrupted: bool, revoke: bool) {
                 ImportState::Failed
             );
         }
-        assert_eq!(LocalRss::queued_imports(&f.store).await.unwrap(), 0);
+        assert_eq!(MediaSchedule::queued_imports(&f.store).await.unwrap(), 0);
         assert!(schedule.pending().await.unwrap().is_empty());
         assert!(!part.exists());
         assert!(!journal.exists());
@@ -217,7 +217,7 @@ async fn manual_submission(interrupted: bool, revoke: bool) {
         );
     }
     server.await.unwrap();
-    let rows = LocalRss::import_candidates(&f.store, "media")
+    let rows = MediaSchedule::import_candidates(&f.store, "media")
         .await
         .unwrap();
     assert_eq!(rows.len(), 256);

@@ -520,11 +520,12 @@ impl MediaSchedule {
         let mut next_directory = i64::MIN;
         while !stop.is_cancelled() {
             if foreground.is_none() {
-                for (subscription, ticket) in LocalRss::pending_imports(store, workspace).await? {
+                for (subscription, task) in MediaSchedule::pending_imports(store, workspace).await?
+                {
                     if stop.is_cancelled() {
                         return Ok(());
                     }
-                    refresh(subscription, NasRefresh::Import(ticket)).await;
+                    refresh(subscription, task).await;
                 }
             }
             if store.now_ms() >= next_scan {

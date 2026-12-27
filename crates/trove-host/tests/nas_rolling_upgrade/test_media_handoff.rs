@@ -19,6 +19,8 @@ use weft_core::{ErrorCode, client::Client};
 
 #[path = "test_directory_handoff.rs"]
 pub(super) mod directory;
+#[path = "test_directory_publication.rs"]
+pub(super) mod directory_publication;
 
 const ADMIN: &str = "rolling-media-management-test-0123456789abcdef";
 

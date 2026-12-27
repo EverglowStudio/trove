@@ -382,7 +382,7 @@ async fn accepted_episode_blocks_seal_between_nas_scans_until_revoked() {
     })
     .await
     .unwrap();
-    let candidates = || LocalRss::import_candidates(&m.store, "media");
+    let candidates = || MediaSchedule::import_candidates(&m.store, "media");
     let candidate = candidates().await.unwrap().pop().unwrap();
     assert_eq!(candidate.state, ImportState::Available);
     let idle = m.begin_drain(30_000).await.unwrap();

@@ -2,6 +2,7 @@
 pub(super) mod bt;
 pub(super) mod directory;
 pub(super) mod http;
+mod manual;
 mod publication;
 pub(super) mod refresh;
 #[cfg(test)]
@@ -316,6 +317,9 @@ impl MediaSchedule {
             if outcome == Outcome::Published {
                 if let Some(grant) = &mut state.rss {
                     grant.acknowledge(&claim.target);
+                }
+                if let Some(grant) = &mut state.directory {
+                    grant.acknowledge(claim);
                 }
                 slot.published = Some(claim.command.clone());
                 slot.hold = None;

@@ -177,7 +177,7 @@ async fn rolling_media_drains_before_unlock_and_rebinds_only_to_the_current_writ
     let calendar_stop = weft_core::CancellationToken::new();
     let (calendar, ()) = tokio::join!(imports.refresh_rss_calendar(&calendar_stop), respond);
     calendar.unwrap();
-    let ticket = LocalRss::import_candidates(&manager.store, workspace)
+    let ticket = MediaSchedule::import_candidates(&manager.store, workspace)
         .await
         .unwrap()
         .pop()
@@ -271,7 +271,7 @@ async fn rolling_media_drains_before_unlock_and_rebinds_only_to_the_current_writ
         )
         .await
         .unwrap();
-    let pending = LocalRss::import_candidates(&manager.store, workspace)
+    let pending = MediaSchedule::import_candidates(&manager.store, workspace)
         .await
         .unwrap();
     assert_eq!(pending.len(), 1);

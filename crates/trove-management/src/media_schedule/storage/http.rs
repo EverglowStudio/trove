@@ -349,7 +349,11 @@ impl HttpFeed {
     }
 
     pub(super) fn lock_partial(&self, claim: &Claim) -> Result<(PathBuf, Partial)> {
-        let path = self.staging.join(format!("{}.part", claim.command));
+        Self::lock_staged(&self.staging, claim)
+    }
+
+    pub(super) fn lock_staged(staging: &Path, claim: &Claim) -> Result<(PathBuf, Partial)> {
+        let path = staging.join(format!("{}.part", claim.command));
         let lock = Partial::lock(&path)?;
         Ok((path, lock))
     }
@@ -524,18 +528,33 @@ impl HttpFeed {
         };
         // Keep the transfer and the CAS/catalog transaction out of each
         // scheduler poll frame. Await in place so revocation still drains it.
-        Box::pin(self.transfer(s, e, &claim, &tag, stop)).await
+        let mut reader = EnclosureReader {
+            feed: self,
+            entry: e,
+            tag: &tag,
+        };
+        Box::pin(Self::transfer(
+            s,
+            &self.staging,
+            &self.verifier,
+            &claim,
+            &mut reader,
+            stop,
+        ))
+        .await
     }
 
-    async fn transfer(
-        &self,
+    /// Both authenticated DAV sessions and RSS enclosures use the same
+    /// checkpoint writer, recovery lock, quota and atomic publication.
+    pub(super) async fn transfer(
         s: &MediaSchedule,
-        e: &FeedEntry,
+        staging: &Path,
+        verifier: &crate::media_schedule::VideoProbe,
         claim: &Claim,
-        tag: &str,
+        reader: &mut impl RangeReader,
         stop: &CancellationToken,
     ) -> Result<Download> {
-        let (path, partial) = self.lock_partial(claim)?;
+        let (path, partial) = Self::lock_staged(staging, claim)?;
         if let Some(done) = s.reconcile(claim, &path).await? {
             Self::retire(&path)?;
             return Ok(done);
@@ -544,7 +563,7 @@ impl HttpFeed {
         let owner = s.store.maintenance_owner()?;
         let files = owner.files().map_err(|e| Error::Catalog(e.into()))?;
         let gate = || s.import_write_gate(claim, &key, stop);
-        let size = e.length;
+        let size = claim.release.length;
         let recovery = path.clone();
         let mut stream = blocking(gate().await?, move || {
             Ok(Box::new(partial.start(&files, recovery, size)?))
@@ -558,7 +577,7 @@ impl HttpFeed {
             })
             .await?;
         }
-        let mut next = self.receive(e, stream.offset, tag, stop).await?;
+        let mut next = next_chunk(reader, stream.offset, size, stop).await?;
         while let Some(bytes) = next {
             // Admission of this write also authorizes the next request.
             // Never hold the gate waiting for a socket. On network failure
@@ -570,7 +589,7 @@ impl HttpFeed {
                 stream.write(&bytes, &token)?;
                 Ok(stream)
             });
-            let receive = self.receive(e, end, tag, stop);
+            let receive = next_chunk(reader, end, size, stop);
             tokio::pin!(write, receive);
             (stream, next) = tokio::select! {
                 biased;
@@ -588,35 +607,61 @@ impl HttpFeed {
             Ok((Box::new(owned), lock))
         })
         .await?;
-        let done = Box::pin(s.publish_candidate(
-            claim,
-            &path,
-            &self.verifier,
-            stop,
-            Publication::Stream(owned),
-        ))
-        .await?;
+        let done =
+            Box::pin(s.publish_candidate(claim, &path, verifier, stop, Publication::Stream(owned)))
+                .await?;
         Self::retire(&path)?;
         Ok(done)
     }
+}
 
-    async fn receive(
-        &self,
-        e: &FeedEntry,
+pub(super) trait RangeReader: Send {
+    fn read(
+        &mut self,
         start: u64,
-        tag: &str,
+        length: usize,
         stop: &CancellationToken,
-    ) -> Result<Option<Vec<u8>>> {
-        if start == e.length {
-            return Ok(None);
-        }
-        let end = (start + CHUNK - 1).min(e.length - 1);
-        let length = (end - start + 1) as usize;
+    ) -> impl Future<Output = Result<Vec<u8>>> + Send;
+}
+
+async fn next_chunk(
+    reader: &mut impl RangeReader,
+    start: u64,
+    size: u64,
+    stop: &CancellationToken,
+) -> Result<Option<Vec<u8>>> {
+    stopped(stop)?;
+    let remaining = size.checked_sub(start).ok_or(Error::Conflict)?;
+    if remaining == 0 {
+        return Ok(None);
+    }
+    let length = remaining.min(CHUNK) as usize;
+    let bytes = reader.read(start, length, stop).await?;
+    if bytes.len() != length {
+        return Err(Error::Evidence("short media range"));
+    }
+    Ok(Some(bytes))
+}
+
+struct EnclosureReader<'a> {
+    feed: &'a HttpFeed,
+    entry: &'a FeedEntry,
+    tag: &'a str,
+}
+
+impl RangeReader for EnclosureReader<'_> {
+    async fn read(
+        &mut self,
+        start: u64,
+        length: usize,
+        stop: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        let end = start + length as u64 - 1;
         let bytes = tokio::select! {
             biased;
             _ = stop.cancelled() => return Err(Error::Closed),
             result = async {
-                let (mut response, _) = self.range(e, start, end, Some(tag)).await?;
+                let (mut response, _) = self.feed.range(self.entry, start, end, Some(self.tag)).await?;
                 // Copy into the bounded write buffer as each chunk arrives.
                 // Never pass an unfinished conditional range to the writer.
                 let mut bytes = Vec::with_capacity(length);
@@ -630,9 +675,6 @@ impl HttpFeed {
                 Ok::<_, Error>(bytes)
             } => result?,
         };
-        if bytes.len() != length {
-            return Err(Error::Evidence("short enclosure range"));
-        }
-        Ok(Some(bytes))
+        Ok(bytes)
     }
 }

@@ -58,7 +58,7 @@ async fn manual_release_tickets_are_scoped_to_one_edition() {
     .await
     .unwrap();
     let schedule = MediaSchedule::open(&f.store, "media", &id).await.unwrap();
-    let list = || LocalRss::import_candidates(&f.store, "media");
+    let list = || MediaSchedule::import_candidates(&f.store, "media");
     refresh(&schedule, &listener, &[("", "first"), ("v2", "second")]).await;
     let both = list().await.unwrap();
     assert_eq!(both.len(), 2);

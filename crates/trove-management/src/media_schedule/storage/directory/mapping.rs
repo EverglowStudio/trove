@@ -104,7 +104,7 @@ impl Correction {
     }
 }
 
-fn name_key(leaf: &str) -> Result<String> {
+pub(super) fn name_key(leaf: &str) -> Result<String> {
     if leaf.is_empty()
         || leaf.len() > 1024
         || matches!(leaf, "." | "..")
@@ -120,6 +120,7 @@ fn name_key(leaf: &str) -> Result<String> {
 struct Entry {
     source_id: String,
     inferred: Option<Target>,
+    whole_mp4: Option<u64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -179,6 +180,12 @@ impl Scan {
                 Entry {
                     source_id,
                     inferred,
+                    whole_mp4: file.length.filter(|&n| {
+                        strong
+                            && n > 0
+                            && n <= weft_core::files::MAX_FILE_SIZE
+                            && ext.eq_ignore_ascii_case("mp4")
+                    }),
                 },
             )
             .is_some()
@@ -188,11 +195,18 @@ impl Scan {
         Ok(())
     }
 
-    fn source(&self, key: &str) -> Result<&str> {
+    pub(super) fn source(&self, key: &str) -> Result<&str> {
         self.files
             .get(key)
             .map(|file| file.source_id.as_str())
             .ok_or(Error::Disabled)
+    }
+
+    pub(super) fn whole_files(&self) -> BTreeMap<&str, u64> {
+        self.files
+            .values()
+            .filter_map(|entry| Some((entry.source_id.as_str(), entry.whole_mp4?)))
+            .collect()
     }
 
     pub(super) fn match_at(&mut self, now: i64) {
@@ -286,36 +300,42 @@ impl MediaSchedule {
         mapping: Option<Correction>,
     ) -> Result<DirectoryIndex> {
         let key = name_key(file)?;
-        self.change(|state, item, now| {
-            self.local_executor(item)?;
-            binding(state, item)?;
-            let grant = state.directory.as_mut().ok_or(Error::Disabled)?;
-            grant.next_ms.ok_or(Error::Disabled)?;
-            let scan = grant.scan.as_mut().ok_or(Error::Disabled)?;
-            if scan.source(&key)? != expected {
-                return Err(Error::Conflict);
-            }
-            let confirming = mapping.is_some();
-            if let Some(rule) = mapping {
-                if rule.source_id != expected {
+        let index = self
+            .change(|state, item, now| {
+                self.local_executor(item)?;
+                binding(state, item)?;
+                let grant = state.directory.as_mut().ok_or(Error::Disabled)?;
+                grant.next_ms.ok_or(Error::Disabled)?;
+                let scan = grant.scan.as_mut().ok_or(Error::Disabled)?;
+                if scan.source(&key)? != expected {
                     return Err(Error::Conflict);
                 }
-                rule.validate(grant.source.season)?;
-                grant.corrections.insert(key, rule);
-                if grant.corrections.len() > 2048 {
-                    return Err(Error::Capacity);
+                let confirming = mapping.is_some();
+                if let Some(rule) = mapping {
+                    if rule.source_id != expected {
+                        return Err(Error::Conflict);
+                    }
+                    rule.validate(grant.source.season)?;
+                    grant.corrections.insert(key, rule);
+                    if grant.corrections.len() > 2048 {
+                        return Err(Error::Capacity);
+                    }
+                } else if grant.corrections.remove(&key).is_none() {
+                    return Err(Error::Conflict);
                 }
-            } else if grant.corrections.remove(&key).is_none() {
-                return Err(Error::Conflict);
-            }
-            scan.match_at(now);
-            let index = scan.resolve(&grant.corrections)?;
-            if confirming && !index.hits.iter().any(|hit| hit.source_id == expected) {
-                return Err(Error::Conflict);
-            }
-            Ok(index)
-        })
-        .await
+                scan.match_at(now);
+                let index = scan.resolve(&grant.corrections)?;
+                if confirming && !index.hits.iter().any(|hit| hit.source_id == expected) {
+                    return Err(Error::Conflict);
+                }
+                // A corrected mapping always needs fresh per-file consent.
+                grant.imports.revoke_tickets(&state.slots)?;
+                grant.refresh_imports(&index, &state.slots)?;
+                Ok(index)
+            })
+            .await?;
+        self.store.directory_reads.drain(&self.subscription).await;
+        Ok(index)
     }
 }
 

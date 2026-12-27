@@ -275,7 +275,7 @@ impl ManagementStore {
     /// Validate media tickets separately against the current local catalog.
     pub(crate) async fn drain_counts(&self) -> Result<(u64, u64)> {
         let counts = self.drain_counts_detailed().await?;
-        let imports = crate::media_schedule::LocalRss::queued_imports(self).await?;
+        let imports = crate::media_schedule::MediaSchedule::queued_imports(self).await?;
         Ok((counts.active, counts.queued + imports))
     }
 

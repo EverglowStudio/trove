@@ -12,12 +12,15 @@ pub use policy::*;
 pub(crate) use storage::directory::{
     Correction as DirectoryCorrection, DirectoryReads, Segment as DirectorySegment,
 };
-pub use storage::directory::{DirectoryFile, DirectoryHit, DirectoryIndex, LocalDirectory};
+pub use storage::directory::{
+    DirectoryContent, DirectoryFile, DirectoryHit, DirectoryIndex, DirectoryLocator, LocalDirectory,
+};
 pub(crate) use storage::rss::RssEdit;
 
 pub enum NasRefresh {
     Feed,
     Import(String),
+    DirectoryImport(String),
     Directory,
 }
 use serde::{Deserialize, Serialize};

@@ -1,5 +1,5 @@
 use super::*;
-use crate::media_schedule::{ImportCandidate, ImportState, LocalRss, MediaSchedule};
+use crate::media_schedule::{ImportCandidate, ImportState, MediaSchedule};
 use buffa::Message;
 use std::sync::OnceLock;
 
@@ -94,7 +94,7 @@ impl ImportPermit {
             return Err(Error::Fenced);
         }
         let candidates =
-            LocalRss::import_candidates(&management.store, &request.workspace_id).await?;
+            MediaSchedule::import_candidates(&management.store, &request.workspace_id).await?;
         page(candidates)
     }
 

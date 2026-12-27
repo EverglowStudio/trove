@@ -6,9 +6,11 @@ use std::{
 use tracing::instrument::WithSubscriber;
 use trove_management::{
     Error, Management, Result,
-    media_schedule::{DirectoryFile, LocalDirectory, MediaSchedule, NasRefresh, RefreshReport},
+    media_schedule::{MediaSchedule, NasRefresh, RefreshReport},
 };
 use weft_core::{CancellationToken, task::Owned};
+
+mod source;
 
 pub struct NasMedia {
     done: Owned<Result<()>>,
@@ -62,9 +64,20 @@ impl Driver {
                         .refresh_due_rss(self.staging.clone(), self.probe.clone(), &self.stop)
                         .await
                 }
+                NasRefresh::DirectoryImport(ticket) => {
+                    schedule
+                        .refresh_requested_directory(
+                            ticket,
+                            self.staging.clone(),
+                            self.probe.clone(),
+                            &self.stop,
+                            source::open,
+                        )
+                        .await
+                }
                 NasRefresh::Directory => {
                     let index = schedule
-                        .refresh_due_directory(&self.stop, list_collection)
+                        .refresh_due_directory(&self.stop, source::list_collection)
                         .await?;
                     Ok(RefreshReport {
                         discovered: index.scanned as usize,
@@ -159,47 +172,4 @@ impl Drop for NasMedia {
     fn drop(&mut self) {
         self.done.shutdown();
     }
-}
-
-// The admin grant is restricted to one depth-one listing. Reuse the same
-// transport, redirect checks and path validation as the mobile browser.
-async fn list_collection(
-    scope: LocalDirectory,
-    cancel: CancellationToken,
-) -> Result<Vec<DirectoryFile>> {
-    use trove_media_library::{Approval, Package};
-    let manifest = serde_json::json!({
-        "type":"webdav", "id":"directory", "version":"1", "base":scope.base
-    })
-    .to_string();
-    let package =
-        Package::parse(&manifest, None).map_err(|_| Error::Invalid("invalid directory source"))?;
-    let grant = Approval {
-        digest: package.preview().digest.clone(),
-        instance: "directory".into(),
-        base: scope.base,
-        allow_local: scope.allow_local,
-        allow_post: false,
-        scraper_id: None,
-    };
-    let source = package.approve(grant).map_err(|_| Error::Disabled)?;
-    let result = tokio::select! {
-        biased;
-        _=cancel.cancelled()=>Err(Error::Closed),
-        entries=source.dav_list("")=>entries.map_err(|_|Error::Evidence("directory listing failed")),
-    };
-    // End the listing future before awaiting the source's exclusive drain.
-    source.disable().await;
-    Ok(result?
-        .into_iter()
-        .filter(|entry| !entry.is_dir)
-        .map(|entry| {
-            let validator = entry.listing_etag().map(str::to_owned);
-            DirectoryFile {
-                leaf: entry.path,
-                length: entry.size,
-                validator,
-            }
-        })
-        .collect())
 }

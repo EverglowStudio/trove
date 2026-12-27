@@ -170,7 +170,7 @@ async fn media_feed_schedule_requires_current_rules_and_explicit_authority() {
 
     let store = &h.management.store;
     assert!(
-        LocalRss::import_candidates(store, "media")
+        MediaSchedule::import_candidates(store, "media")
             .await
             .unwrap()
             .is_empty()

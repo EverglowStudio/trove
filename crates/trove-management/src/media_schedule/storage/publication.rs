@@ -74,7 +74,7 @@ impl MediaSchedule {
     ) -> Result<()> {
         self.local_executor(item)?;
         if item.subscription.source_provider == super::directory::SOURCE {
-            return Err(Error::Disabled);
+            self.authorized_directory(state, item)?;
         }
         if source == super::rss::SOURCE {
             super::rss::authorized(self, state, item)?;
@@ -124,7 +124,21 @@ impl MediaSchedule {
         let decision = self
             .change(|state, item, now| {
                 self.authorize_source(&release.source, state, item)?;
-                let prefs = state.preferences.as_ref().ok_or(Error::Disabled)?;
+                let directory_policy;
+                let prefs = if release.source == super::directory::SOURCE {
+                    let pick = self.authorized_directory(state, item)?;
+                    if pick.target != m.target || pick.release() != release {
+                        return Err(Error::Disabled);
+                    }
+                    // A manual ticket grants one exact release. It never turns
+                    // the listing into an automatic series subscription.
+                    let mut explicit = crate::media_schedule::Preferences::online_only();
+                    explicit.pick([m.target.episode]);
+                    directory_policy = explicit;
+                    &directory_policy
+                } else {
+                    state.preferences.as_ref().ok_or(Error::Disabled)?
+                };
                 if !prefs.includes(m.target.episode)
                     || prefs.select(std::slice::from_ref(&release)).is_none()
                 {
@@ -168,7 +182,11 @@ impl MediaSchedule {
         claim: &Claim,
     ) -> Result<()> {
         self.authorize_source(&claim.release.source, state, item)?;
-        if !state.preferences.as_ref().is_some_and(|p| {
+        if claim.release.source == super::directory::SOURCE {
+            if !self.authorized_directory(state, item)?.matches(claim) {
+                return Err(Error::Disabled);
+            }
+        } else if !state.preferences.as_ref().is_some_and(|p| {
             p.includes(claim.target.episode)
                 && p.select(std::slice::from_ref(&claim.release)).is_some()
         }) {

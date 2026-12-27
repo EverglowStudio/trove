@@ -952,7 +952,7 @@ async fn verify_manual_import(
     schedule.set_rss_imports(true).await.unwrap();
     schedule.refresh_rss_calendar(&stop).await.unwrap();
     assert_eq!(hits.lock().unwrap().len(), count);
-    let rows = LocalRss::import_candidates(&f.store, "media")
+    let rows = MediaSchedule::import_candidates(&f.store, "media")
         .await
         .unwrap();
     assert_eq!(rows.len(), 2);
@@ -1006,7 +1006,7 @@ async fn verify_manual_import(
         schedule.request_episode(&ticket).await.unwrap().state,
         ImportState::Published
     );
-    let rows = LocalRss::import_candidates(&f.store, "media")
+    let rows = MediaSchedule::import_candidates(&f.store, "media")
         .await
         .unwrap();
     assert_eq!(
@@ -1445,7 +1445,7 @@ async fn rss_episode_requests_recheck_consent_and_enclosure_before_transfer() {
                 .unwrap();
         }
     };
-    let list = || LocalRss::import_candidates(&f.store, "media");
+    let list = || MediaSchedule::import_candidates(&f.store, "media");
     assert!(matches!(
         schedule.refresh_rss_calendar(&stop).await,
         Err(Error::Disabled)
@@ -1567,6 +1567,7 @@ mod rss_receipt;
 mod torrent_load;
 
 mod directory;
+mod directory_order;
 mod directory_revisions;
 
 mod editions;

@@ -13,6 +13,8 @@ use trove_ffi::{
 use trove_management::media_schedule::{ImportState, LocalRss, MediaSchedule, RssScope};
 use weft_core::CancellationToken;
 
+#[path = "paired_directory.rs"]
+mod directory;
 #[path = "paired_editions.rs"]
 mod editions;
 #[path = "season_schedule.rs"]
@@ -132,7 +134,9 @@ async fn remote_management_revocation_blocks_nas_imports_but_keeps_browsing() {
     );
     assert_eq!(panel.clone().reload().await, Err(LibraryError::Closed));
     assert!(timeout(super::WAIT, stream.next()).await.unwrap().is_none());
-    let candidates = LocalRss::import_candidates(store, WORKSPACE).await.unwrap();
+    let candidates = MediaSchedule::import_candidates(store, WORKSPACE)
+        .await
+        .unwrap();
     assert_eq!(candidates.len(), 2);
     assert!(
         candidates
@@ -304,7 +308,9 @@ async fn nas_download_is_scoped_and_reopens_from_the_authority() {
     let submitted = stream.next().await.unwrap().unwrap();
     assert_eq!(submitted.episodes[index].phase, NasImportPhase::Pending);
 
-    let queued = LocalRss::import_candidates(store, WORKSPACE).await.unwrap();
+    let queued = MediaSchedule::import_candidates(store, WORKSPACE)
+        .await
+        .unwrap();
     let row = queued
         .iter()
         .find(|r| r.state == ImportState::Pending)

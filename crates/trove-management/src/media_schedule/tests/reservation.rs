@@ -45,7 +45,7 @@ async fn reservation_requires_a_previous_season_and_fresh_consent() {
     let before = row(&f).await;
     assert!(before.manual_imports);
     assert_eq!(before.next_season, None);
-    let ticket = LocalRss::import_candidates(&f.store, "media")
+    let ticket = MediaSchedule::import_candidates(&f.store, "media")
         .await
         .unwrap()
         .pop()

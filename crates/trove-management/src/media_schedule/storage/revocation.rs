@@ -66,7 +66,7 @@ async fn revoke_last_range() {
     };
     let run = async {
         control.refresh_rss_calendar(&stop).await.unwrap();
-        let ticket = LocalRss::import_candidates(&f.store, "media")
+        let ticket = MediaSchedule::import_candidates(&f.store, "media")
             .await
             .unwrap()
             .pop()
