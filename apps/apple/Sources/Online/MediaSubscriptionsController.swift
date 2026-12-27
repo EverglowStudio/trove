@@ -67,10 +67,15 @@ final class MediaSubscriptionsController: UITableViewController {
         case .season(let number): label = "Season \(number)"
         case .newEpisodes: label = "New episodes"
         case .newSeason(let number): label = "New episodes in season \(number)"
-        case .episodes(let season, let numbers):
-            label = "Season \(season) · Episodes " + numbers.map { String($0) }.joined(separator: ", ")
+        case .episodes: label = "Selected episodes only"
         }
-        var details = [label, row.origin]
+        var details = [label]
+        let seasons = Dictionary(grouping: row.selected, by: \.season)
+        for season in seasons.keys.sorted() {
+            let numbers = seasons[season, default: []].map(\.number).sorted()
+            details.append("Season \(season) · Episodes " + numbers.map { String($0) }.joined(separator: ", "))
+        }
+        details.append(row.origin)
         if row.automatic {
             if let next = row.nextPollMs, projection.schedulerRunning {
                 let date = Date(timeIntervalSince1970: Double(next) / 1000)
@@ -168,7 +173,14 @@ final class MediaSubscriptionsController: UITableViewController {
 
     private func chooseEpisodes(_ row: MediaSubscription) {
         let panel = UIAlertController(title: "Choose episodes",
-            message: "Enter a season (1–999) and up to 256 distinct episode numbers (1–99999), separated by commas. Saving replaces the current scope. Use Check now to download.",
+            message: """
+            Enter a season (1–999) and comma-separated episodes (1–99999). Select up to 256 distinct episodes across all seasons.
+
+            Add keeps your current scope and selections. If paused, only these episodes will be selected.
+            Replace clears the entire scope and selects only these episodes.
+
+            Changes stop automatic checks. Use Check now to download.
+            """,
             preferredStyle: .alert)
         panel.addTextField {
             $0.placeholder = "Season number"
@@ -182,20 +194,30 @@ final class MediaSubscriptionsController: UITableViewController {
         panel.addTextField {
             $0.placeholder = "Episodes, e.g. 1, 3, 5"
             $0.keyboardType = .numbersAndPunctuation
-            if case .episodes(_, let numbers) = row.scope {
-                $0.text = numbers.map { String($0) }.joined(separator: ", ")
-            }
         }
-        panel.addAction(UIAlertAction(title: "Save selection", style: .default) { [weak self, weak panel] _ in
-            guard let self, let fields = panel?.textFields else { return }
-            let parts = (fields[1].text ?? "").components(separatedBy: ",")
-            let numbers = parts.compactMap { UInt32($0.trimmingCharacters(in: .whitespaces)) }
-            guard let season = UInt32(fields[0].text ?? ""), numbers.count == parts.count else {
-                failed()
-                return
-            }
-            setScope(row.id, .episodes(season: season, numbers: numbers))
-        })
+        for replace in [false, true] {
+            let title = replace ? "Replace entire scope" : "Add episodes"
+            panel.addAction(UIAlertAction(title: title, style: replace ? .destructive : .default) { [weak self, weak panel] _ in
+                guard let self, let fields = panel?.textFields else { return }
+                let parts = (fields[1].text ?? "").components(separatedBy: ",")
+                let numbers = parts.compactMap { UInt32($0.trimmingCharacters(in: .whitespaces)) }
+                guard let season = UInt32(fields[0].text ?? ""), numbers.count == parts.count else {
+                    failedSelection()
+                    return
+                }
+                Task { [weak self, service] in
+                    do {
+                        if replace {
+                            try await service.setScope(id: row.id, scope: .episodes(season: season, numbers: numbers))
+                        } else {
+                            try await service.addEpisodes(id: row.id, season: season, numbers: numbers)
+                        }
+                    } catch LibraryError.InvalidInput {
+                        self?.failedSelection()
+                    } catch { self?.failed() }
+                }
+            })
+        }
         panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         present(panel, animated: true)
     }
@@ -255,10 +277,14 @@ final class MediaSubscriptionsController: UITableViewController {
         }
     }
 
-    private func failed() {
+    private func failedSelection() {
+        failed("Check the season (1–999) and comma-separated episode numbers (1–99999). The limit is 256 distinct episodes across all seasons.")
+    }
+
+    private func failed(_ message: String = "Check the feed, download scope and available storage.") {
         guard !Task.isCancelled, viewIfLoaded?.window != nil else { return }
         let panel = UIAlertController(title: "Subscription unavailable",
-            message: "Check the feed, download scope and available storage.", preferredStyle: .alert)
+            message: message, preferredStyle: .alert)
         panel.addAction(UIAlertAction(title: "OK", style: .cancel))
         present(panel, animated: true)
     }

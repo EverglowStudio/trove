@@ -27,7 +27,7 @@ struct Range {
 pub struct Preferences {
     series: Range,
     seasons: BTreeMap<u32, Range>,
-    picks: BTreeSet<Episode>,
+    pub(super) picks: BTreeSet<Episode>,
     pub subtitle_group: Option<String>,
     pub simplified_chinese: bool,
     pub height: Option<u16>,

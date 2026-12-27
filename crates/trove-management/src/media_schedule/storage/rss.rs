@@ -79,6 +79,7 @@ pub struct LocalRss {
     pub subtitle_group: Option<String>,
     pub simplified_chinese: bool,
     pub calendar: Vec<RssEpisode>,
+    pub selected: Vec<Episode>,
 }
 
 fn catalog(e: weft_core::ConnectError) -> Error {
@@ -131,6 +132,30 @@ impl RssScope {
         matches!(self, Self::NewEpisodes | Self::NewSeason(_))
     }
 
+    fn selected(&self) -> Result<BTreeSet<Episode>> {
+        let Self::Episodes { season, numbers } = self else {
+            return Ok(BTreeSet::new());
+        };
+        if !(1..=999).contains(season)
+            || numbers.is_empty()
+            || numbers.len() > CALENDAR_LIMIT
+            || numbers.iter().any(|n| !(1..=99_999).contains(n))
+        {
+            return Err(Error::Invalid("invalid episode selection"));
+        }
+        let selected = numbers
+            .iter()
+            .map(|&number| Episode {
+                season: *season,
+                number,
+            })
+            .collect::<BTreeSet<_>>();
+        if selected.len() != numbers.len() {
+            return Err(Error::Invalid("duplicate episode selection"));
+        }
+        Ok(selected)
+    }
+
     fn apply(&self, p: &mut Preferences, known: &[Episode]) -> Result<()> {
         p.set_scope(None, Scope::Off, &[]);
         match *self {
@@ -139,19 +164,7 @@ impl RssScope {
             Self::Season(n @ 1..=999) => p.set_scope(Some(n), Scope::All, &[]),
             Self::NewEpisodes => p.set_scope(None, Scope::New, known),
             Self::NewSeason(n @ 1..=999) => p.set_scope(Some(n), Scope::New, known),
-            Self::Episodes {
-                season: season @ 1..=999,
-                ref numbers,
-            } => {
-                if numbers.is_empty()
-                    || numbers.len() > CALENDAR_LIMIT
-                    || numbers.iter().any(|n| !(1..=99_999).contains(n))
-                    || numbers.iter().collect::<BTreeSet<_>>().len() != numbers.len()
-                {
-                    return Err(Error::Invalid("invalid episode selection"));
-                }
-                p.pick(numbers.iter().map(|&number| Episode { season, number }));
-            }
+            Self::Episodes { .. } => p.pick(self.selected()?),
             _ => return Err(Error::Invalid("invalid season")),
         }
         Ok(())
@@ -276,6 +289,7 @@ impl LocalRss {
                 title: item.subscription.title.clone(),
                 origin: endpoint(&grant.url)?.origin().ascii_serialization(),
                 scope: grant.scope.clone(),
+                selected: prefs.picks.iter().copied().collect(),
                 next_poll_ms: grant.next_poll_ms,
                 manual_imports: grant.manual_imports.is_some(),
                 height: prefs.height,
@@ -362,10 +376,12 @@ pub(super) fn record(
         .calendar
         .sort_by_key(|r| std::cmp::Reverse(r.published_at_ms.unwrap_or(r.first_seen_ms)));
     if grant.baseline_pending {
-        grant.scope.apply(
-            state.preferences.as_mut().ok_or(Error::Schema)?,
-            &grant.known(),
-        )?;
+        // The first scan freezes the new-only watermark. It must not undo
+        // explicit selections made before that scan.
+        let prefs = state.preferences.as_mut().ok_or(Error::Schema)?;
+        let selected = std::mem::take(&mut prefs.picks);
+        grant.scope.apply(prefs, &grant.known())?;
+        prefs.pick(selected);
         grant.baseline_pending = false;
     }
     Ok(())
@@ -488,15 +504,46 @@ impl MediaSchedule {
             self.local_executor(item)?;
             binding(state, item)?;
             let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
+            let prefs = state.preferences.as_mut().ok_or(Error::Schema)?;
             if grant.scope != scope {
-                scope.apply(
-                    state.preferences.as_mut().ok_or(Error::Schema)?,
-                    &grant.known(),
-                )?;
+                scope.apply(prefs, &grant.known())?;
                 grant.baseline_pending = scope.new_only() && grant.highest.is_empty();
-                // Automatic checks require fresh consent for the changed scope.
-                grant.next_poll_ms = None;
                 grant.scope = scope;
+            } else {
+                // Replacing a scope clears additions without moving an existing
+                // new-only watermark to the most recently discovered episode.
+                let selected = scope.selected()?;
+                if prefs.picks == selected {
+                    return Ok(());
+                }
+                prefs.picks = selected;
+            }
+            grant.next_poll_ms = None;
+            grant.reset_requests();
+            Ok(())
+        })
+        .await
+    }
+
+    /// Add specific installments without expanding the automatic grant.
+    pub async fn add_rss_episodes(&self, season: u32, numbers: Vec<u32>) -> Result<()> {
+        let selection = RssScope::Episodes { season, numbers };
+        let selected = selection.selected()?;
+        self.change(|state, item, _| {
+            self.local_executor(item)?;
+            binding(state, item)?;
+            let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
+            let prefs = state.preferences.as_mut().ok_or(Error::Schema)?;
+            let old = prefs.picks.len();
+            prefs.pick(selected);
+            if prefs.picks.len() > CALENDAR_LIMIT {
+                return Err(Error::Invalid("too many selected episodes"));
+            }
+            if prefs.picks.len() != old {
+                if grant.scope == RssScope::Paused {
+                    grant.scope = selection;
+                }
+                grant.next_poll_ms = None;
                 grant.reset_requests();
             }
             Ok(())

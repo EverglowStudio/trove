@@ -232,6 +232,106 @@ async fn local_grant_survives_reopen_without_network() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn episode_additions_survive_reopen_and_replacement_without_network() {
+    fn selected(row: &MediaSubscription) -> Vec<(u32, u32)> {
+        let mut episodes: Vec<_> = row.selected.iter().map(|e| (e.season, e.number)).collect();
+        episodes.sort_unstable();
+        episodes
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("host").display().to_string();
+    let library = TroveLibrary::initialize_local(root.clone(), "personal".into())
+        .await
+        .unwrap();
+    let ui = TroveSubscriptions::new(library.clone());
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id = ui
+        .approve_rss(
+            "Series".into(),
+            format!("http://{}/feed", server.local_addr().unwrap()),
+            MediaDownloadScope::Paused,
+        )
+        .await
+        .unwrap();
+    let first = MediaDownloadScope::Episodes {
+        season: 1,
+        numbers: vec![3, 5],
+    };
+    ui.add_episodes(id.clone(), 1, vec![3, 5]).await.unwrap();
+    let row = &ui.snapshot().subscriptions[0];
+    assert_eq!(row.scope, first);
+    assert_eq!(selected(row), [(1, 3), (1, 5)]);
+    assert!(!row.automatic);
+
+    // Enable consent without starting the scheduler. An edit must revoke it.
+    ui.set_automatic(id.clone(), true).await.unwrap();
+    let mut states = ui.states();
+    assert!(states.next().await.unwrap().unwrap().subscriptions[0].automatic);
+    ui.add_episodes(id.clone(), 2, vec![3]).await.unwrap();
+    let state = tokio::time::timeout(Duration::from_secs(5), states.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let row = &state.subscriptions[0];
+    assert_eq!(selected(row), [(1, 3), (1, 5), (2, 3)]);
+    assert!(!row.automatic);
+    assert_eq!(row.next_poll_ms, None);
+    drop(states);
+
+    for (season, numbers) in [
+        (0, vec![1]),
+        (1000, vec![1]),
+        (1, vec![]),
+        (1, vec![0]),
+        (1, vec![100_000]),
+        (3, (1..=254).collect()),
+    ] {
+        assert!(matches!(
+            ui.add_episodes(id.clone(), season, numbers).await,
+            Err(LibraryError::InvalidInput)
+        ));
+    }
+    drop(ui);
+    assert!(library.close().await.first_error.is_none());
+    drop(library);
+    let library = TroveLibrary::open_existing(root, "personal".into(), LibraryLocation::Local)
+        .await
+        .unwrap();
+    let ui = TroveSubscriptions::new(library.clone());
+    ui.restore().await.unwrap();
+    let row = &ui.snapshot().subscriptions[0];
+    assert_eq!(row.id, id);
+    assert_eq!(selected(row), [(1, 3), (1, 5), (2, 3)]);
+    assert!(!row.automatic);
+
+    // Replacing with the original scope must still clear later additions.
+    ui.set_automatic(id.clone(), true).await.unwrap();
+    ui.set_scope(id.clone(), first.clone()).await.unwrap();
+    let row = &ui.snapshot().subscriptions[0];
+    assert_eq!(row.scope, first);
+    assert_eq!(selected(row), [(1, 3), (1, 5)]);
+    assert!(!row.automatic);
+    assert_eq!(row.next_poll_ms, None);
+
+    let new_only = MediaDownloadScope::NewSeason { number: 1 };
+    ui.set_scope(id.clone(), new_only.clone()).await.unwrap();
+    assert!(ui.snapshot().subscriptions[0].selected.is_empty());
+    ui.add_episodes(id, 2, (1..=256).collect()).await.unwrap();
+    let row = &ui.snapshot().subscriptions[0];
+    assert_eq!(row.scope, new_only);
+    assert_eq!(selected(row), (1..=256).map(|n| (2, n)).collect::<Vec<_>>());
+    drop(ui);
+    assert!(library.close().await.first_error.is_none());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), server.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires local ffmpeg, ffprobe and 40 GiB free"]
 async fn approved_loopback_feed_publishes_once() {
     let dir = tempfile::tempdir().unwrap();

@@ -39,6 +39,13 @@ impl From<MediaDownloadScope> for RssScope {
 
 #[derive(Clone)]
 #[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
+pub struct MediaSelectedEpisode {
+    pub season: u32,
+    pub number: u32,
+}
+
+#[derive(Clone)]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct MediaCalendarEpisode {
     pub season: u32,
     pub number: u32,
@@ -60,6 +67,7 @@ pub struct MediaSubscription {
     pub subtitle_group: Option<String>,
     pub simplified_chinese: bool,
     pub calendar: Vec<MediaCalendarEpisode>,
+    pub selected: Vec<MediaSelectedEpisode>,
 }
 
 #[derive(Clone)]
@@ -166,6 +174,14 @@ impl Session {
                 height: row.height,
                 subtitle_group: row.subtitle_group,
                 simplified_chinese: row.simplified_chinese,
+                selected: row
+                    .selected
+                    .into_iter()
+                    .map(|e| MediaSelectedEpisode {
+                        season: e.season,
+                        number: e.number,
+                    })
+                    .collect(),
                 calendar: row
                     .calendar
                     .into_iter()
@@ -428,6 +444,28 @@ impl TroveSubscriptions {
                 .await
                 .map_err(error)?;
             schedule.set_rss_scope(scope.into()).await.map_err(error)?;
+            session.edited(&store, root, id, false).await
+        })
+        .await
+    }
+
+    pub async fn add_episodes(
+        &self,
+        id: String,
+        season: u32,
+        numbers: Vec<u32>,
+    ) -> Result<(), LibraryError> {
+        let session = self.session.clone();
+        super::catalog_task(move || async move {
+            let _edit = session.edits.lock().await;
+            let (store, root) = session.local()?;
+            let schedule = MediaSchedule::open(&store, session.library.workspace_id(), &id)
+                .await
+                .map_err(error)?;
+            schedule
+                .add_rss_episodes(season, numbers)
+                .await
+                .map_err(error)?;
             session.edited(&store, root, id, false).await
         })
         .await
