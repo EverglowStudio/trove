@@ -1,9 +1,6 @@
 //! A single manual order survives demotion during a conditional DAV read.
 use super::*;
 
-#[path = "../media_runtime/webdav.rs"]
-mod webdav;
-
 const SELECTED: &str = "/shows/Blue%20Skies%20S02E02v2%201080p.mp4";
 const CHUNK: usize = weft_core::files::CHECKPOINT_BYTES as usize;
 

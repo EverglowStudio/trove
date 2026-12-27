@@ -21,6 +21,8 @@ use weft_core::{ErrorCode, client::Client};
 pub(super) mod directory;
 #[path = "test_directory_publication.rs"]
 pub(super) mod directory_publication;
+#[path = "../media_runtime/webdav.rs"]
+mod webdav;
 
 const ADMIN: &str = "rolling-media-management-test-0123456789abcdef";
 

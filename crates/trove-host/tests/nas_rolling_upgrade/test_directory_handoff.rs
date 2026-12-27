@@ -2,9 +2,6 @@
 //! opens the collection or resubmits a command after promotion.
 use super::*;
 
-#[path = "../media_runtime/webdav.rs"]
-mod webdav;
-
 fn command(value: Value) -> api::MediaFeedAdminInput {
     api::MediaFeedAdminInput {
         private_json: serde_json::to_vec(&value).unwrap(),
