@@ -40,5 +40,5 @@ reqwest = { version = "=0.13.4", default-features = false, features = ["json"] }
 rust-state = { workspace = true, features = ["serde"] }
 
 [patch.crates-io]
-tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "3411d8f3902b6a05021987ed715fcc09eb9869d3" }
-generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "3411d8f3902b6a05021987ed715fcc09eb9869d3" }
+tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "18f978792a49e9894c91eafb8dbcae7ae6c62552" }
+generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "18f978792a49e9894c91eafb8dbcae7ae6c62552" }
