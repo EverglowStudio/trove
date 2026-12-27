@@ -1,4 +1,5 @@
 #![cfg(all(unix, feature = "client"))]
+mod native_lookup;
 mod support;
 use support::*;
 use trove_integration_protocol as p;

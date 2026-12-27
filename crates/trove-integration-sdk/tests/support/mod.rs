@@ -347,6 +347,25 @@ impl Integration for Provider {
                 format!("acct:{}:{}", b.account.id, route.node_id)
             }
         };
+        if let [query] = request.queries.as_slice()
+            && let p::MetadataLookupKey::ReleaseCode { code, .. } = &query.key
+            && code == "SAMPLE"
+        {
+            let entry = p::MetadataLookupEntry {
+                query_id: query.query_id.clone(),
+                status: p::MetadataLookupStatus::Verified,
+                candidates: crate::native_lookup::scrape(query, code, &auth_tag)?,
+                retry_after_ms: None,
+                auth_required: false,
+                diagnostic: None,
+                rule_version: "v1".into(),
+            };
+            return trove_integration_sdk::pack_lookup_response(
+                vec![entry],
+                request.max_response_bytes,
+            )
+            .map_err(|_| ConnectError::resource_exhausted("metadata response packing failed"));
+        }
         let entries: Vec<p::MetadataLookupEntry> = request
             .queries
             .iter()
