@@ -94,30 +94,112 @@ export function partitionSidebarTabs(tabs: readonly WorkspaceTabSummary[]): {
   return { iconOnly, normal, unpinned };
 }
 
-function defaultTabGlyph(tab: WorkspaceTabSummary): string {
-  if (tab.icon) return tab.icon;
+function SidebarIcon({ children }: { readonly children: ReactNode }) {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="trove-sidebar-svg"
+      aria-hidden="true"
+    >
+      {children}
+    </svg>
+  );
+}
+
+function defaultTabGlyph(tab: WorkspaceTabSummary): ReactNode {
+  if (tab.icon) {
+    return <span className="trove-sidebar-icon-custom">{tab.icon}</span>;
+  }
   switch (tab.tab_id) {
     case "subscriptions":
-      return "◎";
+      return (
+        <SidebarIcon>
+          <path d="M3 13a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" fill="currentColor" stroke="none" />
+          <path d="M3 8.5A4.5 4.5 0 0 1 7.5 13" />
+          <path d="M3 4.5A8.5 8.5 0 0 1 11.5 13" />
+        </SidebarIcon>
+      );
     case "recent_imports":
-      return "◷";
+      return (
+        <SidebarIcon>
+          <circle cx="8" cy="8" r="5.5" />
+          <path d="M8 5v3.2l2.1 1.3" />
+        </SidebarIcon>
+      );
     case "rated":
-      return "★";
+      return (
+        <SidebarIcon>
+          <path d="M8 2.4l1.65 3.35 3.7.54-2.68 2.61.63 3.68L8 10.84l-3.3 1.74.63-3.68-2.68-2.61 3.7-.54L8 2.4Z" />
+        </SidebarIcon>
+      );
     case "native":
-      return "▤";
+      return (
+        <SidebarIcon>
+          <rect x="2.25" y="2.75" width="11.5" height="10.5" rx="2" />
+          <path d="M2.25 6.25h11.5" />
+          <path d="M6.25 6.25v7" />
+        </SidebarIcon>
+      );
     case "imported-file":
-      return "◫";
+      return (
+        <SidebarIcon>
+          <path d="M2.25 4.75a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h4.5a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5h-8.5a1.5 1.5 0 0 1-1.5-1.5v-6.5Z" />
+        </SidebarIcon>
+      );
     case "stash":
-      return "⬓";
+      return (
+        <SidebarIcon>
+          <path d="M2.5 9.25h3.1l1 1.5h2.8l1-1.5h3.1" />
+          <path d="M3.6 3.25h8.8a1.25 1.25 0 0 1 1.22 1l.88 4.4v3.1a1.5 1.5 0 0 1-1.5 1.5H3a1.5 1.5 0 0 1-1.5-1.5v-3.1l.88-4.4a1.25 1.25 0 0 1 1.22-1Z" />
+        </SidebarIcon>
+      );
     case "similar":
-      return "≈";
+      return (
+        <SidebarIcon>
+          <rect x="2.5" y="4.75" width="7.25" height="7.25" rx="1.5" />
+          <path d="M6.25 4.75V3.75a1.5 1.5 0 0 1 1.5-1.5h4.25a1.5 1.5 0 0 1 1.5 1.5V8a1.5 1.5 0 0 1-1.5 1.5h-1" />
+        </SidebarIcon>
+      );
     default:
-      return tab.is_split ? "◧" : "◰";
+      return tab.is_split ? (
+        <SidebarIcon>
+          <rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.75" />
+          <path d="M8 2.75v10.5" />
+        </SidebarIcon>
+      ) : (
+        <SidebarIcon>
+          <rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1" />
+          <rect x="9" y="2.5" width="4.5" height="4.5" rx="1" />
+          <rect x="2.5" y="9" width="4.5" height="4.5" rx="1" />
+          <rect x="9" y="9" width="4.5" height="4.5" rx="1" />
+        </SidebarIcon>
+      );
   }
 }
 
-function defaultFixedGlyph(entry: FixedBottomEntry): string {
-  return entry.kind === "routes" ? "⇄" : "◈";
+function defaultFixedGlyph(entry: FixedBottomEntry): ReactNode {
+  if (entry.kind === "routes") {
+    return (
+      <SidebarIcon>
+        <path d="M3 5.25h8.5" />
+        <path d="M9.25 3 11.5 5.25 9.25 7.5" />
+        <path d="M13 10.75H4.5" />
+        <path d="M6.75 8.5 4.5 10.75 6.75 13" />
+      </SidebarIcon>
+    );
+  }
+  return (
+    <SidebarIcon>
+      <path d="M2 8.25h2.5l1.6-4.25 2.4 8 1.85-5.25 1.15 1.5H14" />
+    </SidebarIcon>
+  );
 }
 
 function isTabClosable(tab: WorkspaceTabSummary): boolean {

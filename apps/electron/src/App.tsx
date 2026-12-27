@@ -96,7 +96,35 @@ function ElectronThumb({
 
   return (
     <div className="electron-thumb-placeholder" data-testid={`${testId}-placeholder`} aria-hidden="true">
-      {derivationKind === "video_poster" ? "Video" : "Media"}
+      <svg
+        width="18"
+        height="18"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        {derivationKind === "video_poster" ? (
+          <>
+            <rect x="2" y="3.25" width="12" height="9.5" rx="1.75" />
+            <path d="M6.75 6.25 10.25 8l-3.5 1.75v-3.5Z" fill="currentColor" stroke="none" />
+          </>
+        ) : derivationKind === "comic_cover" ? (
+          <>
+            <path d="M2.5 3.5h4.25A1.25 1.25 0 0 1 8 4.75v8a1.25 1.25 0 0 0-1.25-1.25H2.5v-8Z" />
+            <path d="M13.5 3.5H9.25A1.25 1.25 0 0 0 8 4.75v8a1.25 1.25 0 0 1 1.25-1.25h4.25v-8Z" />
+          </>
+        ) : (
+          <>
+            <rect x="2.25" y="3" width="11.5" height="10" rx="1.75" />
+            <circle cx="5.75" cy="6.25" r="1" fill="currentColor" stroke="none" />
+            <path d="m3.5 11.25 3-3 2.25 2 1.75-1.75 2 2.75" />
+          </>
+        )}
+      </svg>
     </div>
   );
 }
@@ -247,32 +275,38 @@ export function App({ client: externalClient, bridge, autoHydrate = true }: Elec
   const connectionStatus = hostStatus.connected
     ? connectionPhaseToStatus(connection.phase === "offline" ? "connected" : connection.phase)
     : connectionPhaseToStatus("offline");
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /mac/i.test(navigator.platform || navigator.userAgent || "");
 
   return (
     <div
       className="electron-app-root"
       data-testid="electron-app"
+      data-platform={isMac ? "darwin" : "other"}
       data-connected={hostStatus.connected ? "true" : "false"}
       data-read-only={capabilities.readOnlyCeiling ? "true" : "false"}
     >
       <header className="electron-shell-header" data-testid="electron-shell-header">
         <div className="electron-header-brand">
-          <strong>Trove Desktop</strong>
-          <StatusBadge status={connectionStatus} />
-          {hostStatus.connected && hostStatus.workspaceId && (
-            <span className="electron-header-meta" data-testid="electron-connection-summary">
-              {hostStatus.mode ?? "library"} · {hostStatus.workspaceId}
-              {hostStatus.portableManagementAttached ? " · portable management" : ""}
-            </span>
-          )}
+          <div className="electron-status-pill">
+            <StatusBadge status={connectionStatus} />
+            {hostStatus.connected && hostStatus.workspaceId ? (
+              <span className="electron-header-meta" data-testid="electron-connection-summary">
+                {hostStatus.workspaceId}
+              </span>
+            ) : (
+              <span className="electron-header-meta">Trove</span>
+            )}
+          </div>
           {capabilities.readOnlyCeiling && (
             <span className="trove-badge" data-tone="warning" data-testid="electron-readonly-badge">
-              Read-only ceiling
+              Read-only
             </span>
           )}
         </div>
 
-        <div className="trove-toolbar-group">
+        <div className="trove-toolbar-group electron-header-actions">
           <button
             type="button"
             className="trove-btn"
@@ -280,7 +314,7 @@ export function App({ client: externalClient, bridge, autoHydrate = true }: Elec
             data-testid="electron-toggle-connect-picker"
             onClick={() => setPickerOpen((prev) => !prev)}
           >
-            {pickerOpen ? "Close Library Picker" : hostStatus.connected ? "Switch Library" : "Open Library"}
+            {pickerOpen ? "Close" : hostStatus.connected ? "Switch Library" : "Open Library"}
           </button>
           {hostStatus.connected && (
             <button

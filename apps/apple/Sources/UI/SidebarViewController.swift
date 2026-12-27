@@ -107,9 +107,21 @@ struct LibraryConnectionStatus {
         var config = button.configuration ?? .plain()
         config.title = compact ? nil : sidebar
         config.image = UIImage(systemName: symbol)
+        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        config.imagePadding = 8
+        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
         config.baseForegroundColor = tint
+        config.background.backgroundColor = .clear
+        config.background.cornerRadius = 6
         config.titleLineBreakMode = .byTruncatingTail
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var attrs = incoming
+            attrs.font = .systemFont(ofSize: 12.5, weight: .regular)
+            return attrs
+        }
         button.configuration = config
+        button.tintColor = tint
+        button.backgroundColor = .clear
         button.accessibilityLabel = "Library Connection"
         button.accessibilityValue = details
         button.accessibilityHint = "Opens connection settings"
@@ -172,7 +184,6 @@ final class SidebarViewController: UIViewController {
     enum Item: Hashable, Sendable {
         case tab(tabId: String, pinState: SidebarPinState)
         case catalogView(viewId: String, title: String)
-        case newViewAction
     }
 
     let host: UiHostController
@@ -190,6 +201,7 @@ final class SidebarViewController: UIViewController {
     private var currentTargetStatus: TargetStatusSnapshot?
     private var currentConnection: ConnectionSnapshot?
 
+    private let materialBackgroundView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
     private let headerBar = UIView()
     private let appTitleLabel = UILabel()
     private let toggleWidthButton = UIButton(type: .system)
@@ -235,6 +247,7 @@ final class SidebarViewController: UIViewController {
         view.backgroundColor = .secondarySystemBackground
         view.accessibilityIdentifier = "trove.sidebar"
 
+        configureMaterialBackground()
         configureHeader()
         configureCollectionView()
         configureFixedFooter()
@@ -297,33 +310,51 @@ final class SidebarViewController: UIViewController {
 
     // MARK: - View Setup
 
+    private func configureMaterialBackground() {
+        materialBackgroundView.translatesAutoresizingMaskIntoConstraints = false
+        materialBackgroundView.isUserInteractionEnabled = false
+        materialBackgroundView.accessibilityIdentifier = "trove.sidebar.material"
+        view.insertSubview(materialBackgroundView, at: 0)
+        NSLayoutConstraint.activate([
+            materialBackgroundView.topAnchor.constraint(equalTo: view.topAnchor),
+            materialBackgroundView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            materialBackgroundView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            materialBackgroundView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+    }
+
     private func configureHeader() {
         headerBar.translatesAutoresizingMaskIntoConstraints = false
+        headerBar.backgroundColor = .clear
         view.addSubview(headerBar)
 
         appTitleLabel.text = "Trove"
-        appTitleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
-        appTitleLabel.textColor = .label
+        appTitleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        appTitleLabel.textColor = .secondaryLabel
         appTitleLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        toggleWidthButton.setImage(UIImage(systemName: "sidebar.left"), for: .normal)
-        toggleWidthButton.accessibilityIdentifier = "trove.sidebar.toggle-width"
-        toggleWidthButton.accessibilityLabel = "Toggle Sidebar Mode"
+        configureHeaderIconButton(
+            toggleWidthButton,
+            symbol: "sidebar.left",
+            id: "trove.sidebar.toggle-width",
+            label: "Toggle Sidebar Mode"
+        )
         toggleWidthButton.addTarget(self, action: #selector(handleToggleWidth), for: .touchUpInside)
-        toggleWidthButton.translatesAutoresizingMaskIntoConstraints = false
 
-        newViewHeaderButton.setImage(UIImage(systemName: "plus"), for: .normal)
-        newViewHeaderButton.accessibilityIdentifier = "trove.sidebar.new-view"
-        newViewHeaderButton.accessibilityLabel = "New View"
+        configureHeaderIconButton(
+            newViewHeaderButton,
+            symbol: "plus",
+            id: "trove.sidebar.new-view",
+            label: "New View…"
+        )
         newViewHeaderButton.addTarget(self, action: #selector(handleNewView), for: .touchUpInside)
-        newViewHeaderButton.translatesAutoresizingMaskIntoConstraints = false
 
         headerBar.addSubview(appTitleLabel)
         headerBar.addSubview(toggleWidthButton)
         headerBar.addSubview(newViewHeaderButton)
 
         NSLayoutConstraint.activate([
-            appTitleLabel.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor, constant: 12),
+            appTitleLabel.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor, constant: 14),
             appTitleLabel.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
 
             newViewHeaderButton.trailingAnchor.constraint(equalTo: toggleWidthButton.leadingAnchor, constant: -4),
@@ -336,6 +367,26 @@ final class SidebarViewController: UIViewController {
             toggleWidthButton.widthAnchor.constraint(equalToConstant: 28),
             toggleWidthButton.heightAnchor.constraint(equalToConstant: 28),
         ])
+    }
+
+    private func configureHeaderIconButton(
+        _ button: UIButton,
+        symbol: String,
+        id: String,
+        label: String
+    ) {
+        var config = UIButton.Configuration.plain()
+        config.image = UIImage(systemName: symbol)
+        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        config.baseForegroundColor = .secondaryLabel
+        config.background.backgroundColor = .clear
+        config.contentInsets = .zero
+        button.configuration = config
+        button.tintColor = .secondaryLabel
+        button.accessibilityIdentifier = id
+        button.accessibilityLabel = label
+        button.toolTip = label
+        button.translatesAutoresizingMaskIntoConstraints = false
     }
 
     private func configureCollectionView() {
@@ -388,15 +439,6 @@ final class SidebarViewController: UIViewController {
                     compact: self.widthMode == .compactIcons,
                     showClose: false,
                     accessibilityId: "trove.sidebar.catalog.\(viewId)"
-                )
-            case .newViewAction:
-                cell.configure(
-                    title: "New View…",
-                    symbolName: "plus.circle",
-                    selected: false,
-                    compact: self.widthMode == .compactIcons,
-                    showClose: false,
-                    accessibilityId: "trove.sidebar.item.new-view"
                 )
             }
         }
@@ -526,10 +568,21 @@ final class SidebarViewController: UIViewController {
         var config = UIButton.Configuration.plain()
         config.title = title
         config.image = UIImage(systemName: symbol)
+        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 13, weight: .regular)
         config.imagePadding = 8
         config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
-        config.baseForegroundColor = .label
+        config.baseForegroundColor = .secondaryLabel
+        config.background.backgroundColor = .clear
+        config.background.cornerRadius = 6
+        config.titleLineBreakMode = .byTruncatingTail
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var attrs = incoming
+            attrs.font = .systemFont(ofSize: 12.5, weight: .regular)
+            return attrs
+        }
         button.configuration = config
+        button.tintColor = .secondaryLabel
+        button.backgroundColor = .clear
         button.contentHorizontalAlignment = .leading
         button.layer.cornerRadius = 6
         button.accessibilityIdentifier = id
@@ -541,7 +594,7 @@ final class SidebarViewController: UIViewController {
             headerBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             headerBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             headerBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            headerBar.heightAnchor.constraint(equalToConstant: 36),
+            headerBar.heightAnchor.constraint(equalToConstant: 40),
 
             collectionView.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -570,8 +623,9 @@ final class SidebarViewController: UIViewController {
 
     private func updateFooterSelection(_ snapshot: WorkspaceSnapshot) {
         let activeFixed = snapshot.activeFixedEntry
-        routesButton.backgroundColor = (activeFixed == .routes) ? UIColor.tintColor.withAlphaComponent(0.16) : .clear
-        jobsButton.backgroundColor = (activeFixed == .jobs) ? UIColor.tintColor.withAlphaComponent(0.16) : .clear
+        applyFooterSelection(to: routesButton, selected: activeFixed == .routes)
+        applyFooterSelection(to: jobsButton, selected: activeFixed == .jobs)
+        applyFooterSelection(to: onlineButton, selected: false)
 
         if let jobsEntry = snapshot.fixedBottom.first(where: { $0.kind == .jobs }),
            let badge = jobsEntry.jobsBadge,
@@ -579,11 +633,25 @@ final class SidebarViewController: UIViewController {
         {
             jobsBadgeLabel.isHidden = false
             jobsBadgeLabel.text = badge.activeCount > 0 ? " \(badge.activeCount) " : " ! "
-            jobsBadgeLabel.backgroundColor = badge.hasError ? .systemRed : .systemBlue
+            jobsBadgeLabel.backgroundColor = badge.hasError ? .systemRed : .tintColor
             jobsBadgeLabel.textColor = .white
         } else {
             jobsBadgeLabel.isHidden = true
         }
+    }
+
+    private func applyFooterSelection(to button: UIButton, selected: Bool) {
+        guard var config = button.configuration else { return }
+        config.baseForegroundColor = selected ? .tintColor : .secondaryLabel
+        config.background.backgroundColor = selected ? UIColor.tintColor.withAlphaComponent(0.14) : .clear
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var attrs = incoming
+            attrs.font = .systemFont(ofSize: 12.5, weight: selected ? .medium : .regular)
+            return attrs
+        }
+        button.configuration = config
+        button.tintColor = selected ? .tintColor : .secondaryLabel
+        button.backgroundColor = .clear
     }
 
     private func updateWidthModeAppearance() {
@@ -633,28 +701,50 @@ final class SidebarViewController: UIViewController {
         }
 
         // Surface any builtin preset or persisted custom `trove:view` not currently opened as a tab.
-        let openViewIds: Set<String> = Set(ws.tabs.values.compactMap { tab in
+        // Normalize aliases (e.g. preset `imported_file` vs tab `imported-file`) and suppress
+        // persisted directory mounts already represented by an open builtin tab to avoid duplicates.
+        let openCanonicalViewIds: Set<String> = Set(ws.tabs.values.compactMap { tab in
             switch tab.kind {
-            case let .independent(viewId): return viewId
-            case let .split(_, sourceViewId): return sourceViewId
+            case let .independent(viewId): return Self.canonicalViewId(for: viewId)
+            case let .split(_, sourceViewId): return Self.canonicalViewId(for: sourceViewId)
             }
         })
 
+        var builtinsByCanonicalId: [String: AppBuiltinViewPreset] = [:]
+        var openLinkedPersistedIds: Set<String> = []
+        for preset in currentCatalog.builtin {
+            let canonical = Self.canonicalViewId(for: preset.id)
+            if builtinsByCanonicalId[canonical] == nil {
+                builtinsByCanonicalId[canonical] = preset
+            }
+            if openCanonicalViewIds.contains(canonical),
+               case let .directory(viewId: linkedId?, _) = preset.spec.source
+            {
+                openLinkedPersistedIds.insert(linkedId)
+            }
+        }
+
+        var emittedCanonicalIds = openCanonicalViewIds
         var catalogItems: [Item] = []
-        let builtinsById = Dictionary(uniqueKeysWithValues: currentCatalog.builtin.map { ($0.id, $0) })
         for presetId in Self.builtinOrder {
-            if !openViewIds.contains(presetId) {
-                let title = builtinsById[presetId]?.spec.name ?? Self.defaultTitle(forBuiltin: presetId)
+            if emittedCanonicalIds.insert(presetId).inserted {
+                let title = builtinsByCanonicalId[presetId]?.spec.name ?? Self.defaultTitle(forBuiltin: presetId)
                 catalogItems.append(.catalogView(viewId: presetId, title: title))
             }
         }
-        for preset in currentCatalog.builtin where !Self.builtinOrder.contains(preset.id) && !openViewIds.contains(preset.id) {
-            catalogItems.append(.catalogView(viewId: preset.id, title: preset.spec.name))
+        for preset in currentCatalog.builtin {
+            let canonical = Self.canonicalViewId(for: preset.id)
+            if emittedCanonicalIds.insert(canonical).inserted {
+                catalogItems.append(.catalogView(viewId: canonical, title: preset.spec.name))
+            }
         }
-        for record in currentCatalog.persisted where record.enabled && !openViewIds.contains(record.itemId) {
-            catalogItems.append(.catalogView(viewId: record.itemId, title: record.spec.name))
+        for record in currentCatalog.persisted where record.enabled {
+            guard !openLinkedPersistedIds.contains(record.itemId) else { continue }
+            let canonical = Self.canonicalViewId(for: record.itemId)
+            if emittedCanonicalIds.insert(canonical).inserted {
+                catalogItems.append(.catalogView(viewId: record.itemId, title: record.spec.name))
+            }
         }
-        catalogItems.append(.newViewAction)
 
         if !catalogItems.isEmpty {
             snap.appendSections([.catalog])
@@ -708,7 +798,21 @@ final class SidebarViewController: UIViewController {
         }
     }
 
-    // MARK: - Symbol Helpers
+    // MARK: - Symbol & Canonical Alias Helpers
+
+    static func canonicalViewId(for rawId: String) -> String {
+        let trimmed = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed.lowercased() {
+        case "imported-file", "imported_file": return "imported-file"
+        case "recent_imports", "recent-imports": return "recent_imports"
+        case "subscriptions": return "subscriptions"
+        case "rated": return "rated"
+        case "native": return "native"
+        case "stash": return "stash"
+        case "similar": return "similar"
+        default: return trimmed
+        }
+    }
 
     static func symbolName(for tab: WorkspaceTab) -> String {
         switch tab.kind {
@@ -720,10 +824,10 @@ final class SidebarViewController: UIViewController {
     }
 
     static func symbolName(forViewId viewId: String) -> String {
-        switch viewId {
+        switch canonicalViewId(for: viewId) {
         case "subscriptions": return "dot.radiowaves.left.and.right"
         case "recent_imports": return "clock.arrow.circlepath"
-        case "rated": return "star.fill"
+        case "rated": return "star"
         case "native": return "folder"
         case "imported-file": return "doc.on.doc"
         case "stash": return "tray.and.arrow.down"
@@ -733,7 +837,7 @@ final class SidebarViewController: UIViewController {
     }
 
     static func defaultTitle(forBuiltin id: String) -> String {
-        switch id {
+        switch canonicalViewId(for: id) {
         case "subscriptions": return "Subscriptions"
         case "recent_imports": return "Recent Imports"
         case "rated": return "Rated"
@@ -768,8 +872,6 @@ extension SidebarViewController: UICollectionViewDelegate {
                     select: true
                 ))
             }
-        case .newViewAction:
-            host.onOpenViewEditor?(nil)
         }
     }
 
@@ -845,8 +947,6 @@ extension SidebarViewController: UICollectionViewDragDelegate, UICollectionViewD
             let dragItem = UIDragItem(itemProvider: provider)
             dragItem.localObject = payload
             return dragItem
-        case .newViewAction:
-            return nil
         }
     }
 
@@ -973,9 +1073,10 @@ private final class SidebarIconCell: UICollectionViewCell {
 
     func configure(tab: WorkspaceTab, selected: Bool, onClose: @escaping () -> Void) {
         self.onClose = onClose
-        iconView.image = UIImage(systemName: SidebarViewController.symbolName(for: tab))
-        iconView.tintColor = selected ? .tintColor : .label
-        contentView.backgroundColor = selected ? UIColor.tintColor.withAlphaComponent(0.16) : .clear
+        let symbolConfig = UIImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        iconView.image = UIImage(systemName: SidebarViewController.symbolName(for: tab), withConfiguration: symbolConfig)
+        iconView.tintColor = selected ? .tintColor : .secondaryLabel
+        contentView.backgroundColor = selected ? UIColor.tintColor.withAlphaComponent(0.14) : .clear
         closeButton.isHidden = !(selected && tab.isSplitTab)
         accessibilityIdentifier = "trove.sidebar.icon.\(tab.tabId)"
         accessibilityLabel = tab.title
@@ -1042,13 +1143,14 @@ private final class SidebarRowCell: UICollectionViewCell {
         onClose: (() -> Void)? = nil
     ) {
         self.onClose = onClose
-        iconView.image = UIImage(systemName: symbolName)
+        let symbolConfig = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
+        iconView.image = UIImage(systemName: symbolName, withConfiguration: symbolConfig)
         iconView.tintColor = selected ? .tintColor : .secondaryLabel
         titleLabel.text = title
         titleLabel.isHidden = compact
         titleLabel.font = .systemFont(ofSize: 13, weight: selected ? .semibold : .regular)
         titleLabel.textColor = selected ? .tintColor : .label
-        contentView.backgroundColor = selected ? UIColor.tintColor.withAlphaComponent(0.16) : .clear
+        contentView.backgroundColor = selected ? UIColor.tintColor.withAlphaComponent(0.14) : .clear
         closeButton.isHidden = !showClose
         accessibilityIdentifier = accessibilityId
         accessibilityLabel = title

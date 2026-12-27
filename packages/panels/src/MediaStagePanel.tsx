@@ -97,6 +97,24 @@ function describeStageError(error: MediaStageError): string {
   }
 }
 
+function StageIcon({ children }: { readonly children: ReactNode }) {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {children}
+    </svg>
+  );
+}
+
 /**
  * Pure snapshot-driven Media Stage panel with host-injected `renderMediaSurface(ctx)`
  * decoupling rendering from host media decoders, HTML video elements, or protocol streams.
@@ -214,9 +232,14 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
 
   return (
     <section
-      className={className ? `trove-media-stage ${className}` : "trove-media-stage"}
+      className={
+        className
+          ? `trove-media-stage trove-media-stage--dark ${className}`
+          : "trove-media-stage trove-media-stage--dark"
+      }
       aria-label={target ? `Media stage: ${target.title}` : "Media stage"}
       data-testid="media-stage-panel"
+      data-stage-theme="dark"
       data-pane-id={snapshot.pane_id}
       data-media-generation={snapshot.media_generation}
       data-playback-state={snapshot.playback_state.state}
@@ -248,6 +271,7 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
             kind="empty"
             title="No media loaded"
             description="Double-click a Work or file to open it in this stage."
+            className="trove-stage-empty"
           />
         )}
       </div>
@@ -262,7 +286,7 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
             </strong>
             {positionBadge && (
               <span
-                className="trove-badge"
+                className="trove-badge trove-stage-badge"
                 data-tone="neutral"
                 data-testid="media-stage-position-badge"
               >
@@ -271,7 +295,7 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
             )}
             {restorePendingMs !== null && (
               <span
-                className="trove-badge"
+                className="trove-badge trove-stage-badge"
                 data-tone="warning"
                 data-testid="media-stage-restore-pending"
               >
@@ -279,12 +303,20 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
               </span>
             )}
             {snapshot.loading_boundary && (
-              <span className="trove-badge" data-tone="accent" data-testid="media-stage-loading-boundary">
+              <span
+                className="trove-badge trove-stage-badge"
+                data-tone="accent"
+                data-testid="media-stage-loading-boundary"
+              >
                 Loading boundary…
               </span>
             )}
             {snapshot.boundary_notice && (
-              <span className="trove-badge" data-tone="neutral" data-testid="media-stage-boundary-notice">
+              <span
+                className="trove-badge trove-stage-badge"
+                data-tone="neutral"
+                data-testid="media-stage-boundary-notice"
+              >
                 {snapshot.boundary_notice === "start_of_sequence"
                   ? "Start of sequence"
                   : "End of sequence"}
@@ -295,7 +327,7 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
           <div className="trove-toolbar-group">
             <button
               type="button"
-              className="trove-badge trove-media-audio-pill"
+              className="trove-badge trove-stage-badge trove-media-audio-pill"
               data-tone={effectiveActiveAudio && !snapshot.user_muted ? "accent" : "neutral"}
               data-testid="media-stage-active-audio-badge"
               aria-label={
@@ -317,7 +349,11 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
 
             <button
               type="button"
-              className={effectivePinned ? "trove-btn trove-btn-primary" : "trove-btn"}
+              className={
+                effectivePinned
+                  ? "trove-btn trove-btn-primary trove-stage-btn trove-stage-btn--primary"
+                  : "trove-btn trove-stage-btn"
+              }
               aria-pressed={effectivePinned}
               data-testid="media-stage-pin-toggle"
               onClick={(e) => {
@@ -346,7 +382,7 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
             {stageError.can_retry_in_place && (
               <button
                 type="button"
-                className="trove-btn trove-btn-primary"
+                className="trove-btn trove-btn-primary trove-stage-btn trove-stage-btn--primary"
                 data-testid="media-stage-retry-button"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -364,7 +400,7 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
           <div className="trove-toolbar-group">
             <button
               type="button"
-              className="trove-btn"
+              className="trove-btn trove-stage-btn trove-stage-icon-btn"
               aria-label="Previous Work"
               title="Previous Work (↑)"
               data-testid="media-nav-prev-work"
@@ -373,11 +409,13 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
                 onIntent({ kind: "navigate_prev_work" });
               }}
             >
-              ↑
+              <StageIcon>
+                <path d="M4 10l4-4 4 4" />
+              </StageIcon>
             </button>
             <button
               type="button"
-              className="trove-btn"
+              className="trove-btn trove-stage-btn trove-stage-icon-btn"
               aria-label="Next Work"
               title="Next Work (↓)"
               data-testid="media-nav-next-work"
@@ -386,11 +424,13 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
                 onIntent({ kind: "navigate_next_work" });
               }}
             >
-              ↓
+              <StageIcon>
+                <path d="M4 6l4 4 4-4" />
+              </StageIcon>
             </button>
             <button
               type="button"
-              className="trove-btn"
+              className="trove-btn trove-stage-btn trove-stage-icon-btn"
               aria-label="Previous Member"
               title="Previous Member (←)"
               data-testid="media-nav-prev-member"
@@ -399,11 +439,13 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
                 onIntent({ kind: "navigate_prev_item" });
               }}
             >
-              ←
+              <StageIcon>
+                <path d="M10 4L6 8l4 4" />
+              </StageIcon>
             </button>
             <button
               type="button"
-              className="trove-btn"
+              className="trove-btn trove-stage-btn trove-stage-icon-btn"
               aria-label="Next Member"
               title="Next Member (→)"
               data-testid="media-nav-next-member"
@@ -412,12 +454,14 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
                 onIntent({ kind: "navigate_next_item" });
               }}
             >
-              →
+              <StageIcon>
+                <path d="M6 4l4 4-4 4" />
+              </StageIcon>
             </button>
 
             <button
               type="button"
-              className="trove-btn trove-btn-primary"
+              className="trove-btn trove-btn-primary trove-stage-btn trove-stage-btn--primary"
               aria-label={isPlaying ? "Pause" : "Play"}
               data-testid="media-play-pause"
               disabled={!target}
@@ -453,7 +497,11 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
           <div className="trove-toolbar-group">
             <button
               type="button"
-              className={snapshot.user_muted ? "trove-btn trove-btn-primary" : "trove-btn"}
+              className={
+                snapshot.user_muted
+                  ? "trove-btn trove-btn-primary trove-stage-btn trove-stage-btn--primary"
+                  : "trove-btn trove-stage-btn"
+              }
               aria-pressed={snapshot.user_muted}
               aria-label={snapshot.user_muted ? "Unmute audio" : "Mute audio"}
               data-testid="media-mute-toggle"

@@ -3760,6 +3760,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let nextManagementAttachError = LockedBox<Error?>(nil)
     let ledgerExportError = LockedBox<UiError?>(nil)
     let resolvedViewReferences = LockedBox<[String: ResolvedViewReference]>([:])
+    let customViewsCatalogJson = LockedBox<String?>(nil)
 
     init(
         workspace: ContractWorkspaceDriver,
@@ -4021,7 +4022,10 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     }
 
     func listViewsJson() async throws -> String {
-        try UiJson.encode(ViewListEnvelope(builtin: [], persisted: saveAsLedger.createdViews))
+        if let custom = customViewsCatalogJson.withLock({ $0 }) {
+            return custom
+        }
+        return try UiJson.encode(ViewListEnvelope(builtin: [], persisted: saveAsLedger.createdViews))
     }
     func searchReadinessJson() async throws -> String { #"{"phase":"ready"}"# }
     func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
@@ -9382,9 +9386,11 @@ extension WorkspaceUIKitContracts {
         }
         let labels = texts(inspector.view)
         XCTAssertFalse(labels.contains("work.rating100"))
-        XCTAssertTrue(labels.contains("work.source"))
+        XCTAssertFalse(labels.contains("work.source"))
+        XCTAssertTrue(labels.contains("Source"))
         XCTAssertTrue(labels.contains("Studio"))
-        XCTAssertTrue(labels.contains("review.rating100"))
+        XCTAssertFalse(labels.contains("review.rating100"))
+        XCTAssertTrue(labels.contains("Review Rating"))
         XCTAssertEqual(labels.filter { $0 == "4 ★ (80/100)" }.count, 1)
     }
 
@@ -9882,5 +9888,202 @@ extension WorkspaceUIKitContracts {
         let report = try await driver.close()
         XCTAssertTrue(report.clean)
         XCTAssertTrue(report.errors.isEmpty)
+    }
+
+    // MARK: W0D: Mac Catalyst P0 Pure Visual Fixes & Raw Identifier Cleanup
+
+    func testW0DSidebarDeduplicatesImportedFileAndNewViewAndNeutralizesFooter() async throws {
+        let builtinTabSpecs: [(String, String, SidebarPinState)] = [
+            ("subscriptions", "Subscriptions", .iconOnly),
+            ("recent_imports", "Recent Imports", .iconOnly),
+            ("rated", "Rated", .iconOnly),
+            ("native", "native", .normal),
+            ("imported-file", "imported-file", .normal),
+            ("stash", "stash", .normal),
+            ("similar", "similar", .normal),
+        ]
+        var tabs: [String: WorkspaceTab] = [:]
+        for (id, title, pin) in builtinTabSpecs {
+            let pane = Pane(
+                paneId: "pane-\(id)",
+                kind: .view(ViewPaneState(sessionId: "sess-\(id)", context: ViewPaneContext(viewId: id)))
+            )
+            tabs[id] = WorkspaceTab(
+                tabId: id, title: title, pinState: pin, kind: .independent(viewId: id), root: .leaf(pane)
+            )
+        }
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-w0d-sidebar",
+            activeTabId: "recent_imports",
+            activeFixedEntry: nil,
+            focusedPaneId: "pane-recent_imports",
+            activeAudioPaneId: nil,
+            iconOnlyTabs: ["subscriptions", "recent_imports", "rated"],
+            normalTabs: ["native", "imported-file", "stash", "similar"],
+            unpinnedTabs: [],
+            fixedBottom: [],
+            tabs: tabs,
+            closed: false
+        )
+        let linkedMountId = "0194b3a2-7c9d-7e81-a4f2-8c91d4a30b12"
+        let importedPresetSpec = ViewSpec(
+            name: "imported-file",
+            source: .directory(viewId: linkedMountId, subroot: ["imported-files"]),
+            presentation: ViewPresentation(layout: .column)
+        )
+        let customSpec = ViewSpec(
+            name: "Favorites",
+            source: .works,
+            presentation: ViewPresentation(layout: .list)
+        )
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        let catalogJson = try UiJson.encode(ViewListEnvelope(
+            builtin: [
+                AppBuiltinViewPreset(id: "imported_file", pinState: .normal, spec: importedPresetSpec),
+            ],
+            persisted: [
+                ViewRecord(itemId: linkedMountId, spec: importedPresetSpec, enabled: true),
+                ViewRecord(itemId: "custom-fav-1", spec: customSpec, enabled: true),
+            ]
+        ))
+        appDriver.customViewsCatalogJson.withLock { $0 = catalogJson }
+        await host.reloadViewsCatalog()
+
+        let sidebarVC = SidebarViewController(host: host)
+        _ = try mountInWindow(sidebarVC, size: CGSize(width: 240, height: 640))
+        sidebarVC.view.layoutIfNeeded()
+        sidebarVC.sidebarCollectionView.layoutIfNeeded()
+
+        // Translucent sidebar material spans full height.
+        let material = try XCTUnwrap(findView(withAccessibilityId: "trove.sidebar.material", in: sidebarVC.view) as? UIVisualEffectView)
+        XCTAssertEqual(material.frame, sidebarVC.view.bounds)
+
+        // Single New View entry in header; zero duplicate catalog `imported-file` or `New View…` rows!
+        XCTAssertNotNil(findView(withAccessibilityId: "trove.sidebar.new-view", in: sidebarVC.view))
+        XCTAssertNil(findView(withAccessibilityId: "trove.sidebar.item.new-view", in: sidebarVC.view))
+        XCTAssertNil(findView(withAccessibilityId: "trove.sidebar.catalog.imported_file", in: sidebarVC.view))
+        XCTAssertNil(findView(withAccessibilityId: "trove.sidebar.catalog.imported-file", in: sidebarVC.view))
+        XCTAssertNil(findView(withAccessibilityId: "trove.sidebar.catalog.\(linkedMountId)", in: sidebarVC.view))
+        XCTAssertNotNil(findView(withAccessibilityId: "trove.sidebar.tab.imported-file", in: sidebarVC.view))
+        XCTAssertNotNil(findView(withAccessibilityId: "trove.sidebar.catalog.custom-fav-1", in: sidebarVC.view))
+
+        // Consistent outline SF Symbol for `rated` (no mixed solid star.fill) and neutral secondary footer buttons.
+        XCTAssertEqual(SidebarViewController.symbolName(forViewId: "rated"), "star")
+        for control in sidebarVC.fixedBottomControls {
+            XCTAssertEqual(control.configuration?.baseForegroundColor, .secondaryLabel)
+            XCTAssertEqual(control.configuration?.background.backgroundColor, .clear)
+        }
+    }
+
+    func testW0DPaneFocusRemovesSinglePaneBorderAndUsesTopBarWhenSplit() async throws {
+        // 1. Single pane: zero outer blue rectangle and hidden top focus bar!
+        let singlePane = Pane(
+            paneId: "pane-single",
+            kind: .view(ViewPaneState(sessionId: "sess-single", context: ViewPaneContext(viewId: "recent_imports")))
+        )
+        let singleWs = WorkspaceSnapshot(
+            workspaceId: "ws-single",
+            activeTabId: "tab-single",
+            activeFixedEntry: nil,
+            focusedPaneId: "pane-single",
+            activeAudioPaneId: nil,
+            iconOnlyTabs: [],
+            normalTabs: ["tab-single"],
+            unpinnedTabs: [],
+            fixedBottom: [],
+            tabs: [
+                "tab-single": WorkspaceTab(
+                    tabId: "tab-single", title: "Recent", pinState: .normal,
+                    kind: .independent(viewId: "recent_imports"), root: .leaf(singlePane)
+                ),
+            ],
+            closed: false
+        )
+        let singleHost = try UiHostController(appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: singleWs)))
+        let singleTree = PaneTreeContainerViewController(host: singleHost, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(singleTree, size: CGSize(width: 900, height: 600))
+        let singleWrapper = try XCTUnwrap(findView(withAccessibilityId: "trove.pane-wrapper.pane-single", in: singleTree.view))
+        let singleFocusBar = try XCTUnwrap(findView(withAccessibilityId: "trove.pane-wrapper.pane-single.focus-bar", in: singleWrapper))
+        XCTAssertEqual(singleWrapper.layer.borderWidth, 0, accuracy: 0.01)
+        XCTAssertTrue(singleFocusBar.isHidden)
+        _ = await singleHost.closeAll()
+
+        // 2. Multi-pane split: focused pane gets 2pt top focus accent bar + subtle hairline (never 1.5pt perimeter border).
+        let splitHost = try UiHostController(appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace())))
+        self.host = splitHost
+        let splitTree = PaneTreeContainerViewController(host: splitHost, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(splitTree, size: CGSize(width: 1000, height: 600))
+        let focusedWrapper = try XCTUnwrap(findView(withAccessibilityId: "trove.pane-wrapper.pane-view-1", in: splitTree.view))
+        let unfocusedWrapper = try XCTUnwrap(findView(withAccessibilityId: "trove.pane-wrapper.pane-media-1", in: splitTree.view))
+        let focusedBar = try XCTUnwrap(findView(withAccessibilityId: "trove.pane-wrapper.pane-view-1.focus-bar", in: focusedWrapper))
+        let unfocusedBar = try XCTUnwrap(findView(withAccessibilityId: "trove.pane-wrapper.pane-media-1.focus-bar", in: unfocusedWrapper))
+        XCTAssertFalse(focusedBar.isHidden)
+        XCTAssertEqual(focusedBar.frame.height, 2.0, accuracy: 0.1)
+        XCTAssertTrue(unfocusedBar.isHidden)
+        XCTAssertGreaterThan(focusedWrapper.layer.borderWidth, 0)
+        XCTAssertLessThanOrEqual(focusedWrapper.layer.borderWidth, 1.0)
+        XCTAssertLessThanOrEqual(unfocusedWrapper.layer.borderWidth, 1.0)
+    }
+
+    func testW0DInspectorWarmGoldStarsTitledUndoToastAndMediaStageGradientScrims() async throws {
+        let rawUuid = "0194b3a2-7c9d-7e81-a4f2-8c91d4a30b12"
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+
+        let inspectorVC = InspectorViewController(host: host, paneId: "pane-view-1")
+        _ = try mountInWindow(inspectorVC, size: CGSize(width: 320, height: 600))
+        let inspDriver = try XCTUnwrap(appDriver.inspectorDrivers.withLock { $0.first })
+        appDriver.actionCenter.setWorkState(workId: rawUuid, rating100: nil, versionCounter: 1, enforceOcc: false)
+        try inspDriver.setSnapshot(InspectorSnapshot(
+            generation: 1, phase: .ready,
+            target: InspectorTarget(rowId: "r-sunset", itemId: rawUuid, workId: rawUuid, artifactId: nil, bindingId: nil, fileId: nil, expectedHash: nil, expectedSize: nil),
+            detail: InspectorDetail(
+                title: "Sunset 01",
+                rating100: nil,
+                disambiguation: .singleWork(workId: rawUuid, workTitle: "Sunset 01", rating100: nil)
+            ),
+            canPreview: true, canRate: true, ratingDisabledReason: nil, resolvedWorkId: rawUuid
+        ))
+        try await eventually { inspectorVC.isRatingInteractive }
+
+        XCTAssertTrue(inspectorVC.dispatchRating(stars: 4))
+        try await eventually {
+            inspectorVC.isUndoToastVisible && inspectorVC.currentSnapshot.detail?.rating100 == 80
+        }
+
+        // Filled stars use warm gold; 5th unfilled star uses muted tertiaryLabel.
+        let star4 = try XCTUnwrap(findView(withAccessibilityId: "trove.inspector.star.4", in: inspectorVC.view) as? UIButton)
+        let star5 = try XCTUnwrap(findView(withAccessibilityId: "trove.inspector.star.5", in: inspectorVC.view) as? UIButton)
+        XCTAssertEqual(star4.tintColor, InspectorViewController.warmGoldStarColor)
+        XCTAssertEqual(star5.tintColor, .tertiaryLabel)
+
+        // Undo toast displays human-readable work title and NEVER leaks the 36-char raw UUID!
+        let undoLabel = try XCTUnwrap(findView(withAccessibilityId: "trove.inspector.undo-label", in: inspectorVC.view) as? UILabel)
+        XCTAssertEqual(undoLabel.text, "Rated \"Sunset 01\"")
+        XCTAssertFalse(undoLabel.text?.contains(rawUuid) == true)
+
+        // Media stage overlays use CAGradientLayer scrims rather than flat opaque bars.
+        let mediaVC = MediaStageViewController(host: host, tabId: "tab-main", paneId: "pane-media-1")
+        _ = try mountInWindow(mediaVC, size: CGSize(width: 640, height: 480))
+        let topScrim = try XCTUnwrap(findView(withAccessibilityId: "trove.media.top-scrim", in: mediaVC.view))
+        let bottomScrim = try XCTUnwrap(findView(withAccessibilityId: "trove.media.bottom-scrim", in: mediaVC.view))
+        XCTAssertTrue(topScrim.layer.sublayers?.contains(where: { $0 is CAGradientLayer }) == true)
+        XCTAssertTrue(bottomScrim.layer.sublayers?.contains(where: { $0 is CAGradientLayer }) == true)
+        XCTAssertEqual(topScrim.backgroundColor, .clear)
+        XCTAssertEqual(bottomScrim.backgroundColor, .clear)
+
+        #if targetEnvironment(macCatalyst)
+        if let windowScene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            let delegate = TroveSceneDelegate()
+            delegate.configureTitlebar(for: windowScene)
+            XCTAssertEqual(windowScene.titlebar?.titleVisibility, .hidden)
+            XCTAssertEqual(windowScene.titlebar?.toolbarStyle, .unifiedCompact)
+            XCTAssertEqual(windowScene.titlebar?.separatorStyle, UITitlebarSeparatorStyle.none)
+            XCTAssertNotNil(windowScene.titlebar?.toolbar)
+        }
+        #endif
     }
 }

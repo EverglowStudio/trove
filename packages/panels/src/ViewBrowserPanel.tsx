@@ -17,6 +17,7 @@ import type {
   VirtualRestoreAnchor,
   VirtualViewportChange,
 } from "@trove/components";
+import { humanizeActionKey, humanizeFieldKey } from "./ActionBarPanel.tsx";
 import { generateUuidV7 } from "./format.ts";
 import type {
   AvailableAction,
@@ -69,6 +70,7 @@ export interface ViewBrowserPanelBaseProps {
   readonly editDisabledReason?: string | null;
   readonly searchDebounceMs?: number;
   readonly renderRowThumbnail?: (row: ViewRow) => ReactNode;
+  readonly toolbarTrailing?: ReactNode;
   readonly createCommandId?: () => string;
   readonly className?: string;
 }
@@ -143,6 +145,68 @@ const LAYOUT_LABELS: Readonly<Record<ViewLayout, string>> = {
   gallery: "Gallery",
   column: "Column",
 };
+
+function renderNeutralThumbPlaceholder(row: ViewRow): ReactNode {
+  const isDir = Boolean(row.binding?.is_directory);
+  const kind = row.media_ref?.media_kind;
+  return (
+    <span className="trove-thumb-placeholder" aria-hidden="true">
+      <svg
+        width="18"
+        height="18"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className="trove-thumb-placeholder-icon"
+        aria-hidden="true"
+      >
+        {isDir ? (
+          <path d="M2.25 4.75a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h4.5a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5h-8.5a1.5 1.5 0 0 1-1.5-1.5v-6.5Z" />
+        ) : kind === "video" ? (
+          <>
+            <rect x="2" y="3.25" width="12" height="9.5" rx="1.75" />
+            <path d="M6.75 6.25 10.25 8l-3.5 1.75v-3.5Z" fill="currentColor" stroke="none" />
+          </>
+        ) : kind === "audio" ? (
+          <>
+            <path d="M6 11.25V4.5l6-1.25v6.75" />
+            <circle cx="4.5" cy="11.5" r="1.5" />
+            <circle cx="10.5" cy="10.25" r="1.5" />
+          </>
+        ) : kind === "comic" ? (
+          <>
+            <path d="M2.5 3.5h4.25A1.25 1.25 0 0 1 8 4.75v8a1.25 1.25 0 0 0-1.25-1.25H2.5v-8Z" />
+            <path d="M13.5 3.5H9.25A1.25 1.25 0 0 0 8 4.75v8a1.25 1.25 0 0 1 1.25-1.25h4.25v-8Z" />
+          </>
+        ) : (
+          <>
+            <rect x="2.25" y="3" width="11.5" height="10" rx="1.75" />
+            <circle cx="5.75" cy="6.25" r="1" fill="currentColor" stroke="none" />
+            <path d="m3.5 11.25 3-3 2.25 2 1.75-1.75 2 2.75" />
+          </>
+        )}
+      </svg>
+    </span>
+  );
+}
+
+function findMatchingFieldForColumn(
+  visibleFields: readonly RowFieldValue[],
+  columnKey: string,
+): RowFieldValue | undefined {
+  const exact = visibleFields.find((f) => f.key === columnKey);
+  if (exact) return exact;
+  if (columnKey === "work.rating") {
+    return visibleFields.find((f) => f.key === "work.rating100");
+  }
+  if (columnKey === "work.rating100") {
+    return visibleFields.find((f) => f.key === "work.rating");
+  }
+  return undefined;
+}
 
 /**
  * Sink 6: Project Rust `ViewSnapshot.rendered_groups` verbatim into `VirtualListSection[]`
@@ -226,7 +290,7 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
     presentationFields,
     galleryTileWidth: controlledTileWidth,
     onGalleryTileWidthChange,
-    rowHeight = 40,
+    rowHeight = 46,
     estimatedViewportHeight = 480,
     canRate,
     rateDisabledReason,
@@ -234,6 +298,7 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
     editDisabledReason,
     searchDebounceMs = 250,
     renderRowThumbnail,
+    toolbarTrailing,
     createCommandId = generateUuidV7,
     className,
   } = props;
@@ -414,7 +479,7 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
     () =>
       visibleColumns.map((col) => ({
         fieldKey: col.field_key,
-        label: col.label,
+        label: col.label.includes(".") ? humanizeFieldKey(col.label) : col.label,
         width: col.width,
         minWidth: col.min_width,
         sortable: col.sortable,
@@ -692,7 +757,7 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
                       setOpenStarPickerKey((prev) => (prev === pickerKey ? null : pickerKey));
                     }}
                   >
-                    {action.key}
+                    {humanizeActionKey(action.key)}
                   </CapabilityButton>
                   {pickerOpen && (
                     <div
@@ -750,7 +815,7 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
                   }
                 }}
               >
-                {action.key}
+                {humanizeActionKey(action.key)}
               </CapabilityButton>
             );
           })}
@@ -770,9 +835,7 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
   }, [conflictMessage, snapshot.last_refresh_error]);
 
   const showReRandomizeControl =
-    Boolean(onReRandomize) ||
-    Boolean(onReRandomizeRule) ||
-    (snapshot.capabilities.can_rerandomize && randomOrderRules.length > 0);
+    snapshot.capabilities.can_rerandomize || randomOrderRules.length > 0;
 
   const renderRefreshNotice = () => {
     const notice = snapshot.refresh_notice;
@@ -805,18 +868,25 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
   const renderSectionHeader = useCallback(
     (section: VirtualListSection) => {
       const level = section.level ?? 0;
+      const count = section.totalItems ?? section.count;
       return (
         <div
-          className="trove-section-header"
+          className="trove-section-header trove-view-section-header"
           data-testid={`view-section-${section.id}`}
           data-section-level={level}
-          style={level > 0 ? { paddingLeft: `${10 + level * 14}px` } : undefined}
+          style={level > 0 ? { paddingLeft: `${level * 14}px` } : undefined}
         >
-          <span>
+          <span className="trove-view-section-title">
             {section.title}
             {section.continuedFromPrevious ? " (continued)" : ""}
           </span>
-          <span>{section.totalItems ?? section.count}</span>
+          {" "}
+          <span
+            className="trove-view-section-count"
+            data-testid={`view-section-count-${section.id}`}
+          >
+            {count === 1 ? "1 item" : `${count} items`}
+          </span>
         </div>
       );
     },
@@ -1166,9 +1236,8 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
                   style={{ height: "100%" }}
                 >
                   <div className="trove-gallery-thumb">
-                    {renderRowThumbnail
-                      ? renderRowThumbnail(row)
-                      : (row.media_ref?.media_kind ?? "No preview")}
+                    {(renderRowThumbnail ? renderRowThumbnail(row) : null) ??
+                      renderNeutralThumbPlaceholder(row)}
                   </div>
                   <div className="trove-row-title-block">
                     <span className="trove-row-title">{row.title}</span>
@@ -1200,13 +1269,52 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
     }
 
     // List mode: VirtualizedList with interleaved section headers, sticky column header,
-    // presentation-filtered wide/compact cells, and interactive row actions!
+    // shared CSS grid column tracks (`--trove-list-grid`), and interactive row actions!
+    const isWideGrid = !snapshot.list_columns.is_compact && headerColumns.length > 0;
+    const showThumbColumn = Boolean(renderRowThumbnail);
+    const maxRowActions = snapshotRows.reduce(
+      (max, r) => Math.max(max, r.available_actions?.length ?? 0),
+      0,
+    );
+    const hasRowActions = maxRowActions > 0;
+    const primaryTitleColumnKey =
+      headerColumns.find((col) => TITLE_FIELD_KEYS.has(col.fieldKey))?.fieldKey ??
+      headerColumns[0]?.fieldKey ??
+      null;
+
+    const actionsColumnWidth = hasRowActions ? (maxRowActions >= 2 ? 188 : 108) : 0;
+    const minListWidthPx = isWideGrid
+      ? (showThumbColumn ? 56 : 0) +
+        headerColumns.reduce((sum, col) => sum + Math.max(col.minWidth, col.width), 0) +
+        actionsColumnWidth
+      : 0;
+
+    const listGridTemplateColumns = isWideGrid
+      ? [
+          ...(showThumbColumn ? ["56px"] : []),
+          ...headerColumns.map((col) => {
+            const baseWidth = Math.max(col.minWidth, col.width);
+            return col.fieldKey === primaryTitleColumnKey
+              ? `minmax(${baseWidth}px, 1fr)`
+              : `${baseWidth}px`;
+          }),
+          ...(hasRowActions ? [`${actionsColumnWidth}px`] : []),
+        ].join(" ")
+      : undefined;
+
     const stickyHeader =
       snapshot.list_columns.show_sticky_header && headerColumns.length > 0 ? (
         <VirtualListHeader
           columns={headerColumns}
           sortField={effectiveSortField}
           sortDirection={effectiveSortDirection}
+          {...(listGridTemplateColumns
+            ? {
+                gridTemplateColumns: listGridTemplateColumns,
+                leadingSpacer: showThumbColumn,
+                trailingLabel: hasRowActions ? "Actions" : null,
+              }
+            : {})}
           {...(onSortColumn
             ? { onSort: onSortColumn }
             : {
@@ -1224,8 +1332,20 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
 
     return (
       <div
+        ref={(node) => {
+          if (node && typeof node.style?.setProperty === "function") {
+            if (listGridTemplateColumns) {
+              node.style.setProperty("--trove-list-grid", listGridTemplateColumns);
+              node.style.setProperty("--trove-list-min-width", `${minListWidthPx}px`);
+            } else {
+              node.style.removeProperty?.("--trove-list-grid");
+              node.style.removeProperty?.("--trove-list-min-width");
+            }
+          }
+        }}
         data-testid="view-list-layout"
         data-compact={snapshot.list_columns.is_compact ? "true" : "false"}
+        data-grid-template={listGridTemplateColumns ?? ""}
         className="trove-list-layout"
       >
         <VirtualizedList
@@ -1255,12 +1375,109 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
           renderItem={(row) => {
             const visibleFields = filterVisibleRowFields(row);
             const highlightedCount = row.highlighted_member_ids?.length ?? 0;
-            return (
-              <>
-                <div className="trove-row-main">
-                  {renderRowThumbnail && (
-                    <span className="trove-row-thumb">{renderRowThumbnail(row)}</span>
+            const thumbContent = showThumbColumn
+              ? (renderRowThumbnail?.(row) ?? renderNeutralThumbPlaceholder(row))
+              : null;
+
+            if (isWideGrid) {
+              return (
+                <div
+                  className="trove-view-row trove-view-row--wide"
+                  data-row-layout="wide"
+                  style={
+                    listGridTemplateColumns
+                      ? { gridTemplateColumns: listGridTemplateColumns }
+                      : undefined
+                  }
+                >
+                  {showThumbColumn && (
+                    <div className="trove-view-cell trove-view-cell--thumb">
+                      <span className="trove-row-thumb">{thumbContent}</span>
+                    </div>
                   )}
+                  {headerColumns.map((col) => {
+                    if (col.fieldKey === primaryTitleColumnKey) {
+                      return (
+                        <div
+                          key={col.fieldKey}
+                          className="trove-view-cell trove-view-cell--title"
+                          data-column-cell={col.fieldKey}
+                        >
+                          <div className="trove-row-main">
+                            <div className="trove-row-title-block">
+                              <span className="trove-row-title">{row.title}</span>
+                              {shouldShowSubtitle(row) && (
+                                <span
+                                  className="trove-row-subtitle"
+                                  data-testid={`row-subtitle-${row.row_id}`}
+                                >
+                                  {row.subtitle}
+                                </span>
+                              )}
+                            </div>
+                            {highlightedCount > 0 && (
+                              <span
+                                className="trove-badge"
+                                data-tone="accent"
+                                data-testid="row-batch-highlight-badge"
+                              >
+                                +{highlightedCount} new
+                              </span>
+                            )}
+                            {row.badges && row.badges.length > 0 && (
+                              <div className="trove-toolbar-group">
+                                {row.badges.map((badge) => (
+                                  <span key={badge.key} className="trove-badge" data-tone={badge.tone}>
+                                    {badge.label}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    const field = findMatchingFieldForColumn(visibleFields, col.fieldKey);
+                    return (
+                      <div
+                        key={col.fieldKey}
+                        className="trove-view-cell trove-view-cell--field"
+                        data-column-cell={col.fieldKey}
+                      >
+                        {field ? (
+                          <span
+                            className={
+                              field.value.kind === "rating100"
+                                ? "trove-cell-rating"
+                                : "trove-cell-value"
+                            }
+                            data-field-key={field.key}
+                          >
+                            {formatRowField(field)}
+                          </span>
+                        ) : (
+                          <span className="trove-cell-empty">—</span>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {hasRowActions && (
+                    <div className="trove-view-cell trove-view-cell--actions">
+                      {renderRowActions(row)}
+                    </div>
+                  )}
+                </div>
+              );
+            }
+
+            return (
+              <div
+                className="trove-view-row trove-view-row--compact"
+                data-row-layout="compact"
+              >
+                <div className="trove-row-main">
+                  {showThumbColumn && <span className="trove-row-thumb">{thumbContent}</span>}
                   <div className="trove-row-title-block">
                     <span className="trove-row-title">{row.title}</span>
                     {shouldShowSubtitle(row) && (
@@ -1284,7 +1501,11 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
                 {visibleFields.length > 0 && (
                   <div className="trove-row-fields">
                     {visibleFields.map((field) => (
-                      <span key={field.key} data-field-key={field.key}>
+                      <span
+                        key={field.key}
+                        className={field.value.kind === "rating100" ? "trove-cell-rating" : undefined}
+                        data-field-key={field.key}
+                      >
                         {formatRowField(field)}
                       </span>
                     ))}
@@ -1302,7 +1523,7 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
                 )}
 
                 {renderRowActions(row)}
-              </>
+              </div>
             );
           }}
         />
@@ -1362,12 +1583,16 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
           )}
 
           {supportedLayouts.length > 1 && (
-            <div role="group" aria-label="View layout" className="trove-toolbar-group">
+            <div role="group" aria-label="View layout" className="trove-segmented-control">
               {supportedLayouts.map((mode) => (
                 <button
                   key={mode}
                   type="button"
-                  className={mode === snapshot.layout ? "trove-btn trove-btn-primary" : "trove-btn"}
+                  className={
+                    mode === snapshot.layout
+                      ? "trove-segmented-btn trove-segmented-btn--active"
+                      : "trove-segmented-btn"
+                  }
                   aria-pressed={mode === snapshot.layout}
                   data-layout-button={mode}
                   onClick={() => onIntent({ kind: "set_layout", layout: mode })}
@@ -1481,6 +1706,8 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
               Edit view
             </CapabilityButton>
           )}
+
+          {toolbarTrailing}
         </div>
       </header>
 

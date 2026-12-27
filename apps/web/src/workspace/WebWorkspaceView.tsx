@@ -103,13 +103,44 @@ function WebThumbnailSlot({
   ]);
 
   if (!url) {
+    const kind = request.key.derivation_kind;
     return (
       <span
         className={`web-thumbnail-placeholder web-thumbnail-${sizeClass}`}
         data-testid={`web-thumbnail-pending-${sizeClass}`}
         data-thumbnail-key={keyString}
         aria-hidden="true"
-      />
+      >
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          {kind === "video_poster" ? (
+            <>
+              <rect x="2" y="3.25" width="12" height="9.5" rx="1.75" />
+              <path d="M6.75 6.25 10.25 8l-3.5 1.75v-3.5Z" fill="currentColor" stroke="none" />
+            </>
+          ) : kind === "comic_cover" ? (
+            <>
+              <path d="M2.5 3.5h4.25A1.25 1.25 0 0 1 8 4.75v8a1.25 1.25 0 0 0-1.25-1.25H2.5v-8Z" />
+              <path d="M13.5 3.5H9.25A1.25 1.25 0 0 0 8 4.75v8a1.25 1.25 0 0 1 1.25-1.25h4.25v-8Z" />
+            </>
+          ) : (
+            <>
+              <rect x="2.25" y="3" width="11.5" height="10" rx="1.75" />
+              <circle cx="5.75" cy="6.25" r="1" fill="currentColor" stroke="none" />
+              <path d="m3.5 11.25 3-3 2.25 2 1.75-1.75 2 2.75" />
+            </>
+          )}
+        </svg>
+      </span>
     );
   }
 
@@ -148,6 +179,19 @@ export function WebWorkspaceView({
 }: WebWorkspaceViewProps) {
   const status = useSnapshotStore(client.statusStore);
   const [showRemoteForm, setShowRemoteForm] = useState(false);
+  const [capabilitiesOpen, setCapabilitiesOpen] = useState(false);
+
+  useEffect(() => {
+    if (!capabilitiesOpen || typeof document === "undefined") return undefined;
+    const handleKeyDown = (event: Event) => {
+      const kbEvent = event as { key?: string };
+      if (kbEvent.key === "Escape") {
+        setCapabilitiesOpen(false);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [capabilitiesOpen]);
   const [remoteWorkspaceId, setRemoteWorkspaceId] = useState(
     smokeWorkspace ?? remoteBootstrap?.workspaceId ?? "default",
   );
@@ -397,10 +441,35 @@ export function WebWorkspaceView({
       data-runtime-mode={matrix.mode}
     >
       <header className="web-workspace-header" data-testid="web-workspace-header">
-        <div className="trove-toolbar-group">
-          <strong data-testid="web-runtime-mode-label">{matrix.modeLabel}</strong>
-          <StatusBadge status={matrix.statusBadge} />
-          {matrix.syncWriteStatus && <StatusBadge status={matrix.syncWriteStatus} />}
+        <div className="trove-toolbar-group web-status-anchor">
+          <button
+            type="button"
+            className="web-status-pill"
+            aria-expanded={capabilitiesOpen}
+            aria-controls="web-capability-popover"
+            data-testid="web-capabilities-toggle"
+            onClick={() => setCapabilitiesOpen((prev) => !prev)}
+          >
+            <StatusBadge status={matrix.statusBadge} />
+            <strong className="web-status-mode-label" data-testid="web-runtime-mode-label">
+              {matrix.modeLabel}
+            </strong>
+            {matrix.syncWriteStatus && <StatusBadge status={matrix.syncWriteStatus} />}
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d={capabilitiesOpen ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"} />
+            </svg>
+          </button>
+
           {matrix.mode !== "disconnected" && !matrix.canWrite && matrix.rateWork.reason && (
             <span
               className="trove-badge"
@@ -410,6 +479,79 @@ export function WebWorkspaceView({
               {matrix.rateWork.reason}
             </span>
           )}
+
+          {/* Diagnostic Web capability matrix tucked into expandable popover (0px when closed) */}
+          <section
+            id="web-capability-popover"
+            className="web-capability-strip web-capability-popover"
+            aria-label="Web runtime capabilities"
+            data-testid="web-capability-strip"
+            data-open={capabilitiesOpen ? "true" : "false"}
+            hidden={!capabilitiesOpen}
+            aria-hidden={!capabilitiesOpen}
+          >
+            <CapabilityButton
+              allowed={matrix.publishMounts.allowed}
+              disabledReason={matrix.publishMounts.reason}
+              showReasonInline
+              data-testid="web-cap-publish-mount"
+            >
+              Publish mount
+            </CapabilityButton>
+
+            <CapabilityButton
+              allowed={matrix.localManagement.allowed}
+              disabledReason={matrix.localManagement.reason}
+              showReasonInline
+              data-testid="web-cap-local-management"
+            >
+              Local daemon
+            </CapabilityButton>
+
+            <CapabilityButton
+              allowed={matrix.remoteManagement.allowed}
+              disabledReason={matrix.remoteManagement.reason}
+              showReasonInline
+              data-testid="web-cap-remote-management"
+            >
+              Remote management
+            </CapabilityButton>
+
+            <CapabilityButton
+              allowed={matrix.offlineLocalWrite.allowed}
+              disabledReason={matrix.offlineLocalWrite.reason}
+              showReasonInline
+              data-testid="web-cap-offline-write"
+            >
+              Offline OPFS write
+            </CapabilityButton>
+
+            <CapabilityButton
+              allowed={matrix.search.allowed}
+              disabledReason={matrix.search.reason}
+              showReasonInline
+              data-testid="web-cap-search"
+              onClick={() => {
+                setCapabilitiesOpen(false);
+                runWorkerCall(client.dispatchView({ kind: "enter_search" }));
+              }}
+            >
+              Search library
+            </CapabilityButton>
+
+            <CapabilityButton
+              allowed={matrix.playback.allowed}
+              disabledReason={matrix.playback.reason}
+              showReasonInline
+              data-testid="web-cap-playback"
+              onClick={() => {
+                setCapabilitiesOpen(false);
+                handlePlaySelectedRow();
+              }}
+            >
+              Play selected
+            </CapabilityButton>
+          </section>
         </div>
 
         <div className="trove-toolbar-group">
@@ -444,7 +586,7 @@ export function WebWorkspaceView({
             data-testid="web-toggle-remote-form"
             onClick={() => setShowRemoteForm((prev) => !prev)}
           >
-            Connect HTTPS Remote
+            Connect Remote
           </button>
           <button
             type="button"
@@ -455,16 +597,6 @@ export function WebWorkspaceView({
           >
             Disconnect
           </button>
-          {onSwitchToMediaStage && (
-            <button
-              type="button"
-              className="trove-btn trove-btn-primary"
-              data-testid="web-switch-media-stage"
-              onClick={onSwitchToMediaStage}
-            >
-              Media Stage
-            </button>
-          )}
         </div>
       </header>
 
@@ -574,69 +706,6 @@ export function WebWorkspaceView({
           </button>
         </form>
       )}
-
-      {/* Explicit Web capability matrix controls with inline human-readable reasons */}
-      <section
-        className="web-capability-strip"
-        aria-label="Web runtime capabilities"
-        data-testid="web-capability-strip"
-      >
-        <CapabilityButton
-          allowed={matrix.publishMounts.allowed}
-          disabledReason={matrix.publishMounts.reason}
-          showReasonInline
-          data-testid="web-cap-publish-mount"
-        >
-          Publish mount
-        </CapabilityButton>
-
-        <CapabilityButton
-          allowed={matrix.localManagement.allowed}
-          disabledReason={matrix.localManagement.reason}
-          showReasonInline
-          data-testid="web-cap-local-management"
-        >
-          Local daemon
-        </CapabilityButton>
-
-        <CapabilityButton
-          allowed={matrix.remoteManagement.allowed}
-          disabledReason={matrix.remoteManagement.reason}
-          showReasonInline
-          data-testid="web-cap-remote-management"
-        >
-          Remote management
-        </CapabilityButton>
-
-        <CapabilityButton
-          allowed={matrix.offlineLocalWrite.allowed}
-          disabledReason={matrix.offlineLocalWrite.reason}
-          showReasonInline
-          data-testid="web-cap-offline-write"
-        >
-          Offline OPFS write
-        </CapabilityButton>
-
-        <CapabilityButton
-          allowed={matrix.search.allowed}
-          disabledReason={matrix.search.reason}
-          showReasonInline
-          data-testid="web-cap-search"
-          onClick={() => runWorkerCall(client.dispatchView({ kind: "enter_search" }))}
-        >
-          Search library
-        </CapabilityButton>
-
-        <CapabilityButton
-          allowed={matrix.playback.allowed}
-          disabledReason={matrix.playback.reason}
-          showReasonInline
-          data-testid="web-cap-playback"
-          onClick={handlePlaySelectedRow}
-        >
-          Play selected
-        </CapabilityButton>
-      </section>
 
       {effectiveError && (
         <div

@@ -39,6 +39,38 @@ final class MediaSeekSlider: UISlider {
 }
 
 
+/// Resize-safe `CAGradientLayer`-backed scrim view for unobtrusive dark Media Stage HUD bars.
+@MainActor
+private final class GradientScrimView: UIView {
+    let gradientLayer = CAGradientLayer()
+
+    init(topAlpha: CGFloat, bottomAlpha: CGFloat) {
+        super.init(frame: .zero)
+        backgroundColor = .clear
+        let midAlpha = max(topAlpha, bottomAlpha) * 0.42
+        gradientLayer.colors = [
+            UIColor.black.withAlphaComponent(topAlpha).cgColor,
+            UIColor.black.withAlphaComponent(midAlpha).cgColor,
+            UIColor.black.withAlphaComponent(bottomAlpha).cgColor,
+        ]
+        gradientLayer.locations = topAlpha > bottomAlpha ? [0.0, 0.55, 1.0] : [0.0, 0.45, 1.0]
+        gradientLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
+        gradientLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
+        layer.insertSublayer(gradientLayer, at: 0)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradientLayer.frame = bounds
+        CATransaction.commit()
+    }
+}
+
 /// Rust owns playback, progress and audio focus across panes. The native surface
 /// stays mounted when the workspace reparents a pane.
 @MainActor
@@ -116,12 +148,13 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private(set) var comicReaderView: ComicReaderView?
 
     // Floating chrome (media starts flush at pane top edge!)
-    private let topOverlayBar = UIView()
+    private let topOverlayBar = GradientScrimView(topAlpha: 0.65, bottomAlpha: 0.0)
     private let titleLabel = UILabel()
     private let pinButton = UIButton(type: .system)
     private let maximizeButton = UIButton(type: .system)
 
-    private let bottomOverlayBar = UIView()
+    private let bottomOverlayBar = GradientScrimView(topAlpha: 0.0, bottomAlpha: 0.65)
+    private let transportBackdrop = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
     private let leadingTransportSpace = UIView()
     private let trailingTransportSpace = UIView()
     private let prevWorkButton = UIButton(type: .system)
@@ -510,40 +543,47 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         videoSurfaceView.translatesAutoresizingMaskIntoConstraints = false
         stageCanvas.addSubview(videoSurfaceView)
 
-        // Top floating overlay bar
+        // Top floating gradient scrim overlay
         topOverlayBar.translatesAutoresizingMaskIntoConstraints = false
-        topOverlayBar.backgroundColor = UIColor.black.withAlphaComponent(0.65)
+        topOverlayBar.accessibilityIdentifier = "trove.media.top-scrim"
         view.addSubview(topOverlayBar)
 
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         titleLabel.textColor = .white
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.text = "Media Stage"
+        titleLabel.layer.shadowColor = UIColor.black.cgColor
+        titleLabel.layer.shadowOpacity = 0.65
+        titleLabel.layer.shadowRadius = 2
+        titleLabel.layer.shadowOffset = CGSize(width: 0, height: 1)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.accessibilityIdentifier = "trove.media.title"
 
-        pinButton.setImage(UIImage(systemName: "pin"), for: .normal)
-        pinButton.tintColor = .white
-        pinButton.accessibilityIdentifier = "trove.media.pin"
-        pinButton.accessibilityLabel = "Pin Player"
-        pinButton.addTarget(self, action: #selector(handlePinTapped), for: .touchUpInside)
-        pinButton.translatesAutoresizingMaskIntoConstraints = false
-
-        maximizeButton.setImage(UIImage(systemName: "arrow.up.left.and.arrow.down.right"), for: .normal)
-        maximizeButton.tintColor = .white
-        maximizeButton.accessibilityIdentifier = "trove.media.maximize"
-        maximizeButton.accessibilityLabel = "Maximize Pane"
-        maximizeButton.addTarget(self, action: #selector(handleMaximizeTapped), for: .touchUpInside)
-        maximizeButton.translatesAutoresizingMaskIntoConstraints = false
+        configureTopHudButton(pinButton, symbol: "pin", id: "trove.media.pin", label: "Pin Player", action: #selector(handlePinTapped))
+        configureTopHudButton(
+            maximizeButton,
+            symbol: "arrow.up.left.and.arrow.down.right",
+            id: "trove.media.maximize",
+            label: "Maximize Pane",
+            action: #selector(handleMaximizeTapped)
+        )
 
         topOverlayBar.addSubview(titleLabel)
         topOverlayBar.addSubview(pinButton)
         topOverlayBar.addSubview(maximizeButton)
 
-        // Bottom floating transport bar
+        // Bottom floating gradient scrim + translucent dark HUD capsule
         bottomOverlayBar.translatesAutoresizingMaskIntoConstraints = false
-        bottomOverlayBar.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        bottomOverlayBar.accessibilityIdentifier = "trove.media.bottom-scrim"
         view.addSubview(bottomOverlayBar)
+
+        transportBackdrop.translatesAutoresizingMaskIntoConstraints = false
+        transportBackdrop.layer.cornerRadius = 16
+        transportBackdrop.layer.cornerCurve = .continuous
+        transportBackdrop.clipsToBounds = true
+        transportBackdrop.layer.borderWidth = 0.5
+        transportBackdrop.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        bottomOverlayBar.addSubview(transportBackdrop)
 
         configureTransportButton(prevWorkButton, symbol: "backward.end.fill", id: "trove.media.prev-work", action: #selector(handlePrevWork))
         configureTransportButton(prevItemButton, symbol: "chevron.left", id: "trove.media.prev-item", action: #selector(handlePrevItem))
@@ -551,11 +591,12 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         configureTransportButton(nextItemButton, symbol: "chevron.right", id: "trove.media.next-item", action: #selector(handleNextItem))
         configureTransportButton(nextWorkButton, symbol: "forward.end.fill", id: "trove.media.next-work", action: #selector(handleNextWork))
 
-        positionLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        positionLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
         positionLabel.textColor = .white
         positionLabel.text = "0:00"
         positionLabel.accessibilityIdentifier = "trove.video-position"
 
+        seekSlider.tintColor = .white
         seekSlider.onCommit = { [weak self] targetMs in
             guard let snapshot = self?.currentSnapshot,
                   snapshot.currentTarget?.mediaKind.supportsAudio == true else { return }
@@ -576,6 +617,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         volumeSlider.minimumValue = 0
         volumeSlider.maximumValue = 1
         volumeSlider.value = 1
+        volumeSlider.tintColor = .white
         volumeSlider.accessibilityIdentifier = "trove.media.volume"
         let volumeWidth = volumeSlider.widthAnchor.constraint(equalToConstant: 72)
         volumeWidth.priority = .defaultHigh
@@ -602,13 +644,15 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         transportStack.alignment = .center
         transportStack.spacing = 6
         transportStack.translatesAutoresizingMaskIntoConstraints = false
-        bottomOverlayBar.addSubview(transportStack)
+        transportBackdrop.contentView.addSubview(transportStack)
 
         // Boundary pill
         boundaryPill.font = .systemFont(ofSize: 12, weight: .semibold)
         boundaryPill.textColor = .white
-        boundaryPill.backgroundColor = UIColor.black.withAlphaComponent(0.75)
+        boundaryPill.backgroundColor = UIColor(white: 0.08, alpha: 0.82)
         boundaryPill.layer.cornerRadius = 12
+        boundaryPill.layer.borderWidth = 0.5
+        boundaryPill.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
         boundaryPill.clipsToBounds = true
         boundaryPill.textAlignment = .center
         boundaryPill.isHidden = true
@@ -617,8 +661,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         view.addSubview(boundaryPill)
 
         // In-place error overlay (keeps current target in place with Retry; never skips to next Work!)
-        errorOverlay.backgroundColor = UIColor.black.withAlphaComponent(0.78)
-        errorOverlay.layer.cornerRadius = 10
+        errorOverlay.backgroundColor = UIColor(white: 0.08, alpha: 0.88)
+        errorOverlay.layer.cornerRadius = 12
+        errorOverlay.layer.borderWidth = 0.5
+        errorOverlay.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
         errorOverlay.isHidden = true
         errorOverlay.translatesAutoresizingMaskIntoConstraints = false
         errorOverlay.accessibilityIdentifier = "trove.media.error-overlay"
@@ -658,9 +704,9 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             topOverlayBar.topAnchor.constraint(equalTo: view.topAnchor),
             topOverlayBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             topOverlayBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            topOverlayBar.heightAnchor.constraint(equalToConstant: 36),
+            topOverlayBar.heightAnchor.constraint(equalToConstant: 44),
 
-            titleLabel.leadingAnchor.constraint(equalTo: topOverlayBar.leadingAnchor, constant: 10),
+            titleLabel.leadingAnchor.constraint(equalTo: topOverlayBar.leadingAnchor, constant: 12),
             titleLabel.centerYAnchor.constraint(equalTo: topOverlayBar.centerYAnchor),
             titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: pinButton.leadingAnchor, constant: -8),
 
@@ -669,7 +715,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             pinButton.widthAnchor.constraint(equalToConstant: 28),
             pinButton.heightAnchor.constraint(equalToConstant: 28),
 
-            maximizeButton.trailingAnchor.constraint(equalTo: topOverlayBar.trailingAnchor, constant: -8),
+            maximizeButton.trailingAnchor.constraint(equalTo: topOverlayBar.trailingAnchor, constant: -10),
             maximizeButton.centerYAnchor.constraint(equalTo: topOverlayBar.centerYAnchor),
             maximizeButton.widthAnchor.constraint(equalToConstant: 28),
             maximizeButton.heightAnchor.constraint(equalToConstant: 28),
@@ -677,12 +723,17 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             bottomOverlayBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bottomOverlayBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             bottomOverlayBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            bottomOverlayBar.heightAnchor.constraint(equalToConstant: 44),
+            bottomOverlayBar.heightAnchor.constraint(equalToConstant: 52),
 
-            transportStack.leadingAnchor.constraint(equalTo: bottomOverlayBar.leadingAnchor, constant: 10),
-            transportStack.trailingAnchor.constraint(equalTo: bottomOverlayBar.trailingAnchor, constant: -10),
-            transportStack.topAnchor.constraint(equalTo: bottomOverlayBar.topAnchor),
-            transportStack.bottomAnchor.constraint(equalTo: bottomOverlayBar.bottomAnchor),
+            transportBackdrop.leadingAnchor.constraint(equalTo: bottomOverlayBar.leadingAnchor, constant: 10),
+            transportBackdrop.trailingAnchor.constraint(equalTo: bottomOverlayBar.trailingAnchor, constant: -10),
+            transportBackdrop.bottomAnchor.constraint(equalTo: bottomOverlayBar.bottomAnchor, constant: -8),
+            transportBackdrop.heightAnchor.constraint(equalToConstant: 36),
+
+            transportStack.leadingAnchor.constraint(equalTo: transportBackdrop.contentView.leadingAnchor, constant: 10),
+            transportStack.trailingAnchor.constraint(equalTo: transportBackdrop.contentView.trailingAnchor, constant: -10),
+            transportStack.topAnchor.constraint(equalTo: transportBackdrop.contentView.topAnchor),
+            transportStack.bottomAnchor.constraint(equalTo: transportBackdrop.contentView.bottomAnchor),
 
             boundaryPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             boundaryPill.bottomAnchor.constraint(equalTo: bottomOverlayBar.topAnchor, constant: -12),
@@ -699,8 +750,30 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         ])
     }
 
+    private func configureTopHudButton(
+        _ button: UIButton,
+        symbol: String,
+        id: String,
+        label: String,
+        action: Selector
+    ) {
+        let cfg = UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
+        button.setImage(UIImage(systemName: symbol, withConfiguration: cfg), for: .normal)
+        button.tintColor = .white
+        button.backgroundColor = UIColor.black.withAlphaComponent(0.32)
+        button.layer.cornerRadius = 14
+        button.layer.borderWidth = 0.5
+        button.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
+        button.accessibilityIdentifier = id
+        button.accessibilityLabel = label
+        button.toolTip = label
+        button.addTarget(self, action: action, for: .touchUpInside)
+        button.translatesAutoresizingMaskIntoConstraints = false
+    }
+
     private func configureTransportButton(_ button: UIButton, symbol: String, id: String, action: Selector) {
-        button.setImage(UIImage(systemName: symbol), for: .normal)
+        let cfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        button.setImage(UIImage(systemName: symbol, withConfiguration: cfg), for: .normal)
         button.tintColor = .white
         button.accessibilityIdentifier = id
         button.addTarget(self, action: action, for: .touchUpInside)
@@ -1031,8 +1104,9 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         )
         if let pane = owningTab.root.findPane(paneId), let mediaState = pane.mediaState {
             isPinned = mediaState.playerPinned
-            pinButton.setImage(UIImage(systemName: isPinned ? "pin.fill" : "pin"), for: .normal)
-            pinButton.tintColor = isPinned ? .systemYellow : .white
+            let cfg = UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
+            pinButton.setImage(UIImage(systemName: isPinned ? "pin.fill" : "pin", withConfiguration: cfg), for: .normal)
+            pinButton.tintColor = isPinned ? InspectorViewController.warmGoldStarColor : .white
 
             // B05 + S3A P1-5: Restore persisted media binding PAUSED at its exact saved position (e.g. 01:23)
             // using Rust `MediaStageIntent.restoreTarget` (NEVER `.openTarget` + explicit user `.seek`)!

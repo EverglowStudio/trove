@@ -5,6 +5,13 @@ import UIKit
 /// typed `InspectorIntent` / `ActionIntent` commands without maintaining local business truth.
 @MainActor
 final class InspectorViewController: UIViewController {
+    /// Dynamic warm gold for filled rating stars with legible contrast in both Light and Dark appearances.
+    static let warmGoldStarColor = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.96, green: 0.69, blue: 0.14, alpha: 1.0)
+            : UIColor(red: 0.85, green: 0.52, blue: 0.02, alpha: 1.0)
+    }
+
     let host: UiHostController
     let paneId: String
 
@@ -23,6 +30,8 @@ final class InspectorViewController: UIViewController {
     private(set) var activeConflict: ConflictRequiresReloadFact?
     private(set) var inFlightUndoOriginalCommandId: String?
     private(set) var inFlightUndoNewCommandId: String?
+    /// Cached human-readable titles by work ID so Undo/Conflict banners never expose raw UUIDs.
+    private var workTitlesById: [String: String] = [:]
     /// Exact newly added/updated member/file IDs highlighted when inspecting a D06 batch view row.
     var highlightedMemberIds: Set<String> = [] {
         didSet {
@@ -91,9 +100,11 @@ final class InspectorViewController: UIViewController {
     private let relationsStack = UIStackView()
     private let membersStack = UIStackView()
 
-    // Undo toast & Conflict prompt (fixed bottom bar)
+    // Undo toast & Conflict prompt (floating elevated bottom bar with zero layout jump)
     private let feedbackBar = UIStackView()
     private let undoRow = UIView()
+    private let undoCardSurface = UIView()
+    private let undoBlurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterial))
     private let undoLabel = UILabel()
     private let undoButton = UIButton(type: .system)
     private let conflictRow = UIView()
@@ -148,6 +159,13 @@ final class InspectorViewController: UIViewController {
         conflictToken = host.observeConflict { [weak self] fact in
             self?.applyConflict(fact)
         }
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        undoCardSurface.layer.borderColor = UIColor.separator.withAlphaComponent(0.75).cgColor
+        conflictRow.layer.borderColor = UIColor.systemRed.withAlphaComponent(0.5).cgColor
+        disambiguationCard.layer.borderColor = Self.warmGoldStarColor.withAlphaComponent(0.4).cgColor
     }
 
     // MARK: - Public Inspection / Programmatic Controls (Also Used by Keyboard & Tests)
@@ -357,9 +375,9 @@ final class InspectorViewController: UIViewController {
 
         // Multi-Work Disambiguation Picker Card
         disambiguationCard.layer.cornerRadius = 8
-        disambiguationCard.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.14)
+        disambiguationCard.backgroundColor = Self.warmGoldStarColor.withAlphaComponent(0.12)
         disambiguationCard.layer.borderWidth = 1
-        disambiguationCard.layer.borderColor = UIColor.systemYellow.withAlphaComponent(0.45).cgColor
+        disambiguationCard.layer.borderColor = Self.warmGoldStarColor.withAlphaComponent(0.4).cgColor
         disambiguationCard.isHidden = true
         disambiguationCard.accessibilityIdentifier = "trove.inspector.disambiguation"
 
@@ -404,11 +422,12 @@ final class InspectorViewController: UIViewController {
         starsStack.spacing = 4
         starsStack.alignment = .center
 
+        let starSymbol = UIImage.SymbolConfiguration(pointSize: 15, weight: .regular)
         for star in 1...5 {
             let button = UIButton(type: .system)
             button.tag = star
-            button.setImage(UIImage(systemName: "star"), for: .normal)
-            button.tintColor = .systemYellow
+            button.setImage(UIImage(systemName: "star", withConfiguration: starSymbol), for: .normal)
+            button.tintColor = .tertiaryLabel
             button.accessibilityIdentifier = "trove.inspector.star.\(star)"
             button.accessibilityLabel = "Rate \(star) stars"
             button.addTarget(self, action: #selector(handleStarTapped(_:)), for: .touchUpInside)
@@ -420,6 +439,7 @@ final class InspectorViewController: UIViewController {
 
         clearRatingButton.setTitle("Clear", for: .normal)
         clearRatingButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+        clearRatingButton.tintColor = .secondaryLabel
         clearRatingButton.accessibilityIdentifier = "trove.inspector.rating-clear"
         clearRatingButton.addTarget(self, action: #selector(handleClearRatingTapped), for: .touchUpInside)
         starsStack.addArrangedSubview(clearRatingButton)
@@ -470,9 +490,10 @@ final class InspectorViewController: UIViewController {
             contentStack.addArrangedSubview(subview)
         }
 
-        // Fixed bottom feedback bar for Undo toast & Conflict prompt.
+        // Floating bottom feedback bar for Undo toast & Conflict prompt (zero scroll-view layout jump).
+        scrollView.contentInset.bottom = 68
         feedbackBar.axis = .vertical
-        feedbackBar.spacing = 6
+        feedbackBar.spacing = 8
         feedbackBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(feedbackBar)
 
@@ -485,7 +506,7 @@ final class InspectorViewController: UIViewController {
             scrollView.topAnchor.constraint(equalTo: view.topAnchor),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: feedbackBar.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
             contentStack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
@@ -493,39 +514,79 @@ final class InspectorViewController: UIViewController {
             contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
             contentStack.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
 
-            feedbackBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
-            feedbackBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
-            feedbackBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+            feedbackBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
+            feedbackBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+            feedbackBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10),
         ])
     }
 
     private func configureUndoRow() {
-        undoRow.layer.cornerRadius = 8
-        undoRow.backgroundColor = .label
+        undoRow.backgroundColor = .clear
+        undoRow.layer.shadowColor = UIColor.black.cgColor
+        undoRow.layer.shadowOpacity = 0.18
+        undoRow.layer.shadowRadius = 10
+        undoRow.layer.shadowOffset = CGSize(width: 0, height: 3)
         undoRow.isHidden = true
         undoRow.accessibilityIdentifier = "trove.inspector.undo-toast"
 
-        undoLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        undoLabel.textColor = .systemBackground
+        undoCardSurface.layer.cornerRadius = 10
+        undoCardSurface.layer.cornerCurve = .continuous
+        undoCardSurface.clipsToBounds = true
+        undoCardSurface.layer.borderWidth = 0.5
+        undoCardSurface.layer.borderColor = UIColor.separator.withAlphaComponent(0.75).cgColor
+        undoCardSurface.backgroundColor = .secondarySystemGroupedBackground
+        undoCardSurface.translatesAutoresizingMaskIntoConstraints = false
+        undoRow.addSubview(undoCardSurface)
+
+        undoBlurView.translatesAutoresizingMaskIntoConstraints = false
+        undoCardSurface.addSubview(undoBlurView)
+
+        undoLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        undoLabel.textColor = .label
+        undoLabel.numberOfLines = 2
+        undoLabel.lineBreakMode = .byTruncatingTail
         undoLabel.text = "Rating saved"
+        undoLabel.accessibilityIdentifier = "trove.inspector.undo-label"
+        undoLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         undoLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        undoButton.setTitle("Undo", for: .normal)
-        undoButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-        undoButton.tintColor = .systemYellow
+        var undoConfig = UIButton.Configuration.filled()
+        undoConfig.title = "Undo"
+        undoConfig.baseBackgroundColor = .tintColor
+        undoConfig.baseForegroundColor = .white
+        undoConfig.cornerStyle = .capsule
+        undoConfig.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12)
+        undoConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var attrs = incoming
+            attrs.font = .systemFont(ofSize: 12, weight: .semibold)
+            return attrs
+        }
+        undoButton.configuration = undoConfig
         undoButton.accessibilityIdentifier = "trove.inspector.undo-button"
         undoButton.addTarget(self, action: #selector(handleUndoTapped), for: .touchUpInside)
+        undoButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        undoButton.setContentHuggingPriority(.required, for: .horizontal)
         undoButton.translatesAutoresizingMaskIntoConstraints = false
 
-        undoRow.addSubview(undoLabel)
-        undoRow.addSubview(undoButton)
+        undoCardSurface.addSubview(undoLabel)
+        undoCardSurface.addSubview(undoButton)
         NSLayoutConstraint.activate([
-            undoLabel.leadingAnchor.constraint(equalTo: undoRow.leadingAnchor, constant: 10),
-            undoLabel.topAnchor.constraint(equalTo: undoRow.topAnchor, constant: 8),
-            undoLabel.bottomAnchor.constraint(equalTo: undoRow.bottomAnchor, constant: -8),
-            undoButton.trailingAnchor.constraint(equalTo: undoRow.trailingAnchor, constant: -10),
-            undoButton.centerYAnchor.constraint(equalTo: undoRow.centerYAnchor),
-            undoLabel.trailingAnchor.constraint(lessThanOrEqualTo: undoButton.leadingAnchor, constant: -8),
+            undoCardSurface.topAnchor.constraint(equalTo: undoRow.topAnchor),
+            undoCardSurface.leadingAnchor.constraint(equalTo: undoRow.leadingAnchor),
+            undoCardSurface.trailingAnchor.constraint(equalTo: undoRow.trailingAnchor),
+            undoCardSurface.bottomAnchor.constraint(equalTo: undoRow.bottomAnchor),
+
+            undoBlurView.topAnchor.constraint(equalTo: undoCardSurface.topAnchor),
+            undoBlurView.leadingAnchor.constraint(equalTo: undoCardSurface.leadingAnchor),
+            undoBlurView.trailingAnchor.constraint(equalTo: undoCardSurface.trailingAnchor),
+            undoBlurView.bottomAnchor.constraint(equalTo: undoCardSurface.bottomAnchor),
+
+            undoLabel.leadingAnchor.constraint(equalTo: undoCardSurface.leadingAnchor, constant: 12),
+            undoLabel.topAnchor.constraint(equalTo: undoCardSurface.topAnchor, constant: 10),
+            undoLabel.bottomAnchor.constraint(equalTo: undoCardSurface.bottomAnchor, constant: -10),
+            undoButton.trailingAnchor.constraint(equalTo: undoCardSurface.trailingAnchor, constant: -10),
+            undoButton.centerYAnchor.constraint(equalTo: undoCardSurface.centerYAnchor),
+            undoLabel.trailingAnchor.constraint(lessThanOrEqualTo: undoButton.leadingAnchor, constant: -10),
         ])
     }
 
@@ -565,6 +626,7 @@ final class InspectorViewController: UIViewController {
 
     private func applyInspectorSnapshot(_ snapshot: InspectorSnapshot) {
         currentSnapshot = snapshot
+        cacheWorkTitles(from: snapshot)
         refreshUndoBar()
 
         switch snapshot.phase {
@@ -623,7 +685,8 @@ final class InspectorViewController: UIViewController {
             lockedBadgeLabel.isHidden = true
         } else {
             lockedBadgeLabel.isHidden = false
-            lockedBadgeLabel.text = "Locked fields: \(detail.lockedFields.joined(separator: ", "))"
+            let readableLocked = detail.lockedFields.map { Self.humanLabel(forFieldKey: $0) }
+            lockedBadgeLabel.text = "Locked fields: \(readableLocked.joined(separator: ", "))"
         }
 
         renderDisambiguationAndBanner(detail: detail, snapshot: snapshot)
@@ -700,10 +763,14 @@ final class InspectorViewController: UIViewController {
         }
 
         let interactive = isRatingInteractive
+        let filledSymbol = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        let emptySymbol = UIImage.SymbolConfiguration(pointSize: 15, weight: .regular)
         for (idx, button) in starButtons.enumerated() {
             let starNum = idx + 1
-            let symbol = starNum <= filledStars ? "star.fill" : "star"
-            button.setImage(UIImage(systemName: symbol), for: .normal)
+            let isFilled = starNum <= filledStars
+            let symbol = isFilled ? "star.fill" : "star"
+            button.setImage(UIImage(systemName: symbol, withConfiguration: isFilled ? filledSymbol : emptySymbol), for: .normal)
+            button.tintColor = isFilled ? Self.warmGoldStarColor : .tertiaryLabel
             button.isEnabled = interactive
             button.alpha = interactive ? 1.0 : 0.45
         }
@@ -723,16 +790,17 @@ final class InspectorViewController: UIViewController {
 
     private func renderFields(_ fields: [RowFieldValue]) {
         fieldsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for field in fields where field.key != "work.rating100" {
+        let duplicateRatingKeys: Set<String> = ["work.rating100", "dir.rating100", "search.rating100"]
+        for field in fields where !duplicateRatingKeys.contains(field.key) {
             let keyLabel = UILabel()
-            keyLabel.text = field.key
+            keyLabel.text = Self.humanLabel(forFieldKey: field.key)
             keyLabel.font = .systemFont(ofSize: 11, weight: .semibold)
             keyLabel.textColor = .secondaryLabel
 
             let valLabel = UILabel()
             valLabel.text = field.value.formattedShort
             valLabel.font = .systemFont(ofSize: 12)
-            valLabel.textColor = .label
+            valLabel.textColor = (field.value == .empty) ? .tertiaryLabel : .label
             valLabel.numberOfLines = 0
 
             let row = UIStackView(arrangedSubviews: [keyLabel, valLabel])
@@ -850,7 +918,21 @@ final class InspectorViewController: UIViewController {
     private func refreshUndoBar() {
         if let undo = activeUndoToken {
             undoRow.isHidden = false
-            undoLabel.text = "Updated rating (\(undo.workId))"
+            let title = resolvedWorkTitle(for: undo.workId)
+            let isClear: Bool = {
+                if let command = currentActionCenter.commands[undo.originalCommandId] {
+                    return command.actionKey == "work.clearRating" || command.actionKey == "work.clear_rating"
+                }
+                if resolvedWorkIdForWrite == undo.workId {
+                    return currentSnapshot.detail?.rating100 == nil
+                }
+                return false
+            }()
+            if let title {
+                undoLabel.text = isClear ? "Cleared rating for \"\(title)\"" : "Rated \"\(title)\""
+            } else {
+                undoLabel.text = isClear ? "Rating cleared" : "Rating saved"
+            }
             let inFlight = (inFlightUndoOriginalCommandId == undo.originalCommandId)
             undoButton.isEnabled = !inFlight
             undoButton.alpha = inFlight ? 0.45 : 1.0
@@ -868,7 +950,135 @@ final class InspectorViewController: UIViewController {
         }
         activeConflict = fact
         conflictRow.isHidden = false
-        conflictLabel.text = "Conflict on \(fact.targetEntityId): \(fact.reason)"
+        let reason = fact.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let title = resolvedWorkTitle(for: fact.targetEntityId) {
+            conflictLabel.text = reason.isEmpty
+                ? "Conflict on \"\(title)\" — reload to update."
+                : "Conflict on \"\(title)\": \(reason)"
+        } else {
+            conflictLabel.text = reason.isEmpty
+                ? "Item changed elsewhere — reload to update."
+                : "Conflict detected: \(reason)"
+        }
+    }
+
+    private func cacheWorkTitles(from snapshot: InspectorSnapshot) {
+        guard let detail = snapshot.detail else { return }
+        let title = detail.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let workId = snapshot.resolvedWorkId, !title.isEmpty, !Self.isRawUuid(title) {
+            workTitlesById[workId] = title
+        }
+        switch detail.disambiguation {
+        case let .singleWork(workId, workTitle, _, _, _):
+            let clean = workTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty, !Self.isRawUuid(clean) {
+                workTitlesById[workId] = clean
+            }
+        case let .ambiguousMultiWork(_, candidates, _, _, _):
+            for candidate in candidates {
+                let clean = candidate.workTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty, !Self.isRawUuid(clean) {
+                    workTitlesById[candidate.workId] = clean
+                }
+            }
+        case .orphanFile, .nonMediaEntity, .none:
+            break
+        }
+    }
+
+    private func resolvedWorkTitle(for workId: String) -> String? {
+        if resolvedWorkIdForWrite == workId,
+           let detailTitle = currentSnapshot.detail?.title.trimmingCharacters(in: .whitespacesAndNewlines),
+           !detailTitle.isEmpty, !Self.isRawUuid(detailTitle)
+        {
+            return detailTitle
+        }
+        if let cached = workTitlesById[workId], !cached.isEmpty, !Self.isRawUuid(cached) {
+            return cached
+        }
+        if let tabs = host.workspaceSnapshot?.tabs.values {
+            for tab in tabs {
+                for pane in tab.root.collectPanes() {
+                    if case let .view(vs) = pane.kind,
+                       let row = host.viewSnapshot(for: vs.sessionId)?.rows.first(where: { $0.workId == workId })
+                    {
+                        let clean = row.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !clean.isEmpty, !Self.isRawUuid(clean) {
+                            workTitlesById[workId] = clean
+                            return clean
+                        }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    static func isRawUuid(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.count == 36 && UUID(uuidString: trimmed) != nil
+    }
+
+    static func humanLabel(forFieldKey key: String) -> String {
+        switch key {
+        case "work.title", "item.title", "file.title", "search.title": return "Title"
+        case "work.source", "work.sourceProvider", "item.sourceProvider", "search.sourceProvider": return "Source"
+        case "work.rating100", "dir.rating100", "search.rating100", "rating": return "Rating"
+        case "work.latestImport", "file.latestImport": return "Imported"
+        case "work.importDay": return "Import Date"
+        case "work.publishedAt": return "Published"
+        case "work.contentCreated": return "Created"
+        case "work.mediaCount": return "Media Count"
+        case "work.durationMs": return "Duration"
+        case "work.authors": return "Authors"
+        case "work.tags": return "Tags"
+        case "work.collection": return "Collection"
+        case "work.hasVideo": return "Has Video"
+        case "work.hasImage": return "Has Image"
+        case "work.isPaid": return "Paid"
+        case "work.visibility": return "Visibility"
+        case "work.summary": return "Summary"
+        case "work.userNote": return "Notes"
+        case "work.members": return "Members"
+        case "work.cover": return "Cover"
+        case "dir.name": return "Name"
+        case "dir.kind", "item.kind", "search.kind": return "Kind"
+        case "dir.path": return "Path"
+        case "dir.mtime", "item.recordModified": return "Modified"
+        case "dir.fileSize", "item.fileSize", "fileSize": return "File Size"
+        case "dir.mime", "item.mime": return "Format"
+        case "dir.mediaKind", "search.mediaKind", "mediaKind", "target.mediaKind": return "Media Type"
+        case "dir.workTitle", "search.workTitle": return "Work"
+        case "item.types": return "Types"
+        case "item.fileHash": return "File Hash"
+        case "clusterKey": return "Cluster"
+        case "algoVersion": return "Algorithm"
+        case "clarityRank": return "Clarity Rank"
+        case "clarityScore": return "Clarity Score"
+        case "clarityGrade": return "Clarity Grade"
+        case "effectiveResolution": return "Resolution"
+        case "reclaimableBytes": return "Reclaimable Size"
+        case "similarity": return "Similarity"
+        case "savingsBand": return "Savings Band"
+        default:
+            let parts = key.split(separator: ".").map(String.init)
+            let stripped: [String]
+            if parts.count > 1, ["work", "item", "file", "dir", "search", "view"].contains(parts[0]) {
+                stripped = Array(parts.dropFirst())
+            } else {
+                stripped = parts
+            }
+            let words = stripped.flatMap { segment -> [String] in
+                let cleaned = segment.replacingOccurrences(of: "rating100", with: "rating")
+                return cleaned
+                    .replacingOccurrences(of: "_", with: " ")
+                    .replacingOccurrences(of: "-", with: " ")
+                    .replacingOccurrences(of: "([a-z0-9])([A-Z])", with: "$1 $2", options: .regularExpression)
+                    .split(separator: " ")
+                    .map { $0.prefix(1).uppercased() + $0.dropFirst().lowercased() }
+            }
+            return words.isEmpty ? key : words.joined(separator: " ")
+        }
     }
 
     // MARK: - Actions

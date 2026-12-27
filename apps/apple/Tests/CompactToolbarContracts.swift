@@ -144,9 +144,18 @@ final class CompactToolbarContracts: XCTestCase {
                 XCTAssertFalse(bar.connectionBadgeButton.isHidden, key)
                 XCTAssertNotEqual(bar.layoutSegmented.isHidden, bar.layoutCompactButton.isHidden, key)
                 if width >= 688 && mode == "idle" {
-                    XCTAssertEqual(bar.bounds.height, 36, key)
+                    XCTAssertEqual(bar.bounds.height, ViewPaneToolbar.rowHeight, key)
+                    XCTAssertGreaterThanOrEqual(bar.bounds.height, 40, key)
+                    XCTAssertLessThanOrEqual(bar.bounds.height, 44, key)
                     XCTAssertFalse(bar.layoutSegmented.isHidden, key)
                 }
+                let hairline = try XCTUnwrap(bar.subviews.first { $0.accessibilityIdentifier == "trove.view.toolbar.hairline" }, key)
+                XCTAssertFalse(hairline.isHidden, key)
+                XCTAssertEqual(hairline.frame.maxY, bar.bounds.maxY, accuracy: 0.5, key)
+                XCTAssertGreaterThan(hairline.frame.height, 0, key)
+                XCTAssertLessThanOrEqual(hairline.frame.height, 1.0, key)
+
+                let capsule = try XCTUnwrap(bar.subviews.first { $0.accessibilityIdentifier == "trove.view.search-capsule" }, key)
                 var controls: [UIView] = [bar.editViewButton, bar.saveAsButton, bar.inspectorToggleButton,
                                           bar.connectionBadgeButton]
                 if bar.layoutSegmented.isHidden {
@@ -160,10 +169,14 @@ final class CompactToolbarContracts: XCTestCase {
                     controls.append(bar.layoutSegmented)
                 }
                 if mode == "idle" {
+                    XCTAssertTrue(capsule.isHidden, key)
                     controls.append(bar.searchToggleButton)
                 } else {
                     let input: UIView = mode == "editing" ? bar.searchField : bar.searchActivePillButton
                     XCTAssertGreaterThanOrEqual(input.bounds.width, 140, key)
+                    XCTAssertFalse(capsule.isHidden, key)
+                    XCTAssertEqual(capsule.frame, input.frame.union(bar.searchExitButton.frame), key)
+                    XCTAssertGreaterThanOrEqual(capsule.layer.cornerRadius, 12, key)
                     controls += [input, bar.searchExitButton, bar.rerandomizeButton, bar.refreshPillButton]
                 }
 

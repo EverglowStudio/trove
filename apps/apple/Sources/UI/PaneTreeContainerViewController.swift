@@ -377,6 +377,12 @@ final class PaneTreeContainerViewController: UIViewController {
 
         let activePaneIds = Set(activeTab.root.collectPanes().map(\.paneId))
         let focusedPaneId = ws.focusedPaneId
+        let visiblePaneCount = activePaneIds.reduce(into: 0) { count, paneId in
+            guard let computed = layout.panes[paneId], !computed.degradation.stackedHidden else { return }
+            if ws.activeFixedEntry != nil && paneControllers[paneId] is ViewPaneViewController { return }
+            count += 1
+        }
+        let isMultiPane = visiblePaneCount > 1
 
         for (paneId, wrapper) in paneWrappers {
             guard activePaneIds.contains(paneId), let computed = layout.panes[paneId] else {
@@ -390,7 +396,7 @@ final class PaneTreeContainerViewController: UIViewController {
             }
             wrapper.isHidden = false
             wrapper.frame = computed.frame.cgRect
-            wrapper.setFocused(paneId == focusedPaneId)
+            wrapper.setFocused(paneId == focusedPaneId, isMultiPane: isMultiPane)
 
             if let viewVC {
                 if viewVC.parent == nil {
@@ -462,11 +468,14 @@ final class PaneTreeContainerViewController: UIViewController {
             let label: String
             if let pane = activeTab.root.findPane(paneId) {
                 switch pane.kind {
-                case let .view(v): label = v.context.viewId
-                case let .media(m): label = m.binding?.title ?? "Media"
+                case let .view(v):
+                    label = host.viewSnapshot(for: v.sessionId)?.title
+                        ?? SidebarViewController.defaultTitle(forBuiltin: v.context.viewId)
+                case let .media(m):
+                    label = m.binding?.title ?? "Media"
                 }
             } else {
-                label = paneId
+                label = "Pane \(idx + 1)"
             }
             stackedControl.insertSegment(withTitle: label, at: idx, animated: false)
             if paneId == firstStacked.activePaneId {
@@ -566,15 +575,31 @@ private final class PaneWrapperView: UIView, UIDragInteractionDelegate, UIDropIn
     var onDropCommitted: ((WorkspaceDragPayload, String, String, DropEdge?) -> Void)?
 
     private let dropOverlay = UIView()
+    private let focusAccentBar = UIView()
+    private var isFocusedState = false
+    private var isMultiPaneState = false
 
     init(tabId: String, paneId: String) {
         self.tabId = tabId
         self.paneId = paneId
         super.init(frame: .zero)
         clipsToBounds = true
-        layer.borderWidth = 1
-        layer.borderColor = UIColor.separator.cgColor
+        layer.borderWidth = 0
+        layer.borderColor = nil
         accessibilityIdentifier = "trove.pane-wrapper.\(paneId)"
+
+        focusAccentBar.backgroundColor = .tintColor
+        focusAccentBar.isHidden = true
+        focusAccentBar.isUserInteractionEnabled = false
+        focusAccentBar.translatesAutoresizingMaskIntoConstraints = false
+        focusAccentBar.accessibilityIdentifier = "trove.pane-wrapper.\(paneId).focus-bar"
+        addSubview(focusAccentBar)
+        NSLayoutConstraint.activate([
+            focusAccentBar.topAnchor.constraint(equalTo: topAnchor),
+            focusAccentBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            focusAccentBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            focusAccentBar.heightAnchor.constraint(equalToConstant: 2),
+        ])
 
         dropOverlay.backgroundColor = UIColor.tintColor.withAlphaComponent(0.18)
         dropOverlay.layer.borderColor = UIColor.tintColor.cgColor
@@ -591,9 +616,41 @@ private final class PaneWrapperView: UIView, UIDragInteractionDelegate, UIDropIn
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func setFocused(_ focused: Bool) {
-        layer.borderColor = focused ? UIColor.tintColor.cgColor : UIColor.separator.cgColor
-        layer.borderWidth = focused ? 1.5 : 0.5
+    func setFocused(_ focused: Bool, isMultiPane: Bool) {
+        isFocusedState = focused
+        isMultiPaneState = isMultiPane
+        applyFocusChrome()
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        applyFocusChrome()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if !focusAccentBar.isHidden {
+            bringSubviewToFront(focusAccentBar)
+        }
+        if !dropOverlay.isHidden {
+            bringSubviewToFront(dropOverlay)
+        }
+    }
+
+    private func applyFocusChrome() {
+        if isMultiPaneState {
+            let hairline = 1.0 / max(1.0, traitCollection.displayScale)
+            layer.borderWidth = hairline
+            layer.borderColor = UIColor.separator.withAlphaComponent(0.65).cgColor
+            focusAccentBar.isHidden = !isFocusedState
+            if isFocusedState {
+                bringSubviewToFront(focusAccentBar)
+            }
+        } else {
+            layer.borderWidth = 0
+            layer.borderColor = nil
+            focusAccentBar.isHidden = true
+        }
     }
 
     // Hit testing also runs for passive probes. Observe actual touch-downs without

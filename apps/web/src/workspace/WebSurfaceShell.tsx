@@ -31,26 +31,38 @@ export function WebSurfaceShell({
         aria-label="Application surface"
         data-testid="web-surface-bar"
       >
-        <div className="web-surface-nav" role="tablist" aria-label="Web surfaces">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={isMedia}
-            className={isMedia ? "trove-btn trove-btn-primary" : "trove-btn"}
-            data-testid="surface-tab-media"
-            onClick={() => onSwitchSurface("media")}
-          >
-            Media Stage
-          </button>
+        <div
+          className="web-surface-nav trove-segmented-control"
+          role="tablist"
+          aria-label="Web surfaces"
+        >
           <button
             type="button"
             role="tab"
             aria-selected={isWorkspace}
-            className={isWorkspace ? "trove-btn trove-btn-primary" : "trove-btn"}
+            className={
+              isWorkspace
+                ? "trove-segmented-btn trove-segmented-btn--active"
+                : "trove-segmented-btn"
+            }
             data-testid="surface-tab-workspace"
             onClick={() => onSwitchSurface("workspace")}
           >
-            Library &amp; Rating Workspace
+            Workspace
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={isMedia}
+            className={
+              isMedia
+                ? "trove-segmented-btn trove-segmented-btn--active"
+                : "trove-segmented-btn"
+            }
+            data-testid="surface-tab-media"
+            onClick={() => onSwitchSurface("media")}
+          >
+            Media Stage
           </button>
         </div>
       </nav>

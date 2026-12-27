@@ -61,8 +61,8 @@ function resolveMainHostPolicy(env = process.env) {
 }
 
 function startMain(overrides = {}) {
-  const { app, BrowserWindow, Menu, ipcMain, protocol } =
-    overrides.electron || require("electron");
+  const electronMod = overrides.electron || require("electron");
+  const { app, BrowserWindow, Menu, ipcMain, protocol, nativeTheme } = electronMod;
   const env = overrides.env || process.env;
   const resourcesPath =
     overrides.resourcesPath !== undefined ? overrides.resourcesPath : process.resourcesPath;
@@ -240,6 +240,8 @@ function closeRenderer(win) {
 
 function createWindow() {
   if (quitting || !rustHost) return null;
+  const isMac = process.platform === "darwin";
+  const backgroundColor = nativeTheme?.shouldUseDarkColors ? "#131417" : "#f6f6f7";
   const win = new BrowserWindow({
     width: 1360,
     height: 920,
@@ -247,7 +249,13 @@ function createWindow() {
     minHeight: 600,
     show: !isHeadless,
     title: "Trove",
-    backgroundColor: "#141619",
+    backgroundColor,
+    ...(isMac
+      ? {
+          titleBarStyle: "hiddenInset",
+          trafficLightPosition: { x: 14, y: 12 },
+        }
+      : {}),
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,

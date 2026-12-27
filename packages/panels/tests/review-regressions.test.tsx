@@ -5,6 +5,7 @@ import {
   ActionBarPanel,
   InspectorPanel,
   JobsActivityPanel,
+  MediaStagePanel,
   routeChoiceToSubscriptionRoute,
   RoutesPanel,
   selectValueToSubscriptionRoute,
@@ -2078,5 +2079,324 @@ describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
       "work.size",
       "work.imported_at",
     ]);
+  });
+});
+
+describe("W0C P0 visual polish, grid alignment, and raw identifier cleanup", () => {
+  const SAMPLE_UUID = "0195a8b0-1234-7abc-9def-0123456789ab";
+
+  it("aligns wide list header and rows with the exact same gridTemplateColumns, renders SVG thumb placeholder, and separates section date & count", () => {
+    const snap = makeBaseView({
+      rows: [
+        {
+          row_id: "row-1",
+          work_id: SAMPLE_UUID,
+          title: "Sunset Beach",
+          fields: [
+            { key: "work.latestImport", format: "date", value: { kind: "timestamp_ms", value: Date.UTC(2025, 9, 9) } },
+            { key: "work.rating100", format: "rating", value: { kind: "rating100", value: 80 } },
+          ],
+          available_actions: [
+            { key: "work.rate", scope: "row", enabled: true, input: "stars" },
+            { key: "work.clearRating", scope: "row", enabled: true },
+          ],
+          media_ref: {
+            file_id: "f-1",
+            expected_hash: "h-1",
+            expected_size: 1024,
+            media_type: "video/mp4",
+            media_kind: "video",
+          },
+        },
+      ],
+      rendered_groups: [
+        {
+          id: "day-2025-10-09",
+          group_path: ["2025-10-09"],
+          ancestor_headers: [],
+          header: {
+            section_id: "day-2025-10-09",
+            level: 0,
+            group_field: "work.importDay",
+            group_key: "2025-10-09",
+            label: "2025-10-09",
+            path: ["2025-10-09"],
+            continued_from_previous: false,
+            total_items: 4,
+          },
+          flat_row_offset: 0,
+          row_count: 1,
+        },
+      ],
+      list_columns: {
+        is_compact: false,
+        show_sticky_header: true,
+        available_width: 960,
+        min_wide_width: 500,
+        visible_columns: [
+          { field_key: "work.title", label: "Title", width: 260, min_width: 160, sortable: true, compact_priority: 0 },
+          { field_key: "work.latestImport", label: "Imported", width: 130, min_width: 90, sortable: true, compact_priority: 1 },
+          { field_key: "work.rating100", label: "Rating", width: 110, min_width: 80, sortable: true, compact_priority: 2 },
+        ],
+        overflow_to_inspector: [],
+      },
+    });
+
+    activeMount = mountReact(
+      <ViewBrowserPanel
+        snapshot={snap}
+        renderRowThumbnail={() => null}
+        onIntent={() => {}}
+      />,
+    );
+
+    const header = activeMount.container.querySelector('[data-testid="virtual-list-header"]')!;
+    const wideRow = activeMount.container.querySelector(".trove-view-row--wide")!;
+    expect(header.getAttribute("data-grid-aligned")).toBe("true");
+    expect(header.querySelector('[data-testid="virtual-list-header-thumb-spacer"]')).not.toBeNull();
+    expect(header.querySelector('[data-testid="virtual-list-header-actions"]')).not.toBeNull();
+    expect(header.style.gridTemplateColumns).toBe("56px minmax(260px, 1fr) 130px 110px 188px");
+    expect(wideRow.style.gridTemplateColumns).toBe(header.style.gridTemplateColumns);
+
+    // Fixed thumbnail container falls back to crisp SVG placeholder (no raw text)
+    const thumbBox = activeMount.container.querySelector(".trove-row-thumb")!;
+    expect(thumbBox.querySelector("svg")).not.toBeNull();
+
+    // Section header keeps date and count cleanly separated (never `2025-10-094`)
+    const sectionHeader = activeMount.container.querySelector('[data-testid="view-section-day-2025-10-09"]')!;
+    expect(sectionHeader.className).toContain("trove-view-section-header");
+    expect(sectionHeader.textContent).not.toContain("2025-10-094");
+    expect(sectionHeader.querySelector(".trove-view-section-title")?.textContent).toBe("2025-10-09");
+    expect(sectionHeader.querySelector(".trove-view-section-count")?.textContent).toBe("4 items");
+
+    // Row actions show humanized labels while preserving semantic data attributes & testids
+    const rateBtn = activeMount.container.querySelector('[data-testid="row-action-row-1-work.rate"]')!;
+    const clearBtn = activeMount.container.querySelector('[data-testid="row-action-row-1-work.clearRating"]')!;
+    expect(rateBtn.textContent).toBe("Rate Work");
+    expect(clearBtn.textContent).toBe("Clear Rating");
+    expect(activeMount.container.textContent).not.toContain("work.rate");
+    expect(activeMount.container.textContent).not.toContain("work.clearRating");
+    expect(activeMount.container.textContent).not.toContain(SAMPLE_UUID);
+  });
+
+  it("eliminates raw field keys, duplicate work.rating100, and raw UUIDs in InspectorPanel and ActionBarPanel, and collapses idle ActionBarPanel", () => {
+    // 1. Idle ActionBarPanel collapses to zero DOM output
+    activeMount = mountReact(
+      <ActionBarPanel
+        snapshot={{ commands: {}, active_by_entity: {}, unresolved_count: 0, closed: false }}
+        onIntent={() => {}}
+      />,
+    );
+    expect(activeMount.container.querySelector('[data-testid="action-bar-panel"]')).toBeNull();
+
+    // 2. Active ActionBarPanel shows human-readable titles & labels with zero 36-char UUID leaks
+    const activeActionSnap: ActionCenterSnapshot = {
+      commands: {
+        "cmd-1": {
+          command_id: "cmd-1",
+          category: "work_write",
+          action_key: "work.rate",
+          target_entity_id: SAMPLE_UUID,
+          frozen: { target_entity_id: SAMPLE_UUID, params: { stars: 4 } },
+          idempotent_reconcilable: true,
+          status: { status: "failed", error: { code: "conflict", message: "Modified remotely" } },
+          created_at_ms: 100,
+          updated_at_ms: 150,
+        },
+        "cmd-2": {
+          command_id: "cmd-2",
+          category: "work_write",
+          action_key: "work.rate",
+          target_entity_id: SAMPLE_UUID,
+          frozen: { target_entity_id: SAMPLE_UUID, params: { stars: 5 } },
+          idempotent_reconcilable: true,
+          status: { status: "failed", error: { code: "conflict", message: "Modified remotely" } },
+          created_at_ms: 110,
+          updated_at_ms: 200,
+        },
+      },
+      active_by_entity: {},
+      unresolved_count: 0,
+      latest_undo: {
+        work_id: SAMPLE_UUID,
+        restore_rating100: 60,
+        confirmed_version: [{ peer_id: "1", counter: 3 }],
+        original_command_id: "cmd-rate-orig",
+        retain_playback: true,
+      },
+      closed: false,
+    };
+
+    activeMount.rerender(
+      <ActionBarPanel
+        snapshot={activeActionSnap}
+        actions={[{ key: "work.openMedia", scope: "row", enabled: true }]}
+        resolveEntityTitle={(id) => (id === SAMPLE_UUID ? "Alpine Sunset" : null)}
+        onIntent={() => {}}
+      />,
+    );
+    const barText = activeMount.container.textContent ?? "";
+    expect(barText).toContain("Open Media");
+    expect(barText).toContain("Alpine Sunset");
+    expect(barText).toContain("Rate Work conflict");
+    expect(barText).not.toContain(SAMPLE_UUID);
+    expect(barText).not.toContain("work.rate");
+    expect(barText).not.toContain("work.openMedia");
+    // Deduplicates stacked conflicts for the same target entity
+    expect(activeMount.container.querySelectorAll('[data-testid="action-conflict-banner"]')).toHaveLength(1);
+    expect(activeMount.container.querySelector('[data-action-key="work.openMedia"]')).not.toBeNull();
+
+    // 3. InspectorPanel omits duplicate work.rating100, humanizes keys, and never prints raw `empty` or UUIDs
+    const inspSnap: InspectorSnapshot = {
+      generation: 1,
+      phase: { phase: "ready" },
+      can_preview: true,
+      can_rate: true,
+      detail: {
+        title: "Alpine Sunset",
+        media_count: 1,
+        rating100: 80,
+        locked_fields: [],
+        fields: [
+          { key: "work.rating100", format: "rating", value: { kind: "rating100", value: 80 } },
+          { key: "work.rating100", format: "rating", value: { kind: "empty" } },
+          { key: "work.latestImport", format: "date", value: { kind: "timestamp_ms", value: Date.UTC(2025, 9, 9) } },
+          { key: "work.source", format: "text", value: { kind: "empty" } },
+          { key: "work.source", format: "text", value: { kind: "text", value: "Local Archive" } },
+        ],
+        relations: [],
+        members: [],
+        disambiguation: { kind: "orphan_file", file_id: SAMPLE_UUID },
+      },
+    };
+    activeMount.rerender(
+      <InspectorPanel snapshot={inspSnap} onIntent={() => {}} />,
+    );
+    const inspText = activeMount.container.textContent ?? "";
+    expect(inspText).toContain("Imported");
+    expect(inspText).toContain("2025-10-09");
+    expect(inspText).toContain("Local Archive");
+    expect(inspText).not.toContain("work.rating100");
+    expect(inspText).not.toContain("work.latestImport");
+    expect(inspText).not.toContain("work.source");
+    expect(inspText).not.toContain("empty");
+    expect(inspText).not.toContain(SAMPLE_UUID);
+    expect(activeMount.container.querySelectorAll('[data-testid="inspector-fields"] [data-field-key]')).toHaveLength(2);
+  });
+
+  it("merges Inspector toggle into View toolbar in WorkspaceShell, hides idle ActionBar, suppresses duplicate conflict banner, and applies dark stage classes", async () => {
+    const harness = makeShellHarness({
+      focusedPaneId: "pane-view",
+      viewRows: [
+        {
+          row_id: "r-uuid",
+          work_id: SAMPLE_UUID,
+          title: "Coastal Fog",
+          work_version: [{ peer_id: "1", counter: 4 }],
+          current_rating100: 80,
+        },
+      ],
+    });
+
+    harness.stores.getInspectorStore("pane-view").setSnapshot({
+      generation: 1,
+      phase: { phase: "ready" },
+      can_preview: true,
+      can_rate: true,
+      resolved_work_id: SAMPLE_UUID,
+      detail: {
+        title: "Coastal Fog",
+        media_count: 1,
+        rating100: 80,
+        locked_fields: [],
+        fields: [],
+        relations: [],
+        members: [],
+        disambiguation: { kind: "single_work", work_id: SAMPLE_UUID, work_title: "Coastal Fog" },
+      },
+    });
+
+    activeMount = mountReact(
+      <WorkspaceShell
+        client={harness.client}
+        renderMediaSurface={(ctx) => <div>{ctx.target.title}</div>}
+      />,
+    );
+    await flushMicrotasks();
+
+    // No redundant .trove-pane-local-strip; Inspector toggle lives cleanly inside View toolbar
+    expect(activeMount.container.querySelector(".trove-pane-local-strip")).toBeNull();
+    const inspToggle = activeMount.container.querySelector('[data-testid="pane-inspector-toggle-pane-view"]')!;
+    expect(inspToggle).not.toBeNull();
+    expect(
+      activeMount.container.querySelector(".trove-panel-toolbar")?.contains(inspToggle),
+    ).toBe(true);
+
+    // Idle ActionBar collapses to zero height in WorkspaceShell (no duplicate Connected bar)
+    expect(activeMount.container.querySelector('[data-testid="action-bar-panel"]')).toBeNull();
+
+    // Open Inspector and push an ActionCenter conflict -> ONLY ActionBar shows conflict (zero duplicate red banners)
+    fireEvent(inspToggle, "click");
+    act(() => {
+      harness.stores.actionCenterStore.setSnapshot({
+        commands: {
+          "cmd-c1": {
+            command_id: "cmd-c1",
+            category: "work_write",
+            action_key: "work.rate",
+            target_entity_id: SAMPLE_UUID,
+            frozen: { target_entity_id: SAMPLE_UUID, params: { stars: 5 } },
+            idempotent_reconcilable: true,
+            status: { status: "failed", error: { code: "conflict", message: "Stale version" } },
+            created_at_ms: 10,
+            updated_at_ms: 20,
+          },
+        },
+        active_by_entity: {},
+        unresolved_count: 0,
+        closed: false,
+      });
+    });
+
+    expect(activeMount.container.querySelectorAll('[data-testid="action-conflict-banner"]')).toHaveLength(1);
+    expect(activeMount.container.querySelectorAll('[data-testid="inspector-conflict-banner"]')).toHaveLength(0);
+    expect(activeMount.container.textContent).toContain("Coastal Fog");
+    expect(activeMount.container.textContent).not.toContain(SAMPLE_UUID);
+
+    // Dark MediaStagePanel applies dark-stage theme attributes & button contrast classes
+    const mediaStage = activeMount.container.querySelector('[data-testid="media-stage-panel"]')!;
+    expect(mediaStage.className).toContain("trove-media-stage--dark");
+    expect(mediaStage.getAttribute("data-stage-theme")).toBe("dark");
+    expect(mediaStage.querySelector('[data-testid="media-play-pause"]')?.className).toContain("trove-stage-btn");
+
+    // Empty MediaStagePanel uses dark empty state class
+    activeMount.rerender(
+      <MediaStagePanel
+        snapshot={{
+          pane_id: "pane-empty",
+          media_generation: 0,
+          current_target: null,
+          group_index: null,
+          member_index: null,
+          playback_state: { state: "idle" },
+          playback_intent: "paused",
+          position_ms: 0,
+          restore_pending_position_ms: null,
+          position_is_explicit: false,
+          duration_ms: null,
+          volume: 1,
+          user_muted: false,
+          last_rendered_frame_generation: null,
+          boundary_notice: null,
+          has_prev_page: false,
+          has_next_page: false,
+          loading_boundary: false,
+          close_phase: { phase: "idle" },
+        }}
+        renderMediaSurface={() => null}
+        onIntent={() => {}}
+      />,
+    );
+    expect(activeMount.container.querySelector(".trove-stage-empty")).not.toBeNull();
   });
 });

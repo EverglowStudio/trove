@@ -1,17 +1,20 @@
 import type { ReactNode } from "react";
 import { describeRating100, EmptyState, RatingControl } from "@trove/components";
 import type { StarRating } from "@trove/components";
+import { humanizeFieldKey } from "./ActionBarPanel.tsx";
 import { normalizeItemVersion, normalizeUndoToken } from "./types.ts";
 import type {
   ActionCenterSnapshot,
   ActionRecord,
   DisambiguationState,
+  FieldDisplayValue,
   InspectorDetail,
   InspectorIntent,
   InspectorMemberSummary,
   InspectorRelation,
   InspectorSnapshot,
   ItemVersion,
+  RowFieldValue,
   UndoToken,
 } from "./types.ts";
 import { useSnapshotInput } from "./useSnapshotInput.ts";
@@ -36,6 +39,7 @@ export interface InspectorPanelBaseProps {
   readonly onUndo?: (token: UndoToken) => void;
   readonly highlightedMemberIds?: readonly string[];
   readonly conflictMessage?: string | null;
+  readonly suppressActionCenterConflict?: boolean;
   readonly onReloadConflict?: () => void;
   readonly canWriteRating?: boolean;
   readonly writeDisabledReason?: string | null;
@@ -98,6 +102,75 @@ function humanizeRatingReason(code: string | null | undefined): string | null {
   }
 }
 
+const REDUNDANT_RATING_FIELD_KEYS = new Set([
+  "work.rating100",
+  "work.rating",
+  "rating100",
+]);
+
+function formatInspectorFieldValue(value: FieldDisplayValue): string {
+  switch (value.kind) {
+    case "text":
+      return value.value;
+    case "integer":
+      return String(value.value);
+    case "boolean":
+      return value.value ? "Yes" : "No";
+    case "timestamp_ms":
+      return Number.isFinite(value.value) ? new Date(value.value).toISOString().slice(0, 10) : "—";
+    case "duration_ms": {
+      const totalSec = Math.max(0, Math.floor(value.value / 1000));
+      const mins = Math.floor(totalSec / 60);
+      const secs = totalSec % 60;
+      return `${mins}:${String(secs).padStart(2, "0")}`;
+    }
+    case "string_list":
+      return (value.values ?? []).join(", ") || "—";
+    case "rating100":
+      return describeRating100(value.value).label;
+    case "progress":
+      return value.stale
+        ? `${value.label} (stale)`
+        : value.percent !== null
+          ? `${value.label} (${Math.floor(value.percent)}%)`
+          : value.label;
+    case "empty":
+      return "—";
+    case "unauthorized":
+      return "Restricted";
+    case "loading":
+      return "Loading…";
+    case "stale":
+      return "Updating…";
+    case "failed":
+      return value.message;
+  }
+}
+
+function deduplicateInspectorFields(fields: readonly RowFieldValue[]): readonly RowFieldValue[] {
+  const byKey = new Map<string, RowFieldValue>();
+  for (const field of fields) {
+    if (REDUNDANT_RATING_FIELD_KEYS.has(field.key)) {
+      // RatingControl already renders the primary rating widget in the inspector.
+      continue;
+    }
+    const existing = byKey.get(field.key);
+    if (!existing || (existing.value.kind === "empty" && field.value.kind !== "empty")) {
+      byKey.set(field.key, field);
+    }
+  }
+  return Array.from(byKey.values());
+}
+
+function humanizeRelationName(relation: string): string {
+  return humanizeFieldKey(relation);
+}
+
+function humanizeMediaKind(kind: string): string {
+  if (!kind) return "Media";
+  return kind[0]!.toUpperCase() + kind.slice(1);
+}
+
 export function InspectorPanel(props: InspectorPanelProps) {
   const {
     onIntent,
@@ -111,6 +184,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
     onUndo,
     highlightedMemberIds,
     conflictMessage,
+    suppressActionCenterConflict = false,
     onReloadConflict,
     canWriteRating = true,
     writeDisabledReason,
@@ -207,7 +281,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
           : null;
 
   const actionConflictRecord =
-    !conflictMessage && workId
+    !conflictMessage && !suppressActionCenterConflict && workId
       ? actionCommands.find(
           (c) =>
             c.target_entity_id === workId &&
@@ -220,6 +294,8 @@ export function InspectorPanel(props: InspectorPanelProps) {
     (actionConflictRecord && actionConflictRecord.status.status === "failed"
       ? actionConflictRecord.status.error.message
       : null);
+
+  const displayFields = deduplicateInspectorFields(fields);
 
   const highlightedSet = new Set(
     highlightedMemberIds ?? snapshot.highlighted_member_ids ?? [],
@@ -317,8 +393,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
           data-testid="inspector-orphan-indicator"
         >
           <span>
-            Preview only — orphan file ({detail.disambiguation.file_id}) has no visible Work
-            binding. Rating is disabled.
+            Preview only — this file has no visible Work binding. Rating is disabled.
           </span>
         </div>
       )}
@@ -402,7 +477,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
                 data-relation={rel.relation}
                 onClick={() => onSelectRelation?.(rel)}
               >
-                <span>{rel.relation}:</span>
+                <span>{humanizeRelationName(rel.relation)}:</span>
                 <strong>{rel.label}</strong>
               </button>
             ))}
@@ -410,21 +485,13 @@ export function InspectorPanel(props: InspectorPanelProps) {
         </section>
       )}
 
-      {fields.length > 0 && (
-        <dl className="trove-editor-section" data-testid="inspector-fields">
-          {fields.map((field) => (
-            <div key={field.key} style={{ display: "flex", justifyContent: "space-between", gap: "8px" }}>
-              <dt className="trove-disabled-reason">{field.key}</dt>
-              <dd style={{ margin: 0, fontSize: "12px" }}>
-                {field.value.kind === "text"
-                  ? field.value.value
-                  : field.value.kind === "integer"
-                    ? String(field.value.value)
-                    : field.value.kind === "rating100"
-                      ? describeRating100(field.value.value).label
-                      : field.value.kind === "string_list"
-                        ? (field.value.values ?? []).join(", ")
-                        : field.value.kind}
+      {displayFields.length > 0 && (
+        <dl className="trove-editor-section trove-inspector-fields" data-testid="inspector-fields">
+          {displayFields.map((field) => (
+            <div key={field.key} className="trove-inspector-field-row" data-field-key={field.key}>
+              <dt className="trove-disabled-reason">{humanizeFieldKey(field.key)}</dt>
+              <dd className="trove-inspector-field-value">
+                {formatInspectorFieldValue(field.value)}
               </dd>
             </div>
           ))}
@@ -459,7 +526,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
                         New in batch
                       </span>
                     )}
-                    <span className="trove-badge">{member.media_kind}</span>
+                    <span className="trove-badge">{humanizeMediaKind(member.media_kind)}</span>
                   </span>
                 </button>
               );

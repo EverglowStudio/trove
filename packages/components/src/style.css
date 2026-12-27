@@ -2,36 +2,39 @@
 @source "./";
 
 :root {
-  --trove-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --trove-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
   --trove-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  --trove-bg: #f5f5f0;
-  --trove-surface: #fafbf6;
-  --trove-surface-elevated: #fffefa;
-  --trove-surface-hover: #ecefe7;
-  --trove-surface-selected: #e4ecdc;
-  --trove-border: #dce1d6;
-  --trove-border-strong: #c4cebc;
+  --trove-bg: #f6f6f7;
+  --trove-surface: #fbfbfc;
+  --trove-surface-elevated: #ffffff;
+  --trove-surface-muted: #efeff2;
+  --trove-surface-hover: rgba(15, 23, 42, 0.048);
+  --trove-surface-selected: rgba(37, 99, 235, 0.1);
+  --trove-border: rgba(15, 23, 42, 0.085);
+  --trove-border-strong: rgba(15, 23, 42, 0.16);
 
-  --trove-text: #25302b;
-  --trove-text-muted: #657466;
-  --trove-text-subtle: #839081;
+  --trove-text: #18191c;
+  --trove-text-muted: #5c606a;
+  --trove-text-subtle: #868b96;
 
-  --trove-accent: #3c6450;
-  --trove-accent-strong: #2e523e;
-  --trove-accent-soft: #e3ece5;
+  --trove-accent: #2563eb;
+  --trove-accent-strong: #1d4ed8;
+  --trove-accent-soft: rgba(37, 99, 235, 0.11);
   --trove-accent-contrast: #ffffff;
 
-  --trove-success: #2f6b47;
-  --trove-success-bg: #e5f2ea;
-  --trove-warning: #8f6322;
-  --trove-warning-bg: #f6eddc;
-  --trove-danger: #9b3d38;
-  --trove-danger-bg: #f8e6e5;
-  --trove-star-filled: #c68a1d;
-  --trove-star-empty: #b7c2b3;
+  --trove-success: #15803d;
+  --trove-success-bg: rgba(22, 163, 74, 0.11);
+  --trove-warning: #b45309;
+  --trove-warning-bg: rgba(217, 119, 6, 0.12);
+  --trove-danger: #dc2626;
+  --trove-danger-bg: rgba(220, 38, 38, 0.1);
+  --trove-star-filled: #f59e0b;
+  --trove-star-empty: #cbd0d8;
 
-  --trove-focus-ring: #416f59;
+  --trove-focus-ring: #3b82f6;
+  --trove-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --trove-shadow-md: 0 10px 28px rgba(15, 23, 42, 0.14), 0 1px 3px rgba(15, 23, 42, 0.06);
 
   --trove-space-1: 4px;
   --trove-space-2: 8px;
@@ -39,74 +42,83 @@
   --trove-space-4: 16px;
   --trove-space-5: 24px;
 
-  --trove-radius-sm: 5px;
+  --trove-radius-sm: 6px;
   --trove-radius-md: 8px;
   --trove-radius-lg: 12px;
 
-  --trove-row-height: 40px;
-  --trove-control-height: 32px;
+  --trove-row-height: 44px;
+  --trove-control-height: 28px;
   --trove-font-size-xs: 11px;
   --trove-font-size-sm: 12px;
   --trove-font-size-md: 13px;
-  --trove-font-size-lg: 15px;
+  --trove-font-size-lg: 14px;
 }
 
 :root[data-theme="dark"] {
-  --trove-bg: #171c19;
-  --trove-surface: #1e2421;
-  --trove-surface-elevated: #252c28;
-  --trove-surface-hover: #2a332e;
-  --trove-surface-selected: #283b31;
-  --trove-border: #323c36;
-  --trove-border-strong: #46544c;
+  --trove-bg: #131417;
+  --trove-surface: #191b1f;
+  --trove-surface-elevated: #21242a;
+  --trove-surface-muted: #262930;
+  --trove-surface-hover: rgba(255, 255, 255, 0.065);
+  --trove-surface-selected: rgba(79, 143, 247, 0.2);
+  --trove-border: rgba(255, 255, 255, 0.09);
+  --trove-border-strong: rgba(255, 255, 255, 0.16);
 
-  --trove-text: #e6ece7;
-  --trove-text-muted: #9fafa4;
-  --trove-text-subtle: #7f9084;
+  --trove-text: #f1f2f5;
+  --trove-text-muted: #a0a6b3;
+  --trove-text-subtle: #757c8a;
 
-  --trove-accent: #68a484;
-  --trove-accent-strong: #81bc9c;
-  --trove-accent-soft: #23382d;
-  --trove-accent-contrast: #0f1713;
+  --trove-accent: #4f8ff7;
+  --trove-accent-strong: #3b82f6;
+  --trove-accent-soft: rgba(79, 143, 247, 0.18);
+  --trove-accent-contrast: #ffffff;
 
-  --trove-success: #79c394;
-  --trove-success-bg: #1e3326;
-  --trove-warning: #e0b35e;
-  --trove-warning-bg: #362c18;
-  --trove-danger: #e4837e;
-  --trove-danger-bg: #3b201f;
-  --trove-star-filled: #e5b44e;
-  --trove-star-empty: #55635a;
+  --trove-success: #4ade80;
+  --trove-success-bg: rgba(74, 222, 128, 0.14);
+  --trove-warning: #fbbf24;
+  --trove-warning-bg: rgba(251, 191, 36, 0.15);
+  --trove-danger: #f87171;
+  --trove-danger-bg: rgba(248, 113, 113, 0.15);
+  --trove-star-filled: #f59e0b;
+  --trove-star-empty: #4a505c;
 
-  --trove-focus-ring: #7cb998;
+  --trove-focus-ring: #60a5fa;
+  --trove-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --trove-shadow-md: 0 12px 32px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.06);
 }
 
 @media (prefers-color-scheme: dark) {
-  :root[data-theme="auto"],
-  :root[data-theme="system"] {
-    --trove-bg: #171c19;
-    --trove-surface: #1e2421;
-    --trove-surface-elevated: #252c28;
-    --trove-surface-hover: #2a332e;
-    --trove-surface-selected: #283b31;
-    --trove-border: #323c36;
-    --trove-border-strong: #46544c;
-    --trove-text: #e6ece7;
-    --trove-text-muted: #9fafa4;
-    --trove-text-subtle: #7f9084;
-    --trove-accent: #68a484;
-    --trove-accent-strong: #81bc9c;
-    --trove-accent-soft: #23382d;
-    --trove-accent-contrast: #0f1713;
-    --trove-success: #79c394;
-    --trove-success-bg: #1e3326;
-    --trove-warning: #e0b35e;
-    --trove-warning-bg: #362c18;
-    --trove-danger: #e4837e;
-    --trove-danger-bg: #3b201f;
-    --trove-star-filled: #e5b44e;
-    --trove-star-empty: #55635a;
-    --trove-focus-ring: #7cb998;
+  :root:not([data-theme="light"]) {
+    --trove-bg: #131417;
+    --trove-surface: #191b1f;
+    --trove-surface-elevated: #21242a;
+    --trove-surface-muted: #262930;
+    --trove-surface-hover: rgba(255, 255, 255, 0.065);
+    --trove-surface-selected: rgba(79, 143, 247, 0.2);
+    --trove-border: rgba(255, 255, 255, 0.09);
+    --trove-border-strong: rgba(255, 255, 255, 0.16);
+
+    --trove-text: #f1f2f5;
+    --trove-text-muted: #a0a6b3;
+    --trove-text-subtle: #757c8a;
+
+    --trove-accent: #4f8ff7;
+    --trove-accent-strong: #3b82f6;
+    --trove-accent-soft: rgba(79, 143, 247, 0.18);
+    --trove-accent-contrast: #ffffff;
+
+    --trove-success: #4ade80;
+    --trove-success-bg: rgba(74, 222, 128, 0.14);
+    --trove-warning: #fbbf24;
+    --trove-warning-bg: rgba(251, 191, 36, 0.15);
+    --trove-danger: #f87171;
+    --trove-danger-bg: rgba(248, 113, 113, 0.15);
+    --trove-star-filled: #f59e0b;
+    --trove-star-empty: #4a505c;
+
+    --trove-focus-ring: #60a5fa;
+    --trove-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --trove-shadow-md: 0 12px 32px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.06);
   }
 }
 
@@ -122,9 +134,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 5px;
   min-height: var(--trove-control-height);
-  padding: 4px 10px;
+  padding: 3px 9px;
   border: 1px solid var(--trove-border-strong);
   border-radius: var(--trove-radius-sm);
   background: var(--trove-surface-elevated);
@@ -135,6 +147,8 @@
   line-height: 1.2;
   cursor: pointer;
   white-space: nowrap;
+  box-shadow: var(--trove-shadow-sm);
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .trove-btn:hover:not(:disabled) {
@@ -186,6 +200,7 @@
 .trove-btn-quiet {
   background: transparent;
   border-color: transparent;
+  box-shadow: none;
 }
 
 /* Status badges */
@@ -484,9 +499,24 @@
   z-index: 2;
   display: flex;
   align-items: stretch;
-  border-bottom: 1px solid var(--trove-border-strong);
+  border-bottom: 1px solid var(--trove-border);
   background: var(--trove-surface);
   user-select: none;
+}
+
+.trove-list-header--grid {
+  display: grid;
+  grid-template-columns: var(--trove-list-grid, minmax(200px, 1fr));
+  align-items: stretch;
+  width: 100%;
+  min-width: max-content;
+  box-sizing: border-box;
+}
+
+.trove-list-header-spacer {
+  min-height: 30px;
+  border-right: 1px solid transparent;
+  box-sizing: border-box;
 }
 
 .trove-list-header-cell {
@@ -495,12 +525,27 @@
   align-items: center;
   justify-content: space-between;
   min-height: 30px;
-  padding: 0 8px;
+  min-width: 0;
+  padding: 0 10px;
   border-right: 1px solid var(--trove-border);
   font-size: var(--trove-font-size-xs);
   font-weight: 600;
   color: var(--trove-text-muted);
   box-sizing: border-box;
+}
+
+.trove-list-header-cell:last-child {
+  border-right: 0;
+}
+
+.trove-list-header-cell--actions {
+  justify-content: flex-end;
+}
+
+.trove-list-header-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .trove-list-header-button {
@@ -577,12 +622,15 @@
   position: sticky;
   top: 0;
   z-index: 3;
+  width: 100%;
+  min-width: var(--trove-list-min-width, 100%);
   background: var(--trove-surface);
 }
 
 .trove-vlist-spacer {
   position: relative;
   width: 100%;
+  min-width: var(--trove-list-min-width, 100%);
   min-height: 0;
 }
 
@@ -591,6 +639,7 @@
   top: 0;
   left: 0;
   right: 0;
+  min-width: 100%;
   display: flex;
   align-items: center;
   box-sizing: border-box;
@@ -600,6 +649,7 @@
   cursor: pointer;
   contain: layout style;
   will-change: transform;
+  transition: background-color 100ms ease;
 }
 
 .trove-vlist-item:hover {
@@ -626,6 +676,7 @@
   top: 0;
   left: 0;
   right: 0;
+  width: 100%;
   display: flex;
   align-items: center;
   box-sizing: border-box;
@@ -1071,11 +1122,24 @@
 }
 
 .trove-sidebar-glyph {
-  display: inline-grid;
-  place-items: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 16px;
   height: 16px;
   flex-shrink: 0;
+  color: inherit;
+  line-height: 1;
+}
+
+.trove-sidebar-svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.trove-sidebar-icon-custom {
   font-size: var(--trove-font-size-md);
   line-height: 1;
 }

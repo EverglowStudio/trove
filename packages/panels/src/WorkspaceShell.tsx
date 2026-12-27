@@ -2,22 +2,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   CapabilityButton,
-  connectionPhaseToStatus,
   EmptyState,
   isEditableEventTarget,
   SidebarNav,
   SplitPaneTree,
-  syncCommitStateToStatus,
   useSnapshotStore,
 } from "@trove/components";
 import type {
   ComputedLayout,
-  ConnectionSyncStatus,
   FixedBottomEntry,
   LayoutRect,
   PaneDropZone,
   SplitPaneRenderMeta,
-  StarRating,
   WorkspaceTabSummary,
 } from "@trove/components";
 import { ActionBarPanel } from "./ActionBarPanel.tsx";
@@ -36,7 +32,6 @@ import { SubscriptionsPanel } from "./SubscriptionsPanel.tsx";
 import { DEFAULT_LAYOUT_CHROME, normalizeItemVersion } from "./types.ts";
 import type {
   ActionCenterSnapshot,
-  ConnectionSnapshot,
   InspectorDetail,
   InspectorSnapshot,
   InspectorTarget,
@@ -90,18 +85,6 @@ function findPaneInTree(node: WorkspacePaneNode, paneId: string): Pane | null {
     return node.pane_id === paneId ? { pane_id: node.pane_id, kind: node.kind } : null;
   }
   return findPaneInTree(node.first, paneId) ?? findPaneInTree(node.second, paneId);
-}
-
-function latestSyncStatus(connection: ConnectionSnapshot): ConnectionSyncStatus {
-  const commits = Object.values(connection.sync_commits ?? {});
-  if (commits.length > 0) {
-    commits.sort((a, b) => b.updated_at_ms - a.updated_at_ms);
-    const newest = commits[0];
-    if (newest) {
-      return syncCommitStateToStatus(newest.state.state);
-    }
-  }
-  return connectionPhaseToStatus(connection.phase);
 }
 
 function buildTabSummary(tab: WorkspaceTab): WorkspaceTabSummary {
@@ -569,21 +552,9 @@ function WorkspaceViewPane({
       data-inspector-open={inspectorOpen ? "true" : "false"}
     >
       <div className="trove-workspace-view-main">
-        <div className="trove-pane-local-strip">
-          <button
-            type="button"
-            className={inspectorOpen ? "trove-btn trove-btn-primary" : "trove-btn trove-btn-quiet"}
-            aria-expanded={inspectorOpen}
-            data-testid={`pane-inspector-toggle-${paneId}`}
-            onClick={() => setInspectorOpen((prev) => !prev)}
-          >
-            {inspectorOpen ? "Hide Inspector" : "Inspector"}
-          </button>
-        </div>
-
         <ViewBrowserPanel
           snapshot={viewSnapshot}
-          estimatedViewportHeight={Math.max(200, Math.round(paneHeight - 96))}
+          estimatedViewportHeight={Math.max(200, Math.round(paneHeight - 72))}
           canRate={canWriteLibrary}
           {...(capabilities.disabledReasons?.libraryWrite !== undefined
             ? { rateDisabledReason: capabilities.disabledReasons.libraryWrite }
@@ -593,6 +564,36 @@ function WorkspaceViewPane({
             ? { editDisabledReason: capabilities.disabledReasons.viewWrite }
             : {})}
           {...(renderRowThumbnail ? { renderRowThumbnail } : {})}
+          toolbarTrailing={
+            <button
+              type="button"
+              className={
+                inspectorOpen
+                  ? "trove-btn trove-btn-primary trove-toolbar-inspector-btn"
+                  : "trove-btn trove-btn-quiet trove-toolbar-inspector-btn"
+              }
+              aria-expanded={inspectorOpen}
+              aria-label={inspectorOpen ? "Hide Inspector" : "Inspector"}
+              data-testid={`pane-inspector-toggle-${paneId}`}
+              onClick={() => setInspectorOpen((prev) => !prev)}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="2" y="2.5" width="12" height="11" rx="1.75" />
+                <path d="M10.25 2.5v11" />
+              </svg>
+              <span>{inspectorOpen ? "Hide Inspector" : "Inspector"}</span>
+            </button>
+          }
           onIntent={(intent) => {
             const preEditVisibleKeys =
               intent.kind === "resize_list_column" || intent.kind === "reorder_list_column"
@@ -737,6 +738,7 @@ function WorkspaceViewPane({
           <InspectorPanel
             snapshot={inspectorSnapshot}
             actionCenter={actionCenter}
+            suppressActionCenterConflict
             highlightedMemberIds={
               selectedRow?.highlighted_member_ids ??
               viewSnapshot.batch_context?.batch_member_ids ??
@@ -1328,7 +1330,33 @@ export function WorkspaceShell({
     workspace.focused_pane_id,
   ]);
 
-  const syncStatus = latestSyncStatus(connection);
+  const resolveEntityTitle = useCallback(
+    (entityId: string): string | null => {
+      for (const pane of activeTabPanes) {
+        if (pane.kind.kind === "media") {
+          const stageSnap = client.getMediaStageStore(pane.pane_id).getSnapshot();
+          if (stageSnap.current_target?.work_id === entityId && stageSnap.current_target.title) {
+            return stageSnap.current_target.title;
+          }
+          continue;
+        }
+        const insp = client.getInspectorStore(pane.pane_id).getSnapshot();
+        if (insp.detail && extractInspectorResolvedWorkId(insp) === entityId) {
+          return insp.detail.title;
+        }
+        const viewSnap = client.getViewStore(pane.kind.session_id).getSnapshot();
+        const row = findRowInViewSnapshot(
+          viewSnap,
+          (r) => r.work_id === entityId || r.row_id === entityId,
+        );
+        if (row?.title) {
+          return row.title;
+        }
+      }
+      return null;
+    },
+    [activeTabPanes, client],
+  );
 
   const isSubscriptionsTab = Boolean(
     !workspace.active_fixed_entry &&
@@ -1445,11 +1473,11 @@ export function WorkspaceShell({
         className="trove-workspace-sidebar"
       />
 
-      {/* Right Main Column: compact status/action bar + active stage */}
+      {/* Right Main Column: transient action/undo/conflict bar (0px when idle) + active stage */}
       <div className="trove-workspace-main">
         <ActionBarPanel
           snapshot={actionCenter}
-          syncStatus={syncStatus}
+          resolveEntityTitle={resolveEntityTitle}
           className="trove-workspace-actionbar"
           onIntent={(intent) => {
             void client.dispatchActionCenter(intent);
@@ -1625,7 +1653,8 @@ export function WorkspaceShell({
                 if (pane.kind.kind === "media") {
                   return pane.kind.binding?.title ?? "Media Player";
                 }
-                return pane.kind.context.view_id;
+                const viewTitle = client.getViewStore(pane.kind.session_id).getSnapshot().title;
+                return viewTitle || pane.kind.context.view_id;
               }}
               onCommitRatio={(splitId, ratio) => {
                 void client.dispatchWorkspace({

@@ -41,10 +41,25 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
         options connectionOptions: UIScene.ConnectionOptions
     ) {
         guard let windowScene = scene as? UIWindowScene else { return }
+        configureTitlebar(for: windowScene)
         let window = UIWindow(windowScene: windowScene)
         self.window = window
 
         launchWorkspace()
+    }
+
+    /// Configures a unified compact titlebar on Mac Catalyst so window traffic lights sit cleanly
+    /// inline over the full-height sidebar without a tall blank titlebar strip.
+    func configureTitlebar(for windowScene: UIWindowScene) {
+        #if targetEnvironment(macCatalyst)
+        guard let titlebar = windowScene.titlebar else { return }
+        titlebar.titleVisibility = .hidden
+        titlebar.toolbarStyle = .unifiedCompact
+        titlebar.separatorStyle = .none
+        if titlebar.toolbar == nil {
+            titlebar.toolbar = NSToolbar(identifier: NSToolbar.Identifier("studio.everglow.trove.unified-compact"))
+        }
+        #endif
     }
 
     private func launchWorkspace() {
@@ -151,6 +166,9 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     /// Mounts a live `UiHostController` and its `WorkspaceRootViewController` into this scene's window.
     func attachHostController(_ host: UiHostController) {
+        if let windowScene = window?.windowScene {
+            configureTitlebar(for: windowScene)
+        }
         self.hostController = host
         #if TROVE_UI_SMOKE
         host.observeSmokeWindow()

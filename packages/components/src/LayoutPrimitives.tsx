@@ -140,6 +140,9 @@ export interface VirtualListHeaderProps {
   readonly onResizeCommit?: (fieldKey: string, finalWidth: number) => void;
   readonly onReorderColumn?: (fromIndex: number, toIndex: number) => void;
   readonly dragThresholdPx?: number;
+  readonly gridTemplateColumns?: string;
+  readonly leadingSpacer?: boolean;
+  readonly trailingLabel?: string | null;
   readonly className?: string;
 }
 
@@ -158,6 +161,9 @@ export function VirtualListHeader({
   onResizeCommit,
   onReorderColumn,
   dragThresholdPx = 4,
+  gridTemplateColumns,
+  leadingSpacer = false,
+  trailingLabel = null,
   className,
 }: VirtualListHeaderProps) {
   const suppressNextClickRef = useRef(false);
@@ -242,12 +248,30 @@ export function VirtualListHeader({
     onResizeCommit?.(origin.fieldKey, origin.lastWidth);
   };
 
+  const useGrid = Boolean(gridTemplateColumns);
+  const headerClassName = [
+    "trove-list-header",
+    useGrid ? "trove-list-header--grid" : null,
+    className ?? null,
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
     <div
       role="row"
-      className={className ? `trove-list-header ${className}` : "trove-list-header"}
+      className={headerClassName}
       data-testid="virtual-list-header"
+      data-grid-aligned={useGrid ? "true" : "false"}
+      style={useGrid ? { gridTemplateColumns } : undefined}
     >
+      {useGrid && leadingSpacer && (
+        <div
+          className="trove-list-header-spacer"
+          data-testid="virtual-list-header-thumb-spacer"
+          aria-hidden="true"
+        />
+      )}
       {columns.map((column, index) => {
         const isSorted = sortField === column.fieldKey;
         const ariaSort = isSorted
@@ -264,7 +288,11 @@ export function VirtualListHeader({
             className="trove-list-header-cell"
             data-column-key={column.fieldKey}
             data-dragging={draggingIndex === index ? "true" : "false"}
-            style={{ width: `${column.width}px`, minWidth: `${column.minWidth}px` }}
+            style={
+              useGrid
+                ? undefined
+                : { width: `${column.width}px`, minWidth: `${column.minWidth}px` }
+            }
             draggable={Boolean(onReorderColumn)}
             onPointerDown={(e) => handleCellPointerDown(index, e)}
             onPointerMove={handleCellPointerMove}
@@ -298,7 +326,7 @@ export function VirtualListHeader({
               data-sort-button={column.fieldKey}
               onClick={() => handleSortClick(column)}
             >
-              <span>{column.label}</span>
+              <span className="trove-list-header-label">{column.label}</span>
               {isSorted && (
                 <span aria-hidden="true">{sortDirection === "asc" ? "↑" : "↓"}</span>
               )}
@@ -321,6 +349,15 @@ export function VirtualListHeader({
           </div>
         );
       })}
+      {useGrid && trailingLabel !== null && (
+        <div
+          role="columnheader"
+          className="trove-list-header-cell trove-list-header-cell--actions"
+          data-testid="virtual-list-header-actions"
+        >
+          <span className="trove-list-header-label">{trailingLabel}</span>
+        </div>
+      )}
     </div>
   );
 }

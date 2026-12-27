@@ -59,8 +59,10 @@ final class ViewPaneToolbar: UIView {
 
     private var lastSubmittedSearchFromSnapshot = ""
     private let titleTip = UIToolTipInteraction()
+    private let searchCapsuleBackground = UIView()
+    private let bottomHairline = UIView()
     private lazy var measuredHeight = heightAnchor.constraint(equalToConstant: Self.rowHeight)
-    private static let rowHeight: CGFloat = 36
+    static let rowHeight: CGFloat = 42
 
     override var intrinsicContentSize: CGSize {
         CGSize(width: UIView.noIntrinsicMetric, height: measuredHeight.constant)
@@ -68,9 +70,21 @@ final class ViewPaneToolbar: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .secondarySystemBackground
+        backgroundColor = .systemBackground
         measuredHeight.isActive = true
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+
+        searchCapsuleBackground.isHidden = true
+        searchCapsuleBackground.isUserInteractionEnabled = false
+        searchCapsuleBackground.layer.cornerCurve = .continuous
+        searchCapsuleBackground.accessibilityIdentifier = "trove.view.search-capsule"
+        addSubview(searchCapsuleBackground)
+
+        bottomHairline.backgroundColor = .separator
+        bottomHairline.isUserInteractionEnabled = false
+        bottomHairline.accessibilityIdentifier = "trove.view.toolbar.hairline"
+        addSubview(bottomHairline)
+
+        titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
         titleLabel.textColor = .label
         titleLabel.accessibilityIdentifier = "trove.view.title"
         titleLabel.isUserInteractionEnabled = true
@@ -81,7 +95,9 @@ final class ViewPaneToolbar: UIView {
         layoutSegmented.apportionsSegmentWidthsByContent = true
         layoutSegmented.accessibilityIdentifier = "trove.view.layout-switcher"
 
-        layoutCompactButton.setImage(UIImage(systemName: "square.grid.2x2"), for: .normal)
+        let toolbarSymbol = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
+        layoutCompactButton.setImage(UIImage(systemName: "square.grid.2x2", withConfiguration: toolbarSymbol), for: .normal)
+        layoutCompactButton.tintColor = .secondaryLabel
         layoutCompactButton.accessibilityLabel = "View Layout"
         layoutCompactButton.showsMenuAsPrimaryAction = true
         layoutCompactButton.isHidden = true
@@ -92,25 +108,39 @@ final class ViewPaneToolbar: UIView {
             UIAction(title: "Column", image: UIImage(systemName: "rectangle.split.3x1")) { [weak self] _ in self?.onSwitchLayout?(.column) },
         ])
 
-        searchToggleButton.setImage(UIImage(systemName: "magnifyingglass"), for: .normal)
+        searchToggleButton.setImage(UIImage(systemName: "magnifyingglass", withConfiguration: toolbarSymbol), for: .normal)
+        searchToggleButton.tintColor = .secondaryLabel
         searchToggleButton.accessibilityIdentifier = "trove.view.search-button"
         searchToggleButton.accessibilityLabel = "Search"
 
-        searchActivePillButton.setImage(UIImage(systemName: "magnifyingglass"), for: .normal)
-        searchActivePillButton.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
+        let pillSearchSymbol = UIImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
+        searchActivePillButton.setImage(UIImage(systemName: "magnifyingglass", withConfiguration: pillSearchSymbol), for: .normal)
+        searchActivePillButton.tintColor = .tintColor
+        searchActivePillButton.setTitleColor(.tintColor, for: .normal)
+        searchActivePillButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
         searchActivePillButton.titleLabel?.lineBreakMode = .byTruncatingTail
-        searchActivePillButton.layer.cornerRadius = 10
-        searchActivePillButton.backgroundColor = UIColor.tintColor.withAlphaComponent(0.14)
+        searchActivePillButton.backgroundColor = .clear
         searchActivePillButton.isHidden = true
         searchActivePillButton.accessibilityIdentifier = "trove.view.search-active-pill"
 
         searchField.placeholder = "Search…"
-        searchField.borderStyle = .roundedRect
-        searchField.font = .systemFont(ofSize: 12)
+        searchField.borderStyle = .none
+        searchField.backgroundColor = .clear
+        searchField.font = .systemFont(ofSize: 12.5)
         searchField.returnKeyType = .search
-        searchField.clearButtonMode = .whileEditing
+        searchField.clearButtonMode = .never
         searchField.isHidden = true
         searchField.accessibilityIdentifier = "trove.view.search-input"
+        let searchIconContainer = UIView(frame: CGRect(x: 0, y: 0, width: 26, height: 18))
+        let searchIcon = UIImageView(image: UIImage(systemName: "magnifyingglass", withConfiguration: pillSearchSymbol))
+        searchIcon.tintColor = .secondaryLabel
+        searchIcon.contentMode = .scaleAspectFit
+        searchIcon.frame = CGRect(x: 8, y: 2, width: 14, height: 14)
+        searchIconContainer.addSubview(searchIcon)
+        searchField.leftView = searchIconContainer
+        searchField.leftViewMode = .always
+        searchField.addTarget(self, action: #selector(handleSearchFieldFocusChanged), for: .editingDidBegin)
+        searchField.addTarget(self, action: #selector(handleSearchFieldFocusChanged), for: .editingDidEnd)
         #if TROVE_UI_SMOKE
         // Keep the typed fixture query intact when Catalyst commits edits on focus loss.
         searchField.autocapitalizationType = .none
@@ -118,28 +148,33 @@ final class ViewPaneToolbar: UIView {
         searchField.spellCheckingType = .no
         #endif
 
-        searchExitButton.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
+        let exitSymbol = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+        searchExitButton.setImage(UIImage(systemName: "xmark.circle.fill", withConfiguration: exitSymbol), for: .normal)
         searchExitButton.accessibilityLabel = "Exit Search"
         searchExitButton.tintColor = .secondaryLabel
         searchExitButton.isHidden = true
         searchExitButton.accessibilityIdentifier = "trove.view.search-exit"
 
-        rerandomizeButton.setImage(UIImage(systemName: "shuffle"), for: .normal)
+        rerandomizeButton.setImage(UIImage(systemName: "shuffle", withConfiguration: toolbarSymbol), for: .normal)
+        rerandomizeButton.tintColor = .secondaryLabel
         rerandomizeButton.isHidden = true
         rerandomizeButton.accessibilityIdentifier = "trove.view.rerandomize"
         rerandomizeButton.accessibilityLabel = "Re-randomize"
 
-        editViewButton.setImage(UIImage(systemName: "slider.horizontal.3"), for: .normal)
+        editViewButton.setImage(UIImage(systemName: "slider.horizontal.3", withConfiguration: toolbarSymbol), for: .normal)
+        editViewButton.tintColor = .secondaryLabel
         editViewButton.accessibilityLabel = "Edit View"
         editViewButton.accessibilityIdentifier = "trove.view.edit-view"
 
-        saveAsButton.setImage(UIImage(systemName: "doc.badge.plus"), for: .normal)
+        saveAsButton.setImage(UIImage(systemName: "doc.badge.plus", withConfiguration: toolbarSymbol), for: .normal)
+        saveAsButton.tintColor = .secondaryLabel
         saveAsButton.accessibilityLabel = "Save As"
         saveAsButton.accessibilityIdentifier = "trove.view.save-as"
 
-        refreshPillButton.titleLabel?.font = .systemFont(ofSize: 11, weight: .semibold)
-        refreshPillButton.layer.cornerRadius = 10
-        refreshPillButton.backgroundColor = UIColor.tintColor.withAlphaComponent(0.16)
+        refreshPillButton.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        refreshPillButton.layer.cornerRadius = 15
+        refreshPillButton.layer.cornerCurve = .continuous
+        refreshPillButton.backgroundColor = UIColor.tintColor.withAlphaComponent(0.14)
         refreshPillButton.isHidden = true
         refreshPillButton.accessibilityIdentifier = "trove.view.refresh-pill"
 
@@ -156,7 +191,8 @@ final class ViewPaneToolbar: UIView {
         connectionBadgeButton.accessibilityHint = "Opens connection settings"
         connectionBadgeButton.accessibilityIdentifier = "trove.view.connection-badge"
 
-        inspectorToggleButton.setImage(UIImage(systemName: "sidebar.right"), for: .normal)
+        inspectorToggleButton.setImage(UIImage(systemName: "sidebar.right", withConfiguration: toolbarSymbol), for: .normal)
+        inspectorToggleButton.tintColor = .secondaryLabel
         inspectorToggleButton.accessibilityLabel = "Toggle Inspector"
         inspectorToggleButton.accessibilityIdentifier = "trove.view.inspector-toggle"
 
@@ -168,6 +204,38 @@ final class ViewPaneToolbar: UIView {
                         searchActivePillButton, searchField, searchExitButton, rerandomizeButton,
                         refreshPillButton, editViewButton, saveAsButton, connectionBadgeButton, inspectorToggleButton] {
             addSubview(control)
+        }
+    }
+
+    @objc private func handleSearchFieldFocusChanged() {
+        updateSearchCapsuleAppearance()
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        updateSearchCapsuleAppearance()
+    }
+
+    private func updateSearchCapsuleAppearance() {
+        let searching = !searchExitButton.isHidden
+        searchCapsuleBackground.isHidden = !searching
+        guard searching else { return }
+        searchCapsuleBackground.layer.cornerRadius = searchCapsuleBackground.bounds.height > 0
+            ? searchCapsuleBackground.bounds.height / 2
+            : 16
+        if !searchField.isHidden {
+            let focused = searchField.isFirstResponder
+            searchCapsuleBackground.backgroundColor = focused ? .secondarySystemBackground : .tertiarySystemFill
+            searchCapsuleBackground.layer.borderWidth = focused ? 1.5 : 1.0
+            searchCapsuleBackground.layer.borderColor = focused
+                ? UIColor.tintColor.withAlphaComponent(0.75).cgColor
+                : UIColor.separator.withAlphaComponent(0.7).cgColor
+            searchExitButton.tintColor = .secondaryLabel
+        } else {
+            searchCapsuleBackground.backgroundColor = UIColor.tintColor.withAlphaComponent(0.14)
+            searchCapsuleBackground.layer.borderWidth = 1.0
+            searchCapsuleBackground.layer.borderColor = UIColor.tintColor.withAlphaComponent(0.32).cgColor
+            searchExitButton.tintColor = .tintColor
         }
     }
 
@@ -239,6 +307,7 @@ final class ViewPaneToolbar: UIView {
         } else {
             refreshPillButton.isHidden = true
         }
+        updateSearchCapsuleAppearance()
         invalidateRows()
     }
 
@@ -254,6 +323,7 @@ final class ViewPaneToolbar: UIView {
         searchActivePillButton.isHidden = true
         searchField.isHidden = false
         searchExitButton.isHidden = false
+        updateSearchCapsuleAppearance()
         invalidateRows()
     }
 
@@ -275,18 +345,30 @@ final class ViewPaneToolbar: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         updateRowCount(arrangeControls(applyFrames: true))
+        let hairlineHeight = 1.0 / max(1.0, traitCollection.displayScale)
+        bottomHairline.frame = CGRect(
+            x: 0,
+            y: bounds.height - hairlineHeight,
+            width: bounds.width,
+            height: hairlineHeight
+        )
+        bringSubviewToFront(bottomHairline)
+        updateSearchCapsuleAppearance()
     }
 
     private func arrangeControls(applyFrames: Bool) -> Int {
-        let available = bounds.width - 16
+        let horizontalPadding: CGFloat = 10
+        let available = bounds.width - horizontalPadding * 2
         guard available > 0 else { return 1 }
-        let gap: CGFloat = 4
+        let gap: CGFloat = 6
         let button: CGFloat = 32
+        let controlHeight: CGFloat = 32
+        let verticalInset: CGFloat = (Self.rowHeight - controlHeight) / 2
         let titleMinimum = min(max(120, ceil(titleLabel.intrinsicContentSize.width)), available * 0.4)
         let badgeWidth = min(available, max(44, ceil(connectionBadgeButton.intrinsicContentSize.width) + 8))
         let actions = [rerandomizeButton, refreshPillButton, editViewButton, saveAsButton, inspectorToggleButton]
             .filter { !$0.isHidden }
-        let actionWidths = actions.map { $0 === refreshPillButton ? max(button, ceil($0.intrinsicContentSize.width)) : button }
+        let actionWidths = actions.map { $0 === refreshPillButton ? max(button, ceil($0.intrinsicContentSize.width) + 8) : button }
         let actionsWidth = actionWidths.reduce(0, +) + CGFloat(actions.count) * gap
         let segmentWidth = max(156, ceil(layoutSegmented.intrinsicContentSize.width))
         let compact = collapsed || segmentWidth + actionsWidth + gap + button > available
@@ -299,7 +381,8 @@ final class ViewPaneToolbar: UIView {
         let searching = !searchExitButton.isHidden
         let spare = available - titleMinimum - toolsWidth - badgeWidth - button - 4 * gap
         let fieldWidth = min(240, max(140, spare))
-        let searchWidth: CGFloat = searching ? fieldWidth + gap + button : button
+        // Place the search input/pill flush against the exit button inside one unified capsule.
+        let searchWidth: CGFloat = searching ? fieldWidth + button : button
         let singleRow = titleMinimum + toolsWidth + badgeWidth + searchWidth + 3 * gap <= available
         let separateBadge = badgeWidth + gap + titleMinimum > available
         let separateSearch = toolsWidth + gap + searchWidth > available
@@ -308,12 +391,17 @@ final class ViewPaneToolbar: UIView {
         // The title takes spare space. Only whole groups wrap, never individual segments.
         var row = 0
         var x: CGFloat = 0
-        func place(_ control: UIView, _ width: CGFloat) {
+        func place(_ control: UIView, _ width: CGFloat, trailingGap: CGFloat = gap) {
             if applyFrames {
                 let leading = effectiveUserInterfaceLayoutDirection == .rightToLeft ? available - x - width : x
-                control.frame = CGRect(x: 8 + leading, y: CGFloat(row) * Self.rowHeight + 2, width: width, height: 32)
+                control.frame = CGRect(
+                    x: horizontalPadding + leading,
+                    y: CGFloat(row) * Self.rowHeight + verticalInset,
+                    width: width,
+                    height: controlHeight
+                )
             }
-            x += width + gap
+            x += width + trailingGap
         }
         func nextRow() {
             row += 1
@@ -321,11 +409,18 @@ final class ViewPaneToolbar: UIView {
         }
         func placeSearch() {
             if searching {
-                let width = separateSearch ? min(240, available - gap - button) : fieldWidth
-                place(searchField.isHidden ? searchActivePillButton : searchField, width)
+                let width = separateSearch ? min(240, available - button) : fieldWidth
+                let inputView: UIView = searchField.isHidden ? searchActivePillButton : searchField
+                place(inputView, width, trailingGap: 0)
                 place(searchExitButton, button)
+                if applyFrames {
+                    searchCapsuleBackground.frame = inputView.frame.union(searchExitButton.frame)
+                }
             } else {
                 place(searchToggleButton, button)
+                if applyFrames {
+                    searchCapsuleBackground.frame = .zero
+                }
             }
         }
         if singleRow {
@@ -3654,6 +3749,7 @@ final class CompactListRowCell: UICollectionViewCell {
         prepareLabels(Geometry(compact: false, widths: widths, actions: actionButtons.count))
         for (col, label) in zip(columnsLayout.visibleColumns, labels) {
             let isTitle = ListColumnWidthFitter.isTitleFieldKey(col.fieldKey)
+            let isRatingColumn = col.fieldKey.hasSuffix(".rating100") || col.fieldKey == "rating"
             label.font = isTitle ? .systemFont(ofSize: 13, weight: .medium) : .systemFont(ofSize: 12)
             label.textColor = isTitle ? .label : .secondaryLabel
             label.lineBreakMode = .byTruncatingTail
@@ -3670,6 +3766,15 @@ final class CompactListRowCell: UICollectionViewCell {
                 #endif
             } else if let fv = row.fieldValue(for: col.fieldKey) {
                 label.text = "  " + fv.value.formattedShort
+                if isRatingColumn {
+                    if case let .rating100(score) = fv.value, score > 0 {
+                        label.textColor = InspectorViewController.warmGoldStarColor
+                    } else if case .empty = fv.value {
+                        label.textColor = .tertiaryLabel
+                    }
+                } else if case .empty = fv.value {
+                    label.textColor = .tertiaryLabel
+                }
                 label.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
             } else if (col.fieldKey == "work.source" || col.fieldKey == "work.sourceProvider"),
                       let sub = row.subtitle, !sub.isEmpty
@@ -3678,6 +3783,7 @@ final class CompactListRowCell: UICollectionViewCell {
                 label.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
             } else {
                 label.text = "  —"
+                label.textColor = .tertiaryLabel
                 label.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
             }
         }
@@ -3713,9 +3819,10 @@ final class CompactListRowCell: UICollectionViewCell {
             let input = action.input?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let title = Self.labelForRowAction(action.key, input: input)
             if index == reusableButtons.count {
-                var config = UIButton.Configuration.tinted()
+                var config = UIButton.Configuration.plain()
                 config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6)
                 config.cornerStyle = .capsule
+                config.background.backgroundColor = .tertiarySystemFill
                 config.title = title
                 config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
                     var attrs = incoming
@@ -3729,7 +3836,22 @@ final class CompactListRowCell: UICollectionViewCell {
                 reusableButtons.append(button)
             }
             let btn = reusableButtons[index]
-            if btn.configuration?.title != title { btn.configuration?.title = title }
+            let isRateAction = action.key == "work.rate" || action.key == "rate_work"
+            let actionForeground: UIColor = isRateAction ? InspectorViewController.warmGoldStarColor : .secondaryLabel
+            if var config = btn.configuration {
+                var changed = false
+                if config.title != title {
+                    config.title = title
+                    changed = true
+                }
+                if config.baseForegroundColor != actionForeground {
+                    config.baseForegroundColor = actionForeground
+                    changed = true
+                }
+                if changed { btn.configuration = config }
+            }
+            btn.tintColor = actionForeground
+            btn.accessibilityLabel = Self.accessibilityLabelForRowAction(action.key, input: input)
             // Reuse the control, but keep each menu bound to its original row even if
             // a presented menu outlives that row's cell.
             if btn.allControlEvents.contains(.touchUpInside) {
@@ -3787,8 +3909,38 @@ final class CompactListRowCell: UICollectionViewCell {
             return "★"
         case "work.clearRating", "work.clear_rating":
             return "Clear"
+        case "subscription.runNow":
+            return "Run"
+        case "subscription.toggleEnabled":
+            return "Toggle"
+        case "subscription.syncPaid":
+            return "Sync"
+        case "job.viewResults":
+            return "Results"
+        case "job.pause":
+            return "Pause"
+        case "job.resume":
+            return "Resume"
+        case "job.cancel":
+            return "Cancel"
+        case "job.retry":
+            return "Retry"
         default:
-            return key.split(separator: ".").last.map { String($0).capitalized } ?? key
+            return InspectorViewController.humanLabel(forFieldKey: key)
+        }
+    }
+
+    private static func accessibilityLabelForRowAction(_ key: String, input: String) -> String {
+        switch key {
+        case "work.rate", "rate_work":
+            if let stars = Int(input), (1...5).contains(stars) {
+                return "Rate \(stars) stars"
+            }
+            return "Rate"
+        case "work.clearRating", "work.clear_rating":
+            return "Clear Rating"
+        default:
+            return labelForRowAction(key, input: input)
         }
     }
 }
