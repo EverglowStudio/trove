@@ -290,21 +290,18 @@ impl HttpFeed {
         }
         let response = request.send().await.map_err(network)?;
         let headers = response.headers();
-        let actual = headers
-            .get(header::ETAG)
-            .and_then(|v| v.to_str().ok())
+        let single = |key| {
+            let mut values = headers.get_all(key).iter();
+            let value = values.next()?.to_str().ok()?;
+            values.next().is_none().then_some(value)
+        };
+        let actual = single(header::ETAG)
+            .filter(|tag| trove_core::library::media::is_strong_media_etag(tag))
             .ok_or(Error::Evidence("missing strong validator"))?;
         if response.status() != 206
             || headers.contains_key(header::CONTENT_ENCODING)
-            || headers
-                .get(header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                != Some(&format!("bytes {start}-{end}/{}", e.length))
+            || single(header::CONTENT_RANGE) != Some(&format!("bytes {start}-{end}/{}", e.length))
             || response.content_length() != Some(end - start + 1)
-            || actual.len() < 3
-            || !actual.starts_with('"')
-            || !actual.ends_with('"')
-            || actual[1..actual.len() - 1].contains('"')
             || tag.is_some_and(|t| t != actual)
         {
             return Err(Error::Evidence("enclosure range or revision changed"));

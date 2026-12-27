@@ -294,3 +294,69 @@ async fn manual_submission(interrupted: bool) {
     drop(schedule);
     f.close().await;
 }
+
+#[tokio::test]
+async fn rss_ambiguous_probe_cannot_create_a_download_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open(dir.path()).await;
+    let (schedule, _) = fixture.subscribe().await;
+    let stop = CancellationToken::new();
+    for headers in [
+        "ETag: \"a\"\r\nETag: \"b\"",
+        "ETag: \"not a tag\"",
+        "ETag: \"a\"\r\nContent-Range: bytes 1-4096/8192",
+    ] {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let feed = HttpFeed::new(
+            &schedule,
+            "fixture",
+            format!("{origin}/feed").parse().unwrap(),
+            dir.path().to_owned(),
+            VideoProbe::Portable,
+        )
+        .unwrap();
+        let serve = async {
+            let rss = format!(
+                r#"<rss><channel><item><guid>r1</guid><title>Series S01E04 [1080p][CHS]</title><enclosure type="video/mp4" length="8192" url="{origin}/file.mp4"/></item></channel></rss>"#
+            );
+            for path in ["/feed", "/file.mp4"] {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                    assert!(request.len() < 16384);
+                }
+                assert!(request.starts_with(format!("GET {path} ").as_bytes()));
+                if path == "/feed" {
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rss}",rss.len()).as_bytes()).await.unwrap();
+                } else {
+                    let mut response=format!("HTTP/1.1 206 Partial Content\r\nContent-Length: 4096\r\nContent-Range: bytes 0-4095/8192\r\n{headers}\r\nConnection: close\r\n\r\n").into_bytes();
+                    response.extend_from_slice(b"\0\0\0\x18ftyp");
+                    response.resize(response.len() + 4088, 0);
+                    socket.write_all(&response).await.unwrap();
+                }
+            }
+            // Close the listener so an unexpected second range fails immediately.
+            drop(server);
+        };
+        let run = async {
+            let entries = feed.poll(&schedule, &stop).await.unwrap();
+            let release =
+                EpisodeMatch::from_release_name("Series", None, &entries[0].title).unwrap();
+            Box::pin(feed.download(&schedule, &entries[0], &release, &stop)).await
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(run, serve)
+        })
+        .await
+        .unwrap();
+        assert!(
+            schedule.pending().await.unwrap().is_empty(),
+            "ambiguous probe created a claim"
+        );
+        assert!(matches!(result, Err(Error::Evidence(_))), "{result:?}");
+    }
+    drop(schedule);
+    fixture.close().await;
+}

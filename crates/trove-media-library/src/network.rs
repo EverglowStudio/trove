@@ -428,14 +428,7 @@ impl Transport {
         }
         let version = probe
             .revision
-            .filter(|v| {
-                (3..=512).contains(&v.len())
-                    && v.starts_with('"')
-                    && v.ends_with('"')
-                    && v[1..v.len() - 1]
-                        .bytes()
-                        .all(|b| b > 32 && b != b'"' && b != 127)
-            })
+            .filter(|tag| trove_core::library::media::is_strong_media_etag(tag))
             .ok_or(Error::Unversioned)?;
         Ok((size, version))
     }

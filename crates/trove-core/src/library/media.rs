@@ -29,6 +29,17 @@ const CURRENT: &str = "trove:playback_current";
 const CLIP_KEY: &str = "trove:playback_clip";
 const CHECKPOINT: &str = "trove:playback_checkpoint";
 
+/// Media revisions must be a single, nonempty strong HTTP entity tag that
+/// both the listing client and a conditional range reader can represent.
+pub fn is_strong_media_etag(tag: &str) -> bool {
+    (3..=512).contains(&tag.len())
+        && tag.starts_with('"')
+        && tag.ends_with('"')
+        && tag.as_bytes()[1..tag.len() - 1]
+            .iter()
+            .all(|&byte| byte.is_ascii_graphic() && byte != b'"')
+}
+
 /// Stable public identifiers. Instance is the catalog namespace, including
 /// instance/account scope where necessary. No resolver URLs or credentials.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
