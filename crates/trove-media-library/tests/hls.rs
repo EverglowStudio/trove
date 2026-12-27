@@ -69,6 +69,12 @@ fn samples_at(kinds: &[&str], pixels: usize) -> Samples {
             ["0", "6"].map(|at| reference(&input, at, pixels)),
         );
         for &kind in kinds {
+            if kind == "mp4" {
+                let data = std::fs::read(&input).unwrap();
+                let etag = format!("\"{}\"", blake3::hash(&data));
+                objects.insert(format!("/mp4/{id}.mp4"), Object { etag, data });
+                continue;
+            }
             let ext = if kind == "mpegts" { "ts" } else { "m4s" };
             let dir = temp.path().join(format!("{id}-{kind}"));
             std::fs::create_dir(&dir).unwrap();
@@ -153,13 +159,18 @@ async fn serve_with_rtt(
     let metrics = Arc::new(Counters::default());
     let counters = metrics.clone();
     let mut items = vec![];
-    for kind in ["mpegts", "fmp4"] {
+    for kind in ["mpegts", "fmp4", "mp4"] {
         for id in ["e1", "e2"] {
-            if !objects.contains_key(&format!("/{kind}/{id}/index.m3u8")) {
+            let file = if kind == "mp4" {
+                format!("/mp4/{id}.mp4")
+            } else {
+                format!("/{kind}/{id}/index.m3u8")
+            };
+            if !objects.contains_key(&file) {
                 continue;
             }
             items.push(json!({"id":format!("{kind}-{id}"),"name":id,"work":"show",
-                "file":format!("/{kind}/{id}/index.m3u8"),
+                "file":file,
                 "comments":format!("/{id}.xml"),"subs":format!("/{id}.srt")}));
         }
     }
@@ -415,14 +426,22 @@ async fn hls_transport_parity() {
 #[ignore = "requires the generated media fixtures"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hls_presenter_seek() {
+    const HLS: &[&str] = &["mpegts", "fmp4"];
     if let Ok(value) = std::env::var("TROVE_HLS_RTT_ROUNDS") {
         let rounds = value.parse().unwrap();
         assert!(matches!(rounds, 1 | 5 | 30));
-        for ms in [10, 80] {
-            presenter(Duration::from_millis(ms), rounds).await;
+        let (size, kinds, delays): (_, &'static [&str], &[u64]) =
+            match std::env::var("TROVE_MEDIA_RTT_PROFILE").as_deref() {
+                Err(_) | Ok("hls-hd") => ((1920, 1080), HLS, &[10, 80]),
+                Ok("mp4-hd") => ((1920, 1080), &["mp4"], &[10, 80]),
+                Ok("uhd") => ((3840, 2160), &["mp4", "mpegts", "fmp4"], &[10]),
+                _ => panic!("unknown fixture profile"),
+            };
+        for &ms in delays {
+            presenter(Duration::from_millis(ms), rounds, size, kinds).await;
         }
     } else {
-        presenter(Duration::ZERO, 1).await;
+        presenter(Duration::ZERO, 1, (640, 360), HLS).await;
     }
 }
 
@@ -431,27 +450,21 @@ fn distribution(samples: &mut [u128]) -> [u128; 3] {
     [50, 95, 100].map(|p| samples[(samples.len() * p).div_ceil(100) - 1])
 }
 
-async fn presenter(rtt: Duration, rounds: usize) {
+async fn presenter(rtt: Duration, rounds: usize, size_px: (u32, u32), kinds: &'static [&str]) {
     use std::time::Instant;
     use tokio::time::{sleep, timeout};
     use weft_liberika::live::{Player, Sidecars};
     use weft_media::{MediaCommand, MediaPhase};
 
-    let size_px = if rtt.is_zero() {
-        (640, 360)
-    } else {
-        (1920, 1080)
-    };
-    let Samples { objects, .. } = tokio::task::spawn_blocking(move || {
-        samples_at(&["mpegts", "fmp4"], (size_px.0 * size_px.1) as usize)
-    })
-    .await
-    .unwrap();
+    let Samples { objects, .. } =
+        tokio::task::spawn_blocking(move || samples_at(kinds, (size_px.0 * size_px.1) as usize))
+            .await
+            .unwrap();
     let traffic = Arc::new(Traffic::default());
     let server = serve_with_rtt(objects, rtt, traffic.clone()).await;
     let source = server.approve(Package::parse(&template(&server.base, false), None).unwrap());
     let page = source.catalog("", None).await.unwrap();
-    assert_eq!(page.items.len(), 4);
+    assert_eq!(page.items.len(), kinds.len() * 2);
     for entry in page.items {
         let mut starts = Vec::new();
         let mut seeks = Vec::new();
@@ -468,7 +481,13 @@ async fn presenter(rtt: Duration, rounds: usize) {
             let open_us = begin.elapsed().as_micros();
             let size = session.snapshot().source.size;
             let probes = traffic.probes.swap(0, Ordering::SeqCst);
-            assert_eq!(probes, if entry.key.starts_with("fmp4-") { 8 } else { 7 });
+            let expected = match entry.key.split_once('-').unwrap().0 {
+                "mp4" => 1,
+                "fmp4" => 8,
+                "mpegts" => 7,
+                _ => unreachable!(),
+            };
+            assert_eq!(probes, expected);
             let player = Player::attach(
                 session.clone(),
                 size_px.0,
