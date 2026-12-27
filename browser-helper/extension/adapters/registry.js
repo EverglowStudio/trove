@@ -683,6 +683,15 @@ export function sanitizeCaptureDescriptor(raw, defaults = {}) {
     items
   };
   if (preferredViewMode) descriptor.preferredViewMode = preferredViewMode;
+  // One gallery option can represent more pages than fit in the picker.
+  // Preserve its display scope only when the option survived sanitization.
+  if (viewKind === "gallery" && workExternalId && raw.fullGalleryItemId === workExternalId
+      && !observedSnapshot && typeof raw.buildCapture === "function"
+      && items.filter((item) => item.id === workExternalId).length === 1) {
+    descriptor.fullGalleryItemId = workExternalId;
+    const total = positiveInt(raw.totalPageCount);
+    if (total && total >= items.length - 1) descriptor.totalPageCount = total;
+  }
   if (raw.route_mode === "direct") descriptor.route_mode = "direct";
   if (author) descriptor.author = author;
   if (relay) descriptor.relay = relay;

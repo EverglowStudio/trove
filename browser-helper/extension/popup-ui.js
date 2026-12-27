@@ -2543,9 +2543,18 @@ export function initUnifiedUi({
     return [...currentItems];
   }
 
+  function wholeGalleryLabel(chosen) {
+    const id = currentDescriptor?.fullGalleryItemId;
+    if (!id || !chosen.some((item) => item.id === id)) return null;
+    const pages = currentDescriptor.totalPageCount;
+    return pages ? `整本（${pages} 页）` : "整本";
+  }
+
   function renderFooter() {
     const selectable = selectableItems();
-    const chosenCount = selectable.filter((item) => selectedIds.has(item.id)).length;
+    const chosen = selectable.filter((item) => selectedIds.has(item.id));
+    const chosenCount = chosen.length;
+    const whole = wholeGalleryLabel(chosen);
     const totalCount = currentItems.length;
     const inCatalogCount = currentItems.filter((item) => isItemInCatalog(item)).length;
     const directKind = currentDescriptor?.relay && totalCount
@@ -2557,12 +2566,17 @@ export function initUnifiedUi({
     }
     const summaryEl = el("capture-selection-summary");
     if (summaryEl) {
+      const inCatalog = inCatalogCount ? ` · ${inCatalogCount} 项已在库` : "";
       if (totalCount === 0) {
         summaryEl.textContent = "";
-      } else if (inCatalogCount > 0) {
-        summaryEl.textContent = `已选 ${chosenCount} / 总计 ${totalCount} · ${inCatalogCount} 项已在库`;
+      } else if (whole) {
+        const listed = selectable.filter((item) => !item.deepSearch && item.id !== currentDescriptor.fullGalleryItemId).length;
+        summaryEl.textContent = `已选${whole}${listed ? ` · 列出 ${listed} 页` : ""}${inCatalog}`;
+      } else if (currentDescriptor?.fullGalleryItemId && !chosen.some((item) => item.deepSearch)) {
+        const pages = currentDescriptor.totalPageCount;
+        summaryEl.textContent = `已选 ${chosenCount} 页${pages ? ` · 全书 ${pages} 页` : ""}${inCatalog}`;
       } else {
-        summaryEl.textContent = `已选 ${chosenCount} / 总计 ${totalCount}`;
+        summaryEl.textContent = `已选 ${chosenCount} / 总计 ${totalCount}${inCatalog}`;
       }
     }
     const toggleBtn = el("ui-toggle-all");
@@ -2584,7 +2598,7 @@ export function initUnifiedUi({
       const hasUnconfirmedCapture = unconfirmedOps.some((op) => op.action_kind === "submit_capture");
       importBtn.textContent = hasUnconfirmedCapture
         ? "核对未确认提交"
-        : `导入选中${directKind} (${chosenCount})`;
+        : whole ? `导入${whole}` : `导入选中${directKind} (${chosenCount})`;
       importBtn.disabled = submitting
         || (!hasUnconfirmedCapture && (chosenCount === 0 || !effectiveCaptureNodeId()));
     }
@@ -3379,6 +3393,7 @@ export function initUnifiedUi({
     click.selection = Math.round(performance.now() - click.start);
     const targetNodeId = effectiveCaptureNodeId();
     if (!chosen.length || !targetNodeId) return;
+    const whole = wholeGalleryLabel(chosen);
     submitting = true;
     renderFooter();
     try {
@@ -3553,7 +3568,8 @@ export function initUnifiedUi({
         }
       }
       if (!hitUnconfirmed && submittedCount > 0 && !lastErrorCode) {
-        if (feedback) feedback.textContent = `已提交 ${submittedCount} 项到 ${node?.label ?? targetNodeId}。`;
+        const scope = whole ?? ` ${submittedCount} 项`;
+        if (feedback) feedback.textContent = `已提交${scope}到 ${node?.label ?? targetNodeId}。`;
         await refreshBridgeState();
         if (uiPrefs.autoCollapseOnSubmit && !isSidePanelContext() && typeof win?.close === "function") {
           win.close();

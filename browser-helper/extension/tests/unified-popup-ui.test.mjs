@@ -331,6 +331,64 @@ test("evaluateClientSubscriptionEligibility enforces remote-only, provider route
   );
 });
 
+test("a whole gallery shows its page count independently of the bounded picker", async (t) => {
+  resetSiteAdapters();
+  t.after(() => resetSiteAdapters());
+  const url = "https://alpha.example/gallery";
+  const full = { id: "book", kind: "image", sourceKind: "api_spec", url };
+  const pages = Array.from({ length: 127 }, (_, i) => ({
+    ...full, id: `page-${i + 1}`, url: `${url}/${i + 1}`
+  }));
+  registerSiteAdapter({
+    id: "site-alpha", provider: "trove.site-alpha",
+    matchesUrl: (url) => url.hostname === "alpha.example",
+    extractCapture: () => ({
+      provider: "site-alpha", viewKind: "gallery", preferredViewMode: "grid",
+      workExternalId: full.id, fullGalleryItemId: full.id, totalPageCount: 1254,
+      items: [full, ...pages],
+      buildCapture: () => ({ capture_id: uuidv7(), provider: "site-alpha", media: [{ url }] })
+    })
+  });
+  const { doc, elements } = await createDomFromPopupHtml();
+  const state = sampleBridgeState();
+  const calls = [];
+  const api = {
+    tabs: { query: async () => [{ id: 91, url }] },
+    scripting: { executeScript: async () => [] },
+    runtime: {
+      onMessage: { addListener() {} },
+      async sendMessage({ type, action }) {
+        if (type === "bridge_snapshot") return { connected: true, state };
+        if (action?.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+        if (action?.kind === "submit_capture") {
+          calls.push(action.capture);
+          return { result: { type: "capture_submitted" } };
+        }
+        return {};
+      }
+    }
+  };
+  const ui = initUnifiedUi({ doc, api, win: { location: { search: "" } } });
+  await ui.ready;
+  const summary = elements.get("capture-selection-summary");
+  const submit = elements.get("ui-import-selected");
+  const tiles = elements.get("capture-items-list").children;
+  assert.equal(tiles.length, 128);
+  assert.equal(summary.textContent, "已选整本（1254 页） · 列出 127 页");
+  assert.equal(submit.textContent, "导入整本（1254 页）");
+  await tiles[0].emit("click");
+  assert.equal(summary.textContent, "已选 127 页 · 全书 1254 页");
+  assert.equal(submit.textContent, "导入选中 (127)");
+  await tiles[1].emit("click");
+  assert.equal(summary.textContent, "已选 126 页 · 全书 1254 页");
+  await tiles[0].emit("click");
+  assert.equal(submit.textContent, "导入整本（1254 页）");
+  await submit.emit("click");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].media, [{ url }]);
+  assert.match(elements.get("capture-feedback").textContent, /^已提交整本（1254 页）到 /);
+});
+
 test("unified popup/SidePanel UI supports synchronous sidePanel.open, 3 tabs, partial import, inline preview, tasks, and author subscription bar", async (t) => {
   t.after(() => resetSiteAdapters());
   resetSiteAdapters();

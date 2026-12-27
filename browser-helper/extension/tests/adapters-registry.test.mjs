@@ -194,6 +194,28 @@ test("extractCapture sanitizes and validates qualities, selected_quality_id, rel
   assert.equal(sanitizeCaptureDescriptor(null), null);
 });
 
+test("gallery counts require an unambiguous work option and a valid page count", () => {
+  const book = { id: "book", url: "https://alpha.example/book" };
+  const page = { id: "page", url: "https://alpha.example/page" };
+  const raw = {
+    viewKind: "gallery", workExternalId: book.id, fullGalleryItemId: book.id,
+    totalPageCount: 600, items: [book, page], buildCapture() {}
+  };
+  for (const patch of [
+    { items: [page] }, { items: [book, book] }, { fullGalleryItemId: page.id },
+    { viewKind: "generic" }, { buildCapture: undefined }
+  ]) {
+    const descriptor = sanitizeCaptureDescriptor({ ...raw, ...patch });
+    assert.equal(descriptor.fullGalleryItemId, undefined);
+    assert.equal(descriptor.totalPageCount, undefined);
+  }
+  for (const totalPageCount of [undefined, 0, -1, 1.5, "600", Infinity]) {
+    const descriptor = sanitizeCaptureDescriptor({ ...raw, totalPageCount });
+    assert.equal(descriptor.fullGalleryItemId, book.id);
+    assert.equal(descriptor.totalPageCount, undefined);
+  }
+});
+
 test("sanitizeCaptureDescriptor preserves Rust ObservedSnapshot work_snapshot_v1 fields intact while stripping secrets", () => {
   const snapshot = {
     schema: "work_snapshot_v1",
