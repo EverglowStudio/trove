@@ -123,6 +123,8 @@ pub(super) fn safe_url(url: &Url) -> bool {
             || (url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))))
 }
 
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
 impl HttpFeed {
     /// Host-supplied paths must be private to this runtime. The executable
     /// is a trusted absolute local path, never supplied by the feed.
@@ -155,7 +157,7 @@ impl HttpFeed {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(network)
     }

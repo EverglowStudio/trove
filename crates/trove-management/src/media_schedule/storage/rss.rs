@@ -27,7 +27,9 @@ use weft_core::CancellationToken;
 mod imports;
 pub use imports::{ImportCandidate, ImportState};
 
-pub const RSS_INTERVAL_MS: i64 = 15 * 60 * 1000;
+// Leave one full feed-response timeout inside the 15-minute discovery
+// budget. The manual import approval lifetime is independent of this timer.
+pub const RSS_INTERVAL_MS: i64 = 15 * 60 * 1000 - super::http::REQUEST_TIMEOUT.as_millis() as i64;
 const CALENDAR_LIMIT: usize = 256;
 pub(super) const SOURCE: &str = "media-rss";
 

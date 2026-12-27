@@ -178,7 +178,11 @@ impl HttpFeed {
                     return Err(Error::Disabled);
                 }
                 Ok(Duration::from_secs(
-                    item.subscription.config.interval_secs.clamp(1, 900) as u64,
+                    item.subscription
+                        .config
+                        .interval_secs
+                        .clamp(1, (super::rss::RSS_INTERVAL_MS / 1000) as u32)
+                        as u64,
                 ))
             })
             .await?;

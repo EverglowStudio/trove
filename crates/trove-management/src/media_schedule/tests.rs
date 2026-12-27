@@ -1529,7 +1529,10 @@ async fn rss_episode_requests_recheck_consent_and_enclosure_before_transfer() {
     schedule.set_rss_filters(None, None, false).await.unwrap();
     schedule.set_rss_imports(true).await.unwrap();
     let ticket = list().await.unwrap().pop().unwrap().ticket;
-    f.tick(RSS_INTERVAL_MS + 1);
+    // One shorter automatic interval must not invalidate a manual choice.
+    f.tick(RSS_INTERVAL_MS);
+    assert_eq!(list().await.unwrap().pop().unwrap().ticket, ticket);
+    f.tick(15 * 60 * 1000 - RSS_INTERVAL_MS + 1);
     assert!(matches!(
         schedule.request_episode(&ticket).await,
         Err(Error::Disabled)

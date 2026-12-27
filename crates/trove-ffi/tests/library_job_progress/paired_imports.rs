@@ -30,7 +30,7 @@ async fn serve(listener: TcpListener, data: Vec<u8>, discovery_only: bool) {
 }
 
 async fn serve_feed(listener: &TcpListener, data: &[u8], episodes: &[u32], requests: &[usize]) {
-    serve_series(listener, "Series", data, episodes, requests).await
+    serve_series(listener, "Series", data, episodes, requests, Duration::ZERO).await
 }
 
 async fn serve_series(
@@ -39,6 +39,7 @@ async fn serve_series(
     data: &[u8],
     episodes: &[u32],
     requests: &[usize],
+    feed_delay: Duration,
 ) {
     let addr = listener.local_addr().unwrap();
     let len = data.len();
@@ -59,6 +60,9 @@ async fn serve_series(
         let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
         if size == 0 {
             assert!(request.starts_with("get /feed "));
+            if !feed_delay.is_zero() {
+                tokio::time::sleep(feed_delay).await;
+            }
             connection
                 .write_all(
                     format!(

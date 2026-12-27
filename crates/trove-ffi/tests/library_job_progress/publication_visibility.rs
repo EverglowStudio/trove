@@ -155,6 +155,16 @@ async fn publication_to_four_item_replicas() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "15 real minutes, two generated episodes, ffprobe and 40 GiB free"]
 async fn automatic_discovery_with_an_idle_queue() {
+    measure_discovery(Duration::ZERO).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "15 real minutes, two generated episodes, ffprobe and 40 GiB free"]
+async fn automatic_discovery_with_upstream_delay() {
+    measure_discovery(Duration::from_secs(1)).await;
+}
+
+async fn measure_discovery(feed_delay: Duration) {
     let fixtures = support::env_path("TROVE_MEDIA_FIXTURES");
     let first = std::fs::read(fixtures.join("e1.mp4")).unwrap();
     let next = std::fs::read(fixtures.join("e2.mp4")).unwrap();
@@ -171,7 +181,7 @@ async fn automatic_discovery_with_an_idle_queue() {
         let visible = Instant::now();
         // Completion of the first media range proves that discovery and
         // release matching have already happened.
-        serve_feed(&listener, &next, &[2], &[0, 4096]).await;
+        serve_series(&listener, "Series", &next, &[2], &[0, 4096], feed_delay).await;
         let discovered = visible.elapsed();
         serve_feed(&listener, &next, &[2], &[next.len()]).await;
         (visible, discovered)
@@ -222,7 +232,8 @@ async fn automatic_discovery_with_an_idle_queue() {
     stage.close().unwrap();
     h.close().await;
     println!(
-        "automatic discovery_us={} published_us={}",
+        "automatic feed_delay_ms={} discovery_us={} published_us={}",
+        feed_delay.as_millis(),
         discovered.as_micros(),
         published.as_micros()
     );

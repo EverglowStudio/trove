@@ -73,7 +73,7 @@ async fn three_current_series_and_one_booking_survive_restart() {
                     vec![0]
                 };
                 let (_, report) = tokio::join!(
-                    serve_series(listener, name, bytes, rows, &sizes),
+                    serve_series(listener, name, bytes, rows, &sizes, Duration::ZERO),
                     Box::pin(feed.refresh_due_rss(stage.into(), probe.clone(), stop))
                 );
                 let report = report.unwrap();

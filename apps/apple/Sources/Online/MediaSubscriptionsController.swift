@@ -52,7 +52,7 @@ final class MediaSubscriptionsController: UITableViewController {
     }
 
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
-        "New feeds start paused. An automatic check downloads matching episodes every 15 minutes while Trove is active. Changing the scope stops automatic checks."
+        "New feeds start paused. An automatic check downloads matching episodes every 14 minutes while Trove is active. Changing the scope stops automatic checks."
     }
 
     override func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
@@ -145,7 +145,7 @@ final class MediaSubscriptionsController: UITableViewController {
             self?.calendar(row)
         })
         if case .paused = row.scope {} else {
-            let toggle = row.automatic ? "Stop automatic checks" : "Check and download every 15 minutes"
+            let toggle = row.automatic ? "Stop automatic checks" : "Check and download every 14 minutes"
             panel.addAction(UIAlertAction(title: toggle, style: .default) { [weak self] _ in
                 guard let self else { return }
                 Task {

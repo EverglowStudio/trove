@@ -8,6 +8,8 @@ use sea_orm::{
     sea_query::{Expr, ExprTrait, Query},
 };
 
+const CHOICE_TTL_MS: i64 = 15 * 60 * 1000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportState {
     Available,
@@ -139,7 +141,7 @@ impl HttpFeed {
                     request: None,
                     publication: None,
                 });
-            if choice.request.is_none() && now.saturating_sub(choice.seen_ms) > RSS_INTERVAL_MS {
+            if choice.request.is_none() && now.saturating_sub(choice.seen_ms) > CHOICE_TTL_MS {
                 choice.ticket = id();
             }
             choice.seen_ms = now;
@@ -203,7 +205,7 @@ impl Choice {
             ImportState::Pending
         } else if self.request == Some(Request::Failed) {
             ImportState::Failed
-        } else if now < self.seen_ms || now.saturating_sub(self.seen_ms) > RSS_INTERVAL_MS {
+        } else if now < self.seen_ms || now.saturating_sub(self.seen_ms) > CHOICE_TTL_MS {
             return Err(Error::Disabled);
         } else {
             ImportState::Available

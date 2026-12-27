@@ -555,7 +555,7 @@ async fn due_claim_uses_local_clock_freezes_baseline_and_survives_reopen() {
         check().await,
         Err(trove_management::Error::Disabled)
     ));
-    assert_eq!(RSS_INTERVAL_MS, 900_000);
+    assert_eq!(RSS_INTERVAL_MS, 840_000);
     let responder = tokio::spawn(async move {
         for number in [7, 8] {
             let (mut stream, _) = server.accept().await.unwrap();
@@ -604,8 +604,9 @@ async fn due_claim_uses_local_clock_freezes_baseline_and_survives_reopen() {
         number: 8
     }));
     let due = LocalRss::list(&store, "personal").await.unwrap()[0].next_poll_ms;
-    assert_eq!(due, Some(901_000));
-    clock.store(900_999, Ordering::SeqCst);
+    let deadline = 1_000 + RSS_INTERVAL_MS;
+    assert_eq!(due, Some(deadline));
+    clock.store(deadline - 1, Ordering::SeqCst);
     s.set_rss_automatic(true).await.unwrap();
     assert!(matches!(
         check().await,
@@ -613,7 +614,7 @@ async fn due_claim_uses_local_clock_freezes_baseline_and_survives_reopen() {
     ));
     s.set_rss_filters(Some(720), None, false).await.unwrap();
     let reopened = MediaSchedule::open(&store, "personal", &key).await.unwrap();
-    clock.store(901_000, Ordering::SeqCst);
+    clock.store(deadline, Ordering::SeqCst);
     let wake = tokio::sync::Notify::new();
     let run = LocalRss::run(&store, "personal", &stop, &wake, |id| {
         assert_eq!(id, key);
@@ -632,9 +633,9 @@ async fn due_claim_uses_local_clock_freezes_baseline_and_survives_reopen() {
         .unwrap();
     responder.await.unwrap();
     let rows = LocalRss::list(&store, "personal").await.unwrap();
-    assert_eq!(rows[0].next_poll_ms, Some(1_801_000));
+    assert_eq!(rows[0].next_poll_ms, Some(deadline + RSS_INTERVAL_MS));
     assert_eq!(rows[0].calendar.len(), 2);
-    assert_eq!(rows[0].calendar[0].first_seen_ms, 901_000);
+    assert_eq!(rows[0].calendar[0].first_seen_ms, deadline);
     assert_eq!(rows[0].calendar[0].published_at_ms, Some(60_000));
     assert_eq!(rows[0].calendar[1].published_at_ms, None);
     assert_eq!(rows[0].calendar[0].episode.number, 8);
