@@ -43,6 +43,24 @@ async fn observe(
     start.elapsed()
 }
 
+fn ffprobe() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("ffprobe"))
+        .find(|p| p.is_file())
+        .unwrap()
+}
+
+async fn approved_feed(h: &support::Harness) -> (TcpListener, MediaSchedule) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/feed", listener.local_addr().unwrap());
+    let store = &h.host.management().store;
+    let sub = LocalRss::approve(store, WORKSPACE, "Series".into(), url, RssScope::All)
+        .await
+        .unwrap();
+    let feed = MediaSchedule::open(store, WORKSPACE, &sub).await.unwrap();
+    (listener, feed)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the generated episodes, ffprobe and 40 GiB free"]
 async fn publication_to_four_item_replicas() {
@@ -51,10 +69,7 @@ async fn publication_to_four_item_replicas() {
     // A legal free box makes every episode a distinct CAS object.
     bytes.extend_from_slice(b"\0\0\0\x0cfree");
     let prefix = bytes.len();
-    let probe = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|d| d.join("ffprobe"))
-        .find(|p| p.is_file())
-        .unwrap();
+    let probe = ffprobe();
     let h = support::Harness::open().await;
     let authority = Library::local(h.host.files().owner(), WORKSPACE);
     authority.media().initialize().await.unwrap();
@@ -70,13 +85,7 @@ async fn publication_to_four_item_replicas() {
         pairs.push((pair, root));
         replicas.push(replica);
     }
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/feed", listener.local_addr().unwrap());
-    let store = &h.host.management().store;
-    let sub = LocalRss::approve(store, WORKSPACE, "Series".into(), url, RssScope::All)
-        .await
-        .unwrap();
-    let feed = MediaSchedule::open(store, WORKSPACE, &sub).await.unwrap();
+    let (listener, feed) = approved_feed(&h).await;
     let stage = tempfile::tempdir_in(h.temporary.path()).unwrap();
     let stop = CancellationToken::new();
     let mut samples = Vec::new();
@@ -139,4 +148,83 @@ async fn publication_to_four_item_replicas() {
         samples[99].as_micros()
     );
     assert!(samples[94] <= Duration::from_secs(5));
+}
+
+/// Publish once to put the real NAS loop on its regular deadline. Announce a
+/// new episode as soon as the queue is idle, without waking or advancing time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "15 real minutes, two generated episodes, ffprobe and 40 GiB free"]
+async fn automatic_discovery_with_an_idle_queue() {
+    let fixtures = support::env_path("TROVE_MEDIA_FIXTURES");
+    let first = std::fs::read(fixtures.join("e1.mp4")).unwrap();
+    let next = std::fs::read(fixtures.join("e2.mp4")).unwrap();
+    let h = support::Harness::open().await;
+    let stage = tempfile::tempdir_in(h.temporary.path()).unwrap();
+    let (listener, feed) = approved_feed(&h).await;
+    feed.set_rss_automatic(true).await.unwrap();
+    let store = &h.host.management().store;
+    let stop = CancellationToken::new();
+    let ready = tokio::sync::Notify::new();
+    let upstream = async {
+        serve_feed(&listener, &first, &[1], &[0, 4096, first.len()]).await;
+        ready.notified().await;
+        let visible = Instant::now();
+        // Completion of the first media range proves that discovery and
+        // release matching have already happened.
+        serve_feed(&listener, &next, &[2], &[0, 4096]).await;
+        let discovered = visible.elapsed();
+        serve_feed(&listener, &next, &[2], &[next.len()]).await;
+        (visible, discovered)
+    };
+    let mut calls = 0;
+    let start = Instant::now();
+    let driver = LocalRss::run_nas(store, WORKSPACE, &stop, |_, ticket| {
+        assert!(ticket.is_none());
+        calls += 1;
+        let number = calls;
+        let feed = &feed;
+        let stop = &stop;
+        let ready = &ready;
+        let root = stage.path();
+        async move {
+            let report = Box::pin(feed.refresh_due_rss(root.into(), ffprobe(), stop))
+                .await
+                .unwrap();
+            assert!(report.failed.is_empty(), "{report:?}");
+            assert_eq!(report.published.len(), 1);
+            println!(
+                "automatic episode={number} elapsed_ms={}",
+                start.elapsed().as_millis()
+            );
+            match number {
+                1 => ready.notify_one(),
+                2 => stop.cancel(),
+                _ => panic!("unexpected poll"),
+            }
+        }
+    });
+    let ((visible, discovered), status) = timeout(Duration::from_secs(960), async {
+        tokio::join!(upstream, Box::pin(driver))
+    })
+    .await
+    .unwrap();
+    status.unwrap();
+    let published = visible.elapsed();
+    assert_eq!(calls, 2);
+    let media = Library::local(h.host.files().owner(), WORKSPACE);
+    let (rows, next) = media.media().filed_clips(String::new()).await.unwrap();
+    assert!(next.is_none());
+    assert_eq!(rows.len(), 2);
+    let mut episodes: Vec<_> = rows.into_iter().map(|clip| clip.episode).collect();
+    episodes.sort_unstable();
+    assert_eq!(episodes, ["1", "2"]);
+    drop((media, feed));
+    stage.close().unwrap();
+    h.close().await;
+    println!(
+        "automatic discovery_us={} published_us={}",
+        discovered.as_micros(),
+        published.as_micros()
+    );
+    assert!(discovered <= Duration::from_secs(900));
 }
