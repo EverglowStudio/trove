@@ -13,6 +13,8 @@ use trove_ffi::{
 use trove_management::media_schedule::{ImportState, LocalRss, MediaSchedule, RssScope};
 use weft_core::CancellationToken;
 
+#[path = "season_schedule.rs"]
+mod seasons;
 #[path = "publication_visibility.rs"]
 mod visibility;
 
@@ -28,13 +30,23 @@ async fn serve(listener: TcpListener, data: Vec<u8>, discovery_only: bool) {
 }
 
 async fn serve_feed(listener: &TcpListener, data: &[u8], episodes: &[u32], requests: &[usize]) {
+    serve_series(listener, "Series", data, episodes, requests).await
+}
+
+async fn serve_series(
+    listener: &TcpListener,
+    title: &str,
+    data: &[u8],
+    episodes: &[u32],
+    requests: &[usize],
+) {
     let addr = listener.local_addr().unwrap();
     let len = data.len();
     let mut body = "<rss><channel>".to_string();
     for &number in episodes {
         let season = (number - 1) / 35 + 1;
         let episode = (number - 1) % 35 + 1;
-        body.push_str(&format!(r#"<item><guid>e{number}</guid><title>Series S{season:02}E{episode:02} [1080p]</title><enclosure type="video/mp4" length="{len}" url="http://{addr}/e{number}"/></item>"#));
+        body.push_str(&format!(r#"<item><guid>e{number}</guid><title>{title} S{season:02}E{episode:02} [1080p]</title><enclosure type="video/mp4" length="{len}" url="http://{addr}/e{number}"/></item>"#));
     }
     body.push_str("</channel></rss>");
     for &size in requests {
