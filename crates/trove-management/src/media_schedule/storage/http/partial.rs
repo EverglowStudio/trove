@@ -150,7 +150,7 @@ impl Stream {
             hashes.read_exact(&mut expected)?;
             if buf
                 .chunks(CHUNK_SIZE)
-                .zip(expected.chunks_exact(32))
+                .zip(expected.as_chunks::<32>().0)
                 .all(|(chunk, digest)| blake3::hash(chunk).as_bytes() == digest)
             {
                 self.space(len as u64)?;
@@ -184,7 +184,7 @@ impl Stream {
             })
             .map_err(stream_error)?;
         // The writer reports only full blocks. Only EOF can be unaligned.
-        let tail = bytes.chunks_exact(CHUNK_SIZE).remainder();
+        let (_, tail) = bytes.as_chunks::<CHUNK_SIZE>();
         if !tail.is_empty() {
             digests.extend_from_slice(blake3::hash(tail).as_bytes());
         }
