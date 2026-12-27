@@ -254,6 +254,149 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    async fn replay_page(
+        &self,
+        key: &JobKey,
+        source: SourceTarget,
+    ) -> weft_ingest::jobs::JobResult<bool> {
+        let mut request = self.store.binding(&key.command_id).await.unwrap().request;
+        request.key.command_id = id();
+        request.incremental = Some(weft_ingest::jobs::IncrementalDiscovery::Backfill {
+            after: b"start".to_vec(),
+            through: b"end".to_vec(),
+        });
+        let jobs = JobStore::new(&self.platform);
+        jobs.submit(request.clone()).await.unwrap();
+        let claim = jobs
+            .claim(&request.key, &request.target_node, "replay", 60_000)
+            .await
+            .unwrap()
+            .with_target_exclusion(crate::recently_deleted::SUBSCRIBED_MEMBER_EXCLUSION);
+        let root = self.directory(&claim).await;
+        let unresolved = SourceTarget {
+            version: String::new(),
+            public_metadata: Vec::new(),
+            size: None,
+            ..source.clone()
+        };
+        let page = jobs
+            .record_page(
+                &claim,
+                &root,
+                &[],
+                DiscoveryPage {
+                    targets: &[unresolved],
+                    candidate_checkpoint: b"end",
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!jobs.exclude_if_needed(&claim, &page[0]).await.unwrap());
+        let resolved = jobs.resolved(&claim, &page[0].key, source).await.unwrap();
+        let skipped = jobs.exclude_if_needed(&claim, &resolved).await?;
+        if skipped {
+            use weft_ingest::jobs::{SkipReason, SkipUnit};
+            let completed = jobs.complete(&claim).await.unwrap();
+            assert_eq!(completed.published_files, 0);
+            assert_eq!(completed.confirmed_skips, 1);
+            assert_eq!(
+                completed.skip_counts.iter().collect::<Vec<_>>(),
+                [(SkipUnit::Attachment, SkipReason::AlreadyDownloaded, 1)]
+            );
+        }
+        Ok(skipped)
+    }
+}
+
+#[tokio::test]
+async fn direct_page_replay_skips_only_a_live_same_version_default_publication() {
+    let f = Fixture::new().await;
+    let jobs = JobStore::new(&f.platform);
+    let (_, key, object) = f.subscribed(page(7), false).await;
+    let file = object.file.as_ref().unwrap();
+    assert!(
+        f.platform
+            .has_ready_file(&file.hash, file.size)
+            .await
+            .unwrap()
+    );
+    let incoming = target("selected-page", &direct(7), file);
+    assert!(f.replay_page(&key, incoming.clone()).await.unwrap());
+    assert_eq!(
+        jobs.publication_object(&object.reference)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&object)
+    );
+    let mut changed = incoming.clone();
+    changed.version = "v2".into();
+    let mut wrong_size = incoming.clone();
+    wrong_size.size = Some(file.size + 1);
+    let mut unknown_size = incoming.clone();
+    unknown_size.size = None;
+    let mut unproven = direct(7);
+    unproven["media"]["ext"] = json!({"quality":"direct"});
+    let mut verified = direct(7);
+    verified["media"]["variant_key"] = "source".into();
+    verified["media"]["is_preferred"] = true.into();
+    verified["media"]["ext"]["quality"] = "verified".into();
+    for other in [
+        changed,
+        wrong_size,
+        unknown_size,
+        target("selected-page", &direct(8), file),
+        target("selected-page", &unproven, file),
+        target("selected-page", &verified, file),
+    ] {
+        assert!(matches!(
+            f.replay_page(&key, other).await,
+            Err(JobError::Conflict)
+        ));
+    }
+    f.library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(object.item_id),
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.replay_page(&key, incoming).await,
+        Err(JobError::Conflict)
+    ));
+}
+
+#[tokio::test]
+async fn direct_page_replay_requires_the_same_visible_member_after_byte_deduplication() {
+    let f = Fixture::new().await;
+    let displayed = f.publish(b"subscription page", page(7)).await;
+    let (_, key, object) = f.subscribed(page(7), false).await;
+    assert_ne!(object.item_id, displayed);
+    let source = target("selected-page", &direct(7), object.file.as_ref().unwrap());
+    assert!(f.replay_page(&key, source.clone()).await.unwrap());
+    f.publish(b"subscription page", page(8)).await;
+    f.library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(displayed),
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.replay_page(&key, source).await,
+        Err(JobError::Conflict)
+    ));
+}
+
 #[tokio::test]
 async fn missed_registration_recovers_compacted_subscription_and_rejects_disabled_pages() {
     for envelope in [page(7), direct(7)] {

@@ -16,6 +16,24 @@ pub const QUALITY_VERIFIED: &str = "verified";
 pub const RESIZED_VARIANT: &str = "resized";
 pub const SOURCE_VARIANT: &str = "source";
 
+impl PublicationMetadata {
+    /// Only an ordinary reading page can be satisfied by an existing primary
+    /// copy. A verified upgrade always requires its own publication decision.
+    pub fn is_direct_reading_page(&self) -> bool {
+        let Some(media) = &self.0.media else {
+            return false;
+        };
+        let field = |key: &str| media.ext.as_ref()?.get(key)?.as_str();
+        self.variant_key() == RESIZED_VARIANT
+            && media.kind == MediaKind::Image
+            && media.role.unwrap_or(MediaRole::Primary) == MediaRole::Primary
+            && media.page_ordinal.is_some()
+            && media.is_preferred != Some(true)
+            && field(QUALITY_KEY) == Some(QUALITY_DIRECT)
+            && field(QUALITY_REVISION_KEY).is_some_and(|rev| !rev.trim().is_empty())
+    }
+}
+
 fn ext_field<'a>(props: &'a ItemProperties, key: &str) -> Option<&'a Value> {
     props.get(facts::EXT_PROPERTY)?.get(key)
 }

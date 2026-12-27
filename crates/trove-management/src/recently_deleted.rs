@@ -4,6 +4,7 @@ mod graph;
 pub(crate) mod ownership;
 mod promotion;
 mod publication;
+mod reading_page;
 pub mod reclamation;
 mod reuse;
 pub(crate) mod schema;
@@ -473,14 +474,12 @@ fn subscription_member_excluded<'a>(
                         member_key,
                         variant_key,
                     };
-                    ManagementStore::check_publication_owner_in_transaction(
-                        tx,
-                        &reference,
-                        &request.space.workspace_id,
-                        &owner,
-                    )
-                    .await
-                    .map_err(map_exclusion_error)?;
+                    if let Some(reason) =
+                        ManagementStore::check_subscription_owner(tx, &reference, request, &owner)
+                            .await?
+                    {
+                        return Ok(Some(reason));
+                    }
                     if ManagementStore::recently_deleted_excludes_variant_in_transaction(
                         tx,
                         &request.space.workspace_id,
@@ -541,14 +540,12 @@ fn subscription_member_excluded<'a>(
                     member_key,
                     variant_key,
                 };
-                ManagementStore::check_publication_owner_in_transaction(
-                    tx,
-                    &reference,
-                    &request.space.workspace_id,
-                    &owner,
-                )
-                .await
-                .map_err(map_exclusion_error)?;
+                if let Some(reason) =
+                    ManagementStore::check_subscription_owner(tx, &reference, request, &owner)
+                        .await?
+                {
+                    return Ok(Some(reason));
+                }
                 if ManagementStore::recently_deleted_excludes_variant_in_transaction(
                     tx,
                     &request.space.workspace_id,
@@ -809,24 +806,33 @@ async fn subscription_completed_target_in_transaction(
     }
     // The completion map is bounded and can outlive local file availability.
     // Recheck the exact ledger version under the same publication transaction.
-    let mut q = publication_file_query(request, target_key, &target.source.version);
-    q.columns(["file", "file_hash"].map(sea_orm::sea_query::Alias::new));
+    Ok(ready_publication(tx, request, target_key, &target.source)
+        .await?
+        .map(|_| SkipReason::AlreadyDownloaded))
+}
+
+async fn ready_publication(
+    tx: &DatabaseTransaction,
+    request: &weft_ingest::jobs::SubmitJob,
+    target_key: &str,
+    source: &weft_ingest::jobs::SourceTarget,
+) -> weft_ingest::jobs::JobResult<Option<(String, ItemFile)>> {
+    let mut q = publication_file_query(request, target_key, &source.version);
+    q.columns(["file", "file_hash", "item_id", "canonical_id"].map(sea_orm::sea_query::Alias::new));
     let Some(row) = tx.query_one(&q).await? else {
         return Ok(None);
     };
     let bytes: Vec<u8> = row.try_get("", "file")?;
     let file: ItemFile =
         serde_json::from_slice(&bytes).map_err(|_| weft_ingest::jobs::JobError::Schema)?;
-    if row.try_get::<String>("", "file_hash")? != file.hash
-        || target.source.size.is_some_and(|size| size != file.size)
+    if row.try_get::<String>("", "canonical_id")? != source.id
+        || row.try_get::<String>("", "file_hash")? != file.hash
+        || source.size.is_some_and(|size| size != file.size)
+        || !weft_storage::file_lifecycle::has_ready_file_in(tx, &file.hash, file.size).await?
     {
         return Ok(None);
     }
-    Ok(
-        weft_storage::file_lifecycle::has_ready_file_in(tx, &file.hash, file.size)
-            .await?
-            .then_some(SkipReason::AlreadyDownloaded),
-    )
+    Ok(Some((row.try_get("", "item_id")?, file)))
 }
 
 impl ManagementStore {

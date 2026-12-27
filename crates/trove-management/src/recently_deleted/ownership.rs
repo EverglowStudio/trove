@@ -145,16 +145,15 @@ impl ManagementStore {
         Ok(())
     }
 
-    /// Pure read-only check suitable for `weft_ingest::jobs::TargetExclusion::excluded`, which
-    /// runs on a deferred SQLite transaction during pre-download checks as well as inside
-    /// `publish_in_transaction` before `SetFile`. Fails closed with `Error::Conflict` if
-    /// `(namespace, publication_scope, target_key)` is already reserved by a different owner.
-    pub(crate) async fn check_publication_owner_in_transaction(
+    /// Read-only exclusion check, repeated under the publication fence. A
+    /// different variant can only settle as a skip, never acquire the slot.
+    pub(super) async fn check_subscription_owner(
         tx: &DatabaseTransaction,
         reference: &PublicationRef,
-        workspace: &str,
+        request: &SubmitJob,
         owner: &LogicalFileOwner,
-    ) -> Result<()> {
+    ) -> weft_ingest::jobs::JobResult<Option<SkipReason>> {
+        use weft_ingest::jobs::JobError;
         let Some(current) = publication_owner::Entity::find_by_id((
             reference.namespace.clone(),
             reference.publication_scope.clone(),
@@ -163,17 +162,26 @@ impl ManagementStore {
         .one(tx)
         .await?
         else {
-            return Ok(());
+            return Ok(None);
         };
-        if current.workspace != workspace
+        if current.workspace != request.space.workspace_id
             || !identity::providers_equivalent(&current.source_provider, &owner.source_provider)
             || current.work_key != owner.work_key
             || current.member_key != owner.member_key
-            || current.variant_key != owner.variant_key
         {
-            return Err(Error::Conflict);
+            return Err(JobError::Conflict);
         }
-        Ok(())
+        if current.variant_key == owner.variant_key {
+            return Ok(None);
+        }
+        if current.variant_key == DEFAULT_VARIANT_KEY
+            && owner.variant_key == trove_core::library::catalog::projection::RESIZED_VARIANT
+            && request.incremental.is_some()
+            && !identity::is_local_provider(&owner.source_provider)
+        {
+            return reading_page::replay(tx, request, &current).await.map(Some);
+        }
+        Err(JobError::Conflict)
     }
 
     /// Atomically reserve or verify the logical owner for `(namespace, publication_scope, target_key)`
