@@ -183,13 +183,9 @@ impl Episode {
             return Ok(None);
         };
         let _lease = self.owner.lease().await?;
-        let text = self
-            .owner
-            .http
-            .text(url.as_str(), timeline::MAX_XML_BYTES)
-            .await?;
-        let track = timeline::Track::parse_xml(clip_id, "sidecar", text.as_bytes())
-            .map_err(|_| Error::Invalid)?;
+        let bytes = self.owner.http.sidecar(url.as_str()).await?;
+        let track =
+            timeline::Track::parse_xml(clip_id, "sidecar", &bytes).map_err(|_| Error::Invalid)?;
         self.owner.check()?;
         Ok(Some(track))
     }

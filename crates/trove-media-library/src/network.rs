@@ -29,9 +29,45 @@ pub(super) struct Transport {
     post: bool,
     cancel: CancellationToken,
     pending: RwLock<()>,
-    // Per approved instance, before the script ABI turns HTTP errors into
-    // opaque failures. Do not delay range reads or any other provider.
-    json_retry: std::sync::Mutex<Option<tokio::time::Instant>>,
+    // Keep instance and operation budgets separate. A rate-limited
+    // comment endpoint cannot delay video reads, subtitles or browsing.
+    json_retry: RetryWindow,
+    sidecar_retry: RetryWindow,
+}
+
+#[derive(Default)]
+struct RetryWindow(std::sync::Mutex<Option<tokio::time::Instant>>);
+
+impl RetryWindow {
+    async fn send(&self, request: RequestBuilder) -> Result<Response> {
+        if self
+            .0
+            .lock()
+            .expect("retry window")
+            .is_some_and(|t| t > tokio::time::Instant::now())
+        {
+            return Err(Error::Limited);
+        }
+        let response = request.send().await.map_err(|_| Error::Transport)?;
+        match response.status() {
+            StatusCode::OK => Ok(response),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Error::Login),
+            StatusCode::TOO_MANY_REQUESTS => {
+                let seconds = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(60)
+                    .clamp(1, 24 * 60 * 60);
+                let next = tokio::time::Instant::now() + Duration::from_secs(seconds);
+                let mut until = self.0.lock().expect("retry window");
+                *until = Some(until.map_or(next, |old| old.max(next)));
+                Err(Error::Limited)
+            }
+            _ => Err(Error::Transport),
+        }
+    }
 }
 
 // Check every address used to establish a connection, including fresh DNS responses.
@@ -180,6 +216,7 @@ impl Transport {
             cancel,
             pending: RwLock::new(()),
             json_retry: Default::default(),
+            sidecar_retry: Default::default(),
         })
     }
 
@@ -231,33 +268,7 @@ impl Transport {
 
     async fn value(&self, req: RequestBuilder) -> Result<Value> {
         self.run(async {
-            if self
-                .json_retry
-                .lock()
-                .expect("json retry")
-                .is_some_and(|until| until > tokio::time::Instant::now())
-            {
-                return Err(Error::Limited);
-            }
-            let resp = req.send().await.map_err(|_| Error::Transport)?;
-            match resp.status() {
-                StatusCode::OK => (),
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(Error::Login),
-                StatusCode::TOO_MANY_REQUESTS => {
-                    let seconds = resp
-                        .headers()
-                        .get(RETRY_AFTER)
-                        .and_then(|h| h.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(60)
-                        .clamp(1, 24 * 60 * 60);
-                    let next = tokio::time::Instant::now() + Duration::from_secs(seconds);
-                    let mut retry = self.json_retry.lock().expect("json retry");
-                    *retry = Some(retry.map_or(next, |old| old.max(next)));
-                    return Err(Error::Limited);
-                }
-                _ => return Err(Error::Transport),
-            }
+            let resp = self.json_retry.send(req).await?;
             serde_json::from_slice(&bounded(resp, 1 << 20).await?).map_err(|_| Error::Invalid)
         })
         .await
@@ -265,6 +276,15 @@ impl Transport {
 
     pub(super) async fn json(&self, path: &str) -> Result<Value> {
         self.value(self.client.get(self.address(path)?)).await
+    }
+
+    pub(super) async fn sidecar(&self, path: &str) -> Result<Vec<u8>> {
+        let request = self.client.get(self.address(path)?);
+        self.run(async {
+            let resp = self.sidecar_retry.send(request).await?;
+            bounded(resp, super::timeline::MAX_XML_BYTES).await
+        })
+        .await
     }
 
     pub(super) async fn text(&self, path: &str, limit: usize) -> Result<String> {

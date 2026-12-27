@@ -637,3 +637,6 @@ async fn two_episodes_to_item_graph() {
     replacement.disable().await;
     source.disable().await;
 }
+
+#[path = "host/sidecar_limit.rs"]
+mod sidecar_limit;
