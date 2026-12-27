@@ -10,7 +10,7 @@ use std::{
 use tokio::sync::watch;
 use trove_management::{
     Error, ManagementStore,
-    media_schedule::{Download, LocalRss, MediaSchedule, RssScope},
+    media_schedule::{Download, LocalRss, MediaSchedule, RssScope, Scope},
 };
 use weft_core::{CancellationToken, task::Owned};
 
@@ -37,6 +37,41 @@ impl From<MediaDownloadScope> for RssScope {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Enum))]
+pub enum MediaSeasonScope {
+    Off,
+    All,
+    NewEpisodes,
+}
+
+impl From<Scope> for MediaSeasonScope {
+    fn from(value: Scope) -> Self {
+        match value {
+            Scope::Off => Self::Off,
+            Scope::All => Self::All,
+            Scope::New => Self::NewEpisodes,
+        }
+    }
+}
+
+impl From<MediaSeasonScope> for Scope {
+    fn from(value: MediaSeasonScope) -> Self {
+        match value {
+            MediaSeasonScope::Off => Self::Off,
+            MediaSeasonScope::All => Self::All,
+            MediaSeasonScope::NewEpisodes => Self::New,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
+pub struct MediaSeasonRule {
+    pub season: u32,
+    pub scope: MediaSeasonScope,
+}
+
 #[derive(Clone)]
 #[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct MediaSelectedEpisode {
@@ -60,7 +95,9 @@ pub struct MediaSubscription {
     pub id: String,
     pub title: String,
     pub origin: String,
-    pub scope: MediaDownloadScope,
+    pub series: MediaSeasonScope,
+    pub seasons: Vec<MediaSeasonRule>,
+    pub can_check: bool,
     pub automatic: bool,
     pub next_poll_ms: Option<i64>,
     pub height: Option<u16>,
@@ -193,16 +230,16 @@ impl Session {
                         published: e.published,
                     })
                     .collect(),
-                scope: match row.scope {
-                    RssScope::NewEpisodes => MediaDownloadScope::NewEpisodes,
-                    RssScope::NewSeason(number) => MediaDownloadScope::NewSeason { number },
-                    RssScope::Paused => MediaDownloadScope::Paused,
-                    RssScope::All => MediaDownloadScope::All,
-                    RssScope::Season(number) => MediaDownloadScope::Season { number },
-                    RssScope::Episodes { season, numbers } => {
-                        MediaDownloadScope::Episodes { season, numbers }
-                    }
-                },
+                series: row.series.into(),
+                seasons: row
+                    .seasons
+                    .into_iter()
+                    .map(|(season, scope)| MediaSeasonRule {
+                        season,
+                        scope: scope.into(),
+                    })
+                    .collect(),
+                can_check: row.can_check,
             })
             .collect();
         self.tx.send_modify(|s| s.subscriptions = subscriptions);
@@ -444,6 +481,28 @@ impl TroveSubscriptions {
                 .await
                 .map_err(error)?;
             schedule.set_rss_scope(scope.into()).await.map_err(error)?;
+            session.edited(&store, root, id, false).await
+        })
+        .await
+    }
+
+    pub async fn set_season_rule(
+        &self,
+        id: String,
+        season: u32,
+        scope: Option<MediaSeasonScope>,
+    ) -> Result<(), LibraryError> {
+        let session = self.session.clone();
+        super::catalog_task(move || async move {
+            let _edit = session.edits.lock().await;
+            let (store, root) = session.local()?;
+            let schedule = MediaSchedule::open(&store, session.library.workspace_id(), &id)
+                .await
+                .map_err(error)?;
+            schedule
+                .set_rss_season(season, scope.map(Into::into))
+                .await
+                .map_err(error)?;
             session.edited(&store, root, id, false).await
         })
         .await

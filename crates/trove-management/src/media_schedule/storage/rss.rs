@@ -33,7 +33,8 @@ pub const RSS_INTERVAL_MS: i64 = 15 * 60 * 1000 - super::http::REQUEST_TIMEOUT.a
 const CALENDAR_LIMIT: usize = 256;
 pub(super) const SOURCE: &str = "media-rss";
 
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+/// A replacement command. The resolved rules live only in Preferences.
+#[derive(Clone, PartialEq, Eq)]
 pub enum RssScope {
     Paused,
     All,
@@ -44,16 +45,13 @@ pub enum RssScope {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::media_schedule) struct Grant {
     pub(super) url: String,
-    scope: RssScope,
     // None is an explicit absence of local scheduling consent.
     next_poll_ms: Option<i64>,
-    #[serde(default)]
     baseline_pending: bool,
-    #[serde(default)]
     highest: BTreeMap<u32, u32>,
-    #[serde(default)]
     calendar: Vec<RssEpisode>,
     manual_imports: Option<String>,
     imports: Vec<imports::Choice>,
@@ -72,7 +70,9 @@ pub struct LocalRss {
     pub id: String,
     pub title: String,
     pub origin: String,
-    pub scope: RssScope,
+    pub series: Scope,
+    pub seasons: Vec<(u32, Scope)>,
+    pub can_check: bool,
     pub next_poll_ms: Option<i64>,
     pub manual_imports: bool,
     pub height: Option<u16>,
@@ -121,17 +121,18 @@ fn binding<'a>(state: &'a State, item: &SubscriptionItem) -> Result<&'a Grant> {
 }
 
 pub(super) fn authorized(state: &State, item: &SubscriptionItem) -> Result<()> {
-    if binding(state, item)?.scope == RssScope::Paused {
+    binding(state, item)?;
+    if !state
+        .preferences
+        .as_ref()
+        .is_some_and(Preferences::can_check)
+    {
         return Err(Error::Disabled);
     }
     Ok(())
 }
 
 impl RssScope {
-    fn new_only(&self) -> bool {
-        matches!(self, Self::NewEpisodes | Self::NewSeason(_))
-    }
-
     fn selected(&self) -> Result<BTreeSet<Episode>> {
         let Self::Episodes { season, numbers } = self else {
             return Ok(BTreeSet::new());
@@ -256,8 +257,7 @@ impl LocalRss {
                 state.revision = item.revision;
                 state.rss = Some(Grant {
                     url,
-                    baseline_pending: scope.new_only(),
-                    scope,
+                    baseline_pending: prefs.needs_baseline(),
                     next_poll_ms: None,
                     highest: Default::default(),
                     calendar: vec![],
@@ -288,7 +288,9 @@ impl LocalRss {
                 id: s.subscription.clone(),
                 title: item.subscription.title.clone(),
                 origin: endpoint(&grant.url)?.origin().ascii_serialization(),
-                scope: grant.scope.clone(),
+                series: prefs.series_scope(),
+                seasons: prefs.season_scopes().collect(),
+                can_check: prefs.can_check(),
                 selected: prefs.picks.iter().copied().collect(),
                 next_poll_ms: grant.next_poll_ms,
                 manual_imports: grant.manual_imports.is_some(),
@@ -376,12 +378,11 @@ pub(super) fn record(
         .calendar
         .sort_by_key(|r| std::cmp::Reverse(r.published_at_ms.unwrap_or(r.first_seen_ms)));
     if grant.baseline_pending {
-        // The first scan freezes the new-only watermark. It must not undo
-        // explicit selections made before that scan.
-        let prefs = state.preferences.as_mut().ok_or(Error::Schema)?;
-        let selected = std::mem::take(&mut prefs.picks);
-        grant.scope.apply(prefs, &grant.known())?;
-        prefs.pick(selected);
+        state
+            .preferences
+            .as_mut()
+            .ok_or(Error::Schema)?
+            .set_baselines(&grant.highest);
         grant.baseline_pending = false;
     }
     Ok(())
@@ -461,7 +462,7 @@ impl LocalRss {
                     if stop.is_cancelled() {
                         return Ok(());
                     }
-                    if row.scope == RssScope::Paused {
+                    if !row.can_check {
                         continue;
                     }
                     let Some(due) = row.next_poll_ms else {
@@ -500,26 +501,20 @@ impl LocalRss {
 
 impl MediaSchedule {
     pub async fn set_rss_scope(&self, scope: RssScope) -> Result<()> {
-        self.change(|state, item, _| {
-            self.local_executor(item)?;
-            binding(state, item)?;
-            let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
-            let prefs = state.preferences.as_mut().ok_or(Error::Schema)?;
-            if grant.scope != scope {
-                scope.apply(prefs, &grant.known())?;
-                grant.baseline_pending = scope.new_only() && grant.highest.is_empty();
-                grant.scope = scope;
-            } else {
-                // Replacing a scope clears additions without moving an existing
-                // new-only watermark to the most recently discovered episode.
-                let selected = scope.selected()?;
-                if prefs.picks == selected {
-                    return Ok(());
-                }
-                prefs.picks = selected;
+        self.edit_rss_rules(|prefs, known| scope.apply(prefs, known))
+            .await
+    }
+
+    /// Set just this season, or clear its override to inherit the series.
+    pub async fn set_rss_season(&self, season: u32, scope: Option<Scope>) -> Result<()> {
+        if !(1..=999).contains(&season) {
+            return Err(Error::Invalid("invalid season"));
+        }
+        self.edit_rss_rules(|prefs, known| {
+            match scope {
+                Some(scope) => prefs.set_scope(Some(season), scope, known),
+                None => prefs.inherit_season(season),
             }
-            grant.next_poll_ms = None;
-            grant.reset_requests();
             Ok(())
         })
         .await
@@ -527,22 +522,31 @@ impl MediaSchedule {
 
     /// Add specific installments without expanding the automatic grant.
     pub async fn add_rss_episodes(&self, season: u32, numbers: Vec<u32>) -> Result<()> {
-        let selection = RssScope::Episodes { season, numbers };
-        let selected = selection.selected()?;
+        let selection = RssScope::Episodes { season, numbers }.selected()?;
+        self.edit_rss_rules(|prefs, _| {
+            prefs.pick(selection);
+            if prefs.picks.len() > CALENDAR_LIMIT {
+                return Err(Error::Invalid("too many selected episodes"));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn edit_rss_rules(
+        &self,
+        edit: impl FnOnce(&mut Preferences, &[Episode]) -> Result<()>,
+    ) -> Result<()> {
         self.change(|state, item, _| {
             self.local_executor(item)?;
             binding(state, item)?;
             let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
             let prefs = state.preferences.as_mut().ok_or(Error::Schema)?;
-            let old = prefs.picks.len();
-            prefs.pick(selected);
-            if prefs.picks.len() > CALENDAR_LIMIT {
-                return Err(Error::Invalid("too many selected episodes"));
-            }
-            if prefs.picks.len() != old {
-                if grant.scope == RssScope::Paused {
-                    grant.scope = selection;
-                }
+            let old = prefs.clone();
+            edit(prefs, &grant.known())?;
+            prefs.keep_watermarks(&old);
+            if *prefs != old {
+                grant.baseline_pending = prefs.needs_baseline() && grant.highest.is_empty();
                 grant.next_poll_ms = None;
                 grant.reset_requests();
             }
@@ -557,7 +561,11 @@ impl MediaSchedule {
             binding(state, item)?;
             let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
             if enabled {
-                if grant.scope == RssScope::Paused {
+                if !state
+                    .preferences
+                    .as_ref()
+                    .is_some_and(Preferences::can_check)
+                {
                     return Err(Error::Disabled);
                 }
                 if grant.next_poll_ms.is_none() {

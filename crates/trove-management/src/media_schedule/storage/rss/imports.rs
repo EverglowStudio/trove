@@ -73,10 +73,7 @@ impl Grant {
     }
 
     fn enabled(&self) -> bool {
-        self.manual_imports.is_some()
-            && self.next_poll_ms.is_none()
-            && self.scope != RssScope::Paused
-            && !self.baseline_pending
+        self.manual_imports.is_some() && self.next_poll_ms.is_none() && !self.baseline_pending
     }
 
     fn current(&self, ticket: &str) -> Result<&Choice> {
@@ -343,7 +340,13 @@ impl MediaSchedule {
             self.local_executor(item)?;
             binding(state, item)?;
             let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
-            if grant.next_poll_ms.is_some() || (enabled && grant.scope == RssScope::Paused) {
+            if grant.next_poll_ms.is_some()
+                || (enabled
+                    && !state
+                        .preferences
+                        .as_ref()
+                        .is_some_and(Preferences::can_check))
+            {
                 return Err(Error::Disabled);
             }
             if grant.manual_imports.is_some() != enabled {

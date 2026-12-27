@@ -87,6 +87,60 @@ impl Preferences {
         }
     }
 
+    pub(super) fn series_scope(&self) -> Scope {
+        self.series.scope
+    }
+
+    pub(super) fn season_scopes(&self) -> impl Iterator<Item = (u32, Scope)> + '_ {
+        self.seasons.iter().map(|(&n, r)| (n, r.scope))
+    }
+
+    pub(super) fn can_check(&self) -> bool {
+        !self.picks.is_empty()
+            || self.series.scope != Scope::Off
+            || self.seasons.values().any(|s| s.scope != Scope::Off)
+    }
+
+    pub(super) fn needs_baseline(&self) -> bool {
+        self.series.scope == Scope::New || self.seasons.values().any(|s| s.scope == Scope::New)
+    }
+
+    /// Freeze all new-only ranges in place. Never reset explicit picks or
+    /// unrelated overrides when the first catalog arrives.
+    pub(super) fn set_baselines(&mut self, highest: &BTreeMap<u32, u32>) {
+        if self.series.scope == Scope::New {
+            self.series.through.clone_from(highest);
+        }
+        for (&season, rule) in &mut self.seasons {
+            if rule.scope == Scope::New
+                && let Some(&n) = highest.get(&season)
+            {
+                rule.through.insert(season, n);
+            }
+        }
+    }
+
+    pub(super) fn inherit_season(&mut self, season: u32) {
+        self.seasons.remove(&season);
+        self.picks.retain(|e| e.season != season);
+    }
+
+    /// Repeating a range edit can clear other rules. Keep its original
+    /// watermark instead of skipping episodes observed since it was set.
+    pub(super) fn keep_watermarks(&mut self, old: &Self) {
+        if self.series.scope == Scope::New && old.series.scope == Scope::New {
+            self.series.through.clone_from(&old.series.through);
+        }
+        for (&season, rule) in &mut self.seasons {
+            if rule.scope == Scope::New
+                && let Some(previous) = old.seasons.get(&season)
+                && previous.scope == Scope::New
+            {
+                rule.through.clone_from(&previous.through);
+            }
+        }
+    }
+
     pub fn pick(&mut self, episodes: impl IntoIterator<Item = Episode>) {
         self.picks.extend(episodes);
     }

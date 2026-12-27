@@ -1278,7 +1278,8 @@ async fn local_rss_grant_is_bound_to_endpoint_revision_and_executor() {
     );
     let rows = LocalRss::list(&f.store, "media").await.unwrap();
     assert_eq!(rows.len(), 1);
-    assert!(matches!(rows[0].scope, RssScope::Paused));
+    assert!(!rows[0].can_check);
+    assert_eq!(rows[0].series, Scope::Off);
     let s = MediaSchedule::open(&f.store, "media", &key).await.unwrap();
     assert!(matches!(
         s.refresh_rss(dir.path().into(), probe.clone(), &stop).await,

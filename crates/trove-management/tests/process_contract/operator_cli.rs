@@ -1012,7 +1012,11 @@ async fn media_feed_admin_is_local_explicit_and_calendar_only() {
     let by_id = |action: &str| json!({"action":action,"workspace_id":"media","subscription":id});
     let sources = LocalRss::list(store, "media").await.unwrap();
     assert_eq!(sources.len(), 1);
-    assert!(sources[0].scope == RssScope::All);
+    assert!(sources[0].can_check);
+    assert_eq!(
+        sources[0].series,
+        trove_management::media_schedule::Scope::All
+    );
     assert!(sources[0].next_poll_ms.is_none() && sources[0].calendar.is_empty());
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())
@@ -1066,7 +1070,7 @@ async fn media_feed_admin_is_local_explicit_and_calendar_only() {
     schedule.set_rss_scope(RssScope::Paused).await.unwrap();
     assert!(!feed(source("approve")).await.status.success());
     assert!(!feed(by_id("enable")).await.status.success());
-    assert!(LocalRss::list(store, "media").await.unwrap()[0].scope == RssScope::Paused);
+    assert!(!LocalRss::list(store, "media").await.unwrap()[0].can_check);
     schedule.set_rss_scope(RssScope::All).await.unwrap();
     schedule.set_rss_automatic(true).await.unwrap();
     drop(schedule);

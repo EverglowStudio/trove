@@ -12,7 +12,23 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
+use trove_ffi::MediaSeasonScope::{All, NewEpisodes, Off};
 use trove_ffi::*;
+
+fn assert_policy(
+    row: &MediaSubscription,
+    series: MediaSeasonScope,
+    seasons: &[(u32, MediaSeasonScope)],
+    can_check: bool,
+) {
+    assert_eq!(row.series, series);
+    assert_eq!(row.seasons.len(), seasons.len());
+    for (rule, (season, scope)) in row.seasons.iter().zip(seasons) {
+        assert_eq!(rule.season, *season);
+        assert_eq!(rule.scope, *scope);
+    }
+    assert_eq!(row.can_check, can_check);
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_catalog_work_stays_off_the_swift_polling_stack() {
@@ -186,6 +202,7 @@ async fn local_grant_survives_reopen_without_network() {
     let state = states.next().await.unwrap().unwrap();
     assert_eq!(state.subscriptions.len(), 1);
     assert_eq!(state.subscriptions[0].id, id);
+    assert_policy(&state.subscriptions[0], All, &[], true);
     ui.set_scope(id.clone(), MediaDownloadScope::Paused)
         .await
         .unwrap();
@@ -195,10 +212,9 @@ async fn local_grant_survives_reopen_without_network() {
             .unwrap(),
         id
     );
-    assert_eq!(
-        ui.snapshot().subscriptions[0].scope,
-        MediaDownloadScope::Paused
-    );
+    let row = &ui.snapshot().subscriptions[0];
+    assert_policy(row, Off, &[], false);
+    assert!(row.selected.is_empty());
     drop(ui);
     assert!(library.close().await.first_error.is_none());
     drop(library);
@@ -207,10 +223,9 @@ async fn local_grant_survives_reopen_without_network() {
         .unwrap();
     let ui = TroveSubscriptions::new(library.clone());
     ui.restore().await.unwrap();
-    assert_eq!(
-        ui.snapshot().subscriptions[0].scope,
-        MediaDownloadScope::Paused
-    );
+    let row = &ui.snapshot().subscriptions[0];
+    assert_policy(row, Off, &[], false);
+    assert!(row.selected.is_empty());
     assert!(matches!(
         ui.refresh(id.clone()).await,
         Err(LibraryError::PermissionDenied | LibraryError::Unsupported)
@@ -223,12 +238,16 @@ async fn local_grant_survives_reopen_without_network() {
     ui.set_scope(id, MediaDownloadScope::Season { number: 2 })
         .await
         .unwrap();
-    assert_eq!(
-        ui.snapshot().subscriptions[0].scope,
-        MediaDownloadScope::Season { number: 2 }
-    );
+    let row = &ui.snapshot().subscriptions[0];
+    assert_policy(row, Off, &[(2, All)], true);
+    assert!(row.selected.is_empty());
     assert!(library.close().await.first_error.is_none());
     assert!(matches!(ui.restore().await, Err(LibraryError::Closed)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), server.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -260,7 +279,7 @@ async fn episode_additions_survive_reopen_and_replacement_without_network() {
     };
     ui.add_episodes(id.clone(), 1, vec![3, 5]).await.unwrap();
     let row = &ui.snapshot().subscriptions[0];
-    assert_eq!(row.scope, first);
+    assert_policy(row, Off, &[], true);
     assert_eq!(selected(row), [(1, 3), (1, 5)]);
     assert!(!row.automatic);
 
@@ -275,6 +294,7 @@ async fn episode_additions_survive_reopen_and_replacement_without_network() {
         .unwrap()
         .unwrap();
     let row = &state.subscriptions[0];
+    assert_policy(row, Off, &[], true);
     assert_eq!(selected(row), [(1, 3), (1, 5), (2, 3)]);
     assert!(!row.automatic);
     assert_eq!(row.next_poll_ms, None);
@@ -303,24 +323,25 @@ async fn episode_additions_survive_reopen_and_replacement_without_network() {
     ui.restore().await.unwrap();
     let row = &ui.snapshot().subscriptions[0];
     assert_eq!(row.id, id);
+    assert_policy(row, Off, &[], true);
     assert_eq!(selected(row), [(1, 3), (1, 5), (2, 3)]);
     assert!(!row.automatic);
 
     // Replacing with the original scope must still clear later additions.
     ui.set_automatic(id.clone(), true).await.unwrap();
-    ui.set_scope(id.clone(), first.clone()).await.unwrap();
+    ui.set_scope(id.clone(), first).await.unwrap();
     let row = &ui.snapshot().subscriptions[0];
-    assert_eq!(row.scope, first);
+    assert_policy(row, Off, &[], true);
     assert_eq!(selected(row), [(1, 3), (1, 5)]);
     assert!(!row.automatic);
     assert_eq!(row.next_poll_ms, None);
 
     let new_only = MediaDownloadScope::NewSeason { number: 1 };
-    ui.set_scope(id.clone(), new_only.clone()).await.unwrap();
+    ui.set_scope(id.clone(), new_only).await.unwrap();
     assert!(ui.snapshot().subscriptions[0].selected.is_empty());
     ui.add_episodes(id, 2, (1..=256).collect()).await.unwrap();
     let row = &ui.snapshot().subscriptions[0];
-    assert_eq!(row.scope, new_only);
+    assert_policy(row, Off, &[(1, NewEpisodes)], true);
     assert_eq!(selected(row), (1..=256).map(|n| (2, n)).collect::<Vec<_>>());
     drop(ui);
     assert!(library.close().await.first_error.is_none());
@@ -487,10 +508,9 @@ async fn approved_loopback_feed_publishes_once() {
     .unwrap();
     let ui = TroveSubscriptions::new(library.clone());
     ui.restore().await.unwrap();
-    assert_eq!(
-        ui.snapshot().subscriptions[0].scope,
-        MediaDownloadScope::All
-    );
+    let row = &ui.snapshot().subscriptions[0];
+    assert_policy(row, All, &[], true);
+    assert!(row.selected.is_empty());
     assert_eq!(ui.refresh(id.clone()).await.unwrap().skipped, 1);
     assert_eq!(requests.load(Ordering::SeqCst), 2);
     assert!(!ui.snapshot().subscriptions[0].automatic);
@@ -560,7 +580,8 @@ async fn approved_loopback_feed_publishes_once() {
     let ui = TroveSubscriptions::new(library.clone());
     ui.start_scheduler().await.unwrap();
     let row = &ui.snapshot().subscriptions[0];
-    assert_eq!(row.scope, MediaDownloadScope::NewSeason { number: 1 });
+    assert_policy(row, Off, &[(1, NewEpisodes)], true);
+    assert!(row.selected.is_empty());
     assert_eq!(row.next_poll_ms, Some(due));
     assert_eq!(row.height, Some(1080));
     assert_eq!(row.subtitle_group.as_deref(), Some("Group"));
@@ -814,6 +835,10 @@ async fn shutdown_drains_only_its_owner_and_rejects_new_work() {
         ));
         assert!(matches!(
             ui.set_automatic(id.clone(), true).await,
+            Err(LibraryError::Closed)
+        ));
+        assert!(matches!(
+            ui.set_season_rule(id.clone(), 1, Some(All)).await,
             Err(LibraryError::Closed)
         ));
         assert!(matches!(ui.refresh(id).await, Err(LibraryError::Closed)));

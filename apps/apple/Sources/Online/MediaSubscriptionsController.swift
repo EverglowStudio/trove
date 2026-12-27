@@ -60,20 +60,15 @@ final class MediaSubscriptionsController: UITableViewController {
         let cell = tableView.dequeueReusableCell(withIdentifier: "feed", for: path)
         var content = cell.defaultContentConfiguration()
         content.text = row.title
-        let label: String
-        switch row.scope {
-        case .paused: label = "Paused"
-        case .all: label = "All seasons"
-        case .season(let number): label = "Season \(number)"
-        case .newEpisodes: label = "New episodes"
-        case .newSeason(let number): label = "New episodes in season \(number)"
-        case .episodes: label = "Selected episodes only"
+        var details = ["Default · " + scopeLabel(row.series)]
+        if !row.canCheck { details.insert("Paused", at: 0) }
+        for rule in row.seasons {
+            details.append("Season \(rule.season) override · " + scopeLabel(rule.scope))
         }
-        var details = [label]
         let seasons = Dictionary(grouping: row.selected, by: \.season)
         for season in seasons.keys.sorted() {
             let numbers = seasons[season, default: []].map(\.number).sorted()
-            details.append("Season \(season) · Episodes " + numbers.map { String($0) }.joined(separator: ", "))
+            details.append("Season \(season) · Selected episodes " + numbers.map { String($0) }.joined(separator: ", "))
         }
         details.append(row.origin)
         if row.automatic {
@@ -97,6 +92,14 @@ final class MediaSubscriptionsController: UITableViewController {
         cell.contentConfiguration = content
         cell.accessoryType = .disclosureIndicator
         return cell
+    }
+
+    private func scopeLabel(_ scope: MediaSeasonScope) -> String {
+        switch scope {
+        case .all: "All episodes"
+        case .newEpisodes: "New episodes only"
+        case .off: "Off"
+        }
     }
 
     private func addFeed() {
@@ -126,22 +129,14 @@ final class MediaSubscriptionsController: UITableViewController {
         tableView.deselectRow(at: path, animated: true)
         let row = projection.subscriptions[path.row]
         let panel = UIAlertController(title: row.title, message: row.origin, preferredStyle: .alert)
-        panel.addTextField { $0.placeholder = "Season number"; $0.keyboardType = .numberPad }
+        panel.addAction(UIAlertAction(title: "Edit one season…", style: .default) { [weak self] _ in
+            self?.editSeason(row, replaceAll: false)
+        })
         panel.addAction(UIAlertAction(title: "Choose episodes…", style: .default) { [weak self] _ in
             self?.chooseEpisodes(row)
         })
-        panel.addAction(UIAlertAction(title: "Only this season", style: .default) { [weak self, weak panel] _ in
-            guard let text = panel?.textFields?.first?.text, let number = UInt32(text) else { return }
-            self?.setScope(row.id, .season(number: number))
-        })
-        panel.addAction(UIAlertAction(title: "All seasons", style: .default) { [weak self] _ in
-            self?.setScope(row.id, .all)
-        })
-        panel.addAction(UIAlertAction(title: "Only new episodes", style: .default) { [weak self, weak panel] _ in
-            let text = panel?.textFields?.first?.text ?? ""
-            if text.isEmpty { self?.setScope(row.id, .newEpisodes) }
-            else if let number = UInt32(text) { self?.setScope(row.id, .newSeason(number: number)) }
-            else { self?.failed() }
+        panel.addAction(UIAlertAction(title: "Reset all seasons…", style: .default) { [weak self] _ in
+            self?.resetScope(row)
         })
         panel.addAction(UIAlertAction(title: "Quality and subtitles", style: .default) { [weak self] _ in
             self?.filters(row)
@@ -149,7 +144,7 @@ final class MediaSubscriptionsController: UITableViewController {
         panel.addAction(UIAlertAction(title: "Episode history", style: .default) { [weak self] _ in
             self?.calendar(row)
         })
-        if case .paused = row.scope {} else {
+        if row.automatic || row.canCheck {
             let toggle = row.automatic ? "Stop automatic checks" : "Check and download every 14 minutes"
             panel.addAction(UIAlertAction(title: toggle, style: .default) { [weak self] _ in
                 guard let self else { return }
@@ -158,13 +153,64 @@ final class MediaSubscriptionsController: UITableViewController {
                     catch { self.failed() }
                 }
             })
-            if refresh == nil {
-                panel.addAction(UIAlertAction(title: "Check now and download", style: .default) { [weak self] _ in
-                    self?.check(row.id)
-                })
-            }
-            panel.addAction(UIAlertAction(title: "Pause", style: .default) { [weak self] _ in
-                self?.setScope(row.id, .paused)
+        }
+        if row.canCheck && refresh == nil {
+            panel.addAction(UIAlertAction(title: "Check now and download", style: .default) { [weak self] _ in
+                self?.check(row.id)
+            })
+        }
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private let checkNotice = "Changes stop automatic checks. Turn them back on manually or use Check now."
+
+    private func resetScope(_ row: MediaSubscription) {
+        let panel = UIAlertController(title: "Reset all seasons",
+            message: "Replace the default and clear all season overrides and selected episodes. Pause turns everything off.\n\n" + checkNotice,
+            preferredStyle: .alert)
+        panel.addAction(UIAlertAction(title: "All episodes in all seasons", style: .destructive) { [weak self] _ in
+            self?.setScope(row, .all)
+        })
+        panel.addAction(UIAlertAction(title: "New episodes in all seasons", style: .destructive) { [weak self] _ in
+            self?.setScope(row, .newEpisodes)
+        })
+        panel.addAction(UIAlertAction(title: "Only one season…", style: .default) { [weak self] _ in
+            self?.editSeason(row, replaceAll: true)
+        })
+        panel.addAction(UIAlertAction(title: "Pause and clear all", style: .destructive) { [weak self] _ in
+            self?.setScope(row, .paused)
+        })
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func editSeason(_ row: MediaSubscription, replaceAll: Bool) {
+        let message = replaceAll
+            ? "Turn off all other seasons and clear all overrides and selected episodes."
+            : "Clear only this season’s selected episodes. Other seasons stay unchanged. Default · " + scopeLabel(row.series)
+        let panel = UIAlertController(title: replaceAll ? "Only one season" : "Edit one season",
+            message: message + "\n\n" + checkNotice, preferredStyle: .alert)
+        panel.addTextField {
+            $0.placeholder = "Season number (1–999)"
+            $0.keyboardType = .numberPad
+        }
+        let choices: [MediaSeasonScope?] = replaceAll ? [.all, .newEpisodes] : [.all, .newEpisodes, .off, nil]
+        for scope in choices {
+            let title = scope.map { scopeLabel($0) } ?? "Use default"
+            panel.addAction(UIAlertAction(title: title, style: replaceAll ? .destructive : .default) { [weak self, weak panel] _ in
+                guard let self else { return }
+                guard let season = UInt32(panel?.textFields?.first?.text ?? "") else {
+                    failed("Enter a season number from 1 to 999.")
+                    return
+                }
+                if replaceAll {
+                    setScope(row, scope == .all ? .season(number: season) : .newSeason(number: season))
+                    return
+                }
+                changeScope(row) { service in
+                    try await service.setSeasonRule(id: row.id, season: season, scope: scope)
+                }
             })
         }
         panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
@@ -176,20 +222,17 @@ final class MediaSubscriptionsController: UITableViewController {
             message: """
             Enter a season (1–999) and comma-separated episodes (1–99999). Select up to 256 distinct episodes across all seasons.
 
-            Add keeps your current scope and selections. If paused, only these episodes will be selected.
-            Replace clears the entire scope and selects only these episodes.
+            Add keeps the default, season overrides and existing selections.
+            Replace turns off the default, clears all overrides and selects only these episodes.
 
-            Changes stop automatic checks. Use Check now to download.
+            \(checkNotice)
             """,
             preferredStyle: .alert)
         panel.addTextField {
             $0.placeholder = "Season number"
             $0.keyboardType = .numberPad
-            switch row.scope {
-            case .episodes(let season, _), .season(let season), .newSeason(let season):
-                $0.text = String(season)
-            default: break
-            }
+            let seasons = Set(row.seasons.map(\.season) + row.selected.map(\.season))
+            if seasons.count == 1, let season = seasons.first { $0.text = String(season) }
         }
         panel.addTextField {
             $0.placeholder = "Episodes, e.g. 1, 3, 5"
@@ -205,16 +248,12 @@ final class MediaSubscriptionsController: UITableViewController {
                     failedSelection()
                     return
                 }
-                Task { [weak self, service] in
-                    do {
-                        if replace {
-                            try await service.setScope(id: row.id, scope: .episodes(season: season, numbers: numbers))
-                        } else {
-                            try await service.addEpisodes(id: row.id, season: season, numbers: numbers)
-                        }
-                    } catch LibraryError.InvalidInput {
-                        self?.failedSelection()
-                    } catch { self?.failed() }
+                changeScope(row) { service in
+                    if replace {
+                        try await service.setScope(id: row.id, scope: .episodes(season: season, numbers: numbers))
+                    } else {
+                        try await service.addEpisodes(id: row.id, season: season, numbers: numbers)
+                    }
                 }
             })
         }
@@ -261,11 +300,28 @@ final class MediaSubscriptionsController: UITableViewController {
         present(panel, animated: true)
     }
 
-    private func setScope(_ id: String, _ scope: MediaDownloadScope) {
-        Task { [weak self, service] in
-            do { try await service.setScope(id: id, scope: scope) }
-            catch { self?.failed() }
+    private func setScope(_ row: MediaSubscription, _ scope: MediaDownloadScope) {
+        changeScope(row) { service in
+            try await service.setScope(id: row.id, scope: scope)
         }
+    }
+
+    private func changeScope(_ row: MediaSubscription, apply: @escaping @MainActor (TroveSubscriptions) async throws -> Void) {
+        let save: @MainActor () -> Void = { [weak self, service] in
+            Task {
+                do { try await apply(service) }
+                catch LibraryError.InvalidInput { self?.failedSelection() }
+                catch { self?.failed() }
+            }
+        }
+        guard row.automatic else {
+            save()
+            return
+        }
+        let panel = UIAlertController(title: "Change download scope?", message: checkNotice, preferredStyle: .alert)
+        panel.addAction(UIAlertAction(title: "Apply changes", style: .destructive) { _ in save() })
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
     }
 
     private func check(_ id: String) {

@@ -85,3 +85,47 @@ async fn additional_picks_preserve_the_new_episode_baseline_and_prior_seasons() 
     drop(schedule);
     f.close().await;
 }
+
+#[tokio::test]
+async fn changing_one_season_preserves_new_watermarks_and_other_explicit_picks() {
+    let temp = tempfile::tempdir().unwrap();
+    let f = Fixture::open(&format!(
+        "sqlite:{}",
+        temp.path().join("seasons.db").display()
+    ))
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let key = LocalRss::approve(
+        &f.store,
+        "media",
+        "Series".into(),
+        format!("http://{}/feed", listener.local_addr().unwrap()),
+        RssScope::NewEpisodes,
+    )
+    .await
+    .unwrap();
+    let s = MediaSchedule::open(&f.store, "media", &key).await.unwrap();
+    s.add_rss_episodes(1, vec![1]).await.unwrap();
+    s.add_rss_episodes(2, vec![4]).await.unwrap();
+    s.set_rss_automatic(true).await.unwrap();
+    s.set_rss_season(2, Some(Scope::All)).await.unwrap();
+    let p = s.preferences().await.unwrap().unwrap();
+    assert!(p.includes(episode(1, 1)) && p.includes(episode(1, 3)));
+    assert!(p.includes(episode(2, 5)));
+    let row = LocalRss::list(&f.store, "media")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(row.next_poll_ms, None);
+    assert_eq!(row.selected, vec![episode(1, 1)]);
+    s.set_rss_imports(true).await.unwrap();
+    super::editions::refresh(&s, &listener, &[("", "origin")]).await;
+    let p = s.preferences().await.unwrap().unwrap();
+    assert!(p.includes(episode(1, 1)));
+    assert!(!p.includes(episode(1, 2)));
+    assert!(p.includes(episode(1, 3)) && p.includes(episode(2, 5)));
+    assert!(s.pending().await.unwrap().is_empty());
+    drop(s);
+    f.close().await;
+}
