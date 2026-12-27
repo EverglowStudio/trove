@@ -209,7 +209,7 @@ final class MediaNasImportsController: UITableViewController {
             content.secondaryText = action != nil || page == nil || needsRefresh
                 ? message : "Choose an available episode to review the download."
         } else if let episode = page?.episodes[path.row] {
-            content.text = "\(episode.title) · S\(episode.season) E\(episode.number)"
+            content.text = "\(episode.title) · S\(episode.season) E\(episode.number) · \(episode.edition.capitalized)"
             switch episode.phase {
             case .available: content.secondaryText = needsRefresh ? "Refresh before requesting" : "Available"
             case .pending: content.secondaryText = "Pending on NAS"
@@ -234,7 +234,7 @@ final class MediaNasImportsController: UITableViewController {
         guard episode.phase == .available else { return }
         let revision = page.revision
         let panel = UIAlertController(title: "Download to paired library \(pairingId)?",
-            message: "\(episode.title) · Season \(episode.season), episode \(episode.number)\nThe NAS may use network bandwidth and disk space to download and publish this episode. No file is saved on this device. Leaving this panel does not cancel an accepted request.",
+            message: "\(episode.title) · Season \(episode.season), episode \(episode.number) · \(episode.edition.capitalized)\nThe NAS may use network bandwidth and disk space to download and publish this episode. No file is saved on this device. Leaving this panel does not cancel an accepted request.",
             preferredStyle: .alert)
         #if os(tvOS)
         panel.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self, weak panel] _ in

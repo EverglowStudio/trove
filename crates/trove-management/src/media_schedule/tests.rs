@@ -1558,3 +1558,5 @@ async fn rss_episode_requests_recheck_consent_and_enclosure_before_transfer() {
 mod rss_receipt;
 #[cfg(feature = "media-bt")]
 mod torrent_load;
+
+mod editions;

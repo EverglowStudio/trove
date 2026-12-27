@@ -13,6 +13,8 @@ use trove_ffi::{
 use trove_management::media_schedule::{ImportState, LocalRss, MediaSchedule, RssScope};
 use weft_core::CancellationToken;
 
+#[path = "paired_editions.rs"]
+mod editions;
 #[path = "season_schedule.rs"]
 mod seasons;
 #[path = "publication_visibility.rs"]

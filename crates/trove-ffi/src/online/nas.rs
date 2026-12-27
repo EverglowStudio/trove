@@ -24,6 +24,7 @@ pub struct NasImportEpisode {
     pub title: String,
     pub season: u32,
     pub number: u32,
+    pub edition: String,
     pub phase: NasImportPhase,
 }
 
@@ -51,9 +52,18 @@ impl TryFrom<api::MediaImport> for Choice {
             "failed" => NasImportPhase::Failed,
             _ => return Err(LibraryError::Integrity),
         };
-        if [&row.subscription, &row.ticket, &row.title]
-            .into_iter()
-            .any(|s| s.trim().is_empty() || s.len() > 1024 || s.chars().any(char::is_control))
+        let edition = row.edition.as_str();
+        let version = edition.strip_prefix('v').is_some_and(|v| {
+            !v.starts_with('0')
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && matches!(v.parse::<u8>(), Ok(2..=99))
+        });
+        if !(1..=999).contains(&row.season)
+            || !(1..=99_999).contains(&row.number)
+            || (edition != "original" && !version)
+            || [&row.subscription, &row.ticket, &row.title]
+                .into_iter()
+                .any(|s| s.trim().is_empty() || s.len() > 1024 || s.chars().any(char::is_control))
         {
             return Err(LibraryError::Integrity);
         }
@@ -64,6 +74,7 @@ impl TryFrom<api::MediaImport> for Choice {
                 title: row.title,
                 season: row.season,
                 number: row.number,
+                edition: row.edition,
                 phase,
             },
         })
@@ -86,10 +97,16 @@ impl Page {
             .map(Choice::try_from)
             .collect::<Result<Vec<_>, _>>()?;
         let mut seen = BTreeSet::new();
-        if choices
-            .iter()
-            .any(|row| !seen.insert((&row.subscription, &row.ticket)))
-        {
+        let mut targets = BTreeSet::new();
+        if choices.iter().any(|row| {
+            !seen.insert((&row.subscription, &row.ticket))
+                || !targets.insert((
+                    &row.subscription,
+                    row.episode.season,
+                    row.episode.number,
+                    &row.episode.edition,
+                ))
+        }) {
             return Err(LibraryError::Integrity);
         }
         self.choices = choices;
@@ -121,6 +138,7 @@ impl Page {
             || result.episode.title != expected.episode.title
             || result.episode.season != expected.episode.season
             || result.episode.number != expected.episode.number
+            || result.episode.edition != expected.episode.edition
             || result.episode.phase == NasImportPhase::Available
         {
             return Err(LibraryError::Integrity);
@@ -369,6 +387,39 @@ impl TroveNasImports {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nas_ticket_rejects_a_different_edition_and_duplicate_rows() {
+        let row = |ticket: &str, edition: &str| api::MediaImport {
+            subscription: "subscription".into(),
+            ticket: ticket.into(),
+            edition: edition.into(),
+            season: 1,
+            number: 2,
+            title: "Series".into(),
+            state: "available".into(),
+            ..Default::default()
+        };
+        let mut page = Page::default();
+        for malformed in ["", "V2", "v01", "v1", "v02", "v100", "v+2"] {
+            assert!(page.replace(vec![row("t", malformed)]).is_err());
+        }
+        assert!(page.replace(vec![row("a", "v2"), row("b", "v2")]).is_err());
+        assert!(
+            page.replace(vec![row("a", "v2"), row("a", "original")])
+                .is_err()
+        );
+        page.replace(vec![row("a", "original"), row("b", "v2")])
+            .unwrap();
+        let mut receipt = row("b", "original");
+        receipt.state = "pending".into();
+        assert!(matches!(
+            page.record(1, receipt),
+            Err(LibraryError::Integrity)
+        ));
+        assert_eq!(page.choices[1].episode.edition, "v2");
+        assert_eq!(page.choices[1].episode.phase, NasImportPhase::Available);
+    }
 
     #[tokio::test]
     async fn close_waits_for_cancelled_nas_import_opening() {

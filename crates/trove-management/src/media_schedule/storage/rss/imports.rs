@@ -24,6 +24,7 @@ pub struct ImportCandidate {
     pub title: String,
     pub season: u32,
     pub number: u32,
+    pub edition: String,
     pub ticket: String,
     pub state: ImportState,
 }
@@ -104,9 +105,12 @@ impl HttpFeed {
         };
         let mut entries = BTreeMap::new();
         for (entry, m) in matched {
-            // The protocol names an episode, never an edition or transport.
+            // Calendar scope is per installment. A ticket names one edition
+            // and one enclosure. Two enclosures for that edition are ambiguous.
             entries
                 .entry(m.target.episode)
+                .or_insert_with(BTreeMap::new)
+                .entry(m.target.edition.as_str())
                 .and_modify(|v| *v = None)
                 .or_insert(Some((entry, m)));
         }
@@ -115,14 +119,18 @@ impl HttpFeed {
         let mut choices = Vec::new();
         for choice in &grant.imports {
             if choice.publication.is_some() {
-                entries.remove(&choice.target.episode);
+                if let Some(editions) = entries.get_mut(&choice.target.episode) {
+                    editions.remove(choice.target.edition.as_str());
+                }
                 choices.push(choice.clone());
             }
         }
-        for row in &grant.calendar {
-            let Some(Some((entry, m))) = entries.get(&row.episode) else {
-                continue;
-            };
+        for (entry, m) in grant
+            .calendar
+            .iter()
+            .filter_map(|row| entries.remove(&row.episode))
+            .flat_map(|editions| editions.into_values().flatten())
+        {
             if entry.published_at_ms.is_some_and(|date| date > now) {
                 continue;
             }
@@ -215,6 +223,7 @@ impl Choice {
             title: item.subscription.title.clone(),
             season: episode.season,
             number: episode.number,
+            edition: self.target.edition.clone(),
             ticket: self.ticket.clone(),
             state: status,
         })
@@ -542,11 +551,10 @@ impl MediaSchedule {
             let entries = feed.poll(&self, stop).await?;
             let mut matches = entries.iter().filter_map(|entry| {
                 let m = EpisodeMatch::from_release_name(&series, None, &entry.title)?;
-                (m.target.episode == choice.target.episode).then_some((entry, m))
+                (m.target == choice.target).then_some((entry, m))
             });
             let (entry, m) = matches.next().ok_or(Error::Conflict)?;
             if matches.next().is_some()
-                || m.target != choice.target
                 || entry.fingerprint()? != choice.fingerprint
                 || entry
                     .published_at_ms

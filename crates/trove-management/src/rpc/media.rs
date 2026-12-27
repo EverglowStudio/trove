@@ -130,6 +130,7 @@ fn wire(candidate: ImportCandidate) -> MediaImport {
         title: candidate.title,
         season: candidate.season,
         number: candidate.number,
+        edition: candidate.edition,
         ticket: candidate.ticket,
         state: match candidate.state {
             ImportState::Available => "available",
@@ -176,11 +177,13 @@ mod tests {
             title: "Series".into(),
             season: 1,
             number: 2,
+            edition: "v2".into(),
             state: ImportState::Pending,
         };
         let full = page((0..256).map(|_| candidate()).collect()).unwrap();
         assert_eq!(full.candidates.len(), 256);
         assert_eq!(full.candidates[0].state, "pending");
+        assert_eq!(full.candidates[0].edition, "v2");
         assert!(matches!(
             page((0..257).map(|_| candidate()).collect()),
             Err(Error::Capacity)
