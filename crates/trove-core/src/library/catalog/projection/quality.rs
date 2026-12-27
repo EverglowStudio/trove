@@ -28,9 +28,36 @@ impl PublicationMetadata {
             && media.kind == MediaKind::Image
             && media.role.unwrap_or(MediaRole::Primary) == MediaRole::Primary
             && media.page_ordinal.is_some()
-            && media.is_preferred != Some(true)
             && field(QUALITY_KEY) == Some(QUALITY_DIRECT)
             && field(QUALITY_REVISION_KEY).is_some_and(|rev| !rev.trim().is_empty())
+    }
+
+    /// Match the replacement assertion left by a different-byte quality upgrade.
+    pub fn matches_verified_replacement(
+        &self,
+        edge: &ItemEdge,
+        provider: &str,
+        member_key: &str,
+    ) -> bool {
+        let Some(media) = &self.0.media else {
+            return false;
+        };
+        let incoming = media
+            .ext
+            .as_ref()
+            .and_then(|ext| ext.get(QUALITY_REVISION_KEY))
+            .and_then(Value::as_str);
+        published_by(edge, provider)
+            && edge
+                .properties
+                .get(facts::SOURCE_KEY)
+                .and_then(Value::as_str)
+                == Some(member_key)
+            && primary(edge)
+            && edge_is_preferred(edge)
+            && edge_variant_key(edge) == SOURCE_VARIANT
+            && quality(edge) == Some(QUALITY_VERIFIED)
+            && incoming.is_some_and(|rev| !rev.trim().is_empty() && revision(edge) == Some(rev))
     }
 }
 

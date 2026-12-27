@@ -260,6 +260,20 @@ impl Fixture {
         key: &JobKey,
         source: SourceTarget,
     ) -> weft_ingest::jobs::JobResult<bool> {
+        self.replay_with_reason(
+            key,
+            source,
+            weft_ingest::jobs::SkipReason::AlreadyDownloaded,
+        )
+        .await
+    }
+
+    async fn replay_with_reason(
+        &self,
+        key: &JobKey,
+        source: SourceTarget,
+        expected: weft_ingest::jobs::SkipReason,
+    ) -> weft_ingest::jobs::JobResult<bool> {
         let mut request = self.store.binding(&key.command_id).await.unwrap().request;
         request.key.command_id = id();
         request.incremental = Some(weft_ingest::jobs::IncrementalDiscovery::Backfill {
@@ -297,13 +311,13 @@ impl Fixture {
         let resolved = jobs.resolved(&claim, &page[0].key, source).await.unwrap();
         let skipped = jobs.exclude_if_needed(&claim, &resolved).await?;
         if skipped {
-            use weft_ingest::jobs::{SkipReason, SkipUnit};
+            use weft_ingest::jobs::SkipUnit;
             let completed = jobs.complete(&claim).await.unwrap();
             assert_eq!(completed.published_files, 0);
             assert_eq!(completed.confirmed_skips, 1);
             assert_eq!(
                 completed.skip_counts.iter().collect::<Vec<_>>(),
-                [(SkipUnit::Attachment, SkipReason::AlreadyDownloaded, 1)]
+                [(SkipUnit::Attachment, expected, 1)]
             );
         }
         Ok(skipped)
@@ -373,8 +387,213 @@ async fn direct_page_replay_skips_only_a_live_same_version_default_publication()
 }
 
 #[tokio::test]
+async fn direct_page_replay_respects_deleted_member() {
+    use crate::{
+        api::{PublicationFile, TrashMember, TrashMemberRequest, TrashOrigin},
+        recently_deleted::TrashScope,
+    };
+    use trove_core::library::views::{DirectoryKey, presets::DATE_TYPE_VIEW};
+    let f = Fixture::new().await;
+    let (_, key, object) = f.subscribed(page(7), false).await;
+    let file = object.file.unwrap();
+    let incoming = target("selected-page", &direct(7), &file);
+    let parents = f
+        .library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::Parents {
+                    child: object.item_id.clone(),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: vec![],
+            },
+            String::new(),
+            1,
+        )
+        .await
+        .unwrap();
+    let edge = parents.entries[0].edge.as_ref().unwrap();
+    let work = f
+        .library
+        .catalog()
+        .works_for_file(&object.item_id)
+        .await
+        .unwrap();
+    let request = TrashMemberRequest {
+        workspace_id: "inventory".into(),
+        command_id: id(),
+        member: Some(TrashMember {
+            work_id: work[0].summary.id.clone(),
+            artifact_id: edge.parent.clone(),
+            binding_id: edge.id.clone(),
+            file_id: object.item_id,
+            file: Some(PublicationFile {
+                hash: file.hash,
+                size: file.size,
+                media_type: file.media_type,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .into(),
+        origin: Some(TrashOrigin {
+            view_version: 1,
+            name: "page.jpg".into(),
+            parent_json: serde_json::to_vec(&DirectoryKey {
+                library: f.library.space(),
+                view: DATE_TYPE_VIEW.into(),
+                node: "media".into(),
+                groups: vec![],
+            })
+            .unwrap(),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    f.store
+        .delete_member(
+            &f.platform,
+            &TrashScope::library_owner("inventory").unwrap(),
+            request,
+            || Ok(f.store.now_ms()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        f.replay_with_reason(&key, incoming, weft_ingest::jobs::SkipReason::Suppressed)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn direct_page_replay_accepts_preferred_reading_copy() {
+    let f = Fixture::new().await;
+    let (_, key, object) = f.subscribed(page(7), false).await;
+    let mut preferred = direct(7);
+    preferred["media"]["is_preferred"] = true.into();
+    let source = target("selected-page", &preferred, object.file.as_ref().unwrap());
+    assert!(f.replay_page(&key, source).await.unwrap());
+}
+
+#[tokio::test]
+async fn direct_page_replay_after_verified_replacement_requires_ready_matching_revision() {
+    use weft_storage::items::{LocalFileFact, LocalFileStatus};
+    let f = Fixture::new().await;
+    let (_, key, object) = f.subscribed(page(7), false).await;
+    let old = object.file.as_ref().unwrap();
+    let file = f.file(b"full resolution").await;
+    let new_id = f
+        .library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "new".into(),
+                kind: ItemContentKind::File,
+                types: vec![],
+                title: "source.jpg".into(),
+                file: Some(file.clone()),
+                properties: Default::default(),
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items["new"]
+        .clone();
+    let mut verified = direct(7);
+    verified["media"]["variant_key"] = "source".into();
+    verified["media"]["is_preferred"] = true.into();
+    verified["media"]["ext"]["quality"] = "verified".into();
+    Box::pin(f.library.catalog().project_quality_upgrade(
+        PROVIDER,
+        PublishedFile {
+            item_id: &new_id,
+            file: Some(&file),
+            ..Default::default()
+        },
+        &PublicationMetadata::parse(&serde_json::to_vec(&verified).unwrap()).unwrap(),
+        &object.item_id,
+        old,
+        "r1",
+    ))
+    .await
+    .unwrap();
+    let incoming = target("selected-page", &direct(7), old);
+    assert!(matches!(
+        f.replay_page(&key, incoming.clone()).await,
+        Err(JobError::Conflict)
+    ));
+    f.platform
+        .item_record_file_fact(
+            &f.library.space(),
+            &new_id,
+            &LocalFileFact {
+                hash: file.hash.clone(),
+                size: file.size,
+                status: LocalFileStatus::Ready,
+                verified_bytes: file.size,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    let mut changed = direct(7);
+    changed["media"]["ext"]["quality_revision"] = "r2".into();
+    assert!(matches!(
+        f.replay_page(&key, target("selected-page", &changed, old))
+            .await,
+        Err(JobError::Conflict)
+    ));
+    assert!(f.replay_page(&key, incoming.clone()).await.unwrap());
+    assert_eq!(
+        JobStore::new(&f.platform)
+            .publication_object(&object.reference)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&object)
+    );
+    f.library
+        .apply(
+            id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(new_id),
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.replay_page(&key, incoming).await,
+        Err(JobError::Conflict)
+    ));
+}
+
+#[tokio::test]
 async fn direct_page_replay_requires_the_same_visible_member_after_byte_deduplication() {
     let f = Fixture::new().await;
+    let file = f.file(b"subscription page").await;
+    f.library
+        .apply(
+            id(),
+            None,
+            (0..store::MAX_PAGE)
+                .map(|n| ItemMutation::Create {
+                    temp_id: format!("copy{n}"),
+                    kind: ItemContentKind::File,
+                    types: vec![],
+                    title: "copy.jpg".into(),
+                    file: Some(file.clone()),
+                    properties: Default::default(),
+                })
+                .collect(),
+        )
+        .await
+        .unwrap();
     let displayed = f.publish(b"subscription page", page(7)).await;
     let (_, key, object) = f.subscribed(page(7), false).await;
     assert_ne!(object.item_id, displayed);
