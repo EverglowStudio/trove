@@ -64,6 +64,11 @@ impl Grant {
         self.epoch = id();
         GRANTS_CHANGED.notify_waiters();
         for choice in &mut self.imports {
+            // Revoke reads immediately. A submission marker is an obligation
+            // to look up the original receipt, not consent to fetch again.
+            if choice.publication.is_some() {
+                continue;
+            }
             choice.ticket = id();
             choice.request = None;
             choice.publication = None;
@@ -343,9 +348,10 @@ impl LocalRss {
         Self::visit(store, workspace, |s, state, item, grant, now| {
             for choice in &grant.imports {
                 if choice.request == Some(Request::Pending)
-                    && choice
-                        .candidate(state, item, now)
-                        .is_ok_and(|c| c.state == ImportState::Pending)
+                    && (choice.recovery(state)?.is_some()
+                        || choice
+                            .candidate(state, item, now)
+                            .is_ok_and(|c| c.state == ImportState::Pending))
                 {
                     pending.push((s.subscription.clone(), choice.ticket.clone()));
                 }
@@ -408,6 +414,9 @@ impl MediaSchedule {
             self.local_executor(item)?;
             binding(state, item)?;
             let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
+            if enabled && grant.awaiting_receipt() && grant.manual_imports.is_none() {
+                return Err(Error::Conflict);
+            }
             if grant.next_poll_ms.is_some()
                 || (enabled
                     && !state
@@ -592,14 +601,18 @@ impl MediaSchedule {
                 super::super::publication::stopped(stop)?;
                 let grant = binding(state, item)?;
                 let choice = grant.current(&ticket)?;
-                if choice.candidate(state, item, now)?.state != ImportState::Pending {
+                let recovery = choice.recovery(state)?.cloned();
+                if choice.request != Some(Request::Pending)
+                    || (recovery.is_none()
+                        && choice.candidate(state, item, now)?.state != ImportState::Pending)
+                {
                     return Err(Error::Disabled);
                 }
                 Ok((
                     grant.endpoint_for(&choice.feed_key)?,
                     item.subscription.title.clone(),
                     choice.clone(),
-                    choice.recovery(state)?.cloned(),
+                    recovery,
                     grant.epoch.clone(),
                     state.preferences.clone().ok_or(Error::Disabled)?,
                 ))
@@ -626,7 +639,9 @@ impl MediaSchedule {
                     ..Default::default()
                 });
             }
-            let published = feed.recover_rss(&self, stop, Some(&choice.target)).await?;
+            let published = feed
+                .recover_rss(&self, stop, Some(&choice.target), None)
+                .await?;
             if !published.is_empty() {
                 return Ok(RefreshReport {
                     published,

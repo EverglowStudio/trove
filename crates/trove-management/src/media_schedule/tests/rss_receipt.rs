@@ -16,16 +16,22 @@ pub(super) async fn open(root: &Path) -> Fixture {
 #[tokio::test]
 #[ignore = "requires ffmpeg and ffprobe on PATH and 40 GiB of free space"]
 async fn rss_manual_receipt_survives_calendar_and_restart() {
-    Box::pin(manual_submission(false)).await;
+    Box::pin(manual_submission(false, false)).await;
 }
 
 #[tokio::test]
 #[ignore = "requires ffmpeg and ffprobe on PATH and 40 GiB of free space"]
 async fn rss_manual_interrupted_marker_leaves_drain_after_restart() {
-    Box::pin(manual_submission(true)).await;
+    Box::pin(manual_submission(true, false)).await;
 }
 
-async fn manual_submission(interrupted: bool) {
+#[tokio::test]
+#[ignore = "requires ffmpeg and 40 GiB free"]
+async fn disabling_manual_consent_keeps_the_interrupted_command_until_reconciliation() {
+    Box::pin(manual_submission(true, true)).await;
+}
+
+async fn manual_submission(interrupted: bool, revoke: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let (_, bytes, _) = synthetic_mp4(root);
@@ -156,6 +162,15 @@ async fn manual_submission(interrupted: bool) {
         Err(Error::Conflict)
     ));
     assert_eq!(LocalRss::queued_imports(&f.store).await.unwrap(), 1);
+    if revoke {
+        schedule.set_rss_imports(false).await.unwrap();
+        assert!(schedule.request_episode(&ticket).await.is_err());
+        assert!(
+            matches!(schedule.set_rss_automatic(true).await, Err(Error::Conflict)),
+            "automatic checks admitted before marker settlement"
+        );
+        assert_eq!(LocalRss::queued_imports(&f.store).await.unwrap(), 1);
+    }
     if interrupted {
         server.await.unwrap();
         drop(schedule);
@@ -173,10 +188,15 @@ async fn manual_submission(interrupted: bool) {
             .await,
             Err(Error::Conflict)
         ));
-        assert_eq!(
-            schedule.request_episode(&ticket).await.unwrap().state,
-            ImportState::Failed
-        );
+        if revoke {
+            assert!(schedule.request_episode(&ticket).await.is_err());
+            schedule.set_rss_automatic(true).await.unwrap();
+        } else {
+            assert_eq!(
+                schedule.request_episode(&ticket).await.unwrap().state,
+                ImportState::Failed
+            );
+        }
         assert_eq!(LocalRss::queued_imports(&f.store).await.unwrap(), 0);
         assert!(schedule.pending().await.unwrap().is_empty());
         assert!(!part.exists());

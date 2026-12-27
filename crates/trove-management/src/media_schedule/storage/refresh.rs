@@ -96,7 +96,7 @@ impl HttpFeed {
         season: Option<u32>,
         stop: &CancellationToken,
     ) -> Result<RefreshReport> {
-        let published = self.recover_rss(s, stop, None).await?;
+        let published = self.recover_rss(s, stop, None, None).await?;
         let entries = self.poll_releases(s, stop).await?;
         let series = s
             .change(|state, item, _| {

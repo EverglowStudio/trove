@@ -367,6 +367,7 @@ impl HttpFeed {
         s: &MediaSchedule,
         stop: &CancellationToken,
         target: Option<&Target>,
+        superseded: Option<&str>,
     ) -> Result<Vec<Download>> {
         let mut recovered = Vec::new();
         if self.source != super::rss::SOURCE {
@@ -384,6 +385,7 @@ impl HttpFeed {
                             && c.expected == Transfer::Missing
                             && !c.release.object.starts_with("bt-")
                             && target.is_none_or(|t| t == &c.target)
+                            && superseded.is_none_or(|id| id == c.command)
                     })
                     .cloned()
                     .collect::<Vec<_>>())
@@ -426,10 +428,11 @@ impl HttpFeed {
                     if slot.pending.as_ref() != Some(&claim) {
                         return Err(Error::Conflict);
                     }
-                    if !state
-                        .rss
-                        .as_ref()
-                        .is_some_and(|g| g.retired_claims.contains(&claim.command))
+                    if superseded.is_none()
+                        && !state
+                            .rss
+                            .as_ref()
+                            .is_some_and(|g| g.retired_claims.contains(&claim.command))
                         && prefs.includes(claim.target.episode)
                         && prefs.select(std::slice::from_ref(&claim.release)).is_some()
                     {
@@ -459,7 +462,11 @@ impl HttpFeed {
         if e.instance != self.instance || self.subscription != s.subscription {
             return Err(Error::Disabled);
         }
-        if let Some(done) = self.recover_rss(s, stop, Some(&m.target)).await?.pop() {
+        if let Some(done) = self
+            .recover_rss(s, stop, Some(&m.target), None)
+            .await?
+            .pop()
+        {
             return Ok(done);
         }
         self.download_selected(s, e, m, stop).await
@@ -476,17 +483,23 @@ impl HttpFeed {
         if e.instance != self.instance || self.subscription != s.subscription {
             return Err(Error::Disabled);
         }
-        if self.source == super::rss::SOURCE {
+        let prior = if self.source == super::rss::SOURCE {
             s.change(|state, item, _| {
                 self.authorized(s, state, item)?;
                 let grant = state.rss.as_ref().ok_or(Error::Disabled)?;
                 if grant.endpoint_for(&e.feed_key)?.origin() != e.url.origin() {
                     return Err(Error::Disabled);
                 }
-                Ok(())
+                Ok(state
+                    .slots
+                    .get(&m.target.key()?)
+                    .and_then(|slot| slot.pending.clone())
+                    .filter(|c| c.expected == Transfer::Missing && c.release.source == self.source))
             })
-            .await?;
-        }
+            .await?
+        } else {
+            None
+        };
         let mut release = Self::candidate(&self.source, e, m);
         let eligible = s.eligible(m, &release).await?;
         if !eligible {
@@ -494,6 +507,18 @@ impl HttpFeed {
         }
         let tag = tokio::select! {biased; _=stop.cancelled()=>return Err(Error::Closed),r=self.probe(e)=>r?};
         release.revision = blake3::hash(tag.as_bytes()).to_hex().to_string();
+        // A higher priority release can become eligible without an explicit
+        // edit. Retire only the observed command, after the new probe and a
+        // serialized receipt lookup. A prior commit wins without a second write.
+        if let Some(previous) = prior
+            && previous.release != release
+            && let Some(done) = self
+                .recover_rss(s, stop, Some(&m.target), Some(&previous.command))
+                .await?
+                .pop()
+        {
+            return Ok(done);
+        }
         let Some(claim) = s.claim_primary(m, release).await? else {
             return Ok(Download::Skipped);
         };

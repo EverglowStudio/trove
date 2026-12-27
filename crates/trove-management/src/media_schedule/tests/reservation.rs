@@ -293,3 +293,24 @@ async fn reopened_reservation_publishes_on_first_eligible_poll_once() {
     drop(s);
     f.close().await;
 }
+
+#[tokio::test]
+async fn reserving_after_an_override_replaces_the_same_season_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let f = Fixture::open(&format!("sqlite:{}", root.join("media.db").display())).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s = discover(&f, &listener).await;
+    s.set_rss_season(2, Some(Scope::Off)).await.unwrap();
+    s.reserve_rss_season(Some(2)).await.unwrap();
+    drop(s);
+    f.close().await;
+    let f = Fixture::open(&format!("sqlite:{}", root.join("media.db").display())).await;
+    let rss = row(&f).await;
+    assert_eq!(rss.next_season, Some(2));
+    assert!(
+        !rss.seasons.iter().any(|&(n, _)| n == 2),
+        "conflicting season override survived reservation"
+    );
+    f.close().await;
+}

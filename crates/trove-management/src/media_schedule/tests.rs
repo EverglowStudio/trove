@@ -1532,6 +1532,9 @@ async fn rss_episode_requests_recheck_consent_and_enclosure_before_transfer() {
     assert!(list().await.unwrap().is_empty());
     schedule.set_rss_filters(None, None, false).await.unwrap();
     schedule.set_rss_imports(true).await.unwrap();
+    assert!(list().await.unwrap().is_empty());
+    let (refresh, _) = tokio::join!(schedule.refresh_rss_calendar(&stop), respond(1));
+    refresh.unwrap();
     let ticket = list().await.unwrap().pop().unwrap().ticket;
     // One shorter automatic interval must not invalidate a manual choice.
     f.tick(RSS_INTERVAL_MS);

@@ -78,7 +78,7 @@ impl Feeds {
         assert_eq!(words.next(), Some("GET"));
         let path = words.next().unwrap();
         paths.push(path.to_owned());
-        if path == "/b.mp4" {
+        if matches!(path, "/a.mp4" | "/b.mp4") {
             let bytes = video.expect("discovery must not probe media");
             let headers = request.to_ascii_lowercase();
             let (start, end) = headers
@@ -525,4 +525,119 @@ async fn eighth_grant_is_retained_and_ninth_cannot_clear_a_manual_approval() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn filter_relaxation_needs_a_fresh_priority_decision_before_manual_import() {
+    let root = tempfile::tempdir().unwrap();
+    let f = Fixture::open(&format!(
+        "sqlite:{}",
+        root.path().join("media.db").display()
+    ))
+    .await;
+    let (feeds, s, _, _) = Feeds::open(&f, 8192).await;
+    s.set_rss_filters(Some(1080), None, false).await.unwrap();
+    s.set_rss_imports(true).await.unwrap();
+    let low = feeds.item("one", "a", 720);
+    let high = feeds.item("one", "b", 1080);
+    let old = only_ticket(feeds.discover(&f, &s, &low, &high).await);
+    s.set_rss_filters(None, None, false).await.unwrap();
+    s.set_rss_imports(true).await.unwrap();
+    assert!(s.request_episode(&old).await.is_err());
+    let cached = LocalRss::import_candidates(&f.store, "media")
+        .await
+        .unwrap();
+    assert!(
+        cached.is_empty(),
+        "filter changed but a lower-ranked cached candidate remained"
+    );
+    let fresh = only_ticket(feeds.discover(&f, &s, &low, &high).await);
+    assert_ne!(fresh, old);
+    assert_eq!(
+        only_ticket(
+            feeds
+                .discover(&f, &s, &low, &feeds.item("two", "replacement", 1080))
+                .await
+        ),
+        fresh
+    );
+    drop(s);
+    f.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg and 40 GiB free"]
+async fn higher_priority_release_after_interruption_never_uses_the_losing_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_, bytes, _) = synthetic_mp4(root);
+    let f = super::rss_receipt::open(root).await;
+    let (feeds, s, _, _) = Feeds::open(&f, bytes.len()).await;
+    s.set_rss_filters(Some(1080), None, false).await.unwrap();
+    s.set_rss_automatic(true).await.unwrap();
+    let low = feeds.item("one", "a", 720);
+    let high = feeds.item("one", "b", 1080);
+    let stop = CancellationToken::new();
+    let interrupted = async {
+        let mut paths = Vec::new();
+        for _ in 0..4 {
+            feeds.serve_one(&low, &high, Some(&bytes), &mut paths).await;
+        }
+        assert_eq!(paths[2..], ["/b.mp4", "/b.mp4"]);
+        let (mut socket, _) = feeds.listener.accept().await.unwrap();
+        let mut request = vec![];
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+            assert!(request.len() < 16384)
+        }
+        let head = std::str::from_utf8(&request).unwrap().to_lowercase();
+        assert!(head.contains("range: bytes=4194304-"));
+        // The second range overlaps the first write. Wait on the same
+        // admission gate as the writer before interrupting the request.
+        let pending = s.pending().await.unwrap();
+        let journal = root.join(format!("{}.chunks", pending[0].command));
+        assert_eq!(
+            journal.metadata().unwrap().len(),
+            4 * 1024 * 1024 / weft_core::files::CHUNK_SIZE as u64 * 32
+        );
+        stop.cancel();
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(25), async {
+        tokio::join!(
+            interrupted,
+            Box::pin(s.refresh_due_rss(root.into(), VideoProbe::Portable, &stop))
+        )
+    })
+    .await
+    .unwrap();
+    let pending = s.pending().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let path = root.join(format!("{}.part", pending[0].command));
+    assert_eq!(path.metadata().unwrap().len(), 4 * 1024 * 1024);
+    let id = LocalRss::list(&f.store, "media")
+        .await
+        .unwrap()
+        .remove(0)
+        .id;
+    drop(s);
+    f.close().await;
+    let f = super::rss_receipt::open(root).await;
+    let s = MediaSchedule::open(&f.store, "media", &id).await.unwrap();
+    f.tick(2 * RSS_INTERVAL_MS);
+    let best = feeds.item("one", "a", 1080);
+    let mut paths = vec![];
+    let stop = CancellationToken::new();
+    let report = tokio::select! {
+        result=Box::pin(s.refresh_due_rss(root.into(),VideoProbe::Portable,&stop))=>result.unwrap(),
+        ()=feeds.serve(&best,&high,Some(&bytes),&mut paths)=>unreachable!(),
+        ()=tokio::time::sleep(Duration::from_secs(25))=>panic!("replacement timed out")
+    };
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.published.len(), 1);
+    // The new origin starts at byte zero even if both servers return the same ETag.
+    assert_eq!(paths[2..], ["/a.mp4", "/a.mp4", "/a.mp4"]);
+    assert!(!path.exists() && !path.with_extension("chunks").exists());
+    assert!(s.pending().await.unwrap().is_empty());
+    drop(s);
+    f.close().await;
 }

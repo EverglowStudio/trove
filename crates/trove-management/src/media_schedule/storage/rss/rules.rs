@@ -96,6 +96,9 @@ impl RssEdit {
                     if grant.highest.contains_key(&target) {
                         return Err(Error::Conflict);
                     }
+                    // A confirmed reservation replaces a narrower rule for
+                    // the same season, just like editing that season later.
+                    prefs.inherit_season(target);
                 }
                 prefs.next_season = season;
             }
@@ -105,7 +108,11 @@ impl RssEdit {
         if *prefs != old {
             // A filter edit retains the original automatic deadline. It
             // invalidates outstanding reads and single-enclosure approvals.
-            if !filter {
+            if filter {
+                // Cached winners cannot tell which previously excluded
+                // alternatives now rank above them. Rebuild from all feeds.
+                grant.imports.clear();
+            } else {
                 grant.next_poll_ms = None;
             }
             grant.reset_requests();
