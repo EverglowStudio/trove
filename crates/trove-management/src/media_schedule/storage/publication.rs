@@ -270,8 +270,14 @@ impl MediaSchedule {
         {
             return Err(Error::Evidence("published file is not locally readable"));
         }
+        // A directory order has no background scan of abandoned files.
+        // The confirmed receipt can complete again if cleanup is interrupted.
+        let directory = claim.release.source == super::directory::SOURCE;
+        if directory {
+            super::http::HttpFeed::retire(path)?;
+        }
         self.finish(claim, Outcome::Published).await?;
-        if path.try_exists()? {
+        if !directory && path.try_exists()? {
             tokio::fs::remove_file(path).await?;
         }
         Ok(Download::Published { file_id, clip_id })

@@ -90,7 +90,7 @@ impl Imports {
         Ok(())
     }
 
-    pub(super) fn revoke_tickets(&mut self, slots: &BTreeMap<String, Slot>) -> Result<()> {
+    fn revoke_tickets(&mut self, slots: &BTreeMap<String, Slot>) -> Result<()> {
         for choice in std::mem::take(&mut self.current) {
             self.retire_if_claimed(choice, slots)?;
         }
@@ -136,9 +136,11 @@ impl Grant {
         &mut self,
         index: &DirectoryIndex,
         slots: &BTreeMap<String, Slot>,
-    ) -> Result<()> {
+        changed: Option<&str>,
+    ) -> Result<BTreeSet<String>> {
+        let mut revoked = BTreeSet::new();
         if !self.imports.enabled {
-            return Ok(());
+            return Ok(revoked);
         }
         let scan = self.scan.as_ref().ok_or(Error::Disabled)?;
         let map = scan.whole_files();
@@ -173,9 +175,10 @@ impl Grant {
                 episode: hit.episode,
                 edition: hit.edition.clone(),
             };
-            if pending
-                .get(&hit.source_id)
-                .is_some_and(|p| p.target == target && p.length == length)
+            if changed != Some(hit.source_id.as_str())
+                && pending
+                    .get(&hit.source_id)
+                    .is_some_and(|p| p.target == target && p.length == length)
             {
                 self.imports
                     .current
@@ -190,9 +193,10 @@ impl Grant {
             });
         }
         for (_, pick) in pending {
+            revoked.insert(pick.order.ticket.clone());
             self.imports.retire_if_claimed(pick, slots)?;
         }
-        Ok(())
+        Ok(revoked)
     }
 
     pub(in crate::media_schedule::storage) fn acknowledge(&mut self, claim: &Claim) {
@@ -237,7 +241,11 @@ impl MediaSchedule {
                 if !grant.imports.enabled {
                     grant.imports.enabled = true;
                     if let Some(scan) = &grant.scan {
-                        grant.refresh_imports(&scan.resolve(&grant.corrections)?, &state.slots)?;
+                        grant.refresh_imports(
+                            &scan.resolve(&grant.corrections)?,
+                            &state.slots,
+                            None,
+                        )?;
                     }
                 }
             } else {

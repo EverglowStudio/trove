@@ -106,7 +106,6 @@ impl MediaSchedule {
             let done = self
                 .complete_publication(claim, &path, receipt, None)
                 .await?;
-            HttpFeed::retire(&path)?;
             return Ok(Some(done));
         }
         // No durable catalog command. Keep the recovery lock across private
@@ -131,6 +130,9 @@ impl MediaSchedule {
             if slot.pending.as_ref() != Some(claim) {
                 return Err(Error::Conflict);
             }
+            // Keep the recovery command durable until all names are gone.
+            // A failed unlink or transaction leaves an idempotent retry.
+            HttpFeed::retire(&path)?;
             slot.pending = None;
             slot.aborted = Some(claim.command.clone());
             state
@@ -142,7 +144,6 @@ impl MediaSchedule {
         })
         .await?;
         drop(gate);
-        HttpFeed::retire(&path)?;
         Ok(None)
     }
 
@@ -165,7 +166,10 @@ impl MediaSchedule {
         if !probe.valid() || !staging.is_absolute() {
             return Err(Error::Invalid("expected absolute media paths"));
         }
-        let read = self.store.directory_reads.begin(&self.subscription)?;
+        let read = self
+            .store
+            .directory_reads
+            .begin(&self.subscription, Some(&ticket))?;
         self.import_ticket = Some(ticket.clone());
         let (locator, recovery) = self
             .change(|state, item, _| {
@@ -273,7 +277,7 @@ impl MediaSchedule {
             let cleanup = self
                 .change(|state, item, _| {
                     let grant = binding(state, item)?;
-                    let Ok((pick, _)) = grant.imports.pending(&ticket) else {
+                    let Ok((pick, retired)) = grant.imports.pending(&ticket) else {
                         return Ok(None);
                     };
                     if pick.order.publication.is_some() {
@@ -286,6 +290,15 @@ impl MediaSchedule {
                     {
                         if !pick.matches(claim) {
                             return Err(Error::Conflict);
+                        }
+                        // An interrupted cleanup is a receipt check only, even
+                        // when the failure predates publication admission.
+                        if !retired {
+                            state
+                                .directory
+                                .as_mut()
+                                .ok_or(Error::Disabled)?
+                                .mark_submitting(&ticket, claim)?;
                         }
                         return Ok(Some(claim.clone()));
                     }

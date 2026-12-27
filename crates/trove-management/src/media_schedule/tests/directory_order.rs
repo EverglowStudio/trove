@@ -67,6 +67,80 @@ async fn start(f: &Fixture, length: u64) -> (MediaSchedule, String, String) {
 }
 
 #[tokio::test]
+async fn correcting_one_file_preserves_other_pending_orders() {
+    let root = tempfile::tempdir().unwrap();
+    let f = super::rss_receipt::open(root.path()).await;
+    let (s, _, ticket) = start(&f, 8192).await;
+    let second = "Blue S02E02 1080p.mp4";
+    f.tick(3 * 60 * 60 * 1000);
+    s.refresh_due_directory(&CancellationToken::new(), |_, _| async move {
+        let mut other = file(16384);
+        other.leaf = second.into();
+        Ok(vec![file(8192), other])
+    })
+    .await
+    .unwrap();
+    let other = MediaSchedule::import_candidates(&f.store, "media")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.number == 2)
+        .unwrap()
+        .ticket;
+    s.request_episode(&other).await.unwrap();
+    let (_, source) = s.inspect_directory(Some(second)).await.unwrap();
+    let source = source.unwrap();
+    let corrected = serde_json::from_value(serde_json::json!({
+        "source_id": source, "original_number": 2, "release_order": 2,
+        "segments": [{"season":2,"number":3,"edition":"original","kind":"episode","start_ms":0,"end_ms":null}]
+    })).unwrap();
+    let start = CancellationToken::new();
+    let edited = CancellationToken::new();
+    let owner = CancellationToken::new();
+    let transfer = s.clone().refresh_requested_directory(
+        ticket.clone(),
+        root.path().into(),
+        VideoProbe::Portable,
+        &owner,
+        |_, cancel| async {
+            let cancel = cancel;
+            start.cancel();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => panic!("a different file was corrected"),
+                _ = edited.cancelled() => Err::<Original, _>(Error::Closed),
+            }
+        },
+    );
+    let edit = async {
+        start.cancelled().await;
+        s.edit_directory_mapping(second, &source, Some(corrected))
+            .await
+            .unwrap();
+        edited.cancel();
+    };
+    let (result, _) = tokio::join!(Box::pin(transfer), edit);
+    assert!(matches!(result, Err(Error::Closed)));
+    assert!(s.request_episode(&other).await.is_err());
+    assert_eq!(MediaSchedule::queued_imports(&f.store).await.unwrap(), 1);
+    let rows = MediaSchedule::import_candidates(&f.store, "media")
+        .await
+        .unwrap();
+    assert!(
+        rows.iter().any(|row| row.number == 1
+            && row.ticket == ticket
+            && row.state == ImportState::Pending)
+    );
+    assert!(
+        rows.iter().any(|row| row.number == 3
+            && row.ticket != other
+            && row.state == ImportState::Available)
+    );
+    drop(s);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn newly_ambiguous_directory_cannot_open_the_formerly_unique_file() {
     let root = tempfile::tempdir().unwrap();
     let f = super::rss_receipt::open(root.path()).await;
@@ -112,6 +186,8 @@ async fn directory_reopens_and_reconciles_only_the_original_command_after_revoca
         )
         .unwrap();
         let length = bytes.len() as u64;
+        let staging = root.path().join("downloads");
+        std::fs::create_dir(&staging).unwrap();
         let f = super::rss_receipt::open(root.path()).await;
         let (s, id, ticket) = start(&f, length).await;
         let held = Arc::new(OnceLock::new());
@@ -125,7 +201,7 @@ async fn directory_reopens_and_reconciles_only_the_original_command_after_revoca
         let witness = closed.clone();
         let result = Box::pin(driver.refresh_requested_directory(
             ticket.clone(),
-            root.path().into(),
+            staging.clone(),
             VideoProbe::Portable,
             &CancellationToken::new(),
             move |locator, _| async move {
@@ -138,7 +214,7 @@ async fn directory_reopens_and_reconciles_only_the_original_command_after_revoca
         assert!(closed.is_cancelled());
         let pending = s.pending().await.unwrap();
         assert_eq!(pending.len(), 1);
-        let part = root.path().join(format!("{}.part", pending[0].command));
+        let part = staging.join(format!("{}.part", pending[0].command));
         assert!(part.exists());
         assert_eq!(held.get().is_some(), applied);
         s.set_directory_automatic(false).await.unwrap();
@@ -155,11 +231,33 @@ async fn directory_reopens_and_reconciles_only_the_original_command_after_revoca
         if let Some(path) = held.get() {
             std::fs::rename(path.with_extension("held"), path).unwrap()
         }
+        // The reader and the journal can reopen, but the directory cannot
+        // unlink their recovery names until the next maintenance pass.
+        use std::os::unix::fs::PermissionsExt;
+        let f = super::rss_receipt::open(root.path()).await;
+        let s = MediaSchedule::open(&f.store, "media", &id).await.unwrap();
+        let permissions = staging.metadata().unwrap().permissions();
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let blocked = Box::pin(s.clone().refresh_requested_directory(
+            ticket.clone(),
+            staging.clone(),
+            VideoProbe::Portable,
+            &CancellationToken::new(),
+            no_network,
+        ))
+        .await;
+        std::fs::set_permissions(&staging, permissions).unwrap();
+        assert!(blocked.is_err());
+        assert!(part.exists());
+        assert_eq!(s.pending().await.unwrap(), pending);
+        assert_eq!(MediaSchedule::queued_imports(&f.store).await.unwrap(), 1);
+        drop(s);
+        f.close().await;
         let f = super::rss_receipt::open(root.path()).await;
         let s = MediaSchedule::open(&f.store, "media", &id).await.unwrap();
         let report = Box::pin(s.clone().refresh_requested_directory(
             ticket.clone(),
-            root.path().into(),
+            staging.clone(),
             VideoProbe::Portable,
             &CancellationToken::new(),
             no_network,
@@ -173,7 +271,7 @@ async fn directory_reopens_and_reconciles_only_the_original_command_after_revoca
         assert!(!part.with_extension("chunks").exists());
         let result = Box::pin(s.clone().refresh_requested_directory(
             ticket,
-            root.path().into(),
+            staging.clone(),
             VideoProbe::Portable,
             &CancellationToken::new(),
             no_network,

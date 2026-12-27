@@ -33,6 +33,7 @@ pub(crate) struct DirectoryReads {
 }
 
 struct Read {
+    ticket: Option<String>,
     stop: CancellationToken,
     done: CancellationToken,
 }
@@ -44,13 +45,14 @@ impl Drop for Read {
 }
 
 impl DirectoryReads {
-    fn begin(&self, id: &str) -> Result<Arc<Read>> {
+    fn begin(&self, id: &str, ticket: Option<&str>) -> Result<Arc<Read>> {
         let mut active = self.active.lock().expect("directory reads");
         active.retain(|_, read| read.strong_count() > 0);
         if active.contains_key(id) {
             return Err(Error::Disabled);
         }
         let read = Arc::new(Read {
+            ticket: ticket.map(str::to_owned),
             stop: CancellationToken::new(),
             done: CancellationToken::new(),
         });
@@ -59,13 +61,17 @@ impl DirectoryReads {
     }
 
     pub(super) async fn drain(&self, id: &str) {
+        self.drain_matching(id, |_| true).await;
+    }
+
+    async fn drain_matching(&self, id: &str, matches: impl FnOnce(Option<&str>) -> bool) {
         let read = self
             .active
             .lock()
             .expect("directory reads")
             .get(id)
             .and_then(Weak::upgrade);
-        if let Some(read) = read {
+        if let Some(read) = read.filter(|r| matches(r.ticket.as_deref())) {
             read.stop.cancel();
             let done = read.done.clone();
             drop(read);
@@ -260,7 +266,7 @@ impl MediaSchedule {
         F: FnOnce(LocalDirectory, CancellationToken) -> Fut,
         Fut: Future<Output = Result<Vec<DirectoryFile>>>,
     {
-        let read = self.store.directory_reads.begin(&self.subscription)?;
+        let read = self.store.directory_reads.begin(&self.subscription, None)?;
         let attempt = id();
         let (source, title, started) = self
             .change(|state, item, now| {
@@ -321,7 +327,7 @@ impl MediaSchedule {
             grant.next_ms = Some(started.saturating_add(PERIOD_MS));
             grant.attempt = None;
             grant.scan = Some(scan);
-            grant.refresh_imports(&index, &state.slots)?;
+            grant.refresh_imports(&index, &state.slots, None)?;
             Ok(index)
         })
         .await

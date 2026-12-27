@@ -300,7 +300,7 @@ impl MediaSchedule {
         mapping: Option<Correction>,
     ) -> Result<DirectoryIndex> {
         let key = name_key(file)?;
-        let index = self
+        let (index, revoked) = self
             .change(|state, item, now| {
                 self.local_executor(item)?;
                 binding(state, item)?;
@@ -329,12 +329,16 @@ impl MediaSchedule {
                     return Err(Error::Conflict);
                 }
                 // A corrected mapping always needs fresh per-file consent.
-                grant.imports.revoke_tickets(&state.slots)?;
-                grant.refresh_imports(&index, &state.slots)?;
-                Ok(index)
+                let revoked = grant.refresh_imports(&index, &state.slots, Some(expected))?;
+                Ok((index, revoked))
             })
             .await?;
-        self.store.directory_reads.drain(&self.subscription).await;
+        self.store
+            .directory_reads
+            .drain_matching(&self.subscription, |ticket| {
+                ticket.is_some_and(|ticket| revoked.contains(ticket))
+            })
+            .await;
         Ok(index)
     }
 }
