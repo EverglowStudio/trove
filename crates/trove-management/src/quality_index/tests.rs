@@ -21,11 +21,15 @@ impl Fixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db = format!("sqlite:{}", dir.path().join("library.db").display());
-        let owner = Owner::open(&db).await.unwrap();
+        Self::open(dir, &db).await
+    }
+
+    async fn open(dir: tempfile::TempDir, db: &str) -> Self {
+        let owner = Owner::open(db).await.unwrap();
         owner
             .attach_files(FileStore::open(dir.path().join("cas")).unwrap())
             .unwrap();
-        let platform = weft_storage::Store::open(&db).await.unwrap();
+        let platform = weft_storage::Store::open(db).await.unwrap();
         let store = ManagementStore::open(&platform).await.unwrap();
         let library = Library::local(owner.clone(), "inventory");
         library.catalog().initialize().await.unwrap();

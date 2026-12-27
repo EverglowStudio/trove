@@ -274,6 +274,15 @@ impl Fixture {
         source: SourceTarget,
         expected: weft_ingest::jobs::SkipReason,
     ) -> weft_ingest::jobs::JobResult<bool> {
+        let (claim, resolved) = self.resolve_replay(key, source).await;
+        self.settle_replay(claim, resolved, expected).await
+    }
+
+    async fn resolve_replay(
+        &self,
+        key: &JobKey,
+        source: SourceTarget,
+    ) -> (JobClaim, weft_ingest::jobs::TargetSnapshot) {
         let mut request = self.store.binding(&key.command_id).await.unwrap().request;
         request.key.command_id = id();
         request.incremental = Some(weft_ingest::jobs::IncrementalDiscovery::Backfill {
@@ -309,6 +318,16 @@ impl Fixture {
             .unwrap();
         assert!(!jobs.exclude_if_needed(&claim, &page[0]).await.unwrap());
         let resolved = jobs.resolved(&claim, &page[0].key, source).await.unwrap();
+        (claim, resolved)
+    }
+
+    async fn settle_replay(
+        &self,
+        claim: JobClaim,
+        resolved: weft_ingest::jobs::TargetSnapshot,
+        expected: weft_ingest::jobs::SkipReason,
+    ) -> weft_ingest::jobs::JobResult<bool> {
+        let jobs = JobStore::new(&self.platform);
         let skipped = jobs.exclude_if_needed(&claim, &resolved).await?;
         if skipped {
             use weft_ingest::jobs::SkipUnit;
@@ -386,14 +405,9 @@ async fn direct_page_replay_skips_only_a_live_same_version_default_publication()
     ));
 }
 
-#[tokio::test]
-async fn direct_page_replay_respects_deleted_member() {
-    use crate::{
-        api::{PublicationFile, TrashMember, TrashMemberRequest, TrashOrigin},
-        recently_deleted::TrashScope,
-    };
+async fn deletion_case(f: &Fixture) -> (JobKey, SourceTarget, crate::api::TrashMemberRequest) {
+    use crate::api::{PublicationFile, TrashMember, TrashMemberRequest, TrashOrigin};
     use trove_core::library::views::{DirectoryKey, presets::DATE_TYPE_VIEW};
-    let f = Fixture::new().await;
     let (_, key, object) = f.subscribed(page(7), false).await;
     let file = object.file.unwrap();
     let incoming = target("selected-page", &direct(7), &file);
@@ -453,6 +467,14 @@ async fn direct_page_replay_respects_deleted_member() {
         .into(),
         ..Default::default()
     };
+    (key, incoming, request)
+}
+
+#[tokio::test]
+async fn direct_page_replay_respects_deleted_member() {
+    use crate::recently_deleted::TrashScope;
+    let f = Fixture::new().await;
+    let (key, incoming, request) = deletion_case(&f).await;
     f.store
         .delete_member(
             &f.platform,
@@ -467,6 +489,78 @@ async fn direct_page_replay_respects_deleted_member() {
             .await
             .unwrap()
     );
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database"]
+async fn postgres_direct_page_replay_queued_behind_member_deletion() {
+    use crate::recently_deleted::TrashScope;
+    use sea_orm::{
+        ConnectionTrait, TransactionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Func, Query},
+    };
+    use weft_storage::items::publication::lock_existing_publication_space;
+
+    async fn wait_for_locks(f: &Fixture, count: usize) {
+        let query = Query::select()
+            .column("pid")
+            .from("pg_stat_activity")
+            .and_where(Expr::col("datname").eq(Func::cust(Alias::new("current_database"))))
+            .and_where(Expr::col("wait_event_type").eq("Lock"))
+            .to_owned();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while f
+                .store
+                .poll_connection
+                .query_all(&query)
+                .await
+                .unwrap()
+                .len()
+                != count
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("expected transactions waiting on the publication space");
+    }
+
+    let url = std::env::var("TROVE_TEST_DATABASE_URL").unwrap();
+    assert!(url.starts_with("postgres:") || url.starts_with("postgresql:"));
+    Owner::migrate(&url).await.unwrap();
+    let f = Fixture::open(tempfile::tempdir().unwrap(), &url).await;
+    let (key, incoming, request) = deletion_case(&f).await;
+    assert!(f.replay_page(&key, incoming.clone()).await.unwrap());
+    let (claim, resolved) = f.resolve_replay(&key, incoming).await;
+
+    // Both transactions must wait on the same space. The replay must read
+    // suppression after the preceding deletion has committed.
+    let gate = f.store.connection.begin().await.unwrap();
+    lock_existing_publication_space(&gate, &f.library.space())
+        .await
+        .unwrap()
+        .unwrap();
+    let scope = TrashScope::library_owner("inventory").unwrap();
+    let mut delete = Box::pin(
+        f.store
+            .delete_member(&f.platform, &scope, request, || Ok(f.store.now_ms())),
+    );
+    tokio::select! {
+        _ = &mut delete => panic!("deletion passed the gate"),
+        _ = wait_for_locks(&f, 1) => {}
+    }
+    let mut replay =
+        Box::pin(f.settle_replay(claim, resolved, weft_ingest::jobs::SkipReason::Suppressed));
+    tokio::select! {
+        _ = &mut delete => panic!("deletion passed the gate"),
+        _ = &mut replay => panic!("replay passed the gate"),
+        _ = wait_for_locks(&f, 2) => {}
+    }
+    gate.commit().await.unwrap();
+    let (deleted, skipped) = tokio::join!(delete, replay);
+    deleted.unwrap();
+    assert!(skipped.unwrap());
 }
 
 #[tokio::test]
