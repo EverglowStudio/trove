@@ -4,6 +4,8 @@ pub(super) mod http;
 mod publication;
 pub(super) mod refresh;
 #[cfg(test)]
+mod restart;
+#[cfg(test)]
 mod revocation;
 pub(super) mod rss;
 use super::*;

@@ -322,6 +322,8 @@ impl MediaSchedule {
                 crate::media_schedule::mp4::validate(path, claim.release.length, stop).await?
             }
         }
+        #[cfg(test)]
+        super::restart::checkpoint(super::restart::Point::Verified);
         let _guard = files.acquire_use().await.map_err(|_| Error::Closed)?;
         let (manifest, _gate) = match candidate {
             Publication::Stream(owned) => {
@@ -355,6 +357,8 @@ impl MediaSchedule {
         if manifest.size != claim.release.length {
             return Err(Error::Conflict);
         }
+        #[cfg(test)]
+        super::restart::checkpoint(super::restart::Point::Sealed);
         let authorize = |state: &mut State, item: &SubscriptionItem, _: i64| {
             stopped(stop)?;
             self.authorize_primary(state, item, &key, claim)?;
@@ -432,6 +436,8 @@ impl MediaSchedule {
             )
             .await
             .map_err(catalog)?;
+        #[cfg(test)]
+        super::restart::checkpoint(super::restart::Point::Committed);
         drop(_gate);
         #[cfg(test)]
         if let Some(held) = &self.hold_blob_after_commit {

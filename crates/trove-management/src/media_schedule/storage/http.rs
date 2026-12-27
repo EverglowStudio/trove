@@ -518,6 +518,10 @@ impl HttpFeed {
                 result = &mut write => (result?, receive.await?),
                 result = &mut receive => (write.await?, result?),
             };
+            #[cfg(test)]
+            if stream.offset == CHUNK && stream.offset < size {
+                super::restart::checkpoint(super::restart::Point::FirstRange);
+            }
         }
         let token = stop.clone();
         let (owned, _lock) = blocking(gate().await?, move || {
