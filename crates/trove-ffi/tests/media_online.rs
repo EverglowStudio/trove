@@ -1,4 +1,7 @@
 #![cfg(all(unix, not(target_os = "tvos")))]
+#[path = "media_online/comment_retry.rs"]
+mod comment_retry;
+
 use futures::StreamExt;
 use std::{
     io::{Read, Write},

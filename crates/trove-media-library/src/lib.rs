@@ -241,14 +241,20 @@ impl Episode {
         Ok(page)
     }
 
-    pub async fn comments(&self, clip_id: &str) -> Result<timeline::Track> {
+    pub async fn comments_until(
+        &self,
+        clip_id: &str,
+        stop: &CancellationToken,
+    ) -> Result<timeline::Track> {
         let source = &self.owner;
         let _lease = source.lease().await?;
         let key = MetadataLookupKey::CanonicalExternalId {
             provider: source.id().into(),
             key: self.key.clone(),
         };
-        let value = source.call("lookupDanmaku", json!({"key":key})).await?;
+        let value = source
+            .call_until("lookupDanmaku", json!({"key":key}), stop)
+            .await?;
         if string(&value, "id")? != self.key {
             return Err(Error::Invalid);
         }

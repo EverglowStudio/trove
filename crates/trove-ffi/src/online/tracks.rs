@@ -1,12 +1,17 @@
 //! Per-playback overlays, shared by rendering, playback controls and offline export.
 use super::{Entry, TroveMediaBrowser, TroveOnlinePlayback};
 use crate::LibraryError;
-use std::{sync::Arc, time::Duration};
+use futures::StreamExt;
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
 use tokio::sync::Mutex;
 use trove_media_library::{
-    Episode,
+    CancellationToken, Episode,
     timeline::{Filter, Timeline},
 };
+use weft_media::MediaPhase;
 
 pub(super) struct Tracks {
     pub subtitle: Option<Arc<Vec<u8>>>,
@@ -67,7 +72,8 @@ impl Tracks {
 
 #[cfg_attr(feature = "apple-bindings", derive(uniffi::Object))]
 pub struct TroveCommentMatch {
-    clip: String,
+    playback: Weak<super::TroveMediaSession>,
+    source: Weak<trove_media_library::Source>,
     episode: Episode,
 }
 
@@ -75,6 +81,63 @@ pub struct TroveCommentMatch {
 impl TroveCommentMatch {
     pub fn title(&self) -> String {
         self.episode.title.clone()
+    }
+}
+
+fn closed(phase: MediaPhase) -> bool {
+    matches!(
+        phase,
+        MediaPhase::Closing | MediaPhase::Closed | MediaPhase::Failed | MediaPhase::Unsupported
+    )
+}
+
+impl TroveOnlinePlayback {
+    fn check_comments(&self) -> Result<(), LibraryError> {
+        if closed(self.media.inner.snapshot().phase) {
+            return Err(LibraryError::Closed);
+        }
+        Ok(())
+    }
+
+    // A stream can close while the provider remains installed. Cancel its
+    // operation, then wait for the interpreter and transport to relinquish
+    // their leases before returning to Apple.
+    async fn comment_request<T>(
+        &self,
+        budget: Duration,
+        start: impl FnOnce(CancellationToken) -> T,
+    ) -> Result<T::Output, LibraryError>
+    where
+        T: Future,
+    {
+        self.check_comments()?;
+        let mut states = self.media.inner.states();
+        let closing = async move {
+            while let Some(state) = states.next().await {
+                if closed(state.phase) {
+                    break;
+                }
+            }
+        };
+        let stop = CancellationToken::new();
+        let _cancel = stop.clone().drop_guard();
+        let work = start(stop.clone());
+        tokio::pin!(work);
+        let result = tokio::select! {
+            biased;
+            _ = closing => {
+                stop.cancel();
+                let _ = work.await;
+                return Err(LibraryError::Closed);
+            }
+            _ = tokio::time::sleep(budget) => {
+                stop.cancel();
+                work.await
+            }
+            result = &mut work => result
+        };
+        self.check_comments()?;
+        Ok(result)
     }
 }
 
@@ -88,19 +151,24 @@ impl TroveMediaBrowser {
         title: String,
         playback: Arc<TroveOnlinePlayback>,
     ) -> Result<u32, LibraryError> {
-        use futures::{StreamExt, stream};
-        if !Arc::ptr_eq(&self.library, &playback.library)
+        use futures::stream;
+        if !Arc::ptr_eq(&self.authority, &playback.authority)
+            || !Arc::ptr_eq(&self.library, &playback.library)
             || title.trim().is_empty()
             || title.len() > 1024
             || providers.len() > trove_media_library::timeline::MAX_TRACKS
         {
             return Err(LibraryError::InvalidInput);
         }
+        playback.check_comments()?;
         let Entry::Catalog(selected) = playback.entry.as_ref() else {
             return Ok(0);
         };
         let sources = {
             let b = self.lock();
+            if b.closed {
+                return Err(LibraryError::Closed);
+            }
             let mut all = std::collections::BTreeMap::new();
             for id in providers {
                 let plugin = b.installed.get(&id).ok_or(LibraryError::NotFound)?;
@@ -116,38 +184,52 @@ impl TroveMediaBrowser {
             }
             all
         };
-        let lookup = |source: Arc<trove_media_library::Source>| {
-            let clip = playback.clip_id();
-            let title = &title;
-            async move {
-                let page = source.catalog(title, None).await.ok()?;
-                if page.cursor.is_some() {
-                    return None;
+        let clip = playback.clip_id();
+        let playback = playback.as_ref();
+        playback
+            .comment_request(Duration::from_secs(5), |stop| async move {
+                let stop = &stop;
+                let lookup = |source: Arc<trove_media_library::Source>| {
+                    let clip = &clip;
+                    let title = &title;
+                    async move {
+                        if stop.is_cancelled() {
+                            return None;
+                        }
+                        let page = source.browse_until(title, None, None, stop).await.ok()?;
+                        if page.cursor.is_some() {
+                            return None;
+                        }
+                        let mut matches =
+                            page.items.into_iter().filter(|e| selected.same_timeline(e));
+                        let one = matches.next()?;
+                        if matches.next().is_some() {
+                            return None;
+                        }
+                        let track = one.comments_until(clip, stop).await.ok()?;
+                        Some((source, track))
+                    }
+                };
+                let mut jobs = stream::iter(sources.into_values())
+                    .map(lookup)
+                    .buffer_unordered(3);
+                let mut added = 0;
+                while let Some(result) = jobs.next().await {
+                    let Some((source, track)) = result else {
+                        continue;
+                    };
+                    let mut timeline = playback.tracks.timeline.lock().await;
+                    if !stop.is_cancelled()
+                        && playback.check_comments().is_ok()
+                        && source.is_active()
+                        && timeline.add_match(track).unwrap_or(false)
+                    {
+                        added += 1;
+                    }
                 }
-                let mut matches = page.items.into_iter().filter(|e| selected.same_timeline(e));
-                let one = matches.next()?;
-                if matches.next().is_some() {
-                    return None;
-                }
-                let track = one.comments(&clip).await.ok()?;
-                Some((source, track))
-            }
-        };
-        let mut jobs = stream::iter(sources.into_values())
-            .map(lookup)
-            .buffer_unordered(3);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut added = 0;
-        while let Ok(Some(result)) = tokio::time::timeout_at(deadline, jobs.next()).await {
-            let Some((source, track)) = result else {
-                continue;
-            };
-            let mut timeline = playback.tracks.timeline.lock().await;
-            if source.is_active() && timeline.add_match(track).unwrap_or(false) {
-                added += 1;
-            }
-        }
-        Ok(added)
+                added
+            })
+            .await
     }
 
     /// An explicit selection is required across namespaces. Two providers can
@@ -158,11 +240,17 @@ impl TroveMediaBrowser {
         title: String,
         playback: Arc<TroveOnlinePlayback>,
     ) -> Result<Vec<Arc<TroveCommentMatch>>, LibraryError> {
-        if !Arc::ptr_eq(&self.library, &playback.library) || title.trim().is_empty() {
+        if !Arc::ptr_eq(&self.authority, &playback.authority)
+            || !Arc::ptr_eq(&self.library, &playback.library)
+            || title.trim().is_empty()
+        {
             return Err(LibraryError::InvalidInput);
         }
         let source = {
             let b = self.lock();
+            if b.closed {
+                return Err(LibraryError::Closed);
+            }
             let plugin = b.installed.get(&id).ok_or(LibraryError::NotFound)?;
             if !plugin
                 .info
@@ -174,13 +262,19 @@ impl TroveMediaBrowser {
             }
             plugin.source.clone()
         };
-        let page = source.catalog(&title, None).await?;
+        let page = playback
+            .comment_request(Duration::from_secs(15), |stop| {
+                let source = &source;
+                async move { source.browse_until(&title, None, None, &stop).await }
+            })
+            .await??;
         Ok(page
             .items
             .into_iter()
             .map(|episode| {
                 Arc::new(TroveCommentMatch {
-                    clip: playback.clip_id(),
+                    playback: Arc::downgrade(&playback.media),
+                    source: Arc::downgrade(&source),
                     episode,
                 })
             })
@@ -195,17 +289,25 @@ impl TroveOnlinePlayback {
         selected: Arc<TroveCommentMatch>,
         offset_ms: i64,
     ) -> Result<(), LibraryError> {
-        if selected.clip != self.progress.clip_id {
+        self.check_comments()?;
+        if !selected.playback.ptr_eq(&Arc::downgrade(&self.media)) {
             return Err(LibraryError::VersionChanged);
         }
         let offset = offset_ms
             .checked_mul(1000)
             .ok_or(LibraryError::InvalidInput)?;
-        let track = selected.episode.comments(&selected.clip).await?;
-        self.tracks
-            .timeline
-            .lock()
-            .await
+        let track = self
+            .comment_request(Duration::from_secs(15), |stop| {
+                let episode = &selected.episode;
+                async move { episode.comments_until(&self.progress.clip_id, &stop).await }
+            })
+            .await??;
+        let mut timeline = self.tracks.timeline.lock().await;
+        self.check_comments()?;
+        if !selected.source.upgrade().is_some_and(|s| s.is_active()) {
+            return Err(LibraryError::PermissionDenied);
+        }
+        timeline
             .set_track(track, offset)
             .map_err(|_| LibraryError::InvalidInput)
     }

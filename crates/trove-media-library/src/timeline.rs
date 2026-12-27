@@ -61,6 +61,11 @@ impl Track {
         identifier(clip_id)?;
         identifier(source_id)?;
         let comments = xml::parse(bytes)?;
+        // A successful but empty response is not a request to clear an
+        // existing track. Removing a selection is an explicit operation.
+        if comments.is_empty() {
+            return Err(TimelineError::Invalid);
+        }
         Ok(Self {
             clip_id: clip_id.into(),
             source_id: source_id.into(),
@@ -207,7 +212,7 @@ impl Timeline {
         let mut bytes = 0;
         for track in tracks {
             identifier(&track.source_id)?;
-            if !seen.insert(&track.source_id) {
+            if track.comments.is_empty() || !seen.insert(&track.source_id) {
                 return Err(TimelineError::Invalid);
             }
             count += track.comments.len();
@@ -611,6 +616,25 @@ mod tests {
             (1_000_012, 5, 24, 65280)
         );
         assert_eq!(c.text, "文 & 中<tag>");
+    }
+
+    #[test]
+    fn empty_updates_do_not_replace_valid_tracks_or_their_offsets() {
+        let mut tl = Timeline::new("episode1").unwrap();
+        tl.set_track(parse("<i><d p='1,1,25,0'>first</d></i>").unwrap(), 300_000)
+            .unwrap();
+        let saved = tl.to_json().unwrap();
+        for xml in ["<i></i>", "<i><d p='2,8,25,0'>unsupported</d></i>"] {
+            let result = parse(xml).and_then(|track| tl.set_track(track, 0));
+            assert_eq!(result, Err(Invalid));
+            assert_eq!(tl.to_json().unwrap(), saved);
+            assert_eq!(
+                tl.range("episode1", 0, u64::MAX).unwrap()[0].time_us,
+                1_300_000
+            );
+        }
+        tl.remove_track("sidecar").unwrap();
+        assert!(tl.range("episode1", 0, u64::MAX).unwrap().is_empty());
     }
 
     #[test]

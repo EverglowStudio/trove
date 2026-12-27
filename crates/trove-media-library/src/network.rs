@@ -29,6 +29,9 @@ pub(super) struct Transport {
     post: bool,
     cancel: CancellationToken,
     pending: RwLock<()>,
+    // Per approved instance, before the script ABI turns HTTP errors into
+    // opaque failures. Do not delay range reads or any other provider.
+    json_retry: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 // Check every address used to establish a connection, including fresh DNS responses.
@@ -176,6 +179,7 @@ impl Transport {
             client,
             cancel,
             pending: RwLock::new(()),
+            json_retry: Default::default(),
         })
     }
 
@@ -227,11 +231,31 @@ impl Transport {
 
     async fn value(&self, req: RequestBuilder) -> Result<Value> {
         self.run(async {
+            if self
+                .json_retry
+                .lock()
+                .expect("json retry")
+                .is_some_and(|until| until > tokio::time::Instant::now())
+            {
+                return Err(Error::Limited);
+            }
             let resp = req.send().await.map_err(|_| Error::Transport)?;
             match resp.status() {
                 StatusCode::OK => (),
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(Error::Login),
-                StatusCode::TOO_MANY_REQUESTS => return Err(Error::Limited),
+                StatusCode::TOO_MANY_REQUESTS => {
+                    let seconds = resp
+                        .headers()
+                        .get(RETRY_AFTER)
+                        .and_then(|h| h.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(60)
+                        .clamp(1, 24 * 60 * 60);
+                    let next = tokio::time::Instant::now() + Duration::from_secs(seconds);
+                    let mut retry = self.json_retry.lock().expect("json retry");
+                    *retry = Some(retry.map_or(next, |old| old.max(next)));
+                    return Err(Error::Limited);
+                }
                 _ => return Err(Error::Transport),
             }
             serde_json::from_slice(&bounded(resp, 1 << 20).await?).map_err(|_| Error::Invalid)
