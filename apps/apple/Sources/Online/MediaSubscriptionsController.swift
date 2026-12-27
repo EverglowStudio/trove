@@ -70,7 +70,7 @@ final class MediaSubscriptionsController: UITableViewController {
             let numbers = seasons[season, default: []].map(\.number).sorted()
             details.append("Season \(season) · Selected episodes " + numbers.map { String($0) }.joined(separator: ", "))
         }
-        details.append(row.origin)
+        details.append(contentsOf: sourceLabels(row))
         if row.automatic {
             if let next = row.nextPollMs, projection.schedulerRunning {
                 let date = Date(timeIntervalSince1970: Double(next) / 1000)
@@ -102,17 +102,24 @@ final class MediaSubscriptionsController: UITableViewController {
         }
     }
 
-    private func addFeed() {
-        let panel = UIAlertController(title: "Add RSS feed",
-            message: "Enter the exact show title and an approved URL without credentials. A manual check can download files from the same origin.",
-            preferredStyle: .alert)
-        panel.addTextField { $0.placeholder = "Show title" }
+    private let sourcePermission = "Enter a URL without credentials. Adding it authorizes Trove to read this RSS feed and download videos from the same origin."
+    private let sourceNotice = "Changing sources stops automatic checks and cancels any manual check in progress. Turn automatic checks back on or start a new check manually."
+
+    private func addURLField(to panel: UIAlertController) {
         panel.addTextField {
             $0.placeholder = "Feed URL"
             $0.autocapitalizationType = .none
             $0.autocorrectionType = .no
             $0.keyboardType = .URL
         }
+    }
+
+    private func addFeed() {
+        let panel = UIAlertController(title: "Add RSS feed",
+            message: "Enter the exact show title. " + sourcePermission,
+            preferredStyle: .alert)
+        panel.addTextField { $0.placeholder = "Show title" }
+        addURLField(to: panel)
         panel.addAction(UIAlertAction(title: "Add paused", style: .default) { [weak self, weak panel] _ in
             guard let self, let fields = panel?.textFields,
                   let title = fields[0].text, let url = fields[1].text else { return }
@@ -128,7 +135,10 @@ final class MediaSubscriptionsController: UITableViewController {
     override func tableView(_ tableView: UITableView, didSelectRowAt path: IndexPath) {
         tableView.deselectRow(at: path, animated: true)
         let row = projection.subscriptions[path.row]
-        let panel = UIAlertController(title: row.title, message: row.origin, preferredStyle: .alert)
+        let panel = UIAlertController(title: row.title, message: sourceLabels(row).joined(separator: "\n"), preferredStyle: .alert)
+        panel.addAction(UIAlertAction(title: "Manage RSS sources…", style: .default) { [weak self] _ in
+            self?.manageSources(row)
+        })
         panel.addAction(UIAlertAction(title: "Edit one season…", style: .default) { [weak self] _ in
             self?.editSeason(row, replaceAll: false)
         })
@@ -161,6 +171,67 @@ final class MediaSubscriptionsController: UITableViewController {
         }
         panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         present(panel, animated: true)
+    }
+
+    private func sourceLabels(_ row: MediaSubscription) -> [String] {
+        row.feeds.enumerated().map { index, feed in
+            "\(index + 1). #\(feed.key.suffix(6)) · \(feed.origin)"
+        }
+    }
+
+    private func manageSources(_ row: MediaSubscription) {
+        let panel = UIAlertController(title: row.title,
+            message: "Keep 1–8 RSS sources in priority order. The first source is preferred.\n\n" + sourceNotice,
+            preferredStyle: .alert)
+        for (index, label) in sourceLabels(row).enumerated() {
+            let action = UIAlertAction(title: label, style: .default) { [weak self] _ in
+                self?.editSource(row, index: index, label: label)
+            }
+            action.isEnabled = row.feeds.count > 1
+            panel.addAction(action)
+        }
+        let add = UIAlertAction(title: "Add RSS source…", style: .default) { [weak self] _ in
+            self?.addSource(row)
+        }
+        add.isEnabled = row.feeds.count < 8
+        panel.addAction(add)
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func editSource(_ row: MediaSubscription, index: Int, label: String) {
+        let key = row.feeds[index].key
+        let panel = UIAlertController(title: row.title, message: label + "\n\n" + sourceNotice, preferredStyle: .alert)
+        if index > 0 {
+            panel.addAction(UIAlertAction(title: "Move to top", style: .default) { [weak self] _ in
+                self?.changeSource(row, .prefer(key: key))
+            })
+        }
+        panel.addAction(UIAlertAction(title: "Remove source", style: .destructive) { [weak self] _ in
+            self?.changeSource(row, .remove(key: key))
+        })
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func addSource(_ row: MediaSubscription) {
+        let panel = UIAlertController(title: row.title,
+            message: sourcePermission + "\n\n" + sourceNotice, preferredStyle: .alert)
+        addURLField(to: panel)
+        panel.addAction(UIAlertAction(title: "Add to end of list", style: .default) { [weak self, weak panel] _ in
+            guard let url = panel?.textFields?.first?.text else { return }
+            self?.changeSource(row, .add(url: url))
+        })
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func changeSource(_ row: MediaSubscription, _ change: MediaFeedEdit) {
+        Task { [weak self, service] in
+            do {
+                try await service.editRssSource(id: row.id, expected: row.feeds.map(\.key), change: change)
+            } catch { self?.failed("Review the current RSS sources and try again.") }
+        }
     }
 
     private let checkNotice = "Changes stop automatic checks. Turn them back on manually or use Check now."

@@ -97,7 +97,7 @@ impl HttpFeed {
         stop: &CancellationToken,
     ) -> Result<RefreshReport> {
         let published = self.recover_rss(s, stop, None).await?;
-        let entries = self.poll(s, stop).await?;
+        let entries = self.poll_releases(s, stop).await?;
         let series = s
             .change(|state, item, _| {
                 self.authorized(s, state, item)?;
@@ -124,7 +124,9 @@ impl HttpFeed {
                 if item.subscription.title != series {
                     return Err(Error::Conflict);
                 }
-                Self::record_choices(state, &matched, now)?;
+                let considered = matched.len();
+                Self::record_choices(state, &mut matched, now)?;
+                report.skipped += considered - matched.len();
                 Ok((state.preferences.clone().ok_or(Error::Disabled)?, now))
             })
             .await?;

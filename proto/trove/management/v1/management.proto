@@ -1477,6 +1477,11 @@ message MediaFeedAdminReceipt {
   // Local admin only. No paths, URLs or executable download tickets.
   MediaDirectoryIndex directory_index = 5;
   string directory_source_id = 6;
+  repeated MediaRssSource feeds = 7;
+}
+message MediaRssSource {
+  string key = 1;
+  string origin = 2;
 }
 message MediaDirectoryIndex {
   int64 indexed_at_ms = 1;

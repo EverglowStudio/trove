@@ -7,6 +7,16 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    ListSources {
+        workspace_id: String,
+        subscription: String,
+    },
+    EditSource {
+        workspace_id: String,
+        subscription: String,
+        expected: Vec<String>,
+        change: crate::media_schedule::RssSourceEdit,
+    },
     PreviewDirectory {
         workspace_id: String,
         title: String,
@@ -99,6 +109,40 @@ pub(super) async fn admin(
     let store = &management.store;
     let mut reply = MediaFeedAdminReceipt::default();
     match command {
+        Command::ListSources {
+            ref workspace_id,
+            ref subscription,
+        }
+        | Command::EditSource {
+            ref workspace_id,
+            ref subscription,
+            ..
+        } => {
+            let schedule = MediaSchedule::open(store, workspace_id, subscription).await?;
+            reply.subscription = subscription.clone();
+            active()?;
+            if let Command::EditSource {
+                expected, change, ..
+            } = command
+            {
+                schedule.edit_rss_source(expected, change).await?;
+                reply.action = "edit_source".into();
+            } else {
+                reply.action = "list_sources".into();
+            }
+            active()?;
+            reply.feeds = schedule
+                .rss_sources()
+                .await?
+                .into_iter()
+                .map(|f| MediaRssSource {
+                    key: f.key,
+                    origin: f.origin,
+                    ..Default::default()
+                })
+                .collect();
+            reply.scope = "local_rss_sources".into();
+        }
         Command::PreviewDirectory {
             ref workspace_id,
             ref title,

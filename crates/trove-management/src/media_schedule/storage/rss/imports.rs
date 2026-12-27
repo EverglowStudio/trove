@@ -32,6 +32,7 @@ pub struct ImportCandidate {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Choice {
     target: Target,
+    feed_key: String,
     release: Release,
     fingerprint: String,
     ticket: String,
@@ -52,6 +53,12 @@ enum Request {
 static GRANTS_CHANGED: Notify = Notify::const_new();
 
 impl Grant {
+    pub(super) fn awaiting_receipt(&self) -> bool {
+        self.imports
+            .iter()
+            .any(|choice| choice.publication.is_some())
+    }
+
     pub(super) fn reset_requests(&mut self) {
         self.manual_imports = None;
         self.epoch = id();
@@ -87,7 +94,7 @@ impl Grant {
 impl HttpFeed {
     pub(in crate::media_schedule::storage) fn record_choices(
         state: &mut State,
-        matched: &[(FeedEntry, EpisodeMatch)],
+        matched: &mut Vec<(FeedEntry, EpisodeMatch)>,
         now: i64,
     ) -> Result<()> {
         record(
@@ -100,8 +107,13 @@ impl HttpFeed {
         let Some(grant) = state.rss.as_mut() else {
             return Ok(());
         };
+        sources::prefer_sources(
+            state.preferences.as_ref().ok_or(Error::Disabled)?,
+            matched,
+            now,
+        )?;
         let mut entries = BTreeMap::new();
-        for (entry, m) in matched {
+        for (entry, m) in matched.iter() {
             // Calendar scope is per installment. A ticket names one edition
             // and one enclosure. Two enclosures for that edition are ambiguous.
             entries
@@ -138,6 +150,7 @@ impl HttpFeed {
                 .find(|c| c.fingerprint == fingerprint && c.target == m.target)
                 .cloned()
                 .unwrap_or_else(|| Choice {
+                    feed_key: entry.feed_key.clone(),
                     target: m.target.clone(),
                     release: Self::candidate(SOURCE, entry, m),
                     fingerprint,
@@ -335,12 +348,12 @@ impl LocalRss {
 impl MediaSchedule {
     // Register the wake before checking durable consent. A disable/enable
     // round trip invalidates the previous epoch even with identical rules.
-    pub(super) async fn run_granted(
+    pub(super) async fn run_granted<T>(
         &self,
         stop: &CancellationToken,
         transfer: &CancellationToken,
-        run: impl Future<Output = Result<RefreshReport>>,
-    ) -> Result<RefreshReport> {
+        run: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         let revoked = async {
             loop {
                 let changed = GRANTS_CHANGED.notified();
@@ -412,20 +425,32 @@ impl MediaSchedule {
                 return Err(Error::Disabled);
             }
             Ok((
-                endpoint(&grant.url)?,
+                grant.ordered(state)?,
                 item.subscription.title.clone(),
                 grant.manual_imports.clone().ok_or(Error::Disabled)?,
+                grant.epoch.clone(),
             ))
         };
         let snapshot = self.change(|state, item, _| approved(state, item)).await?;
         let client = HttpFeed::client()?;
         let instance = id();
-        let entries = tokio::select! {
-            biased;
-            _ = stop.cancelled() => return Err(Error::Closed),
-            result = HttpFeed::read_feed(&client, &snapshot.0, &instance, |n| n <= weft_core::files::MAX_FILE_SIZE) => result?,
-        };
-        let matched = entries
+        let mut check = self.clone();
+        check.rss_epoch = Some(snapshot.3.clone());
+        let transfer = CancellationToken::new();
+        let entries = check
+            .run_granted(
+                stop,
+                &transfer,
+                HttpFeed::read_sources(
+                    &client,
+                    &snapshot.0,
+                    &instance,
+                    |n| n <= weft_core::files::MAX_FILE_SIZE,
+                    &transfer,
+                ),
+            )
+            .await?;
+        let mut matched = entries
             .into_iter()
             .filter_map(|entry| {
                 let m = EpisodeMatch::from_release_name(&snapshot.1, None, &entry.title)?;
@@ -436,7 +461,7 @@ impl MediaSchedule {
             if approved(state, item)? != snapshot {
                 return Err(Error::Disabled);
             }
-            HttpFeed::record_choices(state, &matched, now)
+            HttpFeed::record_choices(state, &mut matched, now)
         })
         .await
     }
@@ -549,7 +574,7 @@ impl MediaSchedule {
         probe: impl Into<VideoProbe>,
         stop: &CancellationToken,
     ) -> Result<RefreshReport> {
-        let (url, series, choice, recovery, epoch) = self
+        let (url, series, choice, recovery, epoch, prefs) = self
             .change(|state, item, now| {
                 self.authorize_source(SOURCE, state, item)?;
                 super::super::publication::stopped(stop)?;
@@ -559,11 +584,12 @@ impl MediaSchedule {
                     return Err(Error::Disabled);
                 }
                 Ok((
-                    endpoint(&grant.url)?,
+                    grant.endpoint_for(&choice.feed_key)?,
                     item.subscription.title.clone(),
                     choice.clone(),
                     choice.recovery(state)?.cloned(),
                     grant.epoch.clone(),
+                    state.preferences.clone().ok_or(Error::Disabled)?,
                 ))
             })
             .await?;
@@ -596,10 +622,15 @@ impl MediaSchedule {
                 });
             }
             let entries = feed.poll(&self, stop).await?;
-            let mut matches = entries.iter().filter_map(|entry| {
-                let m = EpisodeMatch::from_release_name(&series, None, &entry.title)?;
-                (m.target == choice.target).then_some((entry, m))
-            });
+            let mut matched: Vec<_> = entries
+                .into_iter()
+                .filter_map(|entry| {
+                    let m = EpisodeMatch::from_release_name(&series, None, &entry.title)?;
+                    (m.target == choice.target).then_some((entry, m))
+                })
+                .collect();
+            sources::prefer_sources(&prefs, &mut matched, self.store.now_ms())?;
+            let mut matches = matched.into_iter();
             let (entry, m) = matches.next().ok_or(Error::Conflict)?;
             if matches.next().is_some()
                 || entry.fingerprint()? != choice.fingerprint
@@ -609,7 +640,7 @@ impl MediaSchedule {
             {
                 return Err(Error::Conflict);
             }
-            let download = feed.download_selected(&self, entry, &m, stop).await?;
+            let download = feed.download_selected(&self, &entry, &m, stop).await?;
             if download == crate::media_schedule::Download::Skipped {
                 return Err(Error::Conflict);
             }

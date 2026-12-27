@@ -77,6 +77,7 @@ pub struct FeedEntry {
     url: Url,
     length: u64,
     instance: String,
+    pub(super) feed_key: String,
     object: String,
 }
 
@@ -84,6 +85,7 @@ impl FeedEntry {
     // Keep only a digest of the full enclosure, including any query string.
     pub(super) fn fingerprint(&self) -> Result<String> {
         let bytes = serde_json::to_vec(&(
+            &self.feed_key,
             &self.guid,
             &self.title,
             self.url.as_str(),
@@ -174,7 +176,7 @@ impl HttpFeed {
                     || state
                         .rss
                         .as_ref()
-                        .is_none_or(|grant| grant.url != self.url.as_str())))
+                        .is_none_or(|grant| !grant.contains(&self.url))))
         {
             return Err(Error::Disabled);
         }
@@ -190,11 +192,23 @@ impl HttpFeed {
     ) -> Result<Vec<FeedEntry>> {
         s.change(|state, item, _| self.authorized(s, state, item))
             .await?;
-        tokio::select! {
-            biased;
-            _=stop.cancelled()=>Err(Error::Closed),
-            result=Self::read_feed(&self.client, &self.url, &self.instance, |n| self.verifier.accepts_size(n))=>result,
-        }
+        self.poll_sources(std::slice::from_ref(&self.url), stop)
+            .await
+    }
+
+    pub(super) async fn poll_sources(
+        &self,
+        urls: &[Url],
+        stop: &CancellationToken,
+    ) -> Result<Vec<FeedEntry>> {
+        Self::read_sources(
+            &self.client,
+            urls,
+            &self.instance,
+            |n| self.verifier.accepts_size(n),
+            stop,
+        )
+        .await
     }
 
     pub(super) async fn read_feed(
@@ -219,6 +233,7 @@ impl HttpFeed {
         if rss.channel.item.len() > 1024 {
             return Err(Error::Capacity);
         }
+        let feed_key = super::rss::source_key(feed.as_str());
         let mut seen = BTreeMap::new();
         let mut entries = Vec::new();
         for entry in rss.channel.item {
@@ -238,7 +253,7 @@ impl HttpFeed {
             }
             let object = blake3::hash(
                 format!(
-                    "{}\0{}\0{}",
+                    "{feed_key}\0{}\0{}\0{}",
                     url.origin().ascii_serialization(),
                     url.path(),
                     guid
@@ -253,6 +268,7 @@ impl HttpFeed {
                 .and_then(|date| rc_zip::chrono::DateTime::parse_from_rfc2822(date.trim()).ok())
                 .map(|date| date.timestamp_millis());
             let parsed = FeedEntry {
+                feed_key: feed_key.clone(),
                 published_at_ms,
                 title: entry.title,
                 guid,
@@ -410,7 +426,11 @@ impl HttpFeed {
                     if slot.pending.as_ref() != Some(&claim) {
                         return Err(Error::Conflict);
                     }
-                    if prefs.includes(claim.target.episode)
+                    if !state
+                        .rss
+                        .as_ref()
+                        .is_some_and(|g| g.retired_claims.contains(&claim.command))
+                        && prefs.includes(claim.target.episode)
                         && prefs.select(std::slice::from_ref(&claim.release)).is_some()
                     {
                         return Ok(false);
@@ -453,6 +473,20 @@ impl HttpFeed {
         stop: &CancellationToken,
     ) -> Result<Download> {
         stopped(stop)?;
+        if e.instance != self.instance || self.subscription != s.subscription {
+            return Err(Error::Disabled);
+        }
+        if self.source == super::rss::SOURCE {
+            s.change(|state, item, _| {
+                self.authorized(s, state, item)?;
+                let grant = state.rss.as_ref().ok_or(Error::Disabled)?;
+                if grant.endpoint_for(&e.feed_key)?.origin() != e.url.origin() {
+                    return Err(Error::Disabled);
+                }
+                Ok(())
+            })
+            .await?;
+        }
         let mut release = Self::candidate(&self.source, e, m);
         let eligible = s.eligible(m, &release).await?;
         if !eligible {

@@ -187,6 +187,10 @@ impl Preferences {
         Ok(())
     }
 
+    pub(super) fn source_rank(&self, key: &str) -> Option<usize> {
+        self.sources.iter().position(|source| source == key)
+    }
+
     pub fn select<'a>(&self, candidates: &'a [Release]) -> Option<&'a Release> {
         candidates
             .iter()
@@ -201,10 +205,7 @@ impl Preferences {
             })
             .min_by_key(|r| {
                 (
-                    self.sources
-                        .iter()
-                        .position(|key| key == &r.source)
-                        .unwrap_or(usize::MAX),
+                    self.source_rank(&r.source).unwrap_or(usize::MAX),
                     &r.source,
                     &r.object,
                     &r.revision,

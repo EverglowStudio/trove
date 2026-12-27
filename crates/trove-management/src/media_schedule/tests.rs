@@ -1570,3 +1570,4 @@ mod editions;
 mod selection;
 
 mod rss_authority;
+mod source_priority;

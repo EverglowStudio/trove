@@ -3,7 +3,7 @@ use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use weft_core::CancellationToken;
 
-async fn open(root: &Path) -> Fixture {
+pub(super) async fn open(root: &Path) -> Fixture {
     let mut f = Fixture::open(&format!("sqlite:{}", root.join("media.db").display())).await;
     let cas = root.join("cas");
     f.owner

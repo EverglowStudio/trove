@@ -10,7 +10,7 @@ use std::{
 use tokio::sync::watch;
 use trove_management::{
     Error, ManagementStore,
-    media_schedule::{Download, LocalRss, MediaSchedule, RssScope, Scope},
+    media_schedule::{Download, LocalRss, MediaSchedule, RssScope, RssSourceEdit, Scope},
 };
 use weft_core::{CancellationToken, task::Owned};
 
@@ -91,10 +91,35 @@ pub struct MediaCalendarEpisode {
 
 #[derive(Clone)]
 #[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
+pub struct MediaFeedSource {
+    pub key: String,
+    pub origin: String,
+}
+
+#[derive(Clone)]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Enum))]
+pub enum MediaFeedEdit {
+    Add { url: String },
+    Prefer { key: String },
+    Remove { key: String },
+}
+
+impl From<MediaFeedEdit> for RssSourceEdit {
+    fn from(edit: MediaFeedEdit) -> Self {
+        match edit {
+            MediaFeedEdit::Add { url } => Self::Add { url },
+            MediaFeedEdit::Prefer { key } => Self::Prefer { key },
+            MediaFeedEdit::Remove { key } => Self::Remove { key },
+        }
+    }
+}
+
+#[derive(Clone)]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Record))]
 pub struct MediaSubscription {
     pub id: String,
     pub title: String,
-    pub origin: String,
+    pub feeds: Vec<MediaFeedSource>,
     pub series: MediaSeasonScope,
     pub seasons: Vec<MediaSeasonRule>,
     pub can_check: bool,
@@ -205,7 +230,14 @@ impl Session {
             .map(|row| MediaSubscription {
                 id: row.id,
                 title: row.title,
-                origin: row.origin,
+                feeds: row
+                    .feeds
+                    .into_iter()
+                    .map(|f| MediaFeedSource {
+                        key: f.key,
+                        origin: f.origin,
+                    })
+                    .collect(),
                 automatic: row.next_poll_ms.is_some(),
                 next_poll_ms: row.next_poll_ms,
                 height: row.height,
@@ -545,6 +577,28 @@ impl TroveSubscriptions {
             } else {
                 session.edited(&store, root, id, true).await
             }
+        })
+        .await
+    }
+
+    pub async fn edit_rss_source(
+        &self,
+        id: String,
+        expected: Vec<String>,
+        change: MediaFeedEdit,
+    ) -> Result<(), LibraryError> {
+        let session = self.session.clone();
+        super::catalog_task(move || async move {
+            let _edit = session.edits.lock().await;
+            let (store, root) = session.local()?;
+            let schedule = MediaSchedule::open(&store, session.library.workspace_id(), &id)
+                .await
+                .map_err(error)?;
+            schedule
+                .edit_rss_source(expected, change.into())
+                .await
+                .map_err(error)?;
+            session.edited(&store, root, id, false).await
         })
         .await
     }

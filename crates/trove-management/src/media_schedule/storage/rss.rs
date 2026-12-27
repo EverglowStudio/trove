@@ -25,7 +25,10 @@ use trove_core::library::catalog::{
 use weft_core::CancellationToken;
 
 mod imports;
+mod sources;
 pub use imports::{ImportCandidate, ImportState};
+pub(super) use sources::source_key;
+pub use sources::{RssSource, RssSourceEdit};
 
 // Leave one full feed-response timeout inside the 15-minute discovery
 // budget. The manual import approval lifetime is independent of this timer.
@@ -47,7 +50,9 @@ pub enum RssScope {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::media_schedule) struct Grant {
-    pub(super) url: String,
+    anchor: String,
+    feeds: BTreeMap<String, String>,
+    pub(super) retired_claims: BTreeSet<String>,
     // None is an explicit absence of local scheduling consent.
     next_poll_ms: Option<i64>,
     // An empty completed scan is still a baseline. A later selection
@@ -72,7 +77,7 @@ pub struct RssEpisode {
 pub struct LocalRss {
     pub id: String,
     pub title: String,
-    pub origin: String,
+    pub feeds: Vec<RssSource>,
     pub series: Scope,
     pub seasons: Vec<(u32, Scope)>,
     pub can_check: bool,
@@ -116,7 +121,7 @@ fn binding<'a>(state: &'a State, item: &SubscriptionItem) -> Result<&'a Grant> {
     let draft = &item.subscription;
     if state.revision != item.revision
         || draft.source_provider != SOURCE
-        || draft.external_id != identity(&draft.title, &grant.url)
+        || draft.external_id != identity(&draft.title, &grant.anchor)
     {
         return Err(Error::Disabled);
     }
@@ -232,7 +237,9 @@ impl LocalRss {
         let url = endpoint(&url)?.to_string();
         let mut prefs = Preferences::online_only();
         scope.apply(&mut prefs, &[])?;
-        let external_id = identity(&title, &url);
+        let anchor = source_key(&url);
+        prefs.sources.push(anchor.clone());
+        let external_id = identity(&title, &anchor);
         let (s, draft) = collection(store, workspace, SOURCE, title, external_id).await?;
         s.change(|state, item, _| {
             s.local_executor(item)?;
@@ -247,7 +254,9 @@ impl LocalRss {
             } else {
                 state.revision = item.revision;
                 state.rss = Some(Grant {
-                    url,
+                    feeds: BTreeMap::from([(anchor.clone(), url)]),
+                    anchor,
+                    retired_claims: BTreeSet::new(),
                     catalog_seen: false,
                     epoch: id(),
                     next_poll_ms: None,
@@ -279,7 +288,7 @@ impl LocalRss {
             result.push(Self {
                 id: s.subscription.clone(),
                 title: item.subscription.title.clone(),
-                origin: endpoint(&grant.url)?.origin().ascii_serialization(),
+                feeds: grant.public_sources(state)?,
                 series: prefs.series_scope(),
                 seasons: prefs.season_scopes().collect(),
                 can_check: prefs.can_check(),
@@ -714,7 +723,12 @@ impl MediaSchedule {
                 if grant.next_poll_ms.is_some() {
                     grant.next_poll_ms = Some(now.saturating_add(RSS_INTERVAL_MS));
                 }
-                Ok((endpoint(&grant.url)?, grant.epoch.clone()))
+                let key = state
+                    .preferences
+                    .as_ref()
+                    .and_then(|p| p.sources.first())
+                    .ok_or(Error::Disabled)?;
+                Ok((grant.endpoint_for(key)?, grant.epoch.clone()))
             })
             .await?;
         self.store
