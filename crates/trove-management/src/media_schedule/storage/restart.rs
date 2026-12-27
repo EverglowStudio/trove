@@ -27,7 +27,7 @@ const POINTS: [Point; 4] = [
 ];
 const TEST: &str = "media_schedule::storage::restart::rss_process_restart";
 const CHILD: [&str; 4] = ["--exact", TEST, "--ignored", "--skip=__rss_restart_child"];
-const CHUNK: usize = 4 * 1024 * 1024;
+const CHUNK: usize = weft_core::files::CHECKPOINT_BYTES as usize;
 
 tokio::task_local! {
     static INTERRUPT: Point;
@@ -97,8 +97,14 @@ async fn rss_process_restart() {
     }
 
     let source = tempfile::tempdir().unwrap();
-    let (_, bytes, _) = synthetic_mp4(source.path());
-    assert!((CHUNK + 1..2 * CHUNK).contains(&bytes.len()));
+    let (_, mut bytes, _) = synthetic_mp4(source.path());
+    // An actual final request overlaps the Mac writer's prefix flush.
+    // Keep the last range short and non-aligned for journal replay.
+    let size = 2 * CHUNK + 3 * CHUNK / 4 + 17;
+    let padding = u32::try_from(size - bytes.len()).unwrap();
+    bytes.extend(padding.to_be_bytes());
+    bytes.extend_from_slice(b"free");
+    bytes.resize(size, 0x57);
     for point in POINTS {
         Box::pin(restart(point, &bytes)).await;
     }
@@ -200,16 +206,16 @@ async fn restart(point: Point, bytes: &[u8]) {
         .await
         .unwrap();
     let probe = (0, 4095);
-    let tail = (CHUNK, bytes.len() - 1);
-    // The transfer prefetches the tail while writing the first range.
-    let status = serve_until(
-        &listener,
-        bytes,
-        &[probe, (0, CHUNK - 1), tail],
-        child.wait(),
-    )
-    .await
-    .unwrap();
+    let second = (CHUNK, 2 * CHUNK - 1);
+    let tail = (2 * CHUNK, bytes.len() - 1);
+    // The next range has arrived but has not been journaled at FirstRange.
+    let mut before = vec![probe, (0, CHUNK - 1), second];
+    if point != Point::FirstRange {
+        before.push(tail);
+    }
+    let status = serve_until(&listener, bytes, &before, child.wait())
+        .await
+        .unwrap();
     assert_eq!(status.code(), Some(point as i32), "{point:?}");
 
     let f = open(&root).await;
@@ -245,7 +251,7 @@ async fn restart(point: Point, bytes: &[u8]) {
     assert_eq!(prior.is_some(), point == Point::Committed);
 
     let expected: &[Range] = match point {
-        Point::FirstRange => &[probe, tail],
+        Point::FirstRange => &[probe, second, tail],
         Point::Verified | Point::Sealed => &[probe],
         Point::Committed => &[],
     };
