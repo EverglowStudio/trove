@@ -19,6 +19,21 @@ fn payload<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 pub(super) fn catalog_error(error: weft_core::ConnectError) -> Error {
     Error::Catalog(Arc::new(error))
 }
+async fn editable_subscription(
+    library: &trove_core::library::Library,
+    key: &SubscriptionKey,
+) -> Result<SubscriptionItem> {
+    let current = library
+        .catalog()
+        .subscription(key.item_id.clone())
+        .await
+        .map_err(catalog_error)?;
+    if crate::media_schedule::MediaSchedule::is_local_feed(&current.subscription.source_provider) {
+        return Err(Error::Invalid("use the local media subscription controls"));
+    }
+    Ok(current)
+}
+
 fn entry(
     workspace: &str,
     item: SubscriptionItem,
@@ -482,11 +497,7 @@ impl Management {
             }
             return self.subscription_receipt(&library, receipt).await;
         }
-        let current = library
-            .catalog()
-            .subscription(key.item_id.clone())
-            .await
-            .map_err(catalog_error)?;
+        let current = editable_subscription(&library, &key).await?;
         if current.revision != r.expected_revision {
             return Err(Error::Conflict);
         }
@@ -696,6 +707,7 @@ impl Management {
         let library = self.store.library(&key.workspace_id)?;
         let (entry, reclaim_abandoned, should_wake) = {
             let _gate = self.store.subscription_gate.lock().await;
+            editable_subscription(&library, &key).await?;
             let prepared = self
                 .store
                 .prepare_subscription_enabled_command(

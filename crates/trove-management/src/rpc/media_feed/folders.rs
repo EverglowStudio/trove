@@ -115,3 +115,122 @@ async fn directory_preview_only_lists_the_approved_collection() {
     );
     host.close().await;
 }
+
+#[tokio::test]
+async fn generic_edits_cannot_strand_local_grants_or_acknowledge_an_undrained_scan() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use weft_core::CancellationToken;
+    let host =
+        crate::w2s_contracts::TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), None)
+            .await;
+    let management = &host.management;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let dir = admin(
+        management.clone(),
+        request(json!({
+            "action":"approve_directory", "workspace_id":"media", "title":"Series",
+            "season":1,"allow_local":true,"url":format!("{origin}/folder/")
+        })),
+    )
+    .await
+    .unwrap()
+    .subscription;
+    let rss=admin(management.clone(),request(json!({
+        "action":"approve","workspace_id":"media","title":"Series","url":format!("{origin}/feed")
+    }))).await.unwrap().subscription;
+    let schedule = MediaSchedule::open(&management.store, "media", &dir)
+        .await
+        .unwrap();
+    let (ready, entered) = tokio::sync::oneshot::channel();
+    let drained = CancellationToken::new();
+    let scan = tokio::spawn({
+        let schedule = schedule.clone();
+        let drained = drained.clone();
+        async move {
+            schedule
+                .refresh_due_directory(&CancellationToken::new(), move |_, stop| async move {
+                    let _ = ready.send(());
+                    stop.cancelled().await;
+                    drained.cancel();
+                    Err(Error::Closed)
+                })
+                .await
+        }
+    });
+    let wait = Duration::from_secs(8);
+    timeout(wait, entered).await.unwrap().unwrap();
+    for sub in [&dir, &rss] {
+        let key = SubscriptionKey {
+            workspace_id: "media".into(),
+            item_id: sub.clone(),
+            ..Default::default()
+        };
+        let library = management.store.library("media").unwrap();
+        let before = library.catalog().subscription(sub.clone()).await.unwrap();
+        let command = || uuid::Uuid::now_v7().to_string();
+        for enabled in [false, true] {
+            let result = timeout(
+                wait,
+                management.set_subscription_enabled(SetSubscriptionEnabledRequest {
+                    command_id: command(),
+                    key: Some(key.clone()).into(),
+                    enabled,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(
+                result.is_err(),
+                "generic toggle accepted enabled={enabled}, drained={}",
+                drained.is_cancelled()
+            );
+        }
+        let mut config = before.subscription.config.clone();
+        config.interval_secs += 1;
+        let result = management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: command(),
+                key: Some(key).into(),
+                expected_revision: before.revision,
+                config_json: serde_json::to_vec(&config).unwrap(),
+                ..Default::default()
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(
+            library
+                .catalog()
+                .subscription(sub.clone())
+                .await
+                .unwrap()
+                .revision,
+            before.revision
+        );
+        assert!(!drained.is_cancelled());
+    }
+    let change = |action: &str| {
+        admin(
+            management.clone(),
+            request(json!({
+                "workspace_id":"media","action":action,"subscription":dir
+            })),
+        )
+    };
+    timeout(wait, change("disable_directory"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(drained.is_cancelled());
+    assert!(scan.await.unwrap().is_err());
+    change("enable_directory").await.unwrap();
+    schedule
+        .refresh_due_directory(&CancellationToken::new(), |_, _| async { Ok(vec![]) })
+        .await
+        .unwrap();
+    assert!(schedule.directory_index().await.unwrap().is_some());
+    drop(schedule);
+    host.close().await;
+}

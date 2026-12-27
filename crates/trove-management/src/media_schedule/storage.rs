@@ -35,6 +35,10 @@ pub struct MediaSchedule {
 }
 
 impl MediaSchedule {
+    pub(crate) fn is_local_feed(source: &str) -> bool {
+        matches!(source, directory::SOURCE | rss::SOURCE)
+    }
+
     pub async fn open(
         store: &ManagementStore,
         workspace: &str,
@@ -173,6 +177,10 @@ impl MediaSchedule {
         preferences.validate()?;
         self.change(|state, item, _| {
             self.executor(item)?;
+            if state.rss.is_some() || state.directory.is_some() {
+                // Local grants have their own consent-fenced editing operations.
+                return Err(Error::Disabled);
+            }
             if item.revision != revision
                 || state.retired == Some(revision)
                 || state.slots.values().any(|s| s.pending.is_some())
