@@ -26,6 +26,8 @@ use tokio::{
 use trove_ffi::*;
 use weft_core::CancellationToken;
 
+#[path = "media_contention/coverage.rs"]
+mod coverage;
 #[path = "media_contention/local.rs"]
 mod local;
 
@@ -47,7 +49,7 @@ export async function lookupMetadata(q,ctx) {
 struct Link {
     film: PathBuf,
     import: PathBuf,
-    lane: Mutex<()>,
+    lane: Mutex<[Vec<std::ops::Range<u64>>; 2]>,
     wait: AtomicU64,
     bytes: [AtomicU64; 4],
 }
@@ -56,14 +58,14 @@ impl Link {
     async fn get(&self, req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
         let path = req.uri().path();
         let mut reply = Response::builder().header("connection", "close");
-        let (lane, body) = if let Some(name) = path.strip_prefix("/meta/") {
+        let (lane, start_byte, body) = if let Some(name) = path.strip_prefix("/meta/") {
             let rows: Vec<_> = (0..100)
                 .map(|i| json!({"id":format!("{name}-{i}"),"title":format!("{name} {i}")}))
                 .collect();
             let mut body = json!({"items":rows}).to_string().into_bytes();
             body.resize(256 << 10, b' ');
             reply = reply.header("content-type", "application/json");
-            (3, body)
+            (3, 0, body)
         } else {
             let lane = match path {
                 "/play/a" => 0,
@@ -95,15 +97,18 @@ impl Link {
             if lane == 2 {
                 sleep(Duration::from_secs_f64(data.len() as f64 / 4e6)).await;
             }
-            (lane, data)
+            (lane, a, data)
         };
         sleep(Duration::from_millis(2)).await;
         let start = Instant::now();
-        let _guard = self.lane.lock().await;
+        let mut players = self.lane.lock().await;
         self.wait
             .fetch_max(start.elapsed().as_micros() as u64, Ordering::Relaxed);
         sleep(Duration::from_secs_f64(body.len() as f64 / 125e6)).await;
         self.bytes[lane].fetch_add(body.len() as u64, Ordering::Relaxed);
+        if let Some(requests) = players.get_mut(lane) {
+            requests.push(start_byte..start_byte + body.len() as u64);
+        }
         Ok(reply
             .header("content-length", body.len())
             .body(Full::new(body.into()))
@@ -369,7 +374,7 @@ async fn two_online_players_during_download_and_lookup() {
     let link = Arc::new(Link {
         film,
         import,
-        lane: Mutex::new(()),
+        lane: Mutex::default(),
         wait: Default::default(),
         bytes: Default::default(),
     });
@@ -399,11 +404,7 @@ async fn two_online_players_during_download_and_lookup() {
         link.wait.load(Ordering::Relaxed),
         close.elapsed().as_millis()
     );
-    assert!(
-        sent[0] >= size
-            && sent[1] >= size
-            && sent[2] >= count * len
-            && sent[3] >= count * (256 << 10)
-    );
+    coverage::verify(&link.film, size, &sent, &mut *link.lane.lock().await);
+    assert!(sent[2] >= count * len && sent[3] >= count * (256 << 10));
     assert_eq!(result, (true, true, true));
 }

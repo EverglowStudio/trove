@@ -16,7 +16,7 @@ async fn prepare(root: &Path, fixtures: &Path) -> [Film; 2] {
     let link = Arc::new(Link {
         film: paths[0].clone(),
         import: paths[1].clone(),
-        lane: Mutex::new(()),
+        lane: Mutex::default(),
         wait: Default::default(),
         bytes: Default::default(),
     });
