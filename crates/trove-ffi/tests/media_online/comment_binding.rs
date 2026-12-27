@@ -293,6 +293,8 @@ async fn verify(replay: &Replay, source: &str) {
         .await
         .unwrap();
     assert_eq!(first.comment_count().await.unwrap(), 1);
+    #[cfg(not(test))]
+    crate::metal::render(&first, crate::metal::Track::Xml).await;
     close(first).await;
 
     let reopened = replay.open(&browser, &video, 1).await;
@@ -306,6 +308,8 @@ async fn verify(replay: &Replay, source: &str) {
     );
     assert_eq!(replay.requests(), (searches, 2));
     assert_eq!(reopened.comment_count().await.unwrap(), 2);
+    #[cfg(not(test))]
+    crate::metal::render(&reopened, crate::metal::Track::Online).await;
     close(reopened).await;
     drop((page, last));
     browser.close().await;
@@ -328,12 +332,16 @@ async fn verify(replay: &Replay, source: &str) {
     assert_eq!(browser.restore_comments(restored.clone()).await.unwrap(), 1);
     assert_eq!(replay.requests(), (searches, 3));
     assert_eq!(restored.comment_count().await.unwrap(), 2);
+    #[cfg(not(test))]
+    crate::metal::render(&restored, crate::metal::Track::Both).await;
     close(restored).await;
 
     let second = replay.open(&browser, &video, 2).await;
     assert_eq!(browser.restore_comments(second.clone()).await.unwrap(), 0);
     assert_eq!(second.comment_count().await.unwrap(), 0);
     assert_eq!(replay.requests(), (searches, 3));
+    #[cfg(not(test))]
+    crate::metal::render(&second, crate::metal::Track::Empty).await;
     close(second).await;
 
     replay.empty.store(true, SeqCst);
@@ -430,7 +438,7 @@ async fn verify(replay: &Replay, source: &str) {
     assert!(report.media_drained && report.first_error.is_none());
 }
 
-async fn replay(source: &str) {
+pub(crate) async fn replay(source: &str) {
     let root = PathBuf::from(std::env::var_os("TROVE_MEDIA_FIXTURES").unwrap());
     let script =
         std::fs::read_to_string(std::env::var_os("TROVE_COMMENT_REPLAY").unwrap()).unwrap();
@@ -451,12 +459,14 @@ async fn replay(source: &str) {
     }
 }
 
+#[cfg(test)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires TROVE_MEDIA_FIXTURES and TROVE_COMMENT_REPLAY"]
 async fn catalog_comment_binding_replay() {
     replay("video").await;
 }
 
+#[cfg(test)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires TROVE_MEDIA_FIXTURES and TROVE_COMMENT_REPLAY"]
 async fn webdav_comment_binding_replay() {
