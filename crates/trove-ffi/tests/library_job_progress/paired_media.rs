@@ -59,7 +59,7 @@ async fn seed_clip(
     (binding.work_id, clip)
 }
 
-async fn converged(a: &Library, b: &Library) {
+pub(super) async fn converged(a: &Library, b: &Library) {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
             let left = a.state().await.unwrap();

@@ -13,16 +13,31 @@ use trove_ffi::{
 use trove_management::media_schedule::{ImportState, LocalRss, MediaSchedule, RssScope};
 use weft_core::CancellationToken;
 
+#[path = "publication_visibility.rs"]
+mod visibility;
+
 async fn serve(listener: TcpListener, data: Vec<u8>, discovery_only: bool) {
+    // Calendar discovery, revalidation, a bounded probe and one transfer.
+    let requests = [0, 0, 4096, data.len()];
+    let requests = if discovery_only {
+        &requests[..1]
+    } else {
+        &requests[..]
+    };
+    serve_feed(&listener, &data, &[1, 2], requests).await;
+}
+
+async fn serve_feed(listener: &TcpListener, data: &[u8], episodes: &[u32], requests: &[usize]) {
     let addr = listener.local_addr().unwrap();
     let len = data.len();
     let mut body = "<rss><channel>".to_string();
-    for number in [1, 2] {
-        body.push_str(&format!(r#"<item><guid>e{number}</guid><title>Series S01E0{number} [1080p]</title><enclosure type="video/mp4" length="{len}" url="http://{addr}/e{number}"/></item>"#));
+    for &number in episodes {
+        let season = (number - 1) / 35 + 1;
+        let episode = (number - 1) % 35 + 1;
+        body.push_str(&format!(r#"<item><guid>e{number}</guid><title>Series S{season:02}E{episode:02} [1080p]</title><enclosure type="video/mp4" length="{len}" url="http://{addr}/e{number}"/></item>"#));
     }
     body.push_str("</channel></rss>");
-    // Calendar discovery, revalidation, a bounded probe and one transfer.
-    for size in [0, 0, 4096, len] {
+    for &size in requests {
         let (mut connection, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
         while !request.ends_with(b"\r\n\r\n") {
@@ -42,11 +57,8 @@ async fn serve(listener: TcpListener, data: Vec<u8>, discovery_only: bool) {
                 )
                 .await
                 .unwrap();
-            if discovery_only {
-                return;
-            }
         } else {
-            assert!(request.starts_with("get /e2 "));
+            assert!(request.starts_with(&format!("get /e{} ", episodes.last().unwrap())));
             let end = size - 1;
             assert!(request.contains(&format!("range: bytes=0-{end}\r\n")));
             connection.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {size}\r\nContent-Range: bytes 0-{end}/{len}\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
