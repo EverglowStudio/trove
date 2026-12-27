@@ -1478,6 +1478,28 @@ message MediaFeedAdminReceipt {
   MediaDirectoryIndex directory_index = 5;
   string directory_source_id = 6;
   repeated MediaRssSource feeds = 7;
+  MediaRssSchedule schedule = 8;
+}
+message MediaRssSchedule {
+  string revision = 1;
+  string series = 2;
+  repeated MediaRssSeason seasons = 3;
+  repeated MediaRssPick picks = 4;
+  bool can_check = 5;
+  bool manual = 6;
+  bool automatic = 7;
+  uint32 height = 8;
+  string subtitle_group = 9;
+  bool simplified_chinese = 10;
+  uint32 next_season = 11;
+}
+message MediaRssSeason {
+  uint32 season = 1;
+  string scope = 2;
+}
+message MediaRssPick {
+  uint32 season = 1;
+  uint32 number = 2;
 }
 message MediaRssSource {
   string key = 1;

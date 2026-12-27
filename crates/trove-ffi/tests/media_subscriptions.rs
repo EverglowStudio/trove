@@ -1,4 +1,6 @@
 #![cfg(all(unix, not(target_os = "tvos")))]
+#[path = "media_subscriptions/reservation.rs"]
+mod reservation;
 #[path = "media_subscriptions/source_priority.rs"]
 mod source_priority;
 use futures::StreamExt;

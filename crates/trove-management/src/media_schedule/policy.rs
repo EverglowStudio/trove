@@ -106,7 +106,8 @@ impl Preferences {
     }
 
     pub(super) fn can_check(&self) -> bool {
-        !self.picks.is_empty()
+        self.next_season.is_some()
+            || !self.picks.is_empty()
             || self.series.scope != Scope::Off
             || self.seasons.values().any(|s| s.scope != Scope::Off)
     }

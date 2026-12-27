@@ -1569,5 +1569,6 @@ mod directory_revisions;
 mod editions;
 mod selection;
 
+mod reservation;
 mod rss_authority;
 mod source_priority;

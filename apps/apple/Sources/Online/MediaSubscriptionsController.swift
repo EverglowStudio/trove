@@ -62,6 +62,9 @@ final class MediaSubscriptionsController: UITableViewController {
         content.text = row.title
         var details = ["Default · " + scopeLabel(row.series)]
         if !row.canCheck { details.insert("Paused", at: 0) }
+        if let season = row.nextSeason {
+            details.append("Waiting for season \(season)")
+        }
         for rule in row.seasons {
             details.append("Season \(rule.season) override · " + scopeLabel(rule.scope))
         }
@@ -138,6 +141,10 @@ final class MediaSubscriptionsController: UITableViewController {
         let panel = UIAlertController(title: row.title, message: sourceLabels(row).joined(separator: "\n"), preferredStyle: .alert)
         panel.addAction(UIAlertAction(title: "Manage RSS sources…", style: .default) { [weak self] _ in
             self?.manageSources(row)
+        })
+        let reservation = row.nextSeason == nil ? "Reserve next season…" : "Change reservation…"
+        panel.addAction(UIAlertAction(title: reservation, style: .default) { [weak self] _ in
+            self?.reserveSeason(row)
         })
         panel.addAction(UIAlertAction(title: "Edit one season…", style: .default) { [weak self] _ in
             self?.editSeason(row, replaceAll: false)
@@ -238,7 +245,7 @@ final class MediaSubscriptionsController: UITableViewController {
 
     private func resetScope(_ row: MediaSubscription) {
         let panel = UIAlertController(title: "Reset all seasons",
-            message: "Replace the default and clear all season overrides and selected episodes. Pause turns everything off.\n\n" + checkNotice,
+            message: "Replace the default and clear all season overrides, reservations and selected episodes. Pause turns everything off.\n\n" + checkNotice,
             preferredStyle: .alert)
         panel.addAction(UIAlertAction(title: "All episodes in all seasons", style: .destructive) { [weak self] _ in
             self?.setScope(row, .all)
@@ -254,6 +261,36 @@ final class MediaSubscriptionsController: UITableViewController {
         })
         panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         present(panel, animated: true)
+    }
+
+    private func reserveSeason(_ row: MediaSubscription) {
+        let panel = UIAlertController(title: "Reserve next season",
+            message: "Enter the season after one already found in this feed. When a matching episode is released, all episodes of that season will be included. " + checkNotice,
+            preferredStyle: .alert)
+        panel.addTextField {
+            $0.placeholder = "Season number"
+            $0.keyboardType = .numberPad
+            if let season = row.nextSeason { $0.text = String(season) }
+        }
+        panel.addAction(UIAlertAction(title: "Reserve", style: .default) { [weak self, weak panel] _ in
+            guard let self, let text = panel?.textFields?.first?.text else { return }
+            guard let season = UInt32(text) else { self.failed(); return }
+            self.saveReservation(row, season: season)
+        })
+        if row.nextSeason != nil {
+            panel.addAction(UIAlertAction(title: "Remove reservation", style: .destructive) { [weak self] _ in
+                self?.saveReservation(row, season: nil)
+            })
+        }
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func saveReservation(_ row: MediaSubscription, season: UInt32?) {
+        Task { [weak self, service] in
+            do { try await service.reserveNextSeason(id: row.id, season: season) }
+            catch { self?.failed("Check the current season in Episode history and try again.") }
+        }
     }
 
     private func editSeason(_ row: MediaSubscription, replaceAll: Bool) {

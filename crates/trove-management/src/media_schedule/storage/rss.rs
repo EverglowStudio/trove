@@ -25,8 +25,10 @@ use trove_core::library::catalog::{
 use weft_core::CancellationToken;
 
 mod imports;
+mod rules;
 mod sources;
 pub use imports::{ImportCandidate, ImportState};
+pub(crate) use rules::RssEdit;
 pub(super) use sources::source_key;
 pub use sources::{RssSource, RssSourceEdit};
 
@@ -78,6 +80,8 @@ pub struct LocalRss {
     pub id: String,
     pub title: String,
     pub feeds: Vec<RssSource>,
+    pub next_season: Option<u32>,
+    pub(crate) rule_revision: String,
     pub series: Scope,
     pub seasons: Vec<(u32, Scope)>,
     pub can_check: bool,
@@ -272,34 +276,45 @@ impl LocalRss {
         .await
     }
 
+    fn snapshot(
+        s: &MediaSchedule,
+        state: &State,
+        item: &SubscriptionItem,
+        grant: &Grant,
+    ) -> Result<Self> {
+        let prefs = state.preferences.as_ref().ok_or(Error::Schema)?;
+        let mut calendar = grant.calendar.clone();
+        for row in &mut calendar {
+            let prefix = format!("{}:{}:", row.episode.season, row.episode.number);
+            row.published = state
+                .slots
+                .range(prefix.clone()..)
+                .take_while(|(key, _)| key.starts_with(&prefix))
+                .any(|(_, slot)| slot.published.is_some());
+        }
+        Ok(Self {
+            next_season: prefs.next_season,
+            rule_revision: rules::revision(item, grant, prefs)?,
+            id: s.subscription.clone(),
+            title: item.subscription.title.clone(),
+            feeds: grant.public_sources(state)?,
+            series: prefs.series_scope(),
+            seasons: prefs.season_scopes().collect(),
+            can_check: prefs.can_check(),
+            selected: prefs.picks.iter().copied().collect(),
+            next_poll_ms: grant.next_poll_ms,
+            manual_imports: grant.manual_imports.is_some(),
+            height: prefs.height,
+            subtitle_group: prefs.subtitle_group.clone(),
+            simplified_chinese: prefs.simplified_chinese,
+            calendar,
+        })
+    }
+
     pub async fn list(store: &ManagementStore, workspace: &str) -> Result<Vec<Self>> {
         let mut result = vec![];
         Self::visit(store, workspace, |s, state, item, grant, _| {
-            let prefs = state.preferences.as_ref().ok_or(Error::Schema)?;
-            let mut calendar = grant.calendar.clone();
-            for row in &mut calendar {
-                let prefix = format!("{}:{}:", row.episode.season, row.episode.number);
-                row.published = state
-                    .slots
-                    .range(prefix.clone()..)
-                    .take_while(|(key, _)| key.starts_with(&prefix))
-                    .any(|(_, slot)| slot.published.is_some());
-            }
-            result.push(Self {
-                id: s.subscription.clone(),
-                title: item.subscription.title.clone(),
-                feeds: grant.public_sources(state)?,
-                series: prefs.series_scope(),
-                seasons: prefs.season_scopes().collect(),
-                can_check: prefs.can_check(),
-                selected: prefs.picks.iter().copied().collect(),
-                next_poll_ms: grant.next_poll_ms,
-                manual_imports: grant.manual_imports.is_some(),
-                height: prefs.height,
-                subtitle_group: prefs.subtitle_group.clone(),
-                simplified_chinese: prefs.simplified_chinese,
-                calendar,
-            });
+            result.push(Self::snapshot(s, state, item, grant)?);
             Ok(())
         })
         .await?;
@@ -579,114 +594,6 @@ impl MediaSchedule {
 }
 
 impl MediaSchedule {
-    pub async fn set_rss_scope(&self, scope: RssScope) -> Result<()> {
-        self.edit_rss_rules(|prefs, known| scope.apply(prefs, known))
-            .await
-    }
-
-    /// Set just this season, or clear its override to inherit the series.
-    pub async fn set_rss_season(&self, season: u32, scope: Option<Scope>) -> Result<()> {
-        if !(1..=999).contains(&season) {
-            return Err(Error::Invalid("invalid season"));
-        }
-        self.edit_rss_rules(|prefs, known| {
-            match scope {
-                Some(scope) => prefs.set_scope(Some(season), scope, known),
-                None => prefs.inherit_season(season),
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    /// Add specific installments without expanding the automatic grant.
-    pub async fn add_rss_episodes(&self, season: u32, numbers: Vec<u32>) -> Result<()> {
-        let selection = RssScope::Episodes { season, numbers }.selected()?;
-        self.edit_rss_rules(|prefs, _| {
-            prefs.pick(selection);
-            if prefs.picks.len() > CALENDAR_LIMIT {
-                return Err(Error::Invalid("too many selected episodes"));
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    async fn edit_rss_rules(
-        &self,
-        edit: impl FnOnce(&mut Preferences, &[Episode]) -> Result<()>,
-    ) -> Result<()> {
-        self.change(|state, item, _| {
-            self.local_executor(item)?;
-            binding(state, item)?;
-            let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
-            let prefs = state.preferences.as_mut().ok_or(Error::Schema)?;
-            let old = prefs.clone();
-            edit(prefs, &grant.known())?;
-            prefs.keep_watermarks(&old);
-            if *prefs != old {
-                grant.next_poll_ms = None;
-                grant.reset_requests();
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    pub async fn set_rss_automatic(&self, enabled: bool) -> Result<()> {
-        self.change(|state, item, now| {
-            self.local_executor(item)?;
-            binding(state, item)?;
-            let grant = state.rss.as_mut().ok_or(Error::Disabled)?;
-            if enabled {
-                if !state
-                    .preferences
-                    .as_ref()
-                    .is_some_and(Preferences::can_check)
-                {
-                    return Err(Error::Disabled);
-                }
-                if grant.next_poll_ms.is_none() {
-                    grant.reset_requests();
-                    grant.next_poll_ms = Some(now);
-                }
-            } else if grant.next_poll_ms.is_some() {
-                grant.reset_requests();
-                grant.next_poll_ms = None;
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    pub async fn set_rss_filters(
-        &self,
-        height: Option<u16>,
-        subtitle_group: Option<String>,
-        simplified_chinese: bool,
-    ) -> Result<()> {
-        if !matches!(height, None | Some(480 | 720 | 1080 | 2160)) {
-            return Err(Error::Invalid("unsupported RSS height"));
-        }
-        self.change(|state, item, _| {
-            self.local_executor(item)?;
-            binding(state, item)?;
-            let prefs = state.preferences.as_mut().ok_or(Error::Schema)?;
-            let previous = prefs.clone();
-            prefs.height = height;
-            prefs.subtitle_group = subtitle_group
-                .map(|g| g.trim().to_owned())
-                .filter(|g| !g.is_empty());
-            prefs.simplified_chinese = simplified_chinese;
-            prefs.validate()?;
-            if *prefs != previous {
-                state.rss.as_mut().ok_or(Error::Disabled)?.reset_requests();
-            }
-            Ok(())
-        })
-        .await
-    }
-
     pub async fn refresh_due_rss(
         &self,
         staging: PathBuf,

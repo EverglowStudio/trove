@@ -123,6 +123,18 @@ impl HttpFeed {
                 .and_modify(|v| *v = None)
                 .or_insert(Some((entry, m)));
         }
+        // The title and feed were matched against this subscription. Only
+        // a released, eligible and unique enclosure may activate the season.
+        let prefs = state.preferences.as_mut().ok_or(Error::Schema)?;
+        if let Some(next) = prefs.next_season
+            && let Some(previous) = next.checked_sub(1)
+            && grant.highest.contains_key(&previous)
+            && entries
+                .iter()
+                .any(|(ep, editions)| ep.season == next && editions.values().any(Option::is_some))
+        {
+            prefs.accept_next(previous, next, true);
+        }
         // Calendar discovery cannot supersede a submitted episode. Keep its
         // original ticket even if the enclosure disappears or becomes ambiguous.
         let mut choices = Vec::new();

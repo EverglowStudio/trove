@@ -123,6 +123,7 @@ pub struct MediaSubscription {
     pub series: MediaSeasonScope,
     pub seasons: Vec<MediaSeasonRule>,
     pub can_check: bool,
+    pub next_season: Option<u32>,
     pub automatic: bool,
     pub next_poll_ms: Option<i64>,
     pub height: Option<u16>,
@@ -272,6 +273,7 @@ impl Session {
                     })
                     .collect(),
                 can_check: row.can_check,
+                next_season: row.next_season,
             })
             .collect();
         self.tx.send_modify(|s| s.subscriptions = subscriptions);
@@ -535,6 +537,24 @@ impl TroveSubscriptions {
                 .set_rss_season(season, scope.map(Into::into))
                 .await
                 .map_err(error)?;
+            session.edited(&store, root, id, false).await
+        })
+        .await
+    }
+
+    pub async fn reserve_next_season(
+        &self,
+        id: String,
+        season: Option<u32>,
+    ) -> Result<(), LibraryError> {
+        let session = self.session.clone();
+        super::catalog_task(move || async move {
+            let _edit = session.edits.lock().await;
+            let (store, root) = session.local()?;
+            let schedule = MediaSchedule::open(&store, session.library.workspace_id(), &id)
+                .await
+                .map_err(error)?;
+            schedule.reserve_rss_season(season).await.map_err(error)?;
             session.edited(&store, root, id, false).await
         })
         .await

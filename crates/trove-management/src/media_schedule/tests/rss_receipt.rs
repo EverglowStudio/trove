@@ -151,6 +151,10 @@ async fn manual_submission(interrupted: bool) {
         schedule.request_episode(&ticket).await.unwrap().state,
         ImportState::Pending
     );
+    assert!(matches!(
+        schedule.set_rss_scope(RssScope::Paused).await,
+        Err(Error::Conflict)
+    ));
     assert_eq!(LocalRss::queued_imports(&f.store).await.unwrap(), 1);
     if interrupted {
         server.await.unwrap();

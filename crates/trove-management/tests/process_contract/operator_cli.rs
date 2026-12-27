@@ -1093,5 +1093,7 @@ async fn media_feed_admin_is_local_explicit_and_calendar_only() {
 
 #[path = "media_directory.rs"]
 mod media_directory;
+#[path = "media_schedule.rs"]
+mod media_schedule;
 #[path = "media_sources.rs"]
 mod media_sources;

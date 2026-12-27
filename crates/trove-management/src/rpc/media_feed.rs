@@ -3,10 +3,21 @@ use crate::media_schedule::{
     DirectoryCorrection, DirectoryIndex, DirectorySegment, LocalDirectory, LocalRss, MediaSchedule,
 };
 use serde::Deserialize;
+mod rules;
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    InspectSchedule {
+        workspace_id: String,
+        subscription: String,
+    },
+    EditSchedule {
+        workspace_id: String,
+        subscription: String,
+        revision: String,
+        change: rules::Change,
+    },
     ListSources {
         workspace_id: String,
         subscription: String,
@@ -109,6 +120,32 @@ pub(super) async fn admin(
     let store = &management.store;
     let mut reply = MediaFeedAdminReceipt::default();
     match command {
+        Command::InspectSchedule {
+            ref workspace_id,
+            ref subscription,
+        }
+        | Command::EditSchedule {
+            ref workspace_id,
+            ref subscription,
+            ..
+        } => {
+            let schedule = MediaSchedule::open(store, workspace_id, subscription).await?;
+            reply.subscription = subscription.clone();
+            let edit = if let Command::EditSchedule {
+                revision, change, ..
+            } = command
+            {
+                reply.action = "edit_schedule".into();
+                Some((revision, change.parse()?))
+            } else {
+                reply.action = "inspect_schedule".into();
+                None
+            };
+            active()?;
+            reply.schedule = rules::snapshot(schedule.rss_rules(edit).await?).into();
+            active()?;
+            reply.scope = "local_rss_rules".into();
+        }
         Command::ListSources {
             ref workspace_id,
             ref subscription,

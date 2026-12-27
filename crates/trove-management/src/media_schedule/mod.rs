@@ -13,6 +13,7 @@ pub(crate) use storage::directory::{
     Correction as DirectoryCorrection, DirectoryReads, Segment as DirectorySegment,
 };
 pub use storage::directory::{DirectoryFile, DirectoryHit, DirectoryIndex, LocalDirectory};
+pub(crate) use storage::rss::RssEdit;
 
 pub enum NasRefresh {
     Feed,
