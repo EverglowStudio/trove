@@ -7,7 +7,7 @@ use crate::{LibraryError, LibraryMediaOpenTarget, TroveLibrary};
 use std::{
     fs, io,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 use trove_core::library::media::MediaFileRole;
@@ -25,6 +25,9 @@ use weft_media::{
 };
 
 type Outcome = Result<LibraryMediaOpenTarget, LibraryError>;
+
+mod scratch;
+use scratch::Scratch;
 
 #[cfg_attr(feature = "apple-bindings", derive(uniffi::Object))]
 pub struct TroveOfflineDownload {
@@ -415,17 +418,21 @@ impl Staged {
         size: u64,
         files: &ManagedFiles,
     ) -> Result<Self, LibraryError> {
+        scratch::recover(root, files)?;
         require_capacity(root, cas, size)?;
         let dir = root.join(format!(".offline-{}", uuid::Uuid::now_v7()));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)
             .map_err(io_error)?;
-        let scratch = Scratch(dir.join("video.part"));
-        let writer = files.create_owned_file(&scratch.0, size).map_err(storage)?;
+        let mut scratch = Scratch::new(dir);
+        let writer = files
+            .create_owned_file(&scratch.path, size)
+            .map_err(storage)?;
         // The recovery name may become a hard link to the published blob.
         // Only the already-open private writer has write access from here.
-        fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o400)).map_err(io_error)?;
+        fs::set_permissions(&scratch.path, fs::Permissions::from_mode(0o400)).map_err(io_error)?;
+        scratch.record(files)?;
         Ok(Self {
             media_type: "application/octet-stream",
             writer,
@@ -459,26 +466,6 @@ impl Staged {
         let manifest = result.map_err(storage)?;
         removed?;
         Ok(manifest)
-    }
-}
-
-// Only a fresh private recovery name is removed, after the owned writer or
-// sealed candidate drops. Never reopen a possible CAS hard link for writing.
-struct Scratch(PathBuf);
-impl Scratch {
-    fn remove(mut self) -> Result<(), LibraryError> {
-        fs::remove_file(&self.0).map_err(io_error)?;
-        fs::remove_dir(self.0.parent().unwrap()).map_err(io_error)?;
-        self.0.clear();
-        Ok(())
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if let Some(parent) = self.0.parent() {
-            let _ = fs::remove_file(&self.0);
-            let _ = fs::remove_dir(parent);
-        }
     }
 }
 
@@ -534,6 +521,9 @@ fn io_error(error: io::Error) -> LibraryError {
 }
 
 #[cfg(test)]
+mod restart;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use weft_media::{
@@ -569,7 +559,7 @@ mod tests {
         let cas = root.path().join("cas");
         let files = ManagedFiles::new(weft_core::files::FileStore::open(&cas).unwrap());
         let staged = Staged::create(root.path(), &cas, size, &files).unwrap();
-        let path = staged.scratch.0.clone();
+        let path = staged.scratch.path.clone();
         assert!(fs::metadata(&path).unwrap().permissions().readonly());
         let done = copy(
             staged,
@@ -665,7 +655,7 @@ mod tests {
         let files = ManagedFiles::new(weft_core::files::FileStore::open(&cas).unwrap());
         let size = pending.descriptor().size;
         let staged = Staged::create(root.path(), &cas, size, &files).unwrap();
-        let path = staged.scratch.0.clone();
+        let path = staged.scratch.path.clone();
         let stop = CancellationToken::new();
         // Keep the previous window's write queued until cancellation, then
         // let the writer finish while the next read is still draining.
