@@ -349,6 +349,11 @@ impl Source {
         &self.package.id
     }
 
+    /// Only directory packages and native WebDAV mounts allow folder rechecks.
+    pub fn is_directory(&self) -> bool {
+        self.package.directory.is_some() || self.package.capabilities.iter().any(|c| c == "webdav")
+    }
+
     pub fn is_active(&self) -> bool {
         !self.cancel.is_cancelled()
     }

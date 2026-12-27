@@ -1,4 +1,5 @@
 //! Native browser projections. UI handles contain no media URL, credentials or byte payload.
+mod directory;
 pub mod metadata;
 pub mod nas;
 pub use nas::*;
@@ -105,6 +106,7 @@ pub struct MediaBrowserState {
     pub entries: Vec<MediaListing>,
     pub has_next: bool,
     pub has_parent: bool,
+    pub can_watch_directory: bool,
 }
 
 #[derive(Clone)]
@@ -379,6 +381,7 @@ impl Browser {
             entries: self.entries.iter().map(|e| e.listing()).collect(),
             has_next: self.cursor.is_some(),
             has_parent: !self.parents.is_empty(),
+            can_watch_directory: self.can_watch_directory(),
         });
     }
 }

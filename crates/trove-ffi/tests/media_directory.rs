@@ -2,6 +2,7 @@
 //! Compare a DAV directory and a fresh, independently approved directory
 //! resolver. Both origins are gone before the saved items are opened again.
 use bytes::Bytes;
+use futures::StreamExt;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
@@ -14,6 +15,9 @@ use std::{
 use tokio::{net::TcpListener, time::timeout};
 use trove_ffi::*;
 use weft_core::CancellationToken;
+
+#[path = "media_directory/interrupt.rs"]
+mod interrupt;
 
 const DIRECTORY: &str = r#"
 export async function catalog({cursor}, ctx) {
@@ -35,6 +39,8 @@ struct Origin {
     base: String,
     data: [Bytes; 2],
     issued: [AtomicUsize; 2],
+    visible: AtomicUsize,
+    listed: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl Origin {
@@ -60,7 +66,12 @@ impl Origin {
             ("PROPFIND", "/") if !self.direct => {
                 assert_eq!(head.headers["depth"], "1");
                 let mut xml = String::from(r#"<D:multistatus xmlns:D="DAV:">"#);
-                for (i, bytes) in self.data.iter().enumerate() {
+                for (i, bytes) in self
+                    .data
+                    .iter()
+                    .take(self.visible.load(Ordering::Acquire))
+                    .enumerate()
+                {
                     let n = i + 1;
                     let size = bytes.len();
                     xml.push_str(&format!(
@@ -76,7 +87,9 @@ impl Origin {
             ("POST", "/list") if self.direct => {
                 let marker = serde_json::from_slice::<Value>(&body).unwrap()["marker"].clone();
                 let (id, next) = match marker.as_str().unwrap() {
+                    "" if self.visible.load(Ordering::Acquire) == 1 => ("e1", ""),
                     "" => ("e1", "more"),
+                    "more" if self.visible.load(Ordering::Acquire) == 3 => ("e1", ""),
                     "more" => ("e2", ""),
                     _ => panic!("invalid cursor"),
                 };
@@ -119,10 +132,13 @@ impl Origin {
             }
             _ => panic!("unexpected request"),
         };
+        if matches!(path, "/" | "/list") {
+            *self.listed.lock().unwrap() = Some(std::time::Instant::now());
+        }
         Ok(reply.unwrap())
     }
 
-    async fn serve(&self, socket: TcpListener, stop: CancellationToken) {
+    async fn serve(&self, socket: &TcpListener, stop: CancellationToken) {
         loop {
             let connection = tokio::select! {
                 _ = stop.cancelled() => return,
@@ -150,6 +166,8 @@ async fn round_trip(data: &[Bytes; 2], direct: bool) -> Vec<String> {
         base: format!("http://{}/", socket.local_addr().unwrap()),
         data: data.clone(),
         issued: Default::default(),
+        visible: AtomicUsize::new(2),
+        listed: Default::default(),
     };
     let stop = CancellationToken::new();
     let save = async {
@@ -201,12 +219,20 @@ async fn round_trip(data: &[Bytes; 2], direct: bool) -> Vec<String> {
             hashes.push(target.expected_hash);
             assert!(player.media().close().await.unwrap().first_error.is_none());
         }
+        // Playing consumed a command ticket, but the directory is still current.
+        let mut changes = browser.directory_updates(browser.snapshot().revision);
+        assert_eq!(
+            changes.next().await.unwrap().unwrap(),
+            browser.snapshot().revision
+        );
+        assert_eq!(browser.snapshot().entries.len(), 2);
+        drop(changes);
         browser.disable(key).await.unwrap();
         stop.cancel();
         hashes
     };
     let (hashes, ()) = timeout(Duration::from_secs(30), async {
-        tokio::join!(save, origin.serve(socket, stop.clone()))
+        tokio::join!(save, origin.serve(&socket, stop.clone()))
     })
     .await
     .unwrap();
@@ -268,4 +294,127 @@ async fn cold_directory_replacement_preserves_both_episodes() {
     let old = round_trip(&data, false).await;
     assert_ne!(old[0], old[1]);
     assert_eq!(round_trip(&data, true).await, old);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn folder_refresh_is_atomic_and_stops_on_disable() {
+    tokio::join!(check_folder(false, false), check_folder(true, false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "waits for both real directory deadlines, about three hours"]
+async fn folder_refresh_with_an_idle_queue() {
+    tokio::join!(check_folder(false, true), check_folder(true, true));
+}
+
+async fn check_folder(direct: bool, timed: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let app = TroveLibrary::initialize_local(
+        root.path().join("host").display().to_string(),
+        "personal".into(),
+    )
+    .await
+    .unwrap();
+    let browser = TroveMediaBrowser::new(app.clone());
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = Origin {
+        direct,
+        base: format!("http://{}/", socket.local_addr().unwrap()),
+        data: [Bytes::from_static(b"first"), Bytes::from_static(b"second")],
+        issued: Default::default(),
+        visible: AtomicUsize::new(1),
+        listed: Default::default(),
+    };
+    let stop = CancellationToken::new();
+    let run = async {
+        let package = origin.package();
+        let grant = MediaPluginGrant {
+            digest: package.info().digest,
+            instance: "private".into(),
+            base: origin.base.clone(),
+            allow_local: true,
+            allow_post: direct,
+            scraper_id: None,
+            access: Some(MediaPluginAccess::Bearer {
+                token: "fixture".into(),
+            }),
+        };
+        let key = browser
+            .install(package, grant, String::new())
+            .await
+            .unwrap();
+        browser.browse(key.clone(), String::new()).await.unwrap();
+        let initial = browser.snapshot();
+        assert!(initial.can_watch_directory);
+        let mut changes = browser.directory_updates(initial.revision);
+        let first = changes.next().await.unwrap().unwrap();
+        assert_eq!(first, browser.snapshot().revision);
+        assert_eq!(browser.snapshot().entries.len(), 1);
+        assert!(
+            browser
+                .directory_updates(initial.revision)
+                .next()
+                .await
+                .is_none()
+        );
+        let now = std::time::Instant::now();
+        origin.visible.store(2, Ordering::Release);
+        println!("directory direct={direct} visible=2 timed={timed}");
+        if !timed {
+            drop(changes);
+            changes = browser.directory_updates(first);
+        }
+        let mut states = browser.states();
+        assert_eq!(states.next().await.unwrap().unwrap().revision, first);
+        let second = changes.next().await.unwrap().unwrap();
+        let page = states.next().await.unwrap().unwrap();
+        let published = std::time::Instant::now();
+        let update = origin.listed.lock().unwrap().unwrap();
+        let scan = update.checked_duration_since(now).unwrap();
+        let matched = published.checked_duration_since(update).unwrap();
+        println!(
+            "directory direct={direct} recheck_us={} match_us={}",
+            scan.as_micros(),
+            matched.as_micros()
+        );
+        if timed {
+            assert!(scan >= Duration::from_secs(177 * 60));
+        }
+        assert!(scan <= Duration::from_secs(3 * 3600));
+        assert!(matched <= Duration::from_secs(300));
+        assert_eq!(page.revision, second);
+        assert!(second > first && !page.has_next);
+        let mut names: Vec<_> = page.entries.iter().map(|e| e.title.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["e1.mp4", "e2.mp4"]);
+        if direct {
+            origin.visible.store(3, Ordering::Release);
+            let mut corrupt = browser.directory_updates(second);
+            assert_eq!(corrupt.next().await.unwrap(), Err(LibraryError::Integrity));
+            assert!(corrupt.next().await.is_none());
+            assert_eq!(browser.snapshot().revision, second);
+            assert_eq!(browser.snapshot().entries.len(), 2);
+        }
+        assert!(origin.issued.iter().all(|n| n.load(Ordering::Relaxed) == 0));
+        let next = changes.next();
+        tokio::pin!(next);
+        assert!(futures::poll!(&mut next).is_pending());
+        browser.disable(key).await.unwrap();
+        assert!(
+            timeout(Duration::from_secs(2), next)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!browser.snapshot().can_watch_directory);
+        stop.cancel();
+    };
+    timeout(Duration::from_secs(if timed { 10860 } else { 30 }), async {
+        tokio::join!(run, origin.serve(&socket, stop.clone()));
+    })
+    .await
+    .unwrap();
+    browser.close().await;
+    drop(browser);
+    assert!(app.close().await.first_error.is_none());
 }
