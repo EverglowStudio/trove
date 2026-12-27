@@ -46,6 +46,7 @@ where
 #[serde(deny_unknown_fields)]
 pub struct MediaOpenTarget {
     pub session_id: ViewSessionId,
+    #[serde(with = "crate::u64_decimal_serde")]
     pub query_generation: u64,
     pub row_id: String,
     pub title: String,
@@ -732,9 +733,14 @@ pub const fn reached_explicit_seek_target(observed_ms: u64, target_ms: u64) -> b
 #[serde(deny_unknown_fields)]
 pub struct MediaStageSnapshot {
     pub pane_id: PaneId,
+    #[serde(with = "crate::u64_decimal_serde")]
     pub media_generation: u64,
     /// A reader confirmed by MediaOpened and still attachable by this pane.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::u64_decimal_serde::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub active_media_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_target: Option<MediaOpenTarget>,
@@ -757,7 +763,7 @@ pub struct MediaStageSnapshot {
     #[serde(default, skip_serializing_if = "is_false")]
     pub position_is_explicit: bool,
     /// Monotonic epoch bumped on every explicit seek so hosts never maintain local seek epochs (Sink 8).
-    #[serde(default)]
+    #[serde(default, with = "crate::u64_decimal_serde")]
     pub explicit_seek_epoch: u64,
     /// True once the first video/media frame for `media_generation` has been presented (Sink 8).
     #[serde(default, skip_serializing_if = "is_false")]
@@ -772,6 +778,7 @@ pub struct MediaStageSnapshot {
     /// Final mute state hosts MUST apply verbatim (`user_muted || !audio_owner || muted_by_coordinator`, Sink 8).
     #[serde(default, skip_serializing_if = "is_false")]
     pub effective_muted: bool,
+    #[serde(default, with = "crate::u64_decimal_serde::option")]
     pub last_rendered_frame_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary_notice: Option<BoundaryNotice>,
@@ -834,6 +841,7 @@ pub enum MediaStageIntent {
     /// Confirm that actual playback has reached/settled at the restored target position for
     /// `media_generation`, disarming the transient-zero restore guard (B05).
     RestorePositionSettled {
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         position_ms: u64,
     },
@@ -848,6 +856,7 @@ pub enum MediaStageIntent {
     },
     /// Apply a boundary page fetched by the Rust library driver and complete the pending step.
     ApplySequenceBoundary {
+        #[serde(with = "crate::u64_decimal_serde")]
         request_id: u64,
         direction: SequenceContinuationDirection,
         page: MediaSequence,
@@ -859,6 +868,7 @@ pub enum MediaStageIntent {
     },
     /// Report a failed boundary fetch without interrupting current playback or losing position.
     SequenceBoundaryFailed {
+        #[serde(with = "crate::u64_decimal_serde")]
         request_id: u64,
         direction: SequenceContinuationDirection,
         error: UiError,
@@ -876,6 +886,7 @@ pub enum MediaStageIntent {
     TogglePlayPause,
     /// A gesture may cross audio activation. Apply its original direction only to that item.
     SetPlaybackIntent {
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         intent: PlaybackIntent,
     },
@@ -898,36 +909,43 @@ pub enum MediaStageIntent {
     /// Signal that the first frame for `media_generation` rendered, releasing any gated
     /// initial restore seek if not yet dispatched (Sink 8).
     FirstFrameRendered {
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
     },
     /// Retry the exact same current target in place after a read error (never skips!).
     RetryCurrent,
     /// Frame presentation observation from backend; strictly rejected if `media_generation != current`!
     ObserveFrame {
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         position_ms: u64,
     },
     /// Playback position tick; strictly rejected if `media_generation != current`!
     ObservePosition {
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         position_ms: u64,
         duration_ms: Option<u64>,
     },
     /// Native reader selection and backend open have completed.
     ObserveBackendReady {
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         duration_ms: Option<u64>,
     },
     /// A backend EOF, not a position tick. Seeking advances the backend generation
     /// without replacing the stage's media generation.
     ObserveEnded {
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
+        #[serde(with = "crate::u64_decimal_serde")]
         backend_generation: u64,
         position_ms: u64,
         duration_ms: Option<u64>,
     },
     /// Async playback/read error observation; strictly rejected if `media_generation != current`!
     ObserveError {
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         error: MediaStageError,
     },
@@ -937,6 +955,7 @@ pub enum MediaStageIntent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PendingMediaOpen {
+    #[serde(with = "crate::u64_decimal_serde")]
     media_generation: u64,
     target: MediaOpenTarget,
     auto_play: bool,
@@ -950,27 +969,35 @@ pub enum MediaStageWork {
     /// BEFORE Rust closes the previous media reader and opens the replacement target.
     RetireNativeMedia {
         pane_id: PaneId,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
     },
     StopAudio {
         pane_id: PaneId,
         /// Present for ordinary switch-time stops; `None` during close drain.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            with = "crate::u64_decimal_serde::option",
+            skip_serializing_if = "Option::is_none"
+        )]
         media_generation: Option<u64>,
     },
     OpenMedia {
         pane_id: PaneId,
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         target: Box<MediaOpenTarget>,
         auto_play: bool,
     },
     SetPlayback {
         pane_id: PaneId,
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         playing: bool,
     },
     SeekMedia {
         pane_id: PaneId,
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         target_ms: u64,
     },
@@ -999,22 +1026,27 @@ pub enum MediaStageWork {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MediaStageReply {
     MediaOpened {
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         duration_ms: Option<u64>,
     },
     MediaOpenFailed {
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         error: MediaStageError,
     },
     SeekCompleted {
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         position_ms: u64,
     },
     SeekFailed {
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         error: MediaStageError,
     },
     NativeMediaRetired {
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
@@ -1046,6 +1078,7 @@ pub enum MediaStageReply {
 pub enum MediaStageFact {
     ItemSwitched {
         pane_id: PaneId,
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         file_id: String,
         work_id: Option<String>,
@@ -1056,6 +1089,7 @@ pub enum MediaStageFact {
     /// in the backing Rust `MediaSequenceSource`.
     SequenceBoundaryRequested {
         pane_id: PaneId,
+        #[serde(with = "crate::u64_decimal_serde")]
         request_id: u64,
         direction: SequenceContinuationDirection,
         source: Box<MediaSequenceSource>,
@@ -1064,19 +1098,23 @@ pub enum MediaStageFact {
     },
     SequenceBoundaryLoadFailed {
         pane_id: PaneId,
+        #[serde(with = "crate::u64_decimal_serde")]
         request_id: u64,
         direction: SequenceContinuationDirection,
         error: UiError,
     },
     StaleObservationRejected {
         pane_id: PaneId,
+        #[serde(with = "crate::u64_decimal_serde")]
         observed_generation: u64,
+        #[serde(with = "crate::u64_decimal_serde")]
         current_generation: u64,
     },
     /// Emitted once playback position passes Rust's restore & explicit-seek gates (Sink 8)
     /// so `WorkspaceSession` persists the authoritative settled position via `TroveUiCoordinator`.
     PlaybackPositionSettled {
         pane_id: PaneId,
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         position_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]

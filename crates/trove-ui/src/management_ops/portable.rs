@@ -475,6 +475,7 @@ pub struct PortableManagementSnapshot {
     pub node_id: String,
     pub workspace_id: String,
     pub transport_kind: ManagementTransportKind,
+    #[serde(with = "crate::u64_decimal_serde")]
     pub route_generation: u64,
     pub capabilities: Capabilities,
     pub subscriptions: SubscriptionOpsSnapshot,

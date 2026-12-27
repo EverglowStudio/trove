@@ -12,6 +12,7 @@ pub struct ColumnState {
     /// Canonical Rust directory identity key matching `column_directory_identity_key` (P1-16).
     #[serde(default)]
     pub directory_identity_key: String,
+    #[serde(with = "crate::u64_decimal_serde")]
     pub generation: u64,
     pub rows: Vec<ViewRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

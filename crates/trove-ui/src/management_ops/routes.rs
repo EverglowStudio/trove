@@ -98,6 +98,7 @@ pub struct RoutePoolDisplay {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteCatalogSnapshot {
+    #[serde(with = "crate::u64_decimal_serde")]
     pub generation: u64,
     pub direct_enabled: bool,
     pub active_leases: u64,
@@ -524,7 +525,10 @@ pub enum RouteOpsReply {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RouteOpsFact {
-    CatalogUpdated { generation: u64 },
+    CatalogUpdated {
+        #[serde(with = "crate::u64_decimal_serde")]
+        generation: u64,
+    },
     ProviderOverrideChanged { provider_id: String },
     Closed,
 }

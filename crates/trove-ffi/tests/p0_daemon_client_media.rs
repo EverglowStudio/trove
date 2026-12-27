@@ -1725,7 +1725,10 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
     assert_eq!(pressure_snap["active_players"].as_u64(), Some(2));
 
     // 6j. `TroveUiActionCenter`: Rate Work 4 stars (80) -> Clear (delete property) -> Undo (restores 80)!
-    let actions = ui_app.open_action_center().expect("open_action_center");
+    let actions = ui_app
+        .open_action_center()
+        .await
+        .expect("open_action_center");
     let mut act_states = actions.states();
     let initial_version = ws_p0_lib.state().await.unwrap().applied_version;
     let cmd_rate = uuid::Uuid::now_v7().to_string();
@@ -2836,8 +2839,14 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
     close_thumbnails(&thumbs).await;
 
     // 4. P1 #13: `open_action_center()` returns the ONE shared Arc<TroveUiActionCenter>!
-    let ac1 = ui_app.open_action_center().expect("open_action_center #1");
-    let ac2 = ui_app.open_action_center().expect("open_action_center #2");
+    let ac1 = ui_app
+        .open_action_center()
+        .await
+        .expect("open_action_center #1");
+    let ac2 = ui_app
+        .open_action_center()
+        .await
+        .expect("open_action_center #2");
     assert!(
         Arc::ptr_eq(&ac1, &ac2),
         "TroveUiApp::open_action_center MUST return the single shared ActionCenter instance"
@@ -2977,7 +2986,6 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
         idempotent_reconcilable: true,
         created_at_ms: 1,
         status: trove_ui::JournalCommandStatus::UnknownAwaitingReconcile,
-        replay_intent: None,
     }];
     std::fs::write(
         &ac_fail_store,
@@ -2993,6 +3001,7 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
     .expect("TroveUiApp for persist fail test");
     let fail_ac = fail_ac_app
         .open_action_center()
+        .await
         .expect("open action center with seeded unresolved command");
     // Replace the commands file with a directory so `JsonFileCommandStore::save_unresolved` fails!
     std::fs::remove_file(&ac_fail_store).expect("remove seeded file");
@@ -3446,7 +3455,10 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
     let _ = restored_view.close().await;
 
     // 4. Web P1 #14: ActionCenter rejects disguised category AND enforces read_only_ceiling!
-    let ac = ui_app.open_action_center().expect("open_action_center");
+    let ac = ui_app
+        .open_action_center()
+        .await
+        .expect("open_action_center");
     let mut ac_facts = ac.facts();
     ac.dispatch_json(
         serde_json::to_string(&ActionIntent::Dispatch {
@@ -5377,7 +5389,10 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
 
     // Rate w1 = 5 stars (100) via ActionCenter -> Rust MUST automatically remove w1 from
     // `unrated_view` AND insert/sort w1 to the top of `rated_view`!
-    let ac = ui_app.open_action_center().expect("open_action_center");
+    let ac = ui_app
+        .open_action_center()
+        .await
+        .expect("open_action_center");
     let mut ac_states = ac.states();
     ac.dispatch_json(
         serde_json::to_string(&ActionIntent::RateWork {
@@ -6426,7 +6441,10 @@ async fn p0_local_pairing_revocation_blocks_ui_catalog_writes_and_paired_managem
     .await;
     assert_eq!(initial_view.rows.len(), 1);
 
-    let ac = paired_app.open_action_center().expect("open_action_center");
+    let ac = paired_app
+        .open_action_center()
+        .await
+        .expect("open_action_center");
     let mut ac_states = ac.states();
     let inspector = paired_app.open_inspector().expect("open_inspector");
     let mut insp_states = inspector.states();
@@ -8619,7 +8637,7 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
 
     let app = TroveUiApp::from_library(paired_lib.clone(), "mac-f03".into(), None)
         .expect("open TroveUiApp");
-    let ac = app.open_action_center().expect("open ActionCenter");
+    let ac = app.open_action_center().await.expect("open ActionCenter");
     let mut ac_states = ac.states();
 
     // =========================================================================
@@ -9758,7 +9776,7 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
         .work_version
         .clone();
 
-    let ac = app.open_action_center().expect("open ActionCenter");
+    let ac = app.open_action_center().await.expect("open ActionCenter");
     let mut ac_states = ac.states();
     // The host can still have the old menu while the live view already owns this row ID.
     let target = presented(target_row);
@@ -11760,7 +11778,7 @@ async fn automatic_view_route_reuses_live_mp4_reader_pane() {
         .await
         .unwrap();
     let app = TroveUiApp::from_library(library.clone(), "route".into(), None).unwrap();
-    let coord = app.open_coordinator(None, None).unwrap();
+    let coord = app.open_coordinator(None, None).await.unwrap();
     coord.reconcile_panes_json().await.unwrap();
     let workspace = || {
         serde_json::from_str::<WorkspaceSnapshot>(&coord.workspace_snapshot_json().unwrap())

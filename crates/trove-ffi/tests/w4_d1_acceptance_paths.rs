@@ -952,7 +952,10 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     drop(img_media);
 
     // Step 6: Rate Work A 4 stars (80/100) via ActionCenter -> verify persisted 80/100!
-    let actions1 = app1.open_action_center().expect("open action center 1");
+    let actions1 = app1
+        .open_action_center()
+        .await
+        .expect("open action center 1");
     let mut action1_states = actions1.states();
     let rate_cmd_id = uuid::Uuid::now_v7().to_string();
     actions1
@@ -1226,7 +1229,10 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     assert_eq!(filtered2_snap.rows[0].current_rating100, Some(80));
 
     // Verify Undo: rate Work A to 5★ (100) then undo back to 4★ (80), then clear (0) -> unrated -> drops out of view!
-    let actions2 = app2.open_action_center().expect("open action center 2");
+    let actions2 = app2
+        .open_action_center()
+        .await
+        .expect("open action center 2");
     let mut action2_states = actions2.states();
     let v_after_80 = filtered2_snap.rows[0].work_version.clone();
     let rate5_cmd = uuid::Uuid::now_v7().to_string();

@@ -9,7 +9,10 @@ use serde_json::value::RawValue;
 use std::{
     borrow::Cow,
     ops::Range,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::watch;
 use trove_core::library::{
@@ -70,8 +73,9 @@ pub(super) struct FrameMeta {
 }
 
 impl FrameMeta {
-    fn into_envelope(self, json: String) -> UiSnapshotEnvelope {
+    pub(super) fn into_envelope(self, instance_id: &str, json: String) -> UiSnapshotEnvelope {
         UiSnapshotEnvelope {
+            instance_id: instance_id.to_owned(),
             decision_json: None,
             sequence: self.sequence,
             revision: self.revision,
@@ -100,6 +104,7 @@ struct Columns<'a> {
 struct Column<'a> {
     column_index: u32,
     path: Vec<String>,
+    #[serde(with = "trove_ui::u64_decimal_serde")]
     generation: u64,
     #[serde(borrow)]
     directory_key: Option<&'a RawValue>,
@@ -1096,6 +1101,19 @@ fn push_raw_field(
 #[derive(Serialize)]
 struct DefinitionVersionWrap<'a>(#[serde(with = "trove_ui::item_version_serde")] &'a ItemVersion);
 
+#[derive(Serialize)]
+struct ReadVersionWrap<'a>(
+    #[serde(with = "trove_ui::item_read_version_serde")] &'a ItemReadVersion,
+);
+
+fn push_u64_string_field(out: &mut Vec<u8>, first: &mut bool, key: &str, val: u64) {
+    push_raw_field(out, first, key, |buf| {
+        buf.push(b'"');
+        buf.extend_from_slice(val.to_string().as_bytes());
+        buf.push(b'"');
+    });
+}
+
 fn write_column_header_json(
     out: &mut Vec<u8>,
     col: &ColumnHeader,
@@ -1115,7 +1133,7 @@ fn write_column_header_json(
         "directory_identity_key",
         &col.directory_identity_key,
     )?;
-    push_json_field(out, &mut first, "generation", &col.generation)?;
+    push_u64_string_field(out, &mut first, "generation", col.generation);
     push_raw_field(out, &mut first, "rows", |buf| match rows {
         Some(list) => list.write_json_array(buf),
         None => buf.extend_from_slice(b"[]"),
@@ -1165,10 +1183,10 @@ fn serialize_view_header_json(
     push_json_field(&mut out, &mut first, "view_id", &header.view_id)?;
     push_json_field(&mut out, &mut first, "title", &header.title)?;
     push_json_field(&mut out, &mut first, "source_kind", &header.source_kind)?;
-    push_json_field(&mut out, &mut first, "generation", &header.generation)?;
-    push_json_field(&mut out, &mut first, "revision", &header.revision)?;
+    push_u64_string_field(&mut out, &mut first, "generation", header.generation);
+    push_u64_string_field(&mut out, &mut first, "revision", header.revision);
     if let Some(rv) = &header.read_version {
-        push_json_field(&mut out, &mut first, "read_version", rv)?;
+        push_json_field(&mut out, &mut first, "read_version", &ReadVersionWrap(rv))?;
     }
     if let Some(dv) = &header.definition_version {
         push_json_field(
@@ -1401,7 +1419,7 @@ fn write_column_header_json_streaming(
         "directory_identity_key",
         &col.directory_identity_key,
     )?;
-    push_json_field(out, &mut first, "generation", &col.generation)?;
+    push_u64_string_field(out, &mut first, "generation", col.generation);
     if !first {
         out.push(b',');
     }
@@ -1453,10 +1471,10 @@ fn serialize_view_full_and_spans(
     push_json_field(&mut out, &mut first, "view_id", &header.view_id)?;
     push_json_field(&mut out, &mut first, "title", &header.title)?;
     push_json_field(&mut out, &mut first, "source_kind", &header.source_kind)?;
-    push_json_field(&mut out, &mut first, "generation", &header.generation)?;
-    push_json_field(&mut out, &mut first, "revision", &header.revision)?;
+    push_u64_string_field(&mut out, &mut first, "generation", header.generation);
+    push_u64_string_field(&mut out, &mut first, "revision", header.revision);
     if let Some(rv) = &header.read_version {
-        push_json_field(&mut out, &mut first, "read_version", rv)?;
+        push_json_field(&mut out, &mut first, "read_version", &ReadVersionWrap(rv))?;
     }
     if let Some(dv) = &header.definition_version {
         push_json_field(
@@ -1697,6 +1715,7 @@ struct RawFrameState {
 }
 
 struct TypedFrameState {
+    instance_id: Arc<str>,
     data: TypedData,
     initial_full: Option<Arc<String>>,
     full_cache: OnceLock<String>,
@@ -1713,6 +1732,22 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    pub(super) fn meta(&self) -> FrameMeta {
+        self.meta
+    }
+
+    pub(super) fn instance_id(&self) -> &str {
+        if let Some(raw) = &self.raw {
+            &raw.full.instance_id
+        } else {
+            self.typed
+                .as_ref()
+                .expect("frame has either raw or typed state")
+                .instance_id
+                .as_ref()
+        }
+    }
+
     pub fn full_envelope(&self) -> UiSnapshotEnvelope {
         if let Some(raw) = &self.raw {
             return raw.full.clone();
@@ -1722,7 +1757,9 @@ impl Frame {
             .as_ref()
             .expect("frame has either raw or typed state");
         if let Some(initial) = &typed.initial_full {
-            return self.meta.into_envelope((**initial).clone());
+            return self
+                .meta
+                .into_envelope(&typed.instance_id, (**initial).clone());
         }
         let json = typed
             .full_cache
@@ -1733,7 +1770,13 @@ impl Frame {
                     .expect("validated typed snapshot")
             })
             .clone();
-        self.meta.into_envelope(json)
+        self.meta.into_envelope(&typed.instance_id, json)
+    }
+
+    pub(super) fn full_envelope_at_cursor(&self, event_cursor: u64) -> UiSnapshotEnvelope {
+        let mut envelope = self.full_envelope();
+        envelope.event_cursor = envelope.event_cursor.max(event_cursor);
+        envelope
     }
 
     fn materialize_full_for_read(&self) -> UiSnapshotEnvelope {
@@ -1745,7 +1788,9 @@ impl Frame {
             .as_ref()
             .expect("frame has either raw or typed state");
         if let Some(initial) = &typed.initial_full {
-            return self.meta.into_envelope((**initial).clone());
+            return self
+                .meta
+                .into_envelope(&typed.instance_id, (**initial).clone());
         }
         let json = match typed.full_cache.get() {
             Some(cached) => cached.clone(),
@@ -1754,7 +1799,7 @@ impl Frame {
                 .serialize_full()
                 .expect("validated typed snapshot"),
         };
-        self.meta.into_envelope(json)
+        self.meta.into_envelope(&typed.instance_id, json)
     }
 
     #[cfg(test)]
@@ -1781,7 +1826,10 @@ impl Frame {
             event_cursor: snapshot.event_cursor,
             generation: snapshot.generation,
         };
-        let old = old.filter(|prior| prior.meta.generation == snapshot.generation);
+        let old = old.filter(|prior| {
+            prior.meta.generation == snapshot.generation
+                && prior.instance_id() == snapshot.instance_id
+        });
         let indices = Index::read(&snapshot.json, layout, old)?;
         let mut frame = Self {
             meta,
@@ -1869,9 +1917,15 @@ impl Frame {
         }
         header.push_str(&curr_raw.full.json[from..]);
         let snapshot = UiSnapshotEnvelope {
+            instance_id: curr_raw.full.instance_id.clone(),
+            sequence: curr_raw.full.sequence,
+            revision: curr_raw.full.revision,
+            view_revision: curr_raw.full.view_revision,
+            pending_revision: curr_raw.full.pending_revision,
+            event_cursor: curr_raw.full.event_cursor,
+            generation: curr_raw.full.generation,
             json: header,
             decision_json: None,
-            ..curr_raw.full
         };
         Ok(UiRowFrame {
             session_id: session.into(),
@@ -1885,6 +1939,19 @@ impl Frame {
     pub(super) fn from_typed_view(
         meta: FrameMeta,
         view: &ViewSnapshot,
+        session: &str,
+        old: Option<&Self>,
+    ) -> Result<Arc<Self>, UiFfiError> {
+        Self::from_typed_view_with_instance(meta, view, session, session, old)
+    }
+
+    /// Zero-clone, zero-double-parse R1 typed frame builder separating UUIDv7 `instance_id`
+    /// from logical `session` / `pane_id` while fencing delta patches on both `generation`
+    /// and `instance_id`.
+    pub(super) fn from_typed_view_with_instance(
+        meta: FrameMeta,
+        view: &ViewSnapshot,
+        instance_id: &str,
         session: &str,
         old: Option<&Self>,
     ) -> Result<Arc<Self>, UiFfiError> {
@@ -1910,7 +1977,7 @@ impl Frame {
         }
 
         let prior_typed = old
-            .filter(|p| p.meta.generation == meta.generation)
+            .filter(|p| p.meta.generation == meta.generation && p.instance_id() == instance_id)
             .and_then(|p| match p.typed.as_ref().map(|t| &t.data) {
                 Some(TypedData::View { lists, .. }) => Some((p.meta.revision, lists)),
                 _ => None,
@@ -1962,7 +2029,7 @@ impl Frame {
             let patch = UiRowFrame {
                 session_id: session.into(),
                 base: Some(prior_rev),
-                snapshot: meta.into_envelope(header_json),
+                snapshot: meta.into_envelope(instance_id, header_json),
                 lists: batches,
             };
             (next_lists, Some(patch), None)
@@ -2007,6 +2074,7 @@ impl Frame {
             meta,
             raw: None,
             typed: Some(TypedFrameState {
+                instance_id: Arc::from(instance_id),
                 data: TypedData::View { header, lists },
                 initial_full,
                 full_cache: OnceLock::new(),
@@ -2023,6 +2091,27 @@ impl Frame {
         session: &str,
         old: Option<&Self>,
     ) -> Result<Arc<Self>, UiFfiError> {
+        Self::from_typed_activity_with_instance(
+            meta,
+            view,
+            pending_work_directives,
+            session,
+            session,
+            old,
+        )
+    }
+
+    /// Zero-clone, zero-double-parse R1 typed frame builder separating UUIDv7 `instance_id`
+    /// from logical `session` / `pane_id` while fencing delta patches on both `generation`
+    /// and `instance_id`.
+    pub(super) fn from_typed_activity_with_instance(
+        meta: FrameMeta,
+        view: &ActivitySnapshot,
+        pending_work_directives: &[super::receipts::PendingWorkDirective<&ActivityWork>],
+        instance_id: &str,
+        session: &str,
+        old: Option<&Self>,
+    ) -> Result<Arc<Self>, UiFfiError> {
         let header = ActivityHeader::from_borrowed(view);
         let scope = Scope::Activity(view.node_id.clone(), view.workspace_id.clone());
         let pending_json =
@@ -2030,7 +2119,7 @@ impl Frame {
         let pending_raw = RawValue::from_string(pending_json).map_err(UiFfiError::serialization)?;
 
         let prior_typed = old
-            .filter(|p| p.meta.generation == meta.generation)
+            .filter(|p| p.meta.generation == meta.generation && p.instance_id() == instance_id)
             .and_then(|p| match p.typed.as_ref().map(|t| &t.data) {
                 Some(TypedData::Activity { jobs, .. }) => Some((p.meta.revision, jobs)),
                 _ => None,
@@ -2049,7 +2138,7 @@ impl Frame {
             let patch = UiRowFrame {
                 session_id: session.into(),
                 base: Some(prior_rev),
-                snapshot: meta.into_envelope(header_json),
+                snapshot: meta.into_envelope(instance_id, header_json),
                 lists: vec![batch],
             };
             (next_jobs, Some(patch), None)
@@ -2076,6 +2165,7 @@ impl Frame {
             meta,
             raw: None,
             typed: Some(TypedFrameState {
+                instance_id: Arc::from(instance_id),
                 data: TypedData::Activity {
                     header,
                     pending_work: pending_raw,
@@ -2101,20 +2191,44 @@ impl Frame {
             lists: vec![],
         }
     }
+
+    pub(super) fn read_at_cursor(
+        &self,
+        session: &str,
+        cursor: Option<u64>,
+        event_cursor: u64,
+    ) -> UiRowFrame {
+        let mut frame = self.read(session, cursor);
+        frame.snapshot.event_cursor = frame.snapshot.event_cursor.max(event_cursor);
+        frame
+    }
 }
 
-pub(super) fn updates(
-    mut views: Views,
+pub(super) fn updates_from_rx(
+    views: Views,
     session: Arc<str>,
+    initial_base: Option<u64>,
+    revoked: Arc<AtomicBool>,
 ) -> BoxStream<'static, Result<UiRowFrame, UiFfiError>> {
-    views.mark_changed();
     Box::pin(stream::unfold(
-        (views, session, None),
-        |(mut views, session, base)| async move {
+        (views, session, initial_base, revoked),
+        |(mut views, session, base, revoked)| async move {
+            if revoked.load(Ordering::Acquire) {
+                return None;
+            }
             views.changed().await.ok()?;
+            if revoked.load(Ordering::Acquire) {
+                return None;
+            }
             let frame = views.borrow_and_update().clone()?;
+            if revoked.load(Ordering::Acquire) {
+                return None;
+            }
             let value = frame.read(&session, base);
-            Some((Ok(value), (views, session, Some(frame.meta.revision))))
+            Some((
+                Ok(value),
+                (views, session, Some(frame.meta.revision), revoked),
+            ))
         },
     ))
 }

@@ -502,7 +502,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
         const connSnap: ConnectionSnapshot = {
           node_id: "web-node",
           workspace_id: config.workspaceId,
-          route_generation: 1,
+          route_generation: "1",
           phase: "connected",
           capabilities: { local_library: true, local_management: false, remote_media: false, remote_management: false, search_ready: true },
           capability_ceiling: { local_library: true, local_management: false, remote_media: false, remote_management: false, search_ready: true },
@@ -542,8 +542,8 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
           view_id: "recent_imports",
           title: "Recent",
           source_kind: "works",
-          generation: 1,
-          revision: 1,
+          generation: "1",
+          revision: "1",
           phase: { phase: "ready" },
           capabilities: { can_search: true, can_rate: true, can_edit_view: true, can_rerandomize: false, supported_layouts: ["list"] },
           layout: "list",
@@ -563,7 +563,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
         const viewForPane = (paneId: string): ViewSessionSnapshot => paneId === "clone"
           ? { ...viewSnap, session_id: "vs-clone", phase: { phase: "idle" } }
           : viewSnap;
-        const inspSnap: InspectorSnapshot = { generation: 1, phase: { phase: "empty" }, target: null, detail: null, can_preview: true, can_rate: true };
+        const inspSnap: InspectorSnapshot = { generation: "1", phase: { phase: "empty" }, target: null, detail: null, can_preview: true, can_rate: true };
         let acSnap: ActionCenterSnapshot = { commands: {}, active_by_entity: {}, unresolved_count: 0, latest_undo: null, closed: false };
 
         const wsStream = createMockStream<string>();
@@ -578,7 +578,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
         function addMediaPane(mediaPaneId: string, target: MediaOpenTarget) {
           mediaStates.set(mediaPaneId, {
             pane_id: mediaPaneId,
-            media_generation: 1,
+            media_generation: "1",
             phase: { phase: "ready" },
             current_target: target,
             playback: { playing: false, position_ms: 0, duration_ms: 10_000, rate: 1, volume: 1 },
@@ -616,18 +616,18 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
         const activeMediaPanes = new Set<string>();
         let stopping = false;
         const activeInspectorPanes = new Set<string>();
-        const thumbPendingWork: Array<{ session_id: string; generation: number; task_id: number; work: Record<string, unknown> }> = [
+        const thumbPendingWork: Array<{ session_id: string; generation: string; task_id: string; work: Record<string, unknown> }> = [
           {
             session_id: "coord-thumbs-sess",
-            generation: 1,
-            task_id: 901,
+            generation: "1",
+            task_id: "901",
             work: {
               kind: "evict_cache_entry",
               key: { file_hash: "stale-h", derivation_kind: "image_preview", pixel_tier: "small" },
             },
           },
         ];
-        let thumbSnap = { viewport_id: "coord", generation: 1, ready_leases: [], pending_work: thumbPendingWork };
+        let thumbSnap = { viewport_id: "coord", generation: "1", ready_leases: [], pending_work: thumbPendingWork };
 
         const forbidStandalone = (name: string) => () => {
           throw new Error(`P0-1 split-brain violation: standalone ${name}() MUST NOT be called when openCoordinator exists!`);
@@ -736,7 +736,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                     expect(taskRef.sessionId).toBe("coord-thumbs-sess");
                     const idx = thumbPendingWork.findIndex((w) => BigInt(w.task_id) === taskRef.taskId);
                     if (idx !== -1) thumbPendingWork.splice(idx, 1);
-                    thumbSnap = { ...thumbSnap, generation: thumbSnap.generation + 1, pending_work: [...thumbPendingWork] };
+                    thumbSnap = { ...thumbSnap, generation: String(BigInt(thumbSnap.generation) + 1n), pending_work: [...thumbPendingWork] };
                     return JSON.stringify(thumbSnap);
                   },
                   acknowledgeThumbnailBatch: (tasks: WorkerTaskRef[]) => {
@@ -775,7 +775,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                       const target = intent.row_id === "r-reused" ? replacementTarget : { ...mediaTarget, row_id: intent.row_id };
                       const existing = mediaStates.get("routed-media");
                       if (existing && activeMediaPanes.has("routed-media")) {
-                        const updated = { ...existing, current_target: target, media_generation: existing.media_generation + 1 };
+                        const updated = { ...existing, current_target: target, media_generation: String(BigInt(existing.media_generation) + 1n) };
                         mediaStates.set("routed-media", updated);
                         mediaStreams.get("routed-media")?.push(JSON.stringify(updated));
                       } else {
@@ -789,7 +789,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                     JSON.stringify(
                       mediaStates.get(paneId) ?? {
                         pane_id: paneId,
-                        media_generation: 0,
+                        media_generation: "0",
                         phase: { phase: "empty" },
                         current_target: null,
                         playback: { playing: false, position_ms: 0, duration_ms: null, rate: 1, volume: 1 },
@@ -811,7 +811,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
                   dispatchMediaStageJson: async (paneId: string) =>
                     JSON.stringify(mediaStates.get(paneId) ?? { pane_id: paneId }),
                   mediaStagePendingWorkJson: (paneId: string) => JSON.stringify(stopping && activeMediaPanes.has(paneId)
-                    ? [{ session_id: "stage", generation: 1, task_id: 42, work: { kind: "stop_audio" } }]
+                    ? [{ session_id: "stage", generation: "1", task_id: "42", work: { kind: "stop_audio" } }]
                     : []),
                   completeMediaStageWorkJson: async (paneId: string, task: WorkerTaskRef, reply: string) => {
                     receipts.push({ paneId, task, reply: JSON.parse(reply) });
@@ -1101,7 +1101,7 @@ describe("Wave 3C Web: Single-Owner TroveUiCoordinatorHandle + Dual-Class Journa
     await reused.promise;
     stopReused();
     expect(routedStage.getSnapshot().current_target).toEqual(replacementTarget);
-    expect(routedStage.getSnapshot().media_generation).toBe(2);
+    expect(routedStage.getSnapshot().media_generation).toBe("2");
     expect(coordCalls.filter((c) => c.op === "open_media_from_view")).toEqual([]);
     await client1.dispatchWorkspace({ kind: "close_pane", pane_id: "routed-media" });
 

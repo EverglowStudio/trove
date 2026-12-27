@@ -118,8 +118,7 @@ final class Wave3BThinHostContracts: XCTestCase {
             ),
             idempotentReconcilable: true,
             createdAtMs: 1_700_000_000_000,
-            status: .pending,
-            replayIntent: nil
+            status: .pending
         )
         try journal.recordOrdinaryPendingJson(entryJson: try UiJson.encode(entry))
         let unknownJson = try journal.markAllOrdinaryUnknownJson(workspaceId: "ws-w3b")
@@ -217,7 +216,10 @@ final class Wave3BThinHostContracts: XCTestCase {
         XCTAssertEqual(secondClaimJson, "[]")
 
         let claimArr = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(firstClaimJson.utf8)) as? [[String: Any]])
-        let taskId = try XCTUnwrap((claimArr.first?["task_id"] as? NSNumber)?.uint64Value)
+        let taskId = try XCTUnwrap(
+            (claimArr.first?["task_id"] as? String).flatMap(U64StringCodec.parse)
+                ?? (claimArr.first?["task_id"] as? NSNumber)?.uint64Value
+        )
         _ = try await claimDriver.completeWorkJson(
             domain: "routes",
             taskId: taskId,
@@ -250,7 +252,7 @@ final class Wave3BThinHostContracts: XCTestCase {
             let req = try UiJson.decode(ManagementTransportRequest.self, from: reqJson)
             switch req {
             case .route:
-                return #"{"domain":"route","reply":{"kind":"routes_loaded","catalog":{"generation":1,"direct_enabled":true,"active_leases":0,"queued_leases":0,"closed":false,"candidate_pending":false,"subscriptions":[],"nodes":[],"pools":[]}}}"#
+                return #"{"domain":"route","reply":{"kind":"routes_loaded","catalog":{"generation":"1","direct_enabled":true,"active_leases":0,"queued_leases":0,"closed":false,"candidate_pending":false,"subscriptions":[],"nodes":[],"pools":[]}}}"#
             case .subscription:
                 return #"{"domain":"subscription","reply":{"kind":"provider_groups_loaded","groups":[]}}"#
             case .activity:
@@ -973,7 +975,7 @@ final class Wave3BThinHostContracts: XCTestCase {
             "groups": [{ "kind": "text", "value": "2026" }, { "kind": "int", "value": 4 }]
           },
           "directory_identity_key": "dir:app-1/ws-1/dir-view/root/Text(\"2026\")/Int(4)",
-          "generation": 2,
+          "generation": "2",
           "rows": [],
           "has_more": false,
           "loading": false
@@ -1139,7 +1141,7 @@ final class Wave3BThinHostContracts: XCTestCase {
         let targetJson = #"""
         {
           "session_id": "sess-1",
-          "query_generation": 3,
+          "query_generation": "3",
           "row_id": "row-42",
           "title": "Clip",
           "file_id": "file-1",
@@ -1213,7 +1215,7 @@ final class Wave3BThinHostContracts: XCTestCase {
 
         let stageSnap = try UiJson.decode(
             MediaStageSnapshot.self,
-            from: #"{"pane_id":"p1","media_generation":3,"playback_state":{"state":"paused"},"playback_intent":"paused","position_ms":1200,"volume":1.0,"user_muted":false,"close_phase":{"phase":"idle"}}"#
+            from: #"{"pane_id":"p1","media_generation":"3","playback_state":{"state":"paused"},"playback_intent":"paused","position_ms":1200,"volume":1.0,"user_muted":false,"close_phase":{"phase":"idle"}}"#
         )
         XCTAssertEqual(stageSnap.targetPositionMs, 0)
         XCTAssertFalse(stageSnap.positionIsExplicit)
@@ -1243,6 +1245,30 @@ final class Wave3BThinHostContracts: XCTestCase {
         XCTAssertEqual(ticket.libraryIdentity, "lib-1")
         XCTAssertEqual(ticket.key.workspaceId, "ws-1")
         XCTAssertEqual(ticket.command.commandId, "cmd-4")
+
+        // 8. Lossless canonical U64String boundary round-trip & invalid input rejection
+        let boundaries: [(UInt64, String)] = [
+            (0, "0"),
+            (1, "1"),
+            (9_007_199_254_740_991, "9007199254740991"),
+            (9_007_199_254_740_992, "9007199254740992"),
+            (9_007_199_254_740_993, "9007199254740993"),
+            (UInt64.max - 1, "18446744073709551614"),
+            (UInt64.max, "18446744073709551615"),
+        ]
+        for (value, canonical) in boundaries {
+            let rv = ItemReadVersion(epoch: "ep-u64", changeHead: value)
+            let encoded = try UiJson.encode(rv)
+            XCTAssertTrue(encoded.contains("\"change_head\":\"\(canonical)\""), "encoded: \(encoded)")
+            let decoded = try UiJson.decode(ItemReadVersion.self, from: encoded)
+            XCTAssertEqual(decoded.changeHead, value)
+        }
+        for bad in ["\"\"", "\"01\"", "\"-1\"", "\"+1\"", "\" 1 \"", "\"1e5\"", "\"18446744073709551616\"", "123", "1.5"] {
+            XCTAssertThrowsError(
+                try UiJson.decode(ItemReadVersion.self, from: "{\"epoch\":\"ep\",\"change_head\":\(bad)}"),
+                "expected U64StringCodec to reject \(bad)"
+            )
+        }
     }
 }
 
@@ -1376,7 +1402,7 @@ private final class BusyThumbnailContractDriver: UiThumbnailsDriver, ReceiptCont
         let pendingJson = try UiJson.encode(s.pendingWork)
         let budgetJson = try UiJson.encode(budget)
         let json = """
-        {"viewport_id":"pane-busy","generation":1,"budget":\(budgetJson),"active_players":0,"visible_keys":\(visibleJson),"prefetch_keys":[],"active_pane_ids":["pane-busy"],"ready_leases":\(leasesJson),"in_flight_visible":0,"in_flight_prefetch":0,"decoded_pixel_bytes":0,"cache_bytes":0,"cancelled_obsolete_count":0,"late_discarded_count":0,"closed":false,"pending_work":\(pendingJson)}
+        {"viewport_id":"pane-busy","generation":"1","budget":\(budgetJson),"active_players":0,"visible_keys":\(visibleJson),"prefetch_keys":[],"active_pane_ids":["pane-busy"],"ready_leases":\(leasesJson),"in_flight_visible":0,"in_flight_prefetch":0,"decoded_pixel_bytes":0,"cache_bytes":0,"cancelled_obsolete_count":0,"late_discarded_count":0,"closed":false,"pending_work":\(pendingJson)}
         """
         return contractEnvelope(
             revision: s.revision,
@@ -1773,7 +1799,7 @@ private final class ReviewFixStaleRatingCoordinatorDriver: UiCoordinatorDriver, 
     func dispatchThumbnailsJson(intentJson: String) async throws -> String { "{}" }
     func reportPaneThumbnailRange(paneId: String, visibleStart: UInt32, visibleEnd: UInt32, prefetchPad: UInt32, derivationKindJson: String, pixelTierJson: String) async throws {}
     func thumbnailsPendingWorkJson() throws -> String { "[]" }
-    func thumbnailsPendingMetaJson() throws -> String { #"{"revision":0,"cursor":0,"entries":[]}"# }
+    func thumbnailsPendingMetaJson() throws -> String { #"{"revision":"0","cursor":"0","entries":[]}"# }
     func thumbnailsPendingUpdatesJson() -> UniFfiStream<String> { UniFfiStream(AsyncStream { $0.finish() }) }
     func completeThumbnailWorkJson(task: UiTaskRef, replyJson: String) async throws -> String { "{}" }
     func acknowledgeThumbnailBatch(tasks: [UiTaskRef]) throws -> UInt32 { 0 }

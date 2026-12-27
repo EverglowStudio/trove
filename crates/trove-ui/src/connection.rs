@@ -139,6 +139,7 @@ pub struct SyncCommitRecord {
 #[serde(deny_unknown_fields)]
 pub struct TrackedCommand {
     pub command_id: String,
+    #[serde(with = "crate::u64_decimal_serde")]
     pub route_generation: u64,
     pub needs_reconcile: bool,
 }
@@ -149,6 +150,7 @@ pub struct TrackedCommand {
 pub struct ConnectionSnapshot {
     pub node_id: String,
     pub workspace_id: String,
+    #[serde(with = "crate::u64_decimal_serde")]
     pub route_generation: u64,
     pub phase: ConnectionPhase,
     pub capabilities: Capabilities,
@@ -228,14 +230,17 @@ pub enum ConnectionWork {
     VerifyRoute {
         node_id: String,
         workspace_id: String,
+        #[serde(with = "crate::u64_decimal_serde")]
         route_generation: u64,
     },
     RunScopedRead {
         read_key: String,
+        #[serde(with = "crate::u64_decimal_serde")]
         route_generation: u64,
     },
     ReconcileCommand {
         command_id: String,
+        #[serde(with = "crate::u64_decimal_serde")]
         route_generation: u64,
     },
 }
@@ -247,16 +252,19 @@ pub enum ConnectionReply {
     RouteVerified {
         node_id: String,
         workspace_id: String,
+        #[serde(with = "crate::u64_decimal_serde")]
         route_generation: u64,
         capabilities: Capabilities,
     },
     RouteFailed {
+        #[serde(with = "crate::u64_decimal_serde")]
         route_generation: u64,
         phase: ConnectionPhase,
         error: UiError,
     },
     ScopedReadCompleted {
         read_key: String,
+        #[serde(with = "crate::u64_decimal_serde")]
         route_generation: u64,
     },
     CommandReconciled {
@@ -270,14 +278,17 @@ pub enum ConnectionReply {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ConnectionFact {
     RouteInvalidated {
+        #[serde(with = "crate::u64_decimal_serde")]
         route_generation: u64,
         cancelled_reads: usize,
         commands_queued_for_reconcile: Vec<String>,
     },
     AuthorizationRevoked {
+        #[serde(with = "crate::u64_decimal_serde")]
         route_generation: u64,
     },
     ReadyForSessionRebuild {
+        #[serde(with = "crate::u64_decimal_serde")]
         route_generation: u64,
         workspace_id: String,
     },
@@ -297,6 +308,7 @@ pub enum ConnectionFact {
     /// Emitted whenever effective (clamped) node capabilities change, including
     /// capability-mask diffs for R4 `Calls` scoped out-of-lock revocation.
     CapabilitiesChanged {
+        #[serde(with = "crate::u64_decimal_serde")]
         route_generation: u64,
         capabilities: Capabilities,
         revoked_capability_mask: u64,

@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[serde(deny_unknown_fields)]
 pub struct PaneThumbnailViewport {
     pub pane_id: PaneId,
+    #[serde(with = "crate::u64_decimal_serde")]
     pub generation: u64,
     pub visible: Vec<ThumbnailRequest>,
     pub prefetch: Vec<ThumbnailRequest>,
@@ -113,6 +114,7 @@ pub struct OutputLease {
     pub lease_id: String,
     pub key: ThumbnailKey,
     pub decoded_bytes: u64,
+    #[serde(with = "crate::u64_decimal_serde")]
     pub generation: u64,
 }
 
@@ -141,6 +143,7 @@ struct InFlightDecode {
 #[serde(deny_unknown_fields)]
 pub struct ThumbnailWindowSnapshot {
     pub viewport_id: String,
+    #[serde(with = "crate::u64_decimal_serde")]
     pub generation: u64,
     pub budget: ResourceBudget,
     pub active_players: usize,
@@ -165,6 +168,7 @@ pub enum ThumbnailIntent {
     /// Submit a full viewport update (`visible` + `prefetch`) at monotonic `generation`.
     SetViewport {
         viewport_id: String,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         visible: Vec<ThumbnailRequest>,
         prefetch: Vec<ThumbnailRequest>,
@@ -173,6 +177,7 @@ pub enum ThumbnailIntent {
     /// Each pane reports ONLY its own visible range; Rust deterministically merges across panes.
     SetPaneViewport {
         pane_id: PaneId,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         visible: Vec<ThumbnailRequest>,
         prefetch: Vec<ThumbnailRequest>,
@@ -212,6 +217,7 @@ pub enum ThumbnailIntent {
 pub enum ThumbnailWork {
     DecodeThumbnail {
         viewport_id: String,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         priority: ThumbnailPriority,
         request: ThumbnailRequest,
@@ -231,6 +237,7 @@ pub enum ThumbnailWork {
 pub enum ThumbnailReply {
     Decoded {
         key: ThumbnailKey,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         lease_id: String,
         decoded_bytes: u64,
@@ -238,6 +245,7 @@ pub enum ThumbnailReply {
     },
     DecodeFailed {
         key: ThumbnailKey,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         error: UiError,
     },
@@ -255,7 +263,9 @@ pub enum ThumbnailReply {
 pub enum ThumbnailFact {
     LateCompletionDiscarded {
         key: ThumbnailKey,
+        #[serde(with = "crate::u64_decimal_serde")]
         observed_generation: u64,
+        #[serde(with = "crate::u64_decimal_serde")]
         current_generation: u64,
         released_lease_id: String,
     },

@@ -26,8 +26,8 @@ use crate::{
     },
     view_session::{ViewFact, ViewIntent, ViewRow, ViewSession, ViewSnapshot},
     workspace::{
-        MediaPaneBinding, PaneKind, ViewPaneContext, WorkspaceFact, WorkspaceIntent,
-        WorkspaceSession,
+        DirectiveKind, MediaPaneBinding, PaneKind, ViewPaneContext, WorkspaceFact, WorkspaceIntent,
+        WorkspaceReply, WorkspaceSession, WorkspaceWork,
     },
 };
 use futures::StreamExt;
@@ -436,6 +436,11 @@ pub struct TroveUiCoordinator {
     pane_viewport_generations: Mutex<BTreeMap<PaneId, u64>>,
     pending_media_opens: Arc<Mutex<BTreeMap<PaneId, MediaOpenTarget>>>,
     retained_close_errors: Mutex<Vec<String>>,
+    thumbnail_ack_notify: Arc<tokio::sync::Notify>,
+    workspace_ack_notify: Arc<tokio::sync::Notify>,
+    media_ack_notify: Arc<tokio::sync::Notify>,
+    core_instance_labels: Arc<Mutex<BTreeMap<&'static str, String>>>,
+    pane_instance_labels: Arc<Mutex<BTreeMap<PaneId, String>>>,
     #[cfg(feature = "flight-recording")]
     recording: Arc<Mutex<crate::coordinator_recording::CoordinatorRecording>>,
     #[cfg(feature = "flight-recording")]
@@ -691,6 +696,22 @@ impl TroveUiCoordinator {
                                     }
                                 })
                             }),
+                            WorkspaceFact::TabClosed { .. } => {
+                                let desired = ws
+                                    .snapshot()
+                                    .map(|snap| desired_pane_topology(&snap.view).media_panes)
+                                    .unwrap_or_default();
+                                tracker_map.begin_mapped(&media_group.keys(), |rec, ti| {
+                                    if rec
+                                        .active_media_pane_id(ti)
+                                        .is_some_and(|pid| !desired.contains(pid))
+                                    {
+                                        vec![MediaStageIntent::Close]
+                                    } else {
+                                        Vec::new()
+                                    }
+                                })
+                            }
                             _ => Vec::new(),
                         },
                     )
@@ -735,6 +756,18 @@ impl TroveUiCoordinator {
                                     Vec::new()
                                 }
                             }),
+                            WorkspaceFact::TabClosed { .. } => {
+                                let desired = ws
+                                    .snapshot()
+                                    .map(|snap| desired_pane_topology(&snap.view).media_panes)
+                                    .unwrap_or_default();
+                                media_group
+                                    .keys()
+                                    .into_iter()
+                                    .filter(|pid| !desired.contains(pid))
+                                    .map(|pid| (pid, MediaStageIntent::Close))
+                                    .collect()
+                            }
                             _ => Vec::new(),
                         },
                     )
@@ -889,6 +922,11 @@ impl TroveUiCoordinator {
             pane_viewport_generations: Mutex::new(BTreeMap::new()),
             pending_media_opens,
             retained_close_errors: Mutex::new(Vec::new()),
+            thumbnail_ack_notify: Arc::new(tokio::sync::Notify::new()),
+            workspace_ack_notify: Arc::new(tokio::sync::Notify::new()),
+            media_ack_notify: Arc::new(tokio::sync::Notify::new()),
+            core_instance_labels: Arc::new(Mutex::new(BTreeMap::new())),
+            pane_instance_labels: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(feature = "flight-recording")]
             recording,
             #[cfg(feature = "flight-recording")]
@@ -931,6 +969,47 @@ impl TroveUiCoordinator {
 
     pub fn scoped_calls(&self) -> &ScopedCallHub<(), ()> {
         &self.scoped_calls
+    }
+
+    /// Wake any in-flight close barrier waiting on thumbnail two-phase acknowledgements.
+    pub fn notify_thumbnail_acknowledged(&self) {
+        self.thumbnail_ack_notify.notify_waiters();
+    }
+
+    /// Wake any in-flight close barrier waiting on workspace host directive acknowledgements.
+    pub fn notify_workspace_acknowledged(&self) {
+        self.workspace_ack_notify.notify_waiters();
+    }
+
+    /// Wake any in-flight close barrier waiting on media-stage host acknowledgements.
+    pub fn notify_media_acknowledged(&self) {
+        self.media_ack_notify.notify_waiters();
+    }
+
+    /// Register the FFI-level UUIDv7 `instance_id` for a core session (`"workspace"`,
+    /// `"thumbnails"`, etc.) so close-drain timeouts report exact unreturned identities.
+    pub fn set_core_instance_label(&self, kind: &'static str, instance_id: String) {
+        self.core_instance_labels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(kind, instance_id);
+    }
+
+    /// Register the FFI-level UUIDv7 `instance_id` for an active pane so close-drain
+    /// timeouts report exact `(instance_id, pane_id, task_id, stage)` diagnostics.
+    pub fn set_pane_instance_label(&self, pane_id: PaneId, instance_id: String) {
+        self.pane_instance_labels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pane_id, instance_id);
+    }
+
+    /// Remove the FFI-level `instance_id` diagnostic label for a retired pane.
+    pub fn clear_pane_instance_label(&self, pane_id: &str) {
+        self.pane_instance_labels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(pane_id);
     }
 
     /// Current coordinator recording authorization generation (R13).
@@ -1149,13 +1228,13 @@ impl TroveUiCoordinator {
         self.enable_recording(config, true).await
     }
 
-    /// The FFI thumbnail engine classifies host work. It cannot be recorded for replay.
-    /// Leaving its recorded flag false also prevents certifying an M2 cut.
+    /// Enable replayable UI smoke recording across all core (including `thumbnails`) and
+    /// active pane sessions so `RSB1` bundles certify `M2CausalClosed` with `unrecorded == []`.
     #[cfg(feature = "ui-smoke")]
     pub async fn enable_ui_smoke_recording(
         &self,
     ) -> Result<(), rust_state::recording::FlightError> {
-        self.enable_recording(rust_state::recording::FlightConfig::default(), false)
+        self.enable_recording(rust_state::recording::FlightConfig::default(), true)
             .await
     }
 
@@ -1777,6 +1856,37 @@ impl TroveUiCoordinator {
         }
 
         let mut retirement_errors = Vec::new();
+        let mut failed_retired_media = BTreeSet::new();
+
+        // Drain retiring media panes through their full 5-phase close state machine BEFORE
+        // closing their engines or settling `WorkspaceWork::DrainTabResources`.
+        let retiring_media_for_drain: Vec<(PaneId, Arc<Engine<MediaStageSession>>)> = self
+            .media_panes
+            .entries()
+            .into_iter()
+            .filter(|(pid, _)| !topo.media_panes.contains(pid))
+            .collect();
+        for (pane_id, engine) in retiring_media_for_drain {
+            let instance_id = self
+                .pane_instance_labels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&pane_id)
+                .cloned()
+                .unwrap_or_else(|| pane_id.clone());
+            if let Err(errs) = drain_media_pane_close(
+                &pane_id,
+                &engine,
+                &instance_id,
+                &self.media_ack_notify,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            {
+                failed_retired_media.insert(pane_id);
+                retirement_errors.extend(errs);
+            }
+        }
 
         #[cfg(feature = "flight-recording")]
         #[derive(Clone, Copy)]
@@ -2862,8 +2972,11 @@ impl TroveUiCoordinator {
         let spawned_media_panes = media_change.spawned.clone();
         let spawned_inspector_panes = inspector_change.spawned.clone();
 
+        let mut failed_retired_panes = failed_retired_media;
+
         let view_close_report = view_change.wait_closed().await;
         for entry in view_close_report.failures() {
+            failed_retired_panes.insert(entry.label.clone());
             retirement_errors.push(format!(
                 "retired view pane `{}`: {}",
                 entry.label,
@@ -2872,6 +2985,7 @@ impl TroveUiCoordinator {
         }
         let media_close_report = media_change.wait_closed().await;
         for entry in media_close_report.failures() {
+            failed_retired_panes.insert(entry.label.clone());
             retirement_errors.push(format!(
                 "retired media pane `{}`: {}",
                 entry.label,
@@ -2880,11 +2994,71 @@ impl TroveUiCoordinator {
         }
         let inspector_close_report = inspector_change.wait_closed().await;
         for entry in inspector_close_report.failures() {
+            failed_retired_panes.insert(entry.label.clone());
             retirement_errors.push(format!(
                 "retired inspector pane `{}`: {}",
                 entry.label,
                 format_close_report(&entry.report)
             ));
+        }
+
+        // Settle workspace host work whose real backing lifecycle is owned by `reconcile_panes`
+        // (`CloneViewSession` after spawning the cloned view, and `DrainTabResources` ONLY after
+        // every pane in that closed tab has been retired with zero drain errors).
+        {
+            let live_view_sessions: BTreeSet<ViewSessionId> = self
+                .view_panes
+                .entries()
+                .into_iter()
+                .filter_map(|(_, eng)| eng.snapshot().map(|p| p.view.session_id))
+                .collect();
+            let current_tabs: BTreeSet<TabId> = self
+                .workspace
+                .snapshot()
+                .map(|p| p.view.tabs.keys().cloned().collect())
+                .unwrap_or_default();
+            let pending = self.workspace.pending();
+            let mut to_complete: Vec<(rust_state::TaskRef, WorkspaceReply)> = Vec::new();
+            for (task_id, work) in &pending.work {
+                let Some(&task_ref) = pending.tasks.get(task_id) else {
+                    continue;
+                };
+                match work {
+                    WorkspaceWork::CloneViewSession { to_session_id, .. }
+                        if live_view_sessions.contains(to_session_id) =>
+                    {
+                        to_complete.push((
+                            task_ref,
+                            WorkspaceReply::DirectiveCompleted {
+                                kind: DirectiveKind::CloneViewSession,
+                                target: to_session_id.clone(),
+                                error: None,
+                            },
+                        ));
+                    }
+                    WorkspaceWork::DrainTabResources {
+                        tab_id, pane_ids, ..
+                    } if !current_tabs.contains(tab_id)
+                        && pane_ids.iter().all(|pid| {
+                            !self.view_panes.contains(pid)
+                                && !self.media_panes.contains(pid)
+                                && !self.inspector_panes.contains(pid)
+                                && !failed_retired_panes.contains(pid)
+                        }) =>
+                    {
+                        to_complete.push((
+                            task_ref,
+                            WorkspaceReply::TabDrained {
+                                tab_id: tab_id.clone(),
+                            },
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            for (task_ref, reply) in to_complete {
+                let _ = self.workspace.complete_and_acknowledge(task_ref, reply).await;
+            }
         }
 
         if !retirement_errors.is_empty() {
@@ -2923,7 +3097,7 @@ impl TroveUiCoordinator {
         }
         let decision = self
             .workspace
-            .dispatch(WorkspaceIntent::DoubleClickMedia {
+            .dispatch(WorkspaceIntent::OpenCoordinatorMedia {
                 tab_id,
                 pane_id: view_pane_id,
                 media: MediaPaneBinding::from(&target),
@@ -3103,74 +3277,48 @@ impl TroveUiCoordinator {
         }
 
         // Stage 1: run domain cleanup intents on active child panes, then drain pane SessionGroups.
+        let any_child_failed = Arc::new(AtomicBool::new(false));
+        let cleanly_closed_media_panes = Arc::new(Mutex::new(BTreeSet::<PaneId>::new()));
         let media_group = self.media_panes.clone();
         let media_errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let media_errors_stage = Arc::clone(&media_errors);
+        let media_ack_notify = Arc::clone(&self.media_ack_notify);
+        let pane_labels_stage = Arc::clone(&self.pane_instance_labels);
+        let cleanly_closed_stage = Arc::clone(&cleanly_closed_media_panes);
+        let any_child_failed_media = Arc::clone(&any_child_failed);
         barrier.add_deferred(1, "media_panes_cleanup", move || {
             Box::pin(async move {
                 let entries = media_group.entries();
                 let mut had_failure = false;
                 for (pane_id, engine) in entries {
-                    let phase = engine.snapshot().map(|p| p.view.close_phase);
-                    if matches!(phase, Some(MediaStageClosePhase::Idle)) {
-                        let _ = engine.cleanup(MediaStageIntent::Close).await;
-                    }
-                    if !matches!(phase, Some(MediaStageClosePhase::Closed { .. })) {
-                        let mut updates = engine.updates();
-                        let reached = weft_core::timeout(
-                            std::time::Duration::from_secs(2),
-                            async {
-                                if engine.snapshot().is_some_and(|p| {
-                                    matches!(p.view.close_phase, MediaStageClosePhase::Closed { .. })
-                                }) {
-                                    return true;
-                                }
-                                while let Some(Ok(pub_snap)) = updates.next().await {
-                                    if matches!(
-                                        pub_snap.view.close_phase,
-                                        MediaStageClosePhase::Closed { .. }
-                                    ) {
-                                        return true;
-                                    }
-                                }
-                                false
-                            },
-                        )
-                        .await
-                        .unwrap_or(false);
-                        if !reached {
+                    let instance_id = pane_labels_stage
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&pane_id)
+                        .cloned()
+                        .unwrap_or_else(|| pane_id.clone());
+                    match drain_media_pane_close(
+                        &pane_id,
+                        &engine,
+                        &instance_id,
+                        &media_ack_notify,
+                        std::time::Duration::from_secs(2),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            cleanly_closed_stage
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(pane_id);
+                        }
+                        Err(errs) => {
                             had_failure = true;
-                            let stuck = engine
-                                .snapshot()
-                                .map(|p| format!("{:?}", p.view.close_phase))
-                                .unwrap_or_else(|| "unknown".into());
+                            any_child_failed_media.store(true, Ordering::Release);
                             media_errors_stage
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .push(format!(
-                                    "media pane `{pane_id}` close timed out awaiting host acknowledgements in phase {stuck}"
-                                ));
-                        } else if let Some(MediaStageClosePhase::Closed { report }) =
-                            engine.snapshot().map(|p| p.view.close_phase)
-                            && !report.is_clean()
-                        {
-                            had_failure = true;
-                            let mut errs = media_errors_stage
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            for err in report
-                                .read_errors
-                                .into_iter()
-                                .chain(report.backend_errors)
-                                .chain(report.cleanup_errors)
-                            {
-                                errs.push(format!("media pane `{pane_id}`: {}", err.message));
-                            }
-                            if report.skipped_rust_reader_close {
-                                errs.push(format!(
-                                    "media pane `{pane_id}`: backend close unacknowledged; skipped blocking reader close"
-                                ));
-                            }
+                                .extend(errs);
                         }
                     }
                 }
@@ -3234,15 +3382,101 @@ impl TroveUiCoordinator {
             );
         }
 
-        // Stage 3: domain cleanup + drain for shared thumbnails and action center.
+        // Stage 3: domain cleanup + real host-ack drain for shared thumbnails and action center.
         let thumbnails = Arc::clone(&self.thumbnails);
+        let thumbnail_ack_notify = Arc::clone(&self.thumbnail_ack_notify);
+        let thumbnail_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let thumbnail_errors_stage = Arc::clone(&thumbnail_errors);
+        let core_labels_thumb = Arc::clone(&self.core_instance_labels);
+        let any_child_failed_thumb = Arc::clone(&any_child_failed);
         barrier.add_deferred(3, "thumbnails", move || {
             Box::pin(async move {
                 if thumbnails.snapshot().is_some_and(|p| !p.view.closed) {
                     let _ = thumbnails.cleanup(ThumbnailIntent::Close).await;
                 }
+                if !thumbnails.pending().tasks.is_empty()
+                    || !thumbnails.unacknowledged().is_empty()
+                {
+                    let (_, mut pending_updates) = thumbnails.observe_pending();
+                    let drained = weft_core::timeout(std::time::Duration::from_secs(2), async {
+                        loop {
+                            let notified = thumbnail_ack_notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if thumbnails.pending().tasks.is_empty()
+                                && thumbnails.unacknowledged().is_empty()
+                            {
+                                return true;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = notified => {}
+                                ev = pending_updates.next() => {
+                                    if ev.is_none() {
+                                        return thumbnails.pending().tasks.is_empty()
+                                            && thumbnails.unacknowledged().is_empty();
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !drained {
+                        any_child_failed_thumb.store(true, Ordering::Release);
+                        let instance_id = core_labels_thumb
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get("thumbnails")
+                            .cloned()
+                            .unwrap_or_else(|| "thumbnails".into());
+                        let pending = thumbnails.pending();
+                        let unacked = thumbnails.unacknowledged();
+                        let pending_desc: Vec<String> = pending
+                            .tasks
+                            .iter()
+                            .map(|(tid, tref)| {
+                                let detail = pending
+                                    .work
+                                    .get(tid)
+                                    .map(|w| match w {
+                                        crate::thumbnails::ThumbnailWork::ReleaseLease {
+                                            lease_id,
+                                            ..
+                                        } => format!("release_lease({lease_id})"),
+                                        crate::thumbnails::ThumbnailWork::EvictCacheEntry {
+                                            key,
+                                        } => format!("evict_cache_entry({})", key.file_hash),
+                                        crate::thumbnails::ThumbnailWork::DecodeThumbnail {
+                                            request,
+                                            ..
+                                        } => format!("decode_thumbnail({})", request.file_id),
+                                    })
+                                    .unwrap_or_else(|| "unknown".into());
+                                format!("task_id={}({detail})", tref.id)
+                            })
+                            .collect();
+                        let unacked_desc: Vec<String> = unacked
+                            .iter()
+                            .map(|tref| format!("task_id={}", tref.id))
+                            .collect();
+                        thumbnail_errors_stage
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(format!(
+                                "stage=thumbnails instance_id={instance_id} pane_id=thumbnails \
+                                 close timed out awaiting host acknowledgements \
+                                 (pending=[{}], unacknowledged=[{}])",
+                                pending_desc.join(", "),
+                                unacked_desc.join(", "),
+                            ));
+                    }
+                }
                 let handle = thumbnails.begin_close();
                 let report = handle.wait().await;
+                if !report.is_clean() {
+                    any_child_failed_thumb.store(true, Ordering::Release);
+                }
                 drop(thumbnails);
                 report
             })
@@ -3251,6 +3485,7 @@ impl TroveUiCoordinator {
         let action_center = Arc::clone(&self.action_center);
         let action_errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let action_errors_stage = Arc::clone(&action_errors);
+        let any_child_failed_ac = Arc::clone(&any_child_failed);
         barrier.add_deferred(3, "action_center", move || {
             Box::pin(async move {
                 let mut updates = action_center.updates();
@@ -3274,6 +3509,7 @@ impl TroveUiCoordinator {
                 let handle = action_center.begin_close();
                 let mut report = handle.wait().await;
                 if let Some(err) = persist_err {
+                    any_child_failed_ac.store(true, Ordering::Release);
                     action_errors_stage
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -3282,15 +3518,22 @@ impl TroveUiCoordinator {
                         report.outcome = Err(ActorError::ExecutorStopped);
                     }
                 }
+                if !report.is_clean() {
+                    any_child_failed_ac.store(true, Ordering::Release);
+                }
                 drop(action_center);
                 report
             })
         });
 
-        // Stage 4: domain cleanup + drain for workspace and connection last.
+        // Stage 4: domain cleanup + real child-backed drain settlement for workspace and connection last.
         let workspace = Arc::clone(&self.workspace);
         let workspace_errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let workspace_errors_stage = Arc::clone(&workspace_errors);
+        let workspace_ack_notify = Arc::clone(&self.workspace_ack_notify);
+        let core_labels_ws = Arc::clone(&self.core_instance_labels);
+        let cleanly_closed_for_ws = Arc::clone(&cleanly_closed_media_panes);
+        let any_child_failed_ws = Arc::clone(&any_child_failed);
         barrier.add_deferred(4, "workspace", move || {
             Box::pin(async move {
                 let mut persist_error: Option<String> = None;
@@ -3334,6 +3577,131 @@ impl TroveUiCoordinator {
                                 );
                             }
                         }
+                    }
+                }
+                // Only settle coordinator-owned drain tasks AFTER Stages 1–3 actually drained
+                // with zero child failures. Unsettled host directives (`MuteAudioPane`,
+                // `PauseMediaPane`, etc.) wait for real host settlement and never get fabricated.
+                if !any_child_failed_ws.load(Ordering::Acquire) {
+                    let closed_media = cleanly_closed_for_ws
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let pending = workspace.pending();
+                    let mut to_complete: Vec<(rust_state::TaskRef, WorkspaceReply)> = Vec::new();
+                    for (task_id, work) in &pending.work {
+                        let Some(&task_ref) = pending.tasks.get(task_id) else {
+                            continue;
+                        };
+                        match work {
+                            WorkspaceWork::DrainAllSessions { .. } => {
+                                to_complete.push((task_ref, WorkspaceReply::AllSessionsDrained));
+                            }
+                            WorkspaceWork::DrainTabResources { tab_id, .. } => {
+                                to_complete.push((
+                                    task_ref,
+                                    WorkspaceReply::TabDrained {
+                                        tab_id: tab_id.clone(),
+                                    },
+                                ));
+                            }
+                            WorkspaceWork::StopAudioTrack { pane_id }
+                                if closed_media.contains(pane_id) =>
+                            {
+                                to_complete.push((
+                                    task_ref,
+                                    WorkspaceReply::DirectiveCompleted {
+                                        kind: DirectiveKind::StopAudioTrack,
+                                        target: pane_id.clone(),
+                                        error: None,
+                                    },
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    for (task_ref, reply) in to_complete {
+                        let _ = workspace.complete_and_acknowledge(task_ref, reply).await;
+                    }
+                }
+                if !workspace.pending().tasks.is_empty() || !workspace.unacknowledged().is_empty() {
+                    let (_, mut pending_updates) = workspace.observe_pending();
+                    let drained = weft_core::timeout(std::time::Duration::from_secs(2), async {
+                        loop {
+                            let notified = workspace_ack_notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if workspace.pending().tasks.is_empty()
+                                && workspace.unacknowledged().is_empty()
+                            {
+                                return true;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = notified => {}
+                                ev = pending_updates.next() => {
+                                    if ev.is_none() {
+                                        return workspace.pending().tasks.is_empty()
+                                            && workspace.unacknowledged().is_empty();
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !drained {
+                        let instance_id = core_labels_ws
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get("workspace")
+                            .cloned()
+                            .unwrap_or_else(|| "workspace".into());
+                        let pending = workspace.pending();
+                        let unacked = workspace.unacknowledged();
+                        let pending_desc: Vec<String> = pending
+                            .tasks
+                            .iter()
+                            .map(|(tid, tref)| {
+                                let detail = pending
+                                    .work
+                                    .get(tid)
+                                    .map(|w| match w.directive() {
+                                        Some((kind, target)) => format!("{kind:?}({target})"),
+                                        None => match w {
+                                            WorkspaceWork::DrainTabResources { tab_id, .. } => {
+                                                format!("DrainTabResources({tab_id})")
+                                            }
+                                            WorkspaceWork::DrainAllSessions { .. } => {
+                                                "DrainAllSessions".into()
+                                            }
+                                            WorkspaceWork::PersistWorkspace { .. } => {
+                                                "PersistWorkspace".into()
+                                            }
+                                            WorkspaceWork::DebounceTimer { .. } => {
+                                                "DebounceTimer".into()
+                                            }
+                                            _ => "other".into(),
+                                        },
+                                    })
+                                    .unwrap_or_else(|| "unknown".into());
+                                format!("task_id={}({detail})", tref.id)
+                            })
+                            .collect();
+                        let unacked_desc: Vec<String> = unacked
+                            .iter()
+                            .map(|tref| format!("task_id={}", tref.id))
+                            .collect();
+                        workspace_errors_stage
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(format!(
+                                "stage=workspace instance_id={instance_id} pane_id=workspace \
+                                 close timed out awaiting host acknowledgements \
+                                 (pending=[{}], unacknowledged=[{}])",
+                                pending_desc.join(", "),
+                                unacked_desc.join(", "),
+                            ));
                     }
                 }
                 let handle = workspace.begin_close();
@@ -3387,6 +3755,9 @@ impl TroveUiCoordinator {
             &mut *media_errors.lock().unwrap_or_else(|e| e.into_inner()),
         ));
         extra_errors.extend(std::mem::take(
+            &mut *thumbnail_errors.lock().unwrap_or_else(|e| e.into_inner()),
+        ));
+        extra_errors.extend(std::mem::take(
             &mut *action_errors.lock().unwrap_or_else(|e| e.into_inner()),
         ));
         extra_errors.extend(std::mem::take(
@@ -3415,6 +3786,130 @@ impl TroveUiCoordinator {
         }
         report
     }
+}
+
+async fn drain_media_pane_close(
+    pane_id: &str,
+    engine: &Arc<Engine<MediaStageSession>>,
+    instance_id: &str,
+    ack_notify: &tokio::sync::Notify,
+    timeout: std::time::Duration,
+) -> Result<(), Vec<String>> {
+    let phase = engine.snapshot().map(|p| p.view.close_phase);
+    if matches!(phase, Some(MediaStageClosePhase::Idle)) {
+        let _ = engine.cleanup(MediaStageIntent::Close).await;
+    }
+    let is_settled = || {
+        engine.snapshot().is_some_and(|p| {
+            matches!(p.view.close_phase, MediaStageClosePhase::Closed { .. })
+        }) && engine.pending().tasks.is_empty()
+            && engine.unacknowledged().is_empty()
+    };
+    let reached = if is_settled() {
+        true
+    } else {
+        let mut updates = engine.updates();
+        let (_, mut pending_updates) = engine.observe_pending();
+        weft_core::timeout(timeout, async {
+            loop {
+                let notified = ack_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if is_settled() {
+                    return true;
+                }
+                tokio::select! {
+                    biased;
+                    _ = notified => {}
+                    upd = updates.next() => {
+                        if upd.is_none() {
+                            return is_settled();
+                        }
+                    }
+                    ev = pending_updates.next() => {
+                        if ev.is_none() {
+                            return is_settled();
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    };
+    let mut errs = Vec::new();
+    if !reached {
+        let stuck = engine
+            .snapshot()
+            .map(|p| format!("{:?}", p.view.close_phase))
+            .unwrap_or_else(|| "unknown".into());
+        let pending = engine.pending();
+        let unacked = engine.unacknowledged();
+        let pending_desc: Vec<String> = pending
+            .tasks
+            .iter()
+            .map(|(tid, tref)| {
+                let kind = pending
+                    .work
+                    .get(tid)
+                    .map(|w| match w {
+                        crate::media_stage::MediaStageWork::StopAudio { .. } => "stop_audio",
+                        crate::media_stage::MediaStageWork::ReleaseSurfaces { .. } => {
+                            "release_surfaces"
+                        }
+                        crate::media_stage::MediaStageWork::AwaitBackendClose { .. } => {
+                            "await_backend_close"
+                        }
+                        crate::media_stage::MediaStageWork::RetireNativeMedia { .. } => {
+                            "retire_native_media"
+                        }
+                        crate::media_stage::MediaStageWork::SetPlayback { .. } => "set_playback",
+                        crate::media_stage::MediaStageWork::ApplyAudio { .. } => "apply_audio",
+                        crate::media_stage::MediaStageWork::OpenMedia { .. } => "open_media",
+                        crate::media_stage::MediaStageWork::SeekMedia { .. } => "seek_media",
+                        crate::media_stage::MediaStageWork::DrainReads { .. } => "drain_reads",
+                        crate::media_stage::MediaStageWork::CloseRustReader { .. } => {
+                            "close_rust_reader"
+                        }
+                    })
+                    .unwrap_or("unknown");
+                format!("task_id={}({kind})", tref.id)
+            })
+            .collect();
+        let unacked_desc: Vec<String> = unacked
+            .iter()
+            .map(|tref| format!("task_id={}", tref.id))
+            .collect();
+        errs.push(format!(
+            "stage=media_panes instance_id={instance_id} pane_id={pane_id} \
+             close timed out awaiting host acknowledgements in phase {stuck} \
+             (pending=[{}], unacknowledged=[{}])",
+            pending_desc.join(", "),
+            unacked_desc.join(", "),
+        ));
+    } else if let Some(MediaStageClosePhase::Closed { report }) =
+        engine.snapshot().map(|p| p.view.close_phase)
+        && !report.is_clean()
+    {
+        for err in report
+            .read_errors
+            .into_iter()
+            .chain(report.backend_errors)
+            .chain(report.cleanup_errors)
+        {
+            errs.push(format!(
+                "stage=media_panes instance_id={instance_id} pane_id={pane_id}: {}",
+                err.message
+            ));
+        }
+        if report.skipped_rust_reader_close {
+            errs.push(format!(
+                "stage=media_panes instance_id={instance_id} pane_id={pane_id}: \
+                 backend close unacknowledged; skipped blocking reader close"
+            ));
+        }
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
 fn format_close_report(report: &CloseReport) -> String {

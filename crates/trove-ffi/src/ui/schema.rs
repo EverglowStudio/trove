@@ -18,6 +18,7 @@ pub const NATIVE_UNIFFI_BOUNDARY_TYPES: &[&str] = &[
     "UiDiagnostics",
     "UiMetric",
     "UiSnapshotEnvelope",
+    "UiDispatchDecision",
     "UiFactEvent",
     "UiCloseReport",
     "UiTaskRef",
@@ -52,6 +53,8 @@ pub enum TypeRef {
     String,
     /// Lossless decimal string encoding of a Rust `u64` peer ID.
     PeerIdString,
+    /// Lossless canonical decimal string encoding of a Rust `u64` (`^(0|[1-9][0-9]*)$`, `0..=u64::MAX`).
+    U64String,
     /// Opaque dynamic JSON payload (`serde_json::Value`).
     JsonValue,
     Named(&'static str),
@@ -73,6 +76,14 @@ impl TypeRef {
         Self::Map(Box::new(value))
     }
 
+    fn uses_u64_string(&self) -> bool {
+        match self {
+            Self::U64String => true,
+            Self::Option(inner) | Self::Vec(inner) | Self::Map(inner) => inner.uses_u64_string(),
+            _ => false,
+        }
+    }
+
     fn swift(&self) -> String {
         match self {
             Self::Bool => "Bool".into(),
@@ -80,7 +91,7 @@ impl TypeRef {
             Self::I64 => "Int64".into(),
             Self::U8 => "UInt8".into(),
             Self::U32 => "UInt32".into(),
-            Self::U64 => "UInt64".into(),
+            Self::U64 | Self::U64String => "UInt64".into(),
             Self::F32 => "Float".into(),
             Self::F64 => "Double".into(),
             Self::String | Self::PeerIdString => "String".into(),
@@ -95,7 +106,7 @@ impl TypeRef {
     fn swift_default_expr(&self) -> Option<&'static str> {
         match self {
             Self::Bool => Some("false"),
-            Self::I32 | Self::I64 | Self::U8 | Self::U32 | Self::U64 => Some("0"),
+            Self::I32 | Self::I64 | Self::U8 | Self::U32 | Self::U64 | Self::U64String => Some("0"),
             Self::F32 | Self::F64 => Some("0.0"),
             Self::String | Self::PeerIdString => Some("\"\""),
             Self::Option(_) => Some("nil"),
@@ -114,6 +125,7 @@ impl TypeRef {
             }
             Self::String => "string".into(),
             Self::PeerIdString => "PeerIdString".into(),
+            Self::U64String => "U64String".into(),
             Self::JsonValue => "unknown".into(),
             Self::Named(n) => (*n).into(),
             Self::Option(inner) => format!("{} | null", inner.ts()),
@@ -236,7 +248,36 @@ pub fn canonical_schema() -> SchemaDocument {
             doc: "Snapshot read epoch + monotonic change head from `trove_core::library::ItemReadVersion`.",
             fields: vec![
                 FieldDef::req("epoch", T::String),
-                FieldDef::req("change_head", T::U64),
+                FieldDef::req("change_head", T::U64String),
+            ],
+        }),
+        Struct(StructDef {
+            name: "UiSnapshotEnvelope",
+            doc: "Authoritative ordered snapshot envelope delivered on subscription streams with lossless `U64String` counters.",
+            fields: vec![
+                FieldDef::req("instance_id", T::String),
+                FieldDef::opt("decision_json", T::String),
+                FieldDef::req("sequence", T::U64String),
+                FieldDef::req("revision", T::U64String),
+                FieldDef::req("view_revision", T::U64String),
+                FieldDef::req("pending_revision", T::U64String),
+                FieldDef::req("event_cursor", T::U64String),
+                FieldDef::req("generation", T::U64String),
+                FieldDef::req("json", T::String),
+            ],
+        }),
+        Struct(StructDef {
+            name: "UiDispatchDecision",
+            doc: "Pure admission + cursor decision returned by `dispatch_*` methods (never embeds a renderable snapshot).",
+            fields: vec![
+                FieldDef::req("admission", T::String),
+                FieldDef::req("instance_id", T::String),
+                FieldDef::req("sequence", T::U64String),
+                FieldDef::req("revision", T::U64String),
+                FieldDef::req("view_revision", T::U64String),
+                FieldDef::req("pending_revision", T::U64String),
+                FieldDef::req("event_cursor", T::U64String),
+                FieldDef::opt_default("facts_json", T::vec(T::String)),
             ],
         }),
         StringEnum(StringEnumDef {
@@ -353,7 +394,7 @@ pub fn canonical_schema() -> SchemaDocument {
             fields: vec![
                 FieldDef::req("node_id", T::String),
                 FieldDef::req("workspace_id", T::String),
-                FieldDef::req("route_generation", T::U64),
+                FieldDef::req("route_generation", T::U64String),
                 FieldDef::req("phase", T::Named("ConnectionPhase")),
                 FieldDef::req("capabilities", T::Named("Capabilities")),
                 FieldDef::req("capability_ceiling", T::Named("Capabilities")),
@@ -800,7 +841,7 @@ pub fn canonical_schema() -> SchemaDocument {
             doc: "Resolved content-addressed media target handed from `View` -> `Workspace` -> `MediaStage` (Sink 2).",
             fields: vec![
                 FieldDef::req("session_id", T::String),
-                FieldDef::req("query_generation", T::U64),
+                FieldDef::req("query_generation", T::U64String),
                 FieldDef::req("row_id", T::String),
                 FieldDef::req("title", T::String),
                 FieldDef::opt("work_id", T::String),
@@ -818,8 +859,8 @@ pub fn canonical_schema() -> SchemaDocument {
             doc: "Observable snapshot of `MediaStageSession` including Sink 8 progress-restore gate and audio mutex.",
             fields: vec![
                 FieldDef::req("pane_id", T::String),
-                FieldDef::req("media_generation", T::U64),
-                FieldDef::opt("active_media_generation", T::U64),
+                FieldDef::req("media_generation", T::U64String),
+                FieldDef::opt("active_media_generation", T::U64String),
                 FieldDef::opt("current_target", T::Named("MediaOpenTarget")),
                 FieldDef::opt("group_index", T::U64),
                 FieldDef::opt("member_index", T::U64),
@@ -829,14 +870,14 @@ pub fn canonical_schema() -> SchemaDocument {
                 FieldDef::opt_default("target_position_ms", T::U64),
                 FieldDef::opt("restore_pending_position_ms", T::U64),
                 FieldDef::opt_default("position_is_explicit", T::Bool),
-                FieldDef::opt_default("explicit_seek_epoch", T::U64),
+                FieldDef::opt_default("explicit_seek_epoch", T::U64String),
                 FieldDef::opt_default("first_frame_rendered", T::Bool),
                 FieldDef::opt("duration_ms", T::U64),
                 FieldDef::req("volume", T::F32),
                 FieldDef::req("user_muted", T::Bool),
                 FieldDef::opt_default_expr("audio_owner", T::Bool, "true"),
                 FieldDef::opt_default("effective_muted", T::Bool),
-                FieldDef::opt("last_rendered_frame_generation", T::U64),
+                FieldDef::opt("last_rendered_frame_generation", T::U64String),
                 FieldDef::opt("boundary_notice", T::Named("BoundaryNotice")),
                 FieldDef::opt_default("has_prev_page", T::Bool),
                 FieldDef::opt_default("has_next_page", T::Bool),
@@ -893,7 +934,7 @@ pub fn canonical_schema() -> SchemaDocument {
                 FieldDef::req("lease_id", T::String),
                 FieldDef::req("key", T::Named("ThumbnailKey")),
                 FieldDef::req("decoded_bytes", T::U64),
-                FieldDef::req("generation", T::U64),
+                FieldDef::req("generation", T::U64String),
             ],
         }),
         // ---- TroveUiCoordinator (Sinks 1–5, 8, 9a) ----
@@ -943,7 +984,6 @@ pub fn canonical_schema() -> SchemaDocument {
                 FieldDef::req("idempotent_reconcilable", T::Bool),
                 FieldDef::req("created_at_ms", T::U64),
                 FieldDef::req("status", T::Named("JournalCommandStatus")),
-                FieldDef::opt("replay_intent", T::JsonValue),
             ],
         }),
         Struct(StructDef {
@@ -999,11 +1039,12 @@ pub fn canonical_schema() -> SchemaDocument {
         }),
         Struct(StructDef {
             name: "PendingWorkTaskRef",
-            doc: "JSON wire projection of `UiTaskRef` inside R3 `pending_meta_json` / `pending_updates_json`.",
+            doc: "JSON wire projection of 4-tuple `UiTaskRef` inside R3 `pending_meta_json` / `pending_updates_json`.",
             fields: vec![
+                FieldDef::req("instance_id", T::String),
                 FieldDef::req("session_id", T::String),
-                FieldDef::req("generation", T::U64),
-                FieldDef::req("task_id", T::U64),
+                FieldDef::req("generation", T::U64String),
+                FieldDef::req("task_id", T::U64String),
             ],
         }),
         Struct(StructDef {
@@ -1023,8 +1064,8 @@ pub fn canonical_schema() -> SchemaDocument {
             name: "PendingWorkSnapshot",
             doc: "Atomic redacted R3 pending-work snapshot paired with stream cursor.",
             fields: vec![
-                FieldDef::req("revision", T::U64),
-                FieldDef::req("cursor", T::U64),
+                FieldDef::req("revision", T::U64String),
+                FieldDef::req("cursor", T::U64String),
                 FieldDef::req("entries", T::vec(T::Named("PendingWorkMeta"))),
             ],
         }),
@@ -1058,16 +1099,16 @@ pub fn canonical_schema() -> SchemaDocument {
                 TaggedVariantDef {
                     tag_value: "update",
                     fields: vec![
-                        FieldDef::req("cursor", T::U64),
-                        FieldDef::req("revision", T::U64),
+                        FieldDef::req("cursor", T::U64String),
+                        FieldDef::req("revision", T::U64String),
                         FieldDef::req("events", T::vec(T::Named("PendingWorkEvent"))),
                     ],
                 },
                 TaggedVariantDef {
                     tag_value: "delivery_gap",
                     fields: vec![
-                        FieldDef::req("after", T::U64),
-                        FieldDef::req("through", T::U64),
+                        FieldDef::req("after", T::U64String),
+                        FieldDef::req("through", T::U64String),
                     ],
                 },
             ],
@@ -1079,7 +1120,7 @@ pub fn canonical_schema() -> SchemaDocument {
                 FieldDef::req("node_id", T::String),
                 FieldDef::req("workspace_id", T::String),
                 FieldDef::req("transport_kind", T::Named("ManagementTransportKind")),
-                FieldDef::req("route_generation", T::U64),
+                FieldDef::req("route_generation", T::U64String),
                 FieldDef::req("capabilities", T::Named("Capabilities")),
                 FieldDef::req("subscriptions", T::JsonValue),
                 FieldDef::req("routes", T::JsonValue),
@@ -1246,6 +1287,74 @@ pub fn render_swift(doc: &SchemaDocument) -> String {
         }}
     }}
 
+    /// Lossless canonical decimal string encoding of a Rust `u64` (`0..=u64::MAX`).
+    typealias U64String = String
+
+    /// Strict canonical decimal `U64String` JSON wire codec matching `trove_ui::u64_decimal_serde`.
+    /// Rejects leading zeros (`"01"`), signs (`"+1"`, `"-1"`), whitespace, scientific notation,
+    /// floats, numeric JSON literals, and values exceeding `UInt64.max`.
+    enum U64StringCodec {{
+        static func parse(_ raw: String) -> UInt64? {{
+            guard !raw.isEmpty, raw.utf8.allSatisfy({{ $0 >= 48 && $0 <= 57 }}) else {{ return nil }}
+            if raw.utf8.count > 1, raw.utf8.first == 48 {{ return nil }}
+            return UInt64(raw)
+        }}
+
+        static func format(_ value: UInt64) -> U64String {{
+            String(value)
+        }}
+
+        static func decode<K: CodingKey>(
+            from container: KeyedDecodingContainer<K>,
+            forKey key: K
+        ) throws -> UInt64 {{
+            let raw = try container.decode(String.self, forKey: key)
+            guard let value = parse(raw) else {{
+                throw DecodingError.dataCorruptedError(
+                    forKey: key,
+                    in: container,
+                    debugDescription: "Expected canonical decimal u64 string, got \(raw)"
+                )
+            }}
+            return value
+        }}
+
+        static func decodeIfPresent<K: CodingKey>(
+            from container: KeyedDecodingContainer<K>,
+            forKey key: K
+        ) throws -> UInt64? {{
+            guard let raw = try container.decodeIfPresent(String.self, forKey: key) else {{
+                return nil
+            }}
+            guard let value = parse(raw) else {{
+                throw DecodingError.dataCorruptedError(
+                    forKey: key,
+                    in: container,
+                    debugDescription: "Expected canonical decimal u64 string, got \(raw)"
+                )
+            }}
+            return value
+        }}
+
+        static func encode<K: CodingKey>(
+            _ value: UInt64,
+            to container: inout KeyedEncodingContainer<K>,
+            forKey key: K
+        ) throws {{
+            try container.encode(format(value), forKey: key)
+        }}
+
+        static func encodeIfPresent<K: CodingKey>(
+            _ value: UInt64?,
+            to container: inout KeyedEncodingContainer<K>,
+            forKey key: K
+        ) throws {{
+            if let value {{
+                try container.encode(format(value), forKey: key)
+            }}
+        }}
+    }}
+
     /// Lossless `ItemPeerVersion` matching `trove_ui::item_version_serde` (decimal `peer_id` string).
     struct ItemPeerVersion: Sendable, Codable, Equatable, Hashable {{
         let peerId: String
@@ -1324,6 +1433,7 @@ pub fn render_swift(doc: &SchemaDocument) -> String {
                     .fields
                     .iter()
                     .any(|f| f.optional_in_json && !matches!(f.ty, TypeRef::Option(_)));
+                let has_u64_string = s.fields.iter().any(|f| f.ty.uses_u64_string());
                 if !s.fields.is_empty() {
                     writeln!(out).unwrap();
                     writeln!(out, "        enum CodingKeys: String, CodingKey {{").unwrap();
@@ -1337,7 +1447,7 @@ pub fn render_swift(doc: &SchemaDocument) -> String {
                     }
                     writeln!(out, "        }}").unwrap();
                 }
-                if has_defaulted_non_optional {
+                if has_defaulted_non_optional || has_u64_string {
                     writeln!(out).unwrap();
                     let params: Vec<String> = s
                         .fields
@@ -1367,11 +1477,33 @@ pub fn render_swift(doc: &SchemaDocument) -> String {
                     for f in &s.fields {
                         let prop = swift_escape_ident(&snake_to_camel(f.json_name));
                         match &f.ty {
+                            TypeRef::Option(inner) if matches!(inner.as_ref(), TypeRef::U64String) => {
+                                writeln!(
+                                    out,
+                                    "            self.{prop} = try U64StringCodec.decodeIfPresent(from: c, forKey: .{prop})"
+                                )
+                                .unwrap();
+                            }
                             TypeRef::Option(inner) => {
                                 writeln!(
                                     out,
                                     "            self.{prop} = try c.decodeIfPresent({}.self, forKey: .{prop})",
                                     inner.swift()
+                                )
+                                .unwrap();
+                            }
+                            TypeRef::U64String if f.optional_in_json => {
+                                let def = f.swift_default.unwrap_or("0");
+                                writeln!(
+                                    out,
+                                    "            self.{prop} = try U64StringCodec.decodeIfPresent(from: c, forKey: .{prop}) ?? {def}"
+                                )
+                                .unwrap();
+                            }
+                            TypeRef::U64String => {
+                                writeln!(
+                                    out,
+                                    "            self.{prop} = try U64StringCodec.decode(from: c, forKey: .{prop})"
                                 )
                                 .unwrap();
                             }
@@ -1394,6 +1526,49 @@ pub fn render_swift(doc: &SchemaDocument) -> String {
                                     out,
                                     "            self.{prop} = try c.decode({}.self, forKey: .{prop})",
                                     f.ty.swift()
+                                )
+                                .unwrap();
+                            }
+                        }
+                    }
+                    writeln!(out, "        }}").unwrap();
+                }
+                if has_u64_string {
+                    writeln!(out).unwrap();
+                    writeln!(out, "        func encode(to encoder: Encoder) throws {{").unwrap();
+                    writeln!(
+                        out,
+                        "            var c = encoder.container(keyedBy: CodingKeys.self)"
+                    )
+                    .unwrap();
+                    for f in &s.fields {
+                        let prop = swift_escape_ident(&snake_to_camel(f.json_name));
+                        match &f.ty {
+                            TypeRef::Option(inner) if matches!(inner.as_ref(), TypeRef::U64String) => {
+                                writeln!(
+                                    out,
+                                    "            try U64StringCodec.encodeIfPresent({prop}, to: &c, forKey: .{prop})"
+                                )
+                                .unwrap();
+                            }
+                            TypeRef::Option(_) => {
+                                writeln!(
+                                    out,
+                                    "            try c.encodeIfPresent({prop}, forKey: .{prop})"
+                                )
+                                .unwrap();
+                            }
+                            TypeRef::U64String => {
+                                writeln!(
+                                    out,
+                                    "            try U64StringCodec.encode({prop}, to: &c, forKey: .{prop})"
+                                )
+                                .unwrap();
+                            }
+                            _ => {
+                                writeln!(
+                                    out,
+                                    "            try c.encode({prop}, forKey: .{prop})"
                                 )
                                 .unwrap();
                             }
@@ -1474,20 +1649,39 @@ pub fn render_swift(doc: &SchemaDocument) -> String {
                         let mut args = Vec::new();
                         for f in &v.fields {
                             let prop = swift_escape_ident(&snake_to_camel(f.json_name));
-                            if let TypeRef::Option(inner) = &f.ty {
-                                writeln!(
-                                    out,
-                                    "                let {prop} = try c.decodeIfPresent({}.self, forKey: .{prop})",
-                                    inner.swift()
-                                )
-                                .unwrap();
-                            } else {
-                                writeln!(
-                                    out,
-                                    "                let {prop} = try c.decode({}.self, forKey: .{prop})",
-                                    f.ty.swift()
-                                )
-                                .unwrap();
+                            match &f.ty {
+                                TypeRef::Option(inner)
+                                    if matches!(inner.as_ref(), TypeRef::U64String) =>
+                                {
+                                    writeln!(
+                                        out,
+                                        "                let {prop} = try U64StringCodec.decodeIfPresent(from: c, forKey: .{prop})"
+                                    )
+                                    .unwrap();
+                                }
+                                TypeRef::Option(inner) => {
+                                    writeln!(
+                                        out,
+                                        "                let {prop} = try c.decodeIfPresent({}.self, forKey: .{prop})",
+                                        inner.swift()
+                                    )
+                                    .unwrap();
+                                }
+                                TypeRef::U64String => {
+                                    writeln!(
+                                        out,
+                                        "                let {prop} = try U64StringCodec.decode(from: c, forKey: .{prop})"
+                                    )
+                                    .unwrap();
+                                }
+                                _ => {
+                                    writeln!(
+                                        out,
+                                        "                let {prop} = try c.decode({}.self, forKey: .{prop})",
+                                        f.ty.swift()
+                                    )
+                                    .unwrap();
+                                }
                             }
                             args.push(format!("{prop}: {prop}"));
                         }
@@ -1546,18 +1740,37 @@ pub fn render_swift(doc: &SchemaDocument) -> String {
                         .unwrap();
                         for f in &v.fields {
                             let prop = swift_escape_ident(&snake_to_camel(f.json_name));
-                            if matches!(f.ty, TypeRef::Option(_)) {
-                                writeln!(
-                                    out,
-                                    "                try c.encodeIfPresent({prop}, forKey: .{prop})"
-                                )
-                                .unwrap();
-                            } else {
-                                writeln!(
-                                    out,
-                                    "                try c.encode({prop}, forKey: .{prop})"
-                                )
-                                .unwrap();
+                            match &f.ty {
+                                TypeRef::Option(inner)
+                                    if matches!(inner.as_ref(), TypeRef::U64String) =>
+                                {
+                                    writeln!(
+                                        out,
+                                        "                try U64StringCodec.encodeIfPresent({prop}, to: &c, forKey: .{prop})"
+                                    )
+                                    .unwrap();
+                                }
+                                TypeRef::Option(_) => {
+                                    writeln!(
+                                        out,
+                                        "                try c.encodeIfPresent({prop}, forKey: .{prop})"
+                                    )
+                                    .unwrap();
+                                }
+                                TypeRef::U64String => {
+                                    writeln!(
+                                        out,
+                                        "                try U64StringCodec.encode({prop}, to: &c, forKey: .{prop})"
+                                    )
+                                    .unwrap();
+                                }
+                                _ => {
+                                    writeln!(
+                                        out,
+                                        "                try c.encode({prop}, forKey: .{prop})"
+                                    )
+                                    .unwrap();
+                                }
                             }
                         }
                     }
@@ -1601,6 +1814,12 @@ pub fn render_typescript(doc: &SchemaDocument) -> String {
  * Lossless decimal string encoding of a Rust `u64` peer ID (up to `u64::MAX`).
  */
 export type PeerIdString = string;
+
+/**
+ * Lossless canonical decimal string encoding of a Rust `u64` (`^(0|[1-9][0-9]*)$`, `0..=u64::MAX`).
+ * Matches `trove_ui::u64_decimal_serde` so values above `2^53` never truncate in JS `JSON.parse`.
+ */
+export type U64String = string;
 
 /**
  * Lossless `ItemPeerVersion` matching `trove_ui::item_version_serde`.
@@ -1659,8 +1878,8 @@ export interface ItemPeerVersion {{
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::ui::UiTaskRef;
     use crate::ui::session::{PendingWorkMetaWire, PendingWorkSnapshotWire, PendingWorkStatusWire};
+    use crate::ui::{UiDispatchDecision, UiSnapshotEnvelope, UiTaskRef};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
     use trove_core::ItemPeerVersion;
@@ -1999,10 +2218,43 @@ mod tests {
                 idempotent_reconcilable: true,
                 created_at_ms: 1,
                 status: JournalCommandStatus::Pending,
-                replay_intent: None,
             })
             .unwrap(),
         );
+        let max_u64 = u64::MAX;
+        let envelope_val = serde_json::to_value(UiSnapshotEnvelope {
+            instance_id: "inst-1".into(),
+            decision_json: None,
+            sequence: max_u64,
+            revision: (1u64 << 53) + 1,
+            view_revision: 1u64 << 53,
+            pending_revision: (1u64 << 53) - 1,
+            event_cursor: max_u64,
+            generation: max_u64,
+            json: "{}".into(),
+        })
+        .unwrap();
+        assert_struct_fields_match_json(&doc, "UiSnapshotEnvelope", &envelope_val);
+        assert_eq!(envelope_val["sequence"], serde_json::json!(max_u64.to_string()));
+        assert_eq!(
+            envelope_val["revision"],
+            serde_json::json!(((1u64 << 53) + 1).to_string())
+        );
+        assert!(envelope_val.get("decision_json").is_none());
+
+        let decision_val = serde_json::to_value(UiDispatchDecision {
+            admission: "applied".into(),
+            instance_id: "inst-1".into(),
+            sequence: max_u64,
+            revision: (1u64 << 53) + 1,
+            view_revision: 1u64 << 53,
+            pending_revision: 0,
+            event_cursor: max_u64,
+            facts_json: vec!["{\"kind\":\"noop\"}".into()],
+        })
+        .unwrap();
+        assert_struct_fields_match_json(&doc, "UiDispatchDecision", &decision_val);
+        assert_eq!(decision_val["sequence"], serde_json::json!(max_u64.to_string()));
         assert_struct_fields_match_json(
             &doc,
             "SaveAsCheckpointTicket",
@@ -2220,6 +2472,7 @@ mod tests {
                 cursor: 2,
                 entries: vec![PendingWorkMetaWire {
                     task: UiTaskRef {
+                        instance_id: "inst-1".into(),
                         session_id: "s".into(),
                         generation: 1,
                         task_id: 7,

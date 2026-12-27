@@ -65,7 +65,7 @@ impl TroveUiCoordinatorHandle {
     // A caller-supplied workspace name alone cannot establish fixture provenance.
     async fn check_smoke_fixture(&self) -> Result<(), UiFfiError> {
         self.check_smoke_scope()?;
-        super::smoke_action::fixture_works(&self.smoke_context().1.core_library).await?;
+        super::smoke_fixture::fixture_works(&self.smoke_context().1.core_library).await?;
         self.check_smoke_scope()
     }
 
@@ -179,7 +179,7 @@ mod tests {
         .await
         .unwrap();
         let app = TroveUiApp::from_library(library.clone(), "local".into(), None).unwrap();
-        let handle = app.open_coordinator(None, None).unwrap();
+        let handle = app.open_coordinator(None, None).await.unwrap();
         assert!(handle.start_ui_smoke_recording().await.is_err());
         trove_ui::smoke_fixture::seed(&handle.smoke_context().1.core_library)
             .await
@@ -189,8 +189,16 @@ mod tests {
         let bytes = handle.finish_ui_smoke_recording().await.unwrap();
         let replay = trove_ui::smoke_replay::verify_bundle(&bytes).unwrap();
         let report: serde_json::Value = serde_json::from_str(&replay).unwrap();
-        assert_eq!(report["consistency"], "M1Parallel");
-        assert_eq!(report["unrecorded"], serde_json::json!(["thumbnails"]));
+        assert_eq!(report["consistency"], "M2CausalClosed");
+        assert_eq!(report["unrecorded"], serde_json::json!([]));
+        assert!(
+            report["sessions"]
+                .as_array()
+                .is_some_and(|sessions| sessions
+                    .iter()
+                    .any(|s| s["kind"] == "thumbnails" && s["integrity_verified"] == true)),
+            "thumbnails session must be recorded and integrity-verified in RSB1 bundle: {report}"
+        );
         assert!(!handle.smoke_context().0.is_flight_recording_enabled());
         assert!(handle.finish_ui_smoke_recording().await.is_err());
         handle.start_ui_smoke_recording().await.unwrap();

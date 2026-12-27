@@ -8,12 +8,16 @@
 pub mod adjacent;
 pub mod coordinator;
 pub mod diagnostics;
+pub mod envelope;
 pub mod portable_management;
+pub mod publisher;
 pub use coordinator::TroveUiCoordinatorHandle;
 pub use diagnostics::{UiDiagnostics, UiMetric};
+pub use envelope::{UiDispatchDecision, UiHostTaskIdentity, UiSnapshotEnvelope};
 pub use portable_management::{TroveUiPortableManagement, UiManagementTransportCallback};
 // Generated Wasm hosts refer to the defining modules of exported records.
 pub mod receipts;
+pub mod registry;
 pub mod rows;
 pub use rows::{UiRowBatch, UiRowFrame, UiRowRun};
 pub mod save_as;
@@ -22,6 +26,8 @@ pub mod schema;
 mod session;
 #[cfg(feature = "ui-smoke")]
 mod smoke_action;
+#[cfg(feature = "ui-smoke")]
+mod smoke_fixture;
 #[cfg(feature = "ui-smoke")]
 mod smoke_recording;
 pub mod storage;
@@ -268,21 +274,6 @@ impl From<LibraryError> for UiFfiError {
     }
 }
 
-/// Monotonic snapshot envelope delivered synchronously via `snapshot()` / `dispatch_json()`
-/// and asynchronously via `states()`.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct UiSnapshotEnvelope {
-    /// Only attached to this caller's response. Streams never replay a past decision.
-    pub decision_json: Option<String>,
-    pub sequence: u64,
-    pub view_revision: u64,
-    pub pending_revision: u64,
-    pub event_cursor: u64,
-    pub revision: u64,
-    pub generation: u64,
-    pub json: String,
-}
-
 /// Identity captured when the action was presented. Missing IDs and bindings
 /// must match exactly. Versions and rating history belong to the live snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -307,40 +298,6 @@ impl UiRowActionTarget {
                 message: "The row target changed. Choose the action again.".into(),
             });
         }
-        Ok(())
-    }
-}
-
-impl UiSnapshotEnvelope {
-    fn respond<F: Serialize>(
-        &mut self,
-        decision: &rust_state::Decision<F>,
-    ) -> Result<(), UiFfiError> {
-        #[derive(Serialize)]
-        struct Ack<'a, F> {
-            admission: &'static str,
-            facts: &'a [F],
-            view_revision: u64,
-            pending_revision: u64,
-        }
-        use rust_state::Admission;
-        self.sequence = decision.sequence;
-        self.decision_json = Some(
-            serde_json::to_string(&Ack {
-                admission: match decision.admission {
-                    Admission::Applied => "applied",
-                    Admission::Stale => "stale",
-                    Admission::UnknownTask => "unknown_task",
-                    Admission::InvalidReply => "invalid_reply",
-                    Admission::TimeWentBack => "time_went_back",
-                    Admission::Busy => "busy",
-                },
-                facts: &decision.facts,
-                view_revision: decision.revision,
-                pending_revision: decision.pending_revision,
-            })
-            .map_err(UiFfiError::serialization)?,
-        );
         Ok(())
     }
 }
@@ -422,6 +379,7 @@ struct SyncWatermarkWire {
     node_id: String,
     workspace_id: String,
     epoch: String,
+    #[serde(with = "trove_ui::u64_decimal_serde")]
     change_head: u64,
     #[serde(with = "trove_ui::item_version_serde")]
     applied_version: ItemVersion,
@@ -505,7 +463,6 @@ enum ChildTag {
     Activity,
     Subscriptions,
     Routes,
-    Coordinator,
     PortableManagement,
 }
 
@@ -518,6 +475,22 @@ trait RetainedDrain: ClosableSession {
     fn is_terminal(&self) -> bool;
     fn acknowledge_cancelled_task(&self, domain: &str, task_id: u64) -> Result<bool, UiFfiError>;
     fn unsettled_claimed_summary(&self) -> Vec<(String, u64)>;
+}
+
+struct ClosingCoordinatorSession {
+    coord: Arc<TroveUiCoordinatorHandle>,
+    hook: registry::CoordinatorCloseHook<TroveUiCoordinatorHandle>,
+}
+
+impl ClosableSession for ClosingCoordinatorSession {
+    fn close_erased(&self) -> BoxFuture<'_, UiCloseReport> {
+        Box::pin(async move {
+            let _ = self.hook.register_closing();
+            let report = self.coord.close().await;
+            let _ = self.hook.mark_closed();
+            report
+        })
+    }
 }
 
 #[derive(Default)]
@@ -535,11 +508,11 @@ struct RegistryState {
     subscriptions: Vec<Weak<TroveUiSubscriptions>>,
     routes: Vec<Weak<TroveUiRoutes>>,
     portable_managements: Vec<Weak<TroveUiPortableManagement>>,
-    coordinators: Vec<Weak<TroveUiCoordinatorHandle>>,
 }
 
 struct ChildRegistry {
     state: Mutex<RegistryState>,
+    coordinator_roots: Arc<registry::CoordinatorRootRegistry<TroveUiCoordinatorHandle>>,
     factories_drained: Notify,
 }
 
@@ -565,6 +538,7 @@ impl ChildRegistry {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(RegistryState::default()),
+            coordinator_roots: Arc::new(registry::CoordinatorRootRegistry::new()),
             factories_drained: Notify::new(),
         })
     }
@@ -652,6 +626,17 @@ impl ChildRegistry {
             let erased: Arc<dyn ClosableSession> = drain.clone();
             push_unique_session(&mut out, erased);
         }
+        drop(state);
+        for (hook, coord) in self
+            .coordinator_roots
+            .take_closing_or_active_hooks_for_shutdown()
+        {
+            let erased: Arc<dyn ClosableSession> = Arc::new(ClosingCoordinatorSession {
+                coord,
+                hook,
+            });
+            push_unique_session(&mut out, erased);
+        }
         out
     }
 
@@ -699,6 +684,14 @@ impl ChildRegistry {
         }
         if let Some(ac) = state.action_center.as_ref().and_then(|weak| weak.upgrade()) {
             let erased: Arc<dyn ClosableSession> = ac;
+            push_unique_session(&mut out, erased);
+        }
+        drop(state);
+        for (hook, coord) in self.coordinator_roots.all_active_hooks() {
+            let erased: Arc<dyn ClosableSession> = Arc::new(ClosingCoordinatorSession {
+                coord,
+                hook,
+            });
             push_unique_session(&mut out, erased);
         }
         out
@@ -844,36 +837,73 @@ impl ChildRegistry {
         Ok(())
     }
 
-    fn try_register_coordinator(
+    fn begin_open_coordinator(
         &self,
-        coord: &Arc<TroveUiCoordinatorHandle>,
-    ) -> Result<(), UiFfiError> {
-        let erased: Arc<dyn ClosableSession> = coord.clone();
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        workspace_key: &str,
+    ) -> Result<registry::CoordinatorOpenGuard<TroveUiCoordinatorHandle>, UiFfiError> {
+        let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if state.closing {
-            state.closing_orphans.push(erased);
             return Err(UiFfiError::Closed);
         }
-        state
-            .children
-            .retain(|entry| entry.session.strong_count() > 0);
-        state.coordinators.retain(|w| w.strong_count() > 0);
-        state.children.push(ChildEntry {
-            tag: ChildTag::Coordinator,
-            session: Arc::downgrade(&erased),
-        });
-        state.coordinators.push(Arc::downgrade(coord));
-        Ok(())
+        self.coordinator_roots.begin_open(workspace_key)
+    }
+
+    fn activate_coordinator(
+        &self,
+        guard: registry::CoordinatorOpenGuard<TroveUiCoordinatorHandle>,
+        coord: &Arc<TroveUiCoordinatorHandle>,
+    ) -> Result<
+        registry::CoordinatorCloseHook<TroveUiCoordinatorHandle>,
+        (
+            registry::CoordinatorOpenGuard<TroveUiCoordinatorHandle>,
+            UiFfiError,
+        ),
+    > {
+        let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.closing {
+            return Err((guard, UiFfiError::Closed));
+        }
+        guard.activate(coord)
     }
 
     fn live_coordinators(&self) -> Vec<Arc<TroveUiCoordinatorHandle>> {
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        state.coordinators.retain(|w| w.strong_count() > 0);
-        state
-            .coordinators
-            .iter()
-            .filter_map(Weak::upgrade)
+        self.coordinator_roots
+            .all_active_hooks()
+            .into_iter()
+            .map(|(_, coord)| coord)
             .collect()
+    }
+
+    fn register_coordinator_closing(
+        &self,
+        workspace_key: &str,
+        instance_id: &str,
+    ) -> Result<(), UiFfiError> {
+        self.coordinator_roots
+            .register_closing(workspace_key, instance_id)
+    }
+
+    fn mark_coordinator_closed(
+        &self,
+        workspace_key: &str,
+        instance_id: &str,
+    ) -> Result<(), UiFfiError> {
+        self.coordinator_roots
+            .mark_closed(workspace_key, instance_id)
+    }
+
+    fn coordinator_root_phase(&self, workspace_key: &str) -> registry::CoordinatorRootPhase {
+        self.coordinator_roots.phase(workspace_key)
+    }
+
+    fn active_coordinator_hook(
+        &self,
+        workspace_key: &str,
+    ) -> Option<(
+        registry::CoordinatorCloseHook<TroveUiCoordinatorHandle>,
+        Arc<TroveUiCoordinatorHandle>,
+    )> {
+        self.coordinator_roots.active_hook(workspace_key)
     }
 
     fn unsettled_retained_tasks(&self) -> Vec<(String, u64)> {
@@ -2020,28 +2050,36 @@ impl AppJournalCommandStore {
             .clone()
     }
 
-    fn checkpoint_ordinary_pending(&self, entry: OrdinaryJournalEntry) -> Result<(), UiError> {
-        self.current_journal().record_ordinary_pending(entry)
+    async fn checkpoint_ordinary_pending(
+        &self,
+        entry: OrdinaryJournalEntry,
+    ) -> Result<(), UiError> {
+        let journal = self.current_journal();
+        journal.record_ordinary_pending(entry).await
     }
 
-    fn remove_ordinary_command(&self, command_id: &str) -> Result<usize, UiError> {
-        self.current_journal()
+    async fn remove_ordinary_command(&self, command_id: &str) -> Result<usize, UiError> {
+        let journal = self.current_journal();
+        journal
             .remove_ordinary_commands(&self.workspace_id, &[command_id.to_owned()])
+            .await
     }
 }
 
 impl CommandPersistenceStore for AppJournalCommandStore {
-    fn load_unresolved(&self) -> Result<Vec<trove_ui::PersistedPendingCommand>, UiError> {
+    fn load_unresolved(
+        &self,
+    ) -> rust_runtime::BoxFuture<'_, Result<Vec<trove_ui::PersistedPendingCommand>, UiError>> {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        store.load_unresolved()
+        Box::pin(async move { store.load_unresolved().await })
     }
 
-    fn save_unresolved(
-        &self,
-        commands: &[trove_ui::PersistedPendingCommand],
-    ) -> Result<(), UiError> {
+    fn save_unresolved<'a>(
+        &'a self,
+        commands: &'a [trove_ui::PersistedPendingCommand],
+    ) -> rust_runtime::BoxFuture<'a, Result<(), UiError>> {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        store.save_unresolved(commands)
+        Box::pin(async move { store.save_unresolved(commands).await })
     }
 }
 
@@ -2212,13 +2250,18 @@ async fn execute_action_work_with_journal_checkpoint(
     // P0-9: Durable pre-dispatch checkpointing BEFORE executing any mutation on `Library`.
     let checkpointed_command_id: Option<String> = match &work {
         ActionWork::ExecuteWorkRating { command_id, .. } => {
-            let checkpoint = action_snapshot()
-                .ok_or_else(|| UiError::new(UiErrorCode::Closed, "action center unavailable"))
-                .and_then(|snapshot| {
-                    store
-                        .current_journal()
+            let checkpoint = match action_snapshot() {
+                Some(snapshot) => {
+                    let journal = store.current_journal();
+                    journal
                         .checkpoint_rating(&store.workspace_id, &snapshot, &work)
-                });
+                        .await
+                }
+                None => Err(UiError::new(
+                    UiErrorCode::Closed,
+                    "action center unavailable",
+                )),
+            };
             if let Err(error) = checkpoint {
                 return ActionReply::Failed {
                     command_id: command_id.clone(),
@@ -2243,9 +2286,8 @@ async fn execute_action_work_with_journal_checkpoint(
                 idempotent_reconcilable: true,
                 created_at_ms: portable_unix_ms().unwrap_or(0),
                 status: JournalCommandStatus::Pending,
-                replay_intent: None,
             };
-            if let Err(error) = store.checkpoint_ordinary_pending(entry) {
+            if let Err(error) = store.checkpoint_ordinary_pending(entry).await {
                 return ActionReply::Failed {
                     command_id: command_id.clone(),
                     error,
@@ -2274,14 +2316,14 @@ async fn execute_action_work_with_journal_checkpoint(
             command_id,
             receipt,
         } => {
-            let _ = store.remove_ordinary_command(command_id);
+            let _ = store.remove_ordinary_command(command_id).await;
             coord.on_action_receipt(receipt, rating_work_id).await;
         }
         ActionReply::Reconciled {
             command_id,
             outcome: ReconcileOutcome::ConfirmedSucceeded { receipt },
         } => {
-            let _ = store.remove_ordinary_command(command_id);
+            let _ = store.remove_ordinary_command(command_id).await;
             coord.on_action_receipt(receipt, rating_work_id).await;
         }
         ActionReply::Failed { command_id, .. }
@@ -2291,7 +2333,7 @@ async fn execute_action_work_with_journal_checkpoint(
         } if checkpointed_command_id.as_deref() == Some(command_id.as_str())
             || matches!(reply, ActionReply::Reconciled { .. }) =>
         {
-            let _ = store.remove_ordinary_command(command_id);
+            let _ = store.remove_ordinary_command(command_id).await;
         }
         _ => {}
     }
@@ -2312,7 +2354,7 @@ pub struct TroveUiApp {
     closed: AtomicBool,
     registry: Arc<ChildRegistry>,
     coordinator: Arc<AppCoordinator>,
-    action_center_init: Mutex<()>,
+    action_center_init: tokio::sync::Mutex<()>,
     #[cfg(unix)]
     online_media: Arc<tokio::sync::Mutex<Option<Arc<crate::TroveMediaBrowser>>>>,
     retained_action_center: Arc<Mutex<Option<Arc<TroveUiActionCenter>>>>,
@@ -2466,7 +2508,7 @@ impl TroveUiApp {
             closed: AtomicBool::new(false),
             registry,
             coordinator,
-            action_center_init: Mutex::new(()),
+            action_center_init: tokio::sync::Mutex::new(()),
             #[cfg(unix)]
             online_media: Arc::default(),
             retained_action_center: Arc::new(Mutex::new(None)),
@@ -2871,12 +2913,9 @@ impl TroveUiApp {
     /// Return the single shared live `ActionCenter` for this `TroveUiApp`, backed by
     /// `trove_core::library::Library` and the configured `CommandPersistenceStore`
     /// (preventing multiple centers from clobbering each other's durable command store).
-    pub fn open_action_center(&self) -> Result<Arc<TroveUiActionCenter>, UiFfiError> {
+    pub async fn open_action_center(&self) -> Result<Arc<TroveUiActionCenter>, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
-        let _init_lock = self
-            .action_center_init
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let _init_lock = self.action_center_init.lock().await;
         {
             let state = self
                 .registry
@@ -2896,7 +2935,7 @@ impl TroveUiApp {
                 return Ok(existing);
             }
         }
-        let persisted = self.command_store.load_unresolved()?;
+        let persisted = self.command_store.load_unresolved().await?;
         let mut store = Store::new(ActionCenter::from_persisted(persisted));
         if self.coordinator.read_only_ceiling() {
             let _ = store.dispatch(Input::Send(ActionIntent::SetReadOnlyCeiling {
@@ -3635,12 +3674,19 @@ impl TroveUiApp {
     /// Open a unified Rust `TroveUiCoordinatorHandle` (Sinks 1–5, 8, 9a) built on R2
     /// `SessionGroup` + `CloseBarrier` + declarative `RouteTable` / `Bridge`, R3 thumbnail
     /// batching, and R4 debounce + out-of-lock `Calls` revocation.
-    pub fn open_coordinator(
+    ///
+    /// Enforces strict single-root ownership per workspace instance (`Idle -> Opening -> Active ->
+    /// Closing -> Closed`). Concurrent opens while `Opening`, `Active`, or `Closing` are rejected
+    /// with [`UiFfiError::FailedPrecondition`]; mid-init failures drain any partially initialized
+    /// resources before rolling back the slot.
+    pub async fn open_coordinator(
         &self,
         persisted_workspace_json: Option<String>,
         workspace_store_path: Option<String>,
     ) -> Result<Arc<TroveUiCoordinatorHandle>, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
+        let workspace_key = self.coordinator_workspace_key();
+        let open_guard = self.registry.begin_open_coordinator(&workspace_key)?;
         if let Some(path) = &workspace_store_path
             && (path.trim().is_empty() || path.contains('\0'))
         {
@@ -3669,9 +3715,18 @@ impl TroveUiApp {
             ws_store,
             workspace_store_path,
             initial_workspace,
-        )?;
-        self.registry.try_register_coordinator(&handle)?;
-        Ok(handle)
+        )
+        .await?;
+        match self.registry.activate_coordinator(open_guard, &handle) {
+            Ok(_close_hook) => Ok(handle),
+            Err((open_guard, err)) => {
+                // Drain all partially initialized engines/stores/tasks BEFORE releasing the
+                // `Opening` reservation so a subsequent open observes zero leaked resources.
+                let _ = handle.close().await;
+                open_guard.rollback();
+                Err(err)
+            }
+        }
     }
 
     /// Open a portable management business core in R3 Host-Claim mode (Native + WASM, Sink 10b).
@@ -3853,7 +3908,7 @@ impl TroveUiApp {
     }
 
     /// Load normalized `ListColumnPreferences` JSON via Rust's unified storage port (Sink 9b).
-    pub fn load_list_column_preferences_json(
+    pub async fn load_list_column_preferences_json(
         &self,
         view_key: String,
     ) -> Result<Option<String>, UiFfiError> {
@@ -3862,11 +3917,11 @@ impl TroveUiApp {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        storage::load_column_preferences_from_journal(&journal, &view_key)
+        storage::load_column_preferences_from_journal(&journal, &view_key).await
     }
 
     /// Validate and save `ListColumnPreferences` JSON via Rust's unified storage port (Sink 9b).
-    pub fn save_list_column_preferences_json(
+    pub async fn save_list_column_preferences_json(
         &self,
         view_key: String,
         prefs_json: String,
@@ -3876,7 +3931,7 @@ impl TroveUiApp {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        storage::save_column_preferences_to_journal(&journal, &view_key, &prefs_json)
+        storage::save_column_preferences_to_journal(&journal, &view_key, &prefs_json).await
     }
 
     /// Open a `ConnectionSession` wired to live route/readiness verification and real CRDT
@@ -4700,6 +4755,7 @@ impl TroveUiApp {
                 .map_err(UiFfiError::serialization)?;
             let snapshot_json = mgmt.dispatch_activity_json(intent_json).await?;
             return Ok(UiSnapshotEnvelope {
+                instance_id: mgmt.instance_id().to_owned(),
                 decision_json: None,
                 sequence: 0,
                 view_revision: 0,
@@ -4765,7 +4821,7 @@ impl TroveUiApp {
         payload_json: Option<String>,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
-        let ac = self.open_action_center()?;
+        let ac = self.open_action_center().await?;
         ac.dispatch_view_row_action(view, target, action_key, command_id, payload_json)
             .await
     }
@@ -4820,6 +4876,7 @@ impl TroveUiApp {
         #[derive(Serialize)]
         struct UnsettledTaskWire {
             domain: String,
+            #[serde(with = "trove_ui::u64_decimal_serde")]
             task_id: u64,
         }
         let items: Vec<UnsettledTaskWire> = self
@@ -4935,6 +4992,45 @@ impl TroveUiApp {
                 });
             }
         }
+    }
+}
+
+/// Pure-Rust single-root coordinator lifecycle hooks and inspection helpers (non-UniFFI).
+impl TroveUiApp {
+    /// Return the stable workspace-instance key governing this app's single coordinator root slot.
+    pub fn coordinator_workspace_key(&self) -> String {
+        format!(
+            "{}:{}",
+            self.coordinator.library_identity, self.coordinator.workspace_id
+        )
+    }
+
+    /// Inspect the current factory root state machine phase for this app's workspace instance.
+    pub fn coordinator_root_phase(&self) -> registry::CoordinatorRootPhase {
+        self.registry
+            .coordinator_root_phase(&self.coordinator_workspace_key())
+    }
+
+    /// Expose the root registry's `register_closing` hook for `TroveUiCoordinatorHandle::close()`.
+    pub fn register_coordinator_closing(&self, instance_id: &str) -> Result<(), UiFfiError> {
+        self.registry
+            .register_coordinator_closing(&self.coordinator_workspace_key(), instance_id)
+    }
+
+    /// Expose the root registry's `mark_closed` hook for `TroveUiCoordinatorHandle::close()`.
+    pub fn mark_coordinator_closed(&self, instance_id: &str) -> Result<(), UiFfiError> {
+        self.registry
+            .mark_coordinator_closed(&self.coordinator_workspace_key(), instance_id)
+    }
+
+    /// Drive the active coordinator root through `Active -> Closing -> CloseBarrier -> Closed`.
+    pub async fn close_active_coordinator(&self) -> Option<UiCloseReport> {
+        let workspace_key = self.coordinator_workspace_key();
+        let (hook, coord) = self.registry.active_coordinator_hook(&workspace_key)?;
+        let _ = hook.register_closing();
+        let report = coord.close().await;
+        let _ = hook.mark_closed();
+        Some(report)
     }
 }
 
@@ -7115,6 +7211,7 @@ impl Drop for TroveUiMediaStage {
 #[derive(Serialize)]
 struct JsonMediaStageSnapshot<'a> {
     pane_id: &'a str,
+    #[serde(with = "trove_ui::u64_decimal_serde")]
     media_generation: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_target: Option<&'a MediaOpenTarget>,
@@ -7127,6 +7224,7 @@ struct JsonMediaStageSnapshot<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     restore_pending_position_ms: Option<u64>,
     position_is_explicit: bool,
+    #[serde(with = "trove_ui::u64_decimal_serde")]
     explicit_seek_epoch: u64,
     first_frame_rendered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7135,6 +7233,7 @@ struct JsonMediaStageSnapshot<'a> {
     user_muted: bool,
     audio_owner: bool,
     effective_muted: bool,
+    #[serde(with = "trove_ui::u64_decimal_serde::option")]
     last_rendered_frame_generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     boundary_notice: Option<BoundaryNotice>,
@@ -7142,7 +7241,10 @@ struct JsonMediaStageSnapshot<'a> {
     has_next_page: bool,
     loading_boundary: bool,
     close_phase: &'a MediaStageClosePhase,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        with = "trove_ui::u64_decimal_serde::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     active_media_generation: Option<u64>,
     pending_work: Vec<PendingWorkDirective<&'a MediaStageWork>>,
 }
@@ -7318,6 +7420,7 @@ impl Drop for TroveUiThumbnails {
 #[derive(Serialize)]
 struct JsonThumbnailWindowSnapshot<'a> {
     viewport_id: &'a str,
+    #[serde(with = "trove_ui::u64_decimal_serde")]
     generation: u64,
     budget: &'a ResourceBudget,
     active_players: usize,
@@ -8226,6 +8329,7 @@ enum HostWorkState {
 
 #[derive(Clone, Debug, Serialize)]
 struct RedactedPendingWorkEntry {
+    #[serde(with = "trove_ui::u64_decimal_serde")]
     task_id: u64,
     state: HostWorkState,
     is_write: bool,
@@ -8235,6 +8339,7 @@ struct RedactedPendingWorkEntry {
 
 #[derive(Serialize)]
 struct ClaimedWorkDirective<W> {
+    #[serde(with = "trove_ui::u64_decimal_serde")]
     task_id: u64,
     work: W,
 }
@@ -8328,7 +8433,7 @@ impl<M: Clone, E: Clone> R3PrivateMeta<M, E> {
                         cursor: 0,
                         kind: format!("work.{tag}"),
                         json: serde_json::json!({
-                            "task_id": meta.task.id,
+                            "task_id": trove_ui::u64_decimal_serde::format_canonical_u64(meta.task.id),
                             "work": summary,
                         })
                         .to_string(),
@@ -8341,7 +8446,7 @@ impl<M: Clone, E: Clone> R3PrivateMeta<M, E> {
                         cursor: 0,
                         kind: "work.cancel_task".into(),
                         json: serde_json::json!({
-                            "task_id": meta.task.id,
+                            "task_id": trove_ui::u64_decimal_serde::format_canonical_u64(meta.task.id),
                             "reason": "cancelled",
                         })
                         .to_string(),
@@ -8492,7 +8597,7 @@ where
                     cursor: 0,
                     kind: "work.cancel_task".into(),
                     json: serde_json::json!({
-                        "task_id": meta.task.id,
+                        "task_id": trove_ui::u64_decimal_serde::format_canonical_u64(meta.task.id),
                         "reason": "session_closing",
                     })
                     .to_string(),
@@ -8627,7 +8732,7 @@ where
                     cursor: 0,
                     kind: "work.cancel_task".into(),
                     json: serde_json::json!({
-                        "task_id": meta.task.id,
+                        "task_id": trove_ui::u64_decimal_serde::format_canonical_u64(meta.task.id),
                         "reason": "session_dropped",
                     })
                     .to_string(),
@@ -9385,7 +9490,7 @@ impl TroveUiSubscriptions {
                                 cursor: 0,
                                 kind: "work.cancel_task".into(),
                                 json: serde_json::json!({
-                                    "task_id": meta.task.id,
+                                    "task_id": trove_ui::u64_decimal_serde::format_canonical_u64(meta.task.id),
                                     "reason": reason,
                                 })
                                 .to_string(),
@@ -9410,7 +9515,7 @@ impl TroveUiSubscriptions {
                                     cursor: 0,
                                     kind: "work.in_flight_irreversible".into(),
                                     json: serde_json::json!({
-                                        "task_id": meta.task.id,
+                                        "task_id": trove_ui::u64_decimal_serde::format_canonical_u64(meta.task.id),
                                         "reason": reason,
                                     })
                                     .to_string(),
@@ -9422,7 +9527,7 @@ impl TroveUiSubscriptions {
                                 cursor: 0,
                                 kind: "work.cancel_task".into(),
                                 json: serde_json::json!({
-                                    "task_id": meta.task.id,
+                                    "task_id": trove_ui::u64_decimal_serde::format_canonical_u64(meta.task.id),
                                     "reason": reason,
                                 })
                                 .to_string(),
@@ -10231,7 +10336,7 @@ impl TroveUiRoutes {
                                 cursor: 0,
                                 kind: "work.cancel_task".into(),
                                 json: serde_json::json!({
-                                    "task_id": meta.task.id,
+                                    "task_id": trove_ui::u64_decimal_serde::format_canonical_u64(meta.task.id),
                                     "reason": reason,
                                 })
                                 .to_string(),
@@ -10256,7 +10361,7 @@ impl TroveUiRoutes {
                                     cursor: 0,
                                     kind: "work.in_flight_irreversible".into(),
                                     json: serde_json::json!({
-                                        "task_id": meta.task.id,
+                                        "task_id": trove_ui::u64_decimal_serde::format_canonical_u64(meta.task.id),
                                         "reason": reason,
                                     })
                                     .to_string(),
@@ -10268,7 +10373,7 @@ impl TroveUiRoutes {
                                 cursor: 0,
                                 kind: "work.cancel_task".into(),
                                 json: serde_json::json!({
-                                    "task_id": meta.task.id,
+                                    "task_id": trove_ui::u64_decimal_serde::format_canonical_u64(meta.task.id),
                                     "reason": reason,
                                 })
                                 .to_string(),
@@ -10760,6 +10865,7 @@ mod unit_tests {
         store
             .current_journal()
             .checkpoint_rating(&store.workspace_id, &tx.view, work)
+            .await
             .unwrap();
 
         // Commit once, then lose the reply before the FFI driver can settle the journal.
@@ -10769,7 +10875,7 @@ mod unit_tests {
             panic!("expected a committed rating");
         };
         let mut restored = Store::new(ActionCenter::from_persisted(
-            store.load_unresolved().unwrap(),
+            store.load_unresolved().await.unwrap(),
         ));
         let lookup = restored.send(ActionIntent::ReconcilePending);
         let [
@@ -10800,7 +10906,7 @@ mod unit_tests {
         assert_eq!(recovered.command_id, original);
         assert_eq!(recovered.new_rating100, Some(80));
         assert_eq!(recovered.confirmed_version, receipt.confirmed_version);
-        assert!(store.load_unresolved().unwrap().is_empty());
+        assert!(store.load_unresolved().await.unwrap().is_empty());
         assert!(app.close().await.clean);
         assert_eq!(lib.close().await.first_error, None);
     }
@@ -11000,6 +11106,7 @@ mod unit_tests {
         let json = serialize_activity_snapshot(
             &out.view,
             Directives {
+                instance_id: "test-session",
                 session: "test-session",
                 pending: &pending,
             },
@@ -11119,7 +11226,10 @@ mod unit_tests {
         assert_eq!(sub_claimed.len(), 1);
         assert_eq!(sub_claimed[0]["work"]["kind"], "list_provider_groups");
         assert_eq!(subs.take_pending_work_json().await.unwrap(), "[]");
-        let sub_load_task_id = sub_claimed[0]["task_id"].as_u64().unwrap();
+        let sub_load_task_id = trove_ui::u64_decimal_serde::parse_canonical_u64(
+            sub_claimed[0]["task_id"].as_str().unwrap(),
+        )
+        .unwrap();
 
         let sub_work_fact = sub_facts.next().await.expect("work fact").expect("fact ok");
         assert_eq!(sub_work_fact.kind, "work.list_provider_groups");
@@ -11172,7 +11282,10 @@ mod unit_tests {
             serde_json::from_str(&routes.take_pending_work_json().await.unwrap()).unwrap();
         assert_eq!(route_claimed.len(), 1);
         assert_eq!(route_claimed[0]["work"]["kind"], "list_routes");
-        let route_load_task_id = route_claimed[0]["task_id"].as_u64().unwrap();
+        let route_load_task_id = trove_ui::u64_decimal_serde::parse_canonical_u64(
+            route_claimed[0]["task_id"].as_str().unwrap(),
+        )
+        .unwrap();
 
         let route_work_fact = route_facts
             .next()
@@ -11211,7 +11324,7 @@ mod unit_tests {
             .expect("complete RoutesLoaded");
         assert_eq!(routes_loaded.generation, 7);
         let routes_snap1: serde_json::Value = serde_json::from_str(&routes_loaded.json).unwrap();
-        assert_eq!(routes_snap1["catalog"]["generation"], 7);
+        assert_eq!(routes_snap1["catalog"]["generation"], "7");
         assert_eq!(routes.pending_work_json().unwrap(), "[]");
 
         // 3. Grant management authorization -> live `Some(true)` sessions promote to `can_manage == true`,
@@ -11254,12 +11367,18 @@ mod unit_tests {
             serde_json::from_str(&routes.pending_work_json().unwrap()).unwrap();
         assert_eq!(route_mut_pending.len(), 1);
         assert_eq!(route_mut_pending[0]["work"]["kind"], "enable_node");
-        let enable_task_id = route_mut_pending[0]["task_id"].as_u64().unwrap();
+        let enable_task_id = trove_ui::u64_decimal_serde::parse_canonical_u64(
+            route_mut_pending[0]["task_id"].as_str().unwrap(),
+        )
+        .unwrap();
         let claimed_enable: Vec<serde_json::Value> =
             serde_json::from_str(&routes.take_pending_work_json().await.unwrap()).unwrap();
         assert_eq!(claimed_enable.len(), 1);
         assert_eq!(
-            claimed_enable[0]["task_id"].as_u64().unwrap(),
+            trove_ui::u64_decimal_serde::parse_canonical_u64(
+                claimed_enable[0]["task_id"].as_str().unwrap()
+            )
+            .unwrap(),
             enable_task_id
         );
 
@@ -11468,7 +11587,7 @@ mod unit_tests {
             while let Some(item) = states.next().await {
                 let env = item.expect("stage state");
                 let val: serde_json::Value = serde_json::from_str(&env.json).unwrap();
-                if val["active_media_generation"].as_u64().is_some()
+                if val["active_media_generation"].as_str().is_some()
                     && let Some(media) = stage.active_media()
                 {
                     return media;
@@ -11499,9 +11618,16 @@ mod unit_tests {
                 let pending: Vec<serde_json::Value> = serde_json::from_str(&pending_raw).unwrap();
                 for item in pending {
                     let task = UiTaskRef {
+                        instance_id: item["instance_id"].as_str().unwrap().to_owned(),
                         session_id: item["session_id"].as_str().unwrap().to_owned(),
-                        generation: item["generation"].as_u64().unwrap(),
-                        task_id: item["task_id"].as_u64().unwrap(),
+                        generation: trove_ui::u64_decimal_serde::parse_canonical_u64(
+                            item["generation"].as_str().unwrap(),
+                        )
+                        .unwrap(),
+                        task_id: trove_ui::u64_decimal_serde::parse_canonical_u64(
+                            item["task_id"].as_str().unwrap(),
+                        )
+                        .unwrap(),
                     };
                     let kind = item["work"]["kind"].as_str().unwrap_or_default();
                     let reply = match kind {
@@ -11679,7 +11805,10 @@ mod unit_tests {
 
         // Complete both tasks and verify clean close.
         for item in claimed {
-            let tid = item["task_id"].as_u64().unwrap();
+            let tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
+                item["task_id"].as_str().unwrap(),
+            )
+            .unwrap();
             let sub_id = item["work"]["subscription_id"].as_str().unwrap().to_owned();
             routes
                 .complete_work_json(
@@ -11811,7 +11940,10 @@ mod unit_tests {
             .expect("LoadProviderGroups");
         let claimed_load: Vec<serde_json::Value> =
             serde_json::from_str(&subs_a.take_pending_work_json().await.unwrap()).unwrap();
-        let load_tid = claimed_load[0]["task_id"].as_u64().unwrap();
+        let load_tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
+            claimed_load[0]["task_id"].as_str().unwrap(),
+        )
+        .unwrap();
         assert!(matches!(
             subs_a
                 .complete_work_json(
@@ -11939,10 +12071,12 @@ mod unit_tests {
         .expect("enqueue ToggleEnabled");
         let sub_enq_fact = sub_facts.next().await.unwrap().unwrap();
         assert_eq!(sub_enq_fact.kind, "work.set_subscription_enabled");
-        let sub_q_tid =
+        let sub_q_tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
             serde_json::from_str::<serde_json::Value>(&sub_enq_fact.json).unwrap()["task_id"]
-                .as_u64()
-                .unwrap();
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
 
         routes
             .dispatch_json(
@@ -11958,10 +12092,12 @@ mod unit_tests {
             .expect("enqueue SubscribeRouteFeed");
         let route_enq_fact = route_facts.next().await.unwrap().unwrap();
         assert_eq!(route_enq_fact.kind, "work.subscribe_feed");
-        let route_q_tid = serde_json::from_str::<serde_json::Value>(&route_enq_fact.json).unwrap()
-            ["task_id"]
-            .as_u64()
-            .unwrap();
+        let route_q_tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
+            serde_json::from_str::<serde_json::Value>(&route_enq_fact.json).unwrap()["task_id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
 
         // Enable read-only ceiling BEFORE host claims either write task!
         app.set_read_only_ceiling(true)
@@ -11978,14 +12114,14 @@ mod unit_tests {
         assert_eq!(sub_cancel_fact.kind, "work.cancel_task");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&sub_cancel_fact.json).unwrap()["task_id"],
-            sub_q_tid
+            sub_q_tid.to_string()
         );
 
         let route_cancel_fact = route_facts.next().await.unwrap().unwrap();
         assert_eq!(route_cancel_fact.kind, "work.cancel_task");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&route_cancel_fact.json).unwrap()["task_id"],
-            route_q_tid
+            route_q_tid.to_string()
         );
 
         // 2. Claimed irreversible writes are explicitly tracked as `in_flight_irreversible` on
@@ -12016,7 +12152,10 @@ mod unit_tests {
         let claimed_stuck: Vec<serde_json::Value> =
             serde_json::from_str(&routes_stuck.take_pending_work_json().await.unwrap()).unwrap();
         assert_eq!(claimed_stuck.len(), 1);
-        let stuck_tid = claimed_stuck[0]["task_id"].as_u64().unwrap();
+        let stuck_tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
+            claimed_stuck[0]["task_id"].as_str().unwrap(),
+        )
+        .unwrap();
 
         // Trigger read-only ceiling while claimed write is in-flight -> tracked as `in_flight_irreversible`!
         app.set_read_only_ceiling(true)
@@ -12026,7 +12165,7 @@ mod unit_tests {
         assert_eq!(irrev_fact.kind, "work.in_flight_irreversible");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&irrev_fact.json).unwrap()["task_id"],
-            stuck_tid
+            stuck_tid.to_string()
         );
         let stuck_pending: Vec<serde_json::Value> =
             serde_json::from_str(&routes_stuck.pending_work_json().unwrap()).unwrap();
@@ -12047,7 +12186,7 @@ mod unit_tests {
                     let ev = ev.expect("facts stream open").expect("fact ok");
                     if ev.kind == "work.cancel_task"
                         && serde_json::from_str::<serde_json::Value>(&ev.json).unwrap()["task_id"]
-                            == stuck_tid
+                            == stuck_tid.to_string()
                     {
                         saw_stuck_cancel = true;
                     }
@@ -12096,7 +12235,10 @@ mod unit_tests {
         let _ = clean_route_facts.next().await.unwrap().unwrap();
         let claimed_clean: Vec<serde_json::Value> =
             serde_json::from_str(&routes_clean.take_pending_work_json().await.unwrap()).unwrap();
-        let clean_tid = claimed_clean[0]["task_id"].as_u64().unwrap();
+        let clean_tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
+            claimed_clean[0]["task_id"].as_str().unwrap(),
+        )
+        .unwrap();
 
         routes_clean.begin_close().await.expect("begin_close");
         let mut saw_write_cancel = false;
@@ -12104,7 +12246,7 @@ mod unit_tests {
             let ev = clean_route_facts.next().await.unwrap().unwrap();
             if ev.kind == "work.cancel_task"
                 && serde_json::from_str::<serde_json::Value>(&ev.json).unwrap()["task_id"]
-                    == clean_tid
+                    == clean_tid.to_string()
             {
                 saw_write_cancel = true;
             }
@@ -12149,7 +12291,10 @@ mod unit_tests {
         let _ = clean_sub_facts.next().await.unwrap().unwrap();
         let claimed_sub: Vec<serde_json::Value> =
             serde_json::from_str(&subs_clean.take_pending_work_json().await.unwrap()).unwrap();
-        let sub_clean_tid = claimed_sub[0]["task_id"].as_u64().unwrap();
+        let sub_clean_tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
+            claimed_sub[0]["task_id"].as_str().unwrap(),
+        )
+        .unwrap();
 
         subs_clean.begin_close().await.expect("subs begin_close");
         let mut saw_sub_cancel = false;
@@ -12157,7 +12302,7 @@ mod unit_tests {
             let ev = clean_sub_facts.next().await.unwrap().unwrap();
             if ev.kind == "work.cancel_task"
                 && serde_json::from_str::<serde_json::Value>(&ev.json).unwrap()["task_id"]
-                    == sub_clean_tid
+                    == sub_clean_tid.to_string()
             {
                 saw_sub_cancel = true;
             }
@@ -12233,7 +12378,10 @@ mod unit_tests {
             )
             .await
             .expect("open_view");
-        let ac = app.open_action_center().expect("open_action_center");
+        let ac = app
+            .open_action_center()
+            .await
+            .expect("open_action_center");
         let activity = app.open_activity(None, Some(true)).expect("open_activity");
         let conn = app.open_connection().expect("open_connection");
 
@@ -12445,7 +12593,10 @@ mod unit_tests {
             .expect("LoadRoutes");
         let queued_routes: Vec<serde_json::Value> =
             serde_json::from_str(&routes.pending_work_json().unwrap()).unwrap();
-        let queued_tid = queued_routes[0]["task_id"].as_u64().unwrap();
+        let queued_tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
+            queued_routes[0]["task_id"].as_str().unwrap(),
+        )
+        .unwrap();
         assert!(matches!(
             routes
                 .complete_work_json(
@@ -12562,7 +12713,10 @@ mod unit_tests {
             .expect("LoadProviderGroups");
         let claimed_groups: Vec<serde_json::Value> =
             serde_json::from_str(&subs_with_clock.take_pending_work_json().await.unwrap()).unwrap();
-        let groups_tid = claimed_groups[0]["task_id"].as_u64().unwrap();
+        let groups_tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
+            claimed_groups[0]["task_id"].as_str().unwrap(),
+        )
+        .unwrap();
         subs_with_clock
             .complete_work_json(
                 groups_tid,
@@ -12610,7 +12764,10 @@ mod unit_tests {
             .expect("RequestPaidSyncPreview");
         let claimed_prev: Vec<serde_json::Value> =
             serde_json::from_str(&subs_with_clock.take_pending_work_json().await.unwrap()).unwrap();
-        let prev_tid = claimed_prev[0]["task_id"].as_u64().unwrap();
+        let prev_tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
+            claimed_prev[0]["task_id"].as_str().unwrap(),
+        )
+        .unwrap();
         subs_with_clock
             .complete_work_json(
                 prev_tid,
@@ -12902,9 +13059,11 @@ mod unit_tests {
             "view:recent_imports".into(),
             serde_json::to_string(&prefs).unwrap(),
         )
+        .await
         .expect("save column prefs");
         let loaded_prefs_json = app
             .load_list_column_preferences_json("view:recent_imports".into())
+            .await
             .expect("load column prefs")
             .expect("some prefs");
         let loaded_prefs: ListColumnPreferences = serde_json::from_str(&loaded_prefs_json).unwrap();
@@ -12933,23 +13092,27 @@ mod unit_tests {
             idempotent_reconcilable: true,
             created_at_ms: 1000,
             status: JournalCommandStatus::Pending,
-            replay_intent: None,
         };
         journal
             .record_ordinary_pending_json(serde_json::to_string(&ordinary_entry).unwrap())
+            .await
             .expect("record ordinary pending");
         assert!(matches!(
-            journal.record_ordinary_pending_json(serde_json::to_string(&ordinary_entry).unwrap()),
+            journal
+                .record_ordinary_pending_json(serde_json::to_string(&ordinary_entry).unwrap())
+                .await,
             Err(UiFfiError::Conflict { .. })
         ));
         let unknown_json = journal
             .mark_all_ordinary_unknown_json("ws-w3a".into())
+            .await
             .expect("mark unknown");
         assert!(unknown_json.contains("unknown_awaiting_reconcile"));
         assert!(unknown_json.contains(&u64::MAX.to_string()));
         assert_eq!(
             journal
                 .remove_ordinary_commands("ws-w3a".into(), vec!["cmd-rate-99".into()])
+                .await
                 .expect("remove ordinary"),
             1
         );
@@ -12978,12 +13141,15 @@ mod unit_tests {
                 serde_json::to_string(&save_key).unwrap(),
                 serde_json::to_string(&save_cmd).unwrap(),
             )
+            .await
             .expect("prepare save-as checkpoint");
         journal
             .commit_save_as_checkpoint_json(ticket_json)
+            .await
             .expect("commit save-as checkpoint");
         let recovered = journal
             .find_save_as_by_command_id_json("lib-w3a".into(), "cmd-save-as-77".into())
+            .await
             .expect("find save-as")
             .expect("recovered entry");
         assert!(recovered.contains("cmd-save-as-77"));
@@ -12995,11 +13161,15 @@ mod unit_tests {
                     Some("view-orig".into()),
                     "cmd-save-as-77".into()
                 )
+                .await
                 .expect("settle save-as")
         );
 
         // 2. TroveUiCoordinatorHandle (Sinks 1–5, 8, 9a + R2 CloseBarrier + R3 thumbnails)
-        let coord = app.open_coordinator(None, None).expect("open_coordinator");
+        let coord = app
+            .open_coordinator(None, None)
+            .await
+            .expect("open_coordinator");
         let reconcile_json = coord.reconcile_panes_json().await.expect("reconcile_panes");
         let reconcile_val: serde_json::Value = serde_json::from_str(&reconcile_json).unwrap();
         assert!(
@@ -13060,7 +13230,10 @@ mod unit_tests {
             .expect("claim routes");
         assert!(claimed_routes.contains("pm-secret"));
         let claimed_arr: Vec<serde_json::Value> = serde_json::from_str(&claimed_routes).unwrap();
-        let tid = claimed_arr[0]["task_id"].as_u64().unwrap();
+        let tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
+            claimed_arr[0]["task_id"].as_str().unwrap(),
+        )
+        .unwrap();
         pm_claim
             .complete_work_json(
                 "routes".into(),
@@ -13120,9 +13293,16 @@ mod unit_tests {
             serde_json::from_str(&thumbs.pending_work_json().unwrap()).unwrap();
         assert_eq!(pending_t.len(), 1);
         let task_ref = UiTaskRef {
+            instance_id: pending_t[0]["instance_id"].as_str().unwrap().into(),
             session_id: pending_t[0]["session_id"].as_str().unwrap().into(),
-            generation: pending_t[0]["generation"].as_u64().unwrap(),
-            task_id: pending_t[0]["task_id"].as_u64().unwrap(),
+            generation: trove_ui::u64_decimal_serde::parse_canonical_u64(
+                pending_t[0]["generation"].as_str().unwrap(),
+            )
+            .unwrap(),
+            task_id: trove_ui::u64_decimal_serde::parse_canonical_u64(
+                pending_t[0]["task_id"].as_str().unwrap(),
+            )
+            .unwrap(),
         };
         let auto_res = thumbs
             .complete_and_acknowledge_work_json(
@@ -13164,9 +13344,16 @@ mod unit_tests {
             serde_json::from_str(&thumbs.pending_work_json().unwrap()).unwrap();
         assert_eq!(pending_rel.len(), 1);
         let rel_task = UiTaskRef {
+            instance_id: pending_rel[0]["instance_id"].as_str().unwrap().into(),
             session_id: pending_rel[0]["session_id"].as_str().unwrap().into(),
-            generation: pending_rel[0]["generation"].as_u64().unwrap(),
-            task_id: pending_rel[0]["task_id"].as_u64().unwrap(),
+            generation: trove_ui::u64_decimal_serde::parse_canonical_u64(
+                pending_rel[0]["generation"].as_str().unwrap(),
+            )
+            .unwrap(),
+            task_id: trove_ui::u64_decimal_serde::parse_canonical_u64(
+                pending_rel[0]["task_id"].as_str().unwrap(),
+            )
+            .unwrap(),
         };
         let lease_res = thumbs
             .complete_and_acknowledge_work_json(
@@ -13258,11 +13445,14 @@ mod unit_tests {
         let restored_val: serde_json::Value = serde_json::from_str(&restored_env.json).unwrap();
         assert_eq!(restored_val["target_position_ms"], 42_000);
         assert_eq!(restored_val["restore_pending_position_ms"], 42_000);
-        assert_eq!(restored_val["explicit_seek_epoch"], 0);
+        assert_eq!(restored_val["explicit_seek_epoch"], "0");
         assert_eq!(restored_val["first_frame_rendered"], false);
         assert_eq!(restored_val["audio_owner"], true);
         assert_eq!(restored_val["effective_muted"], false);
-        let media_gen = restored_val["media_generation"].as_u64().unwrap();
+        let media_gen = trove_ui::u64_decimal_serde::parse_canonical_u64(
+            restored_val["media_generation"].as_str().unwrap(),
+        )
+        .unwrap();
 
         let ff_env = stage
             .dispatch_json(
@@ -13297,7 +13487,13 @@ mod unit_tests {
         let seek_val: serde_json::Value = serde_json::from_str(&seek_env.json).unwrap();
         assert_eq!(seek_val["target_position_ms"], 0);
         assert!(seek_val["restore_pending_position_ms"].is_null());
-        assert!(seek_val["explicit_seek_epoch"].as_u64().unwrap() >= 1);
+        assert!(
+            trove_ui::u64_decimal_serde::parse_canonical_u64(
+                seek_val["explicit_seek_epoch"].as_str().unwrap()
+            )
+            .unwrap()
+                >= 1
+        );
 
         // Verify standalone snapshot JSON parses cleanly into canonical `MediaStageSnapshot`
         // once the host-directive envelope field `pending_work` is stripped.
@@ -13324,9 +13520,16 @@ mod unit_tests {
                 if let Some(arr) = val["pending_work"].as_array() {
                     for item in arr {
                         let task = UiTaskRef {
+                            instance_id: item["instance_id"].as_str().unwrap().into(),
                             session_id: item["session_id"].as_str().unwrap().into(),
-                            generation: item["generation"].as_u64().unwrap(),
-                            task_id: item["task_id"].as_u64().unwrap(),
+                            generation: trove_ui::u64_decimal_serde::parse_canonical_u64(
+                                item["generation"].as_str().unwrap(),
+                            )
+                            .unwrap(),
+                            task_id: trove_ui::u64_decimal_serde::parse_canonical_u64(
+                                item["task_id"].as_str().unwrap(),
+                            )
+                            .unwrap(),
                         };
                         let reply = match item["work"]["kind"].as_str() {
                             Some("stop_audio") => {
@@ -13380,14 +13583,24 @@ mod unit_tests {
         .expect("init local lib");
         let app = TroveUiApp::from_library(lib.clone(), "node-coord-media".into(), None)
             .expect("from_library");
-        let coord = app.open_coordinator(None, None).expect("open_coordinator");
+        let coord = app
+            .open_coordinator(None, None)
+            .await
+            .expect("open_coordinator");
         let _ = coord
             .reconcile_panes_json()
             .await
             .expect("initial reconcile");
 
-        let ws_before: WorkspaceSnapshot =
-            serde_json::from_str(&coord.workspace_snapshot_json().expect("ws snap")).unwrap();
+        let parse_ws_projection = |raw: &str| -> WorkspaceSnapshot {
+            let mut val: serde_json::Value = serde_json::from_str(raw).unwrap();
+            if let Some(obj) = val.as_object_mut() {
+                obj.remove("pending_work");
+            }
+            serde_json::from_value(val).unwrap()
+        };
+        let ws_before =
+            parse_ws_projection(&coord.workspace_snapshot_json().expect("ws snap"));
         let tab_id = ws_before.active_tab_id.clone();
         let mut view_pane_id = String::new();
         ws_before.tabs[&tab_id].root.for_each_pane(&mut |pane| {
@@ -13425,14 +13638,15 @@ mod unit_tests {
             .expect("first open_media_from_view_json must succeed")
             .expect("must return spawned media pane id");
 
-        // Wait deterministically (NO sleep!) for workspace stream to publish the split tab.
+        // Wait deterministically (NO sleep!) for workspace ordered envelope stream to publish the split tab.
         let ws_after_first = loop {
-            let json = ws_stream
+            let env_json = ws_stream
                 .next()
                 .await
                 .expect("workspace stream open")
-                .expect("workspace snapshot json");
-            let snap: WorkspaceSnapshot = serde_json::from_str(&json).unwrap();
+                .expect("workspace envelope json");
+            let env: UiSnapshotEnvelope = serde_json::from_str(&env_json).unwrap();
+            let snap = parse_ws_projection(&env.json);
             if snap.active_tab_id != tab_id {
                 break snap;
             }
@@ -13517,14 +13731,15 @@ mod unit_tests {
             .expect("must return reused media pane id");
         assert_eq!(reused_pane, spawned_media_pane);
 
-        // Wait deterministically on the media stage stream for `target2` (NO sleep!).
+        // Wait deterministically on the media stage ordered envelope stream for `target2` (NO sleep!).
         let stage_val = loop {
-            let json = stage_stream
+            let env_json = stage_stream
                 .next()
                 .await
                 .expect("media stage stream open")
-                .expect("media stage snapshot json");
-            let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+                .expect("media stage envelope json");
+            let env: UiSnapshotEnvelope = serde_json::from_str(&env_json).unwrap();
+            let val: serde_json::Value = serde_json::from_str(&env.json).unwrap();
             if val["current_target"]["file_id"].as_str() == Some("file-clip-2") {
                 break val;
             }
@@ -13534,12 +13749,11 @@ mod unit_tests {
             Some("file-clip-2")
         );
         // Workspace engine STILL alive!
-        let ws_after_second: WorkspaceSnapshot = serde_json::from_str(
+        let ws_after_second = parse_ws_projection(
             &coord
                 .workspace_snapshot_json()
-                .expect("workspace engine MUST stay alive after reuse OpenMediaInPane"),
-        )
-        .unwrap();
+                .expect("workspace engine MUST stay alive after reuse"),
+        );
         assert!(!ws_after_second.closed);
         drop(ws_stream);
 
@@ -13549,17 +13763,25 @@ mod unit_tests {
         let pane_for_ack = spawned_media_pane.clone();
         let ack_task = tokio::spawn(async move {
             let mut handled = BTreeSet::new();
-            while let Some(Ok(json)) = stage_stream.next().await {
-                let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+            while let Some(Ok(env_json)) = stage_stream.next().await {
+                let env: UiSnapshotEnvelope = serde_json::from_str(&env_json).unwrap();
+                let val: serde_json::Value = serde_json::from_str(&env.json).unwrap();
                 if let Some(arr) = val["pending_work"].as_array() {
                     for item in arr {
-                        let task_id = item["task_id"].as_u64().unwrap();
+                        let task_id = trove_ui::u64_decimal_serde::parse_canonical_u64(
+                            item["task_id"].as_str().unwrap(),
+                        )
+                        .unwrap();
                         if !handled.insert(task_id) {
                             continue;
                         }
                         let task = UiTaskRef {
+                            instance_id: item["instance_id"].as_str().unwrap().into(),
                             session_id: item["session_id"].as_str().unwrap().into(),
-                            generation: item["generation"].as_u64().unwrap(),
+                            generation: trove_ui::u64_decimal_serde::parse_canonical_u64(
+                                item["generation"].as_str().unwrap(),
+                            )
+                            .unwrap(),
                             task_id,
                         };
                         let reply = match item["work"]["kind"].as_str() {
@@ -13716,7 +13938,7 @@ mod unit_tests {
         app.attach_storage_port(port.clone())
             .expect("attach_storage_port");
         assert!(
-            app.open_coordinator(None, None).is_err(),
+            app.open_coordinator(None, None).await.is_err(),
             "P0-9: open_coordinator MUST fail closed when command journal load fails!"
         );
 
@@ -13742,15 +13964,16 @@ mod unit_tests {
             idempotent_reconcilable: true,
             created_at_ms: 100,
             status: JournalCommandStatus::Pending,
-            replay_intent: None,
         };
         journal
             .record_ordinary_pending_json(serde_json::to_string(&seeded).unwrap())
+            .await
             .expect("record ordinary pending");
 
         let ws_store_path = dir.path().join("coord-ws.json");
         let coord = app
             .open_coordinator(None, Some(ws_store_path.to_string_lossy().into_owned()))
+            .await
             .expect("open_coordinator with attached journal");
         let ac_snap: serde_json::Value =
             serde_json::from_str(&coord.action_center_snapshot_json().unwrap()).unwrap();
@@ -13785,8 +14008,9 @@ mod unit_tests {
             .await
             .expect("dispatch accepted into reducer");
         let failed_snap = loop {
-            let json = ac_stream.next().await.unwrap().unwrap();
-            let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let env_json = ac_stream.next().await.unwrap().unwrap();
+            let env: UiSnapshotEnvelope = serde_json::from_str(&env_json).unwrap();
+            let val: serde_json::Value = serde_json::from_str(&env.json).unwrap();
             if val["commands"]["cmd-checkpoint-fail"]["status"]["status"].as_str() == Some("failed")
             {
                 break val;
@@ -13840,7 +14064,7 @@ mod unit_tests {
                 .await,
             Err(UiFfiError::PermissionDenied { .. })
         ));
-        let conn_after_widen: serde_json::Value = serde_json::from_str(
+        let conn_decision: UiDispatchDecision = serde_json::from_str(
             &coord
                 .dispatch_connection_json(
                     serde_json::to_string(&ConnectionIntent::UpdateCapabilities {
@@ -13858,6 +14082,9 @@ mod unit_tests {
                 .unwrap(),
         )
         .unwrap();
+        assert_eq!(conn_decision.admission, "applied");
+        let conn_after_widen: serde_json::Value =
+            serde_json::from_str(&coord.connection_snapshot_json().unwrap()).unwrap();
         assert_eq!(
             conn_after_widen["capabilities"]["local_management"], false,
             "P0-3: coordinator connection UpdateCapabilities must clamp against app ceiling!"
@@ -13942,14 +14169,18 @@ mod unit_tests {
         let claimed: Vec<serde_json::Value> =
             serde_json::from_str(&pm_drop_ack.claim_ready_json("routes".into()).unwrap()).unwrap();
         assert_eq!(claimed.len(), 1);
-        let claimed_tid = claimed[0]["task_id"].as_u64().unwrap();
+        let claimed_tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
+            claimed[0]["task_id"].as_str().unwrap(),
+        )
+        .unwrap();
+        let claimed_tid_str = claimed_tid.to_string();
         drop(pm_drop_ack);
         let unsettled: Vec<serde_json::Value> =
             serde_json::from_str(&app.unsettled_management_tasks_json().unwrap()).unwrap();
         assert!(
             unsettled.iter().any(|item| {
                 item["domain"].as_str() == Some("routes")
-                    && item["task_id"].as_u64() == Some(claimed_tid)
+                    && item["task_id"].as_str() == Some(claimed_tid_str.as_str())
             }),
             "P0-1: ChildRegistry must retain unsettled claimed portable task after drop: {unsettled:?}"
         );
@@ -13963,7 +14194,7 @@ mod unit_tests {
         assert!(
             !unsettled_after
                 .iter()
-                .any(|item| item["task_id"].as_u64() == Some(claimed_tid)),
+                .any(|item| item["task_id"].as_str() == Some(claimed_tid_str.as_str())),
             "task must clear after retained acknowledgement: {unsettled_after:?}"
         );
 

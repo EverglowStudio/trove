@@ -18,6 +18,7 @@ import type {
   InspectorDetail,
   InspectorMemberSummary,
   MediaOpenTarget,
+  U64String,
   ViewRow,
 } from "@trove/panels";
 import type { LibraryBootstrap } from "../library/bootstrap.ts";
@@ -298,7 +299,7 @@ export function WebWorkspaceView({
   );
 
   const loadWorkerMediaAsset = useCallback(
-    async (paneId: string, mediaGeneration: number) => {
+    async (paneId: string, mediaGeneration: U64String) => {
       if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
         return null;
       }

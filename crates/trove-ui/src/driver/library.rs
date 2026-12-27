@@ -4991,7 +4991,7 @@ pub async fn execute_action_work_with_store(
                 }
             }
         }
-        ActionWork::PersistUnresolved { commands } => match store.save_unresolved(&commands) {
+        ActionWork::PersistUnresolved { commands } => match store.save_unresolved(&commands).await {
             Ok(()) => ActionReply::UnresolvedPersisted,
             Err(error) => ActionReply::PersistFailed { error },
         },
@@ -5025,18 +5025,18 @@ impl LiveActionCenter {
 
     /// Start a `LiveActionCenter` backed by a durable `CommandPersistenceStore`, restoring
     /// any unresolved commands persisted prior to restart into `UnknownAwaitingReconcile`.
-    pub fn start_with_store(
+    pub async fn start_with_store(
         library: Arc<Library>,
         store: Arc<dyn CommandPersistenceStore>,
     ) -> Result<Self, UiError> {
-        let persisted = store.load_unresolved()?;
+        let persisted = store.load_unresolved().await?;
         let initial = ActionCenter::from_persisted(persisted);
         let driver_store = store.clone();
         // The observer only captures business data. Writes are serialized on
-        // the driver side, where a failed checkpoint can prevent transmission.
+        // the driver side via an async mutex, where a failed checkpoint prevents transmission.
         let pending = Arc::new(Mutex::new(initial.unresolved_commands()));
         let updates = pending.clone();
-        let writer = Arc::new(Mutex::new(()));
+        let writer = Arc::new(tokio::sync::Mutex::new(()));
         let engine = Engine::builder(initial)
             .observe(move |publication| {
                 if publication.batch.changed {
@@ -5051,7 +5051,7 @@ impl LiveActionCenter {
                 let writer = writer.clone();
                 async move {
                     {
-                        let _guard = writer.lock().unwrap();
+                        let _guard = writer.lock().await;
                         match &work {
                             ActionWork::ExecuteCommand { command_id, .. }
                             | ActionWork::ExecuteWorkRating { command_id, .. } => {
@@ -5067,7 +5067,7 @@ impl LiveActionCenter {
                                         ),
                                     });
                                 }
-                                if let Err(error) = st.save_unresolved(&snapshot) {
+                                if let Err(error) = st.save_unresolved(&snapshot).await {
                                     return Ok(ActionReply::Failed {
                                         command_id: command_id.clone(),
                                         error,
@@ -5075,7 +5075,7 @@ impl LiveActionCenter {
                                 }
                             }
                             ActionWork::PersistUnresolved { commands } => {
-                                return Ok(match st.save_unresolved(commands) {
+                                return Ok(match st.save_unresolved(commands).await {
                                     Ok(()) => ActionReply::UnresolvedPersisted,
                                     Err(error) => ActionReply::PersistFailed { error },
                                 });

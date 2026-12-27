@@ -11,16 +11,11 @@ use trove_ui::{
     OrdinaryJournalEntry,
 };
 
-/// Repro 6 (trove-ui): `OrdinaryJournalEntry` currently carries and persists `replay_intent`
-/// even across `mark_all_ordinary_unknown` (crash/restart boundary).
-///
-/// Target behavior (delivery plan §2.4):
-/// - `OrdinaryJournalEntry` (`#[serde(deny_unknown_fields)]`) MUST NOT carry or accept
-///   `replay_intent`, and unresolved journal entries after restart are reconciled strictly
-///   by original `command_id` without re-dispatching a saved `replay_intent`.
-#[test]
-#[ignore = "W0B baseline repro: fails until Wave 1 fix"]
-fn repro6_ordinary_journal_must_not_accept_or_persist_replay_intent() {
+/// Repro 6 (trove-ui): `OrdinaryJournalEntry` MUST NOT carry or accept `replay_intent`,
+/// and unresolved journal entries after restart are reconciled strictly by original
+/// `command_id` without re-dispatching a saved `replay_intent` (delivery plan §2.4).
+#[tokio::test]
+async fn repro6_ordinary_journal_must_not_accept_or_persist_replay_intent() {
     let payload_with_replay_intent = serde_json::json!({
         "command_id": "cmd-repro-replay-1",
         "workspace_id": "ws-repro",
@@ -52,16 +47,15 @@ fn repro6_ordinary_journal_must_not_accept_or_persist_replay_intent() {
 
     let parsed = serde_json::from_value::<OrdinaryJournalEntry>(payload_with_replay_intent);
     if let Ok(entry) = parsed {
-        // Prove the baseline defect end-to-end: `DualClassCommandJournal` accepts the
-        // `replay_intent` entry and retains `"replay_intent"` in durable storage even after
-        // `mark_all_ordinary_unknown` (crash/restart boundary).
         let storage = Arc::new(InMemoryJournalStoragePort::new());
         let journal = DualClassCommandJournal::new(storage.clone());
         journal
             .record_ordinary_pending(entry)
+            .await
             .expect("baseline record_ordinary_pending");
         journal
             .mark_all_ordinary_unknown("ws-repro")
+            .await
             .expect("baseline mark_all_ordinary_unknown");
         let persisted_raw = storage
             .snapshot()
@@ -76,20 +70,15 @@ fn repro6_ordinary_journal_must_not_accept_or_persist_replay_intent() {
     }
 }
 
-/// Repro 4 (trove-ui): `TroveUiCoordinator::enable_ui_smoke_recording()` currently skips the
-/// `thumbnails` engine (when `classify_host_work` marks `ReleaseLease`/`EvictCacheEntry` as
-/// `requires_two_phase_ack: true`, `sensitive: false`), causing `export_bundle()` to omit
-/// `"thumbnails"` and downgrade `manifest.consistency` from `M2CausalClosed` to `M1Parallel`.
-///
-/// Target behavior (delivery plan §2.5):
-/// - Smoke recording over a coordinator with production-classified thumbnails MUST include the
-///   `"thumbnails"` session and certify `ConsistencyMode::M2CausalClosed`.
+/// Repro 4 (trove-ui): `TroveUiCoordinator::enable_ui_smoke_recording()` records the
+/// non-sensitive `thumbnails` engine with `RecordingPolicy::Replayable` (preserving strict
+/// two-phase lease/eviction acknowledgement via `Engine::complete` vs `complete_and_acknowledge`)
+/// so `export_bundle()` includes `"thumbnails"` and certifies `ConsistencyMode::M2CausalClosed`.
 #[cfg(all(feature = "ui-smoke", not(target_arch = "wasm32")))]
 #[tokio::test]
-#[ignore = "W0B baseline repro: fails until Wave 1 fix"]
 async fn repro4_coordinator_ui_smoke_recording_must_include_thumbnails_and_m2_closure() {
     use rust_state::{
-        ActorError, Engine, WorkClassification,
+        ActorError, Engine,
         recording::{TapeMeta, bundle::ConsistencyMode},
     };
     use std::num::NonZeroUsize;
@@ -168,34 +157,11 @@ async fn repro4_coordinator_ui_smoke_recording_must_include_thumbnails_and_m2_cl
             },
             cap,
         )
-        .classify_host_work(|work| match work {
-            ThumbnailWork::DecodeThumbnail { .. } => WorkClassification {
-                sensitive: false,
-                kind: Some("decode_thumbnail".into()),
-                privileged: false,
-                irreversible_once_claimed: false,
-                requires_two_phase_ack: false,
-            },
-            ThumbnailWork::ReleaseLease { .. } => WorkClassification {
-                sensitive: false,
-                kind: Some("release_lease".into()),
-                privileged: false,
-                irreversible_once_claimed: false,
-                requires_two_phase_ack: true,
-            },
-            ThumbnailWork::EvictCacheEntry { .. } => WorkClassification {
-                sensitive: false,
-                kind: Some("evict_cache_entry".into()),
-                privileged: false,
-                irreversible_once_claimed: false,
-                requires_two_phase_ack: true,
-            },
-        })
         .pending_log(cap)
         .reserve_host(ThumbnailWindowSession::handoff_slots)
         .reserve_followups(ThumbnailWindowSession::reply_slots, |_| 0)
         .start(|_, _, _| async { Err(ActorError::ExecutorStopped) })
-        .expect("start production-classified thumbnail engine"),
+        .expect("start non-sensitive replayable thumbnail engine"),
     );
 
     let coord = TroveUiCoordinator::start(conn, ws, action, thumbs).expect("start coordinator");

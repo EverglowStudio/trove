@@ -19,6 +19,7 @@ pub mod error;
 pub mod inspector;
 pub mod management_ops;
 pub mod media_stage;
+pub mod presentation;
 #[cfg(feature = "ui-smoke")]
 pub mod smoke;
 #[cfg(feature = "ui-smoke")]
@@ -26,9 +27,13 @@ pub mod smoke_fixture;
 #[cfg(all(feature = "ui-smoke", not(target_arch = "wasm32")))]
 pub mod smoke_replay;
 pub mod thumbnails;
+pub mod u64_decimal_serde;
 pub mod view_editor;
 pub mod view_session;
 pub mod workspace;
+
+pub use u64_decimal_serde::item_read_version_serde;
+pub use u64_decimal_serde::option as opt_u64_decimal_serde;
 
 /// Lossless JSON serialization for `ItemVersion` (`Vec<ItemPeerVersion>`).
 ///

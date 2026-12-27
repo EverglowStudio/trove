@@ -1182,7 +1182,7 @@ private final class P3P4NoopActionDriver: UiActionCenterDriver, @unchecked Senda
 
 private final class P3P4NoopThumbDriver: UiThumbnailsDriver, NoHostRequests, @unchecked Sendable {
     func snapshot() throws -> UiSnapshotEnvelope {
-        let json = #"{"viewport_id":"v-0","generation":1,"budget":{"max_concurrent_decodes":4,"max_visible_output_leases":16,"max_cache_bytes":67108864,"cache_low_watermark_bytes":50331648,"max_decoded_pixel_bytes":67108864,"max_active_players":2},"active_players":0,"in_flight_decodes":0,"cache_bytes":0,"decoded_pixel_bytes":0,"ready_leases":[],"pending_work":[],"closed":false}"#
+        let json = #"{"viewport_id":"v-0","generation":"1","budget":{"max_concurrent_decodes":4,"max_visible_output_leases":16,"max_cache_bytes":67108864,"cache_low_watermark_bytes":50331648,"max_decoded_pixel_bytes":67108864,"max_active_players":2},"active_players":0,"in_flight_decodes":0,"cache_bytes":0,"decoded_pixel_bytes":0,"ready_leases":[],"pending_work":[],"closed":false}"#
         return contractEnvelope(revision: 1, generation: 1, json: json)
     }
     func states() -> UniFfiStream<UiSnapshotEnvelope> { P3P4StreamChannel<UiSnapshotEnvelope>().stream() }
@@ -1203,7 +1203,7 @@ private final class P3P4NoopViewDriver: UiViewDriver, @unchecked Sendable {
             return contractEnvelope(revision: 1, generation: customSnapshot.generation, json: try UiJson.encode(customSnapshot))
         }
         let json = """
-        {"session_id":"s-\(viewId)","view_id":"\(viewId)","title":"\(viewId)","source_kind":"works","generation":1,"revision":1,"phase":{"phase":"ready"},"capabilities":{"can_search":true,"can_rate":true,"can_rerandomize":false,"can_edit":true,"can_open_media":true},"layout":"list","sections":[],"rows":[],"has_previous":false,"has_next":false,"pending_actions":[],"search":{"is_active":false,"input_expanded":false,"query":"","readiness":"ready"},"list_columns":{"is_wide":true,"columns":[],"sort_field":null,"sort_direction":null},"column_nav":{"columns":[],"breadcrumbs":[]},"closed":false}
+        {"session_id":"s-\(viewId)","view_id":"\(viewId)","title":"\(viewId)","source_kind":"works","generation":"1","revision":"1","phase":{"phase":"ready"},"capabilities":{"can_search":true,"can_rate":true,"can_rerandomize":false,"can_edit":true,"can_open_media":true},"layout":"list","sections":[],"rows":[],"has_previous":false,"has_next":false,"pending_actions":[],"search":{"is_active":false,"input_expanded":false,"query":"","readiness":"ready"},"list_columns":{"is_wide":true,"columns":[],"sort_field":null,"sort_direction":null},"column_nav":{"columns":[],"breadcrumbs":[]},"closed":false}
         """
         return contractEnvelope(revision: 1, generation: 1, json: json)
     }

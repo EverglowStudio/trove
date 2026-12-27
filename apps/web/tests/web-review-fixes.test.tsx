@@ -272,7 +272,7 @@ function makeBaseBackend(overrides: {
             const initial: ConnectionSnapshot = {
               node_id: nId,
               workspace_id: wId,
-              route_generation: 1,
+              route_generation: "1",
               phase: "connected",
               capabilities: {
                 local_library: config.mode === "opfs_local",
@@ -407,7 +407,8 @@ function makeBaseBackend(overrides: {
               const intent = rawIntent as MediaStageIntent;
               overrides.onMediaStageDispatch?.(paneId, intent);
               if (intent.kind === "open_target" || intent.kind === "restore_target") {
-                const nextGen = cur.media_generation + 1;
+                const nextGenNum = Number(cur.media_generation) + 1;
+                const nextGen = String(nextGenNum);
                 if (overrides.mediaBytes && overrides.mediaCounters) {
                   mediaHandle = makeMockLibraryMedia(
                     overrides.mediaBytes,
@@ -417,8 +418,8 @@ function makeBaseBackend(overrides: {
                 }
                 if (overrides.emitMediaPendingWorkOnOpen) {
                   pendingWork.push({
-                    task_id: nextGen * 10 + 1,
-                    work: { kind: "retire_native_media", pane_id: paneId, generation: nextGen - 1 },
+                    task_id: nextGenNum * 10 + 1,
+                    work: { kind: "retire_native_media", pane_id: paneId, generation: String(nextGenNum - 1) },
                   });
                 }
                 return {
@@ -478,7 +479,7 @@ function makeBaseBackend(overrides: {
           },
           inspector: () => {
             const init: InspectorSnapshot = {
-              generation: 1,
+              generation: "1",
               phase: { phase: "ready" },
               target: { row_id: "row-1", work_id: "work-1" },
               detail: {
@@ -516,7 +517,7 @@ function makeBaseBackend(overrides: {
             let taskSeq = 500;
             const init = {
               viewport_id: "web-main",
-              generation: 0,
+              generation: "0",
               ready_leases: [],
               closed: false,
             };
@@ -524,7 +525,7 @@ function makeBaseBackend(overrides: {
               overrides.onThumbnailsIntent?.(intent);
               const raw = intent as {
                 kind?: string;
-                generation?: number;
+                generation?: string | number;
                 viewport_id?: string;
                 visible?: Array<{ key: Record<string, unknown>; file_id: string; expected_size: number }>;
               };
@@ -536,13 +537,13 @@ function makeBaseBackend(overrides: {
                     work: {
                       kind: "decode_thumbnail",
                       viewport_id: raw.viewport_id ?? "web-main",
-                      generation: raw.generation ?? 1,
+                      generation: String(raw.generation ?? "1"),
                       priority: "visible",
                       request: req,
                     },
                   });
                 }
-                return { ...cur, generation: raw.generation ?? cur.generation };
+                return { ...cur, generation: raw.generation !== undefined ? String(raw.generation) : cur.generation };
               }
               return cur;
             });
@@ -554,7 +555,7 @@ function makeBaseBackend(overrides: {
                   task_id: taskSeq,
                   work: { kind: "evict_cache_entry", key },
                 });
-                box.push({ ...box.getState(), generation: box.getState().generation + 1 });
+                box.push({ ...box.getState(), generation: String(BigInt(box.getState().generation) + 1n) });
               },
             });
 
@@ -1582,7 +1583,7 @@ describe("P1-6: MediaStage waits for genuine main-thread settle and reports hone
 describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders blob URL, and revokes on retire", () => {
   it("keeps a live URL across deserialized snapshots and discards a late generation once", async () => {
     let registry = new WebAudioHandoffRegistry();
-    const loads: number[] = [];
+    const loads: string[] = [];
     const revoked: string[] = [];
     const originalRevoke = URL.revokeObjectURL;
     URL.revokeObjectURL = (url) => revoked.push(url);
@@ -1596,10 +1597,10 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
     });
     let resolutions = 0;
     const resolveDirect = () => `blob:direct-${++resolutions}`;
-    const surface = (generation: number, playing = false, direct = false) => {
+    const surface = (generation: string, playing = false, direct = false) => {
       const target = {
         session_id: "view",
-        query_generation: 1,
+        query_generation: "1",
         row_id: "row",
         file_id: "file",
         expected_hash: "a".repeat(64),
@@ -1632,15 +1633,15 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
           {...(direct ? { resolveMediaUrl: resolveDirect } : {})}
           loadMediaAsset={async (_, gen) => {
             loads.push(gen);
-            if (gen === 2) await second;
-            if (gen === 3) await third;
+            if (gen === "2") await second;
+            if (gen === "3") await third;
             const url = `blob:clip-${gen}`;
             return { url, revoke: () => URL.revokeObjectURL(url) };
           }}
         />
       );
     };
-    const render = mountReact(surface(1));
+    const render = mountReact(surface("1"));
     try {
       await act(async () => flushMicrotasks());
       const video = registry.getElement("pane")!;
@@ -1654,12 +1655,12 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
         pauses++;
       };
       for (const playing of [false, true, true]) {
-        await act(async () => render.rerender(surface(1, playing)));
+        await act(async () => render.rerender(surface("1", playing)));
       }
-      expect(loads).toEqual([1]);
+      expect(loads).toEqual(["1"]);
       const previous = registry;
       registry = new WebAudioHandoffRegistry();
-      await act(async () => render.rerender(surface(1, true)));
+      await act(async () => render.rerender(surface("1", true)));
       previous.retirePane("pane");
       expect(registry.getElement("pane")).toBe(video);
       expect(video.getAttribute("src")).toBe("blob:clip-1");
@@ -1667,11 +1668,11 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
       expect(pauses).toBe(0);
       expect(revoked).toEqual([]);
 
-      await act(async () => render.rerender(surface(2)));
+      await act(async () => render.rerender(surface("2")));
       expect(registry.getElement("pane")!.getAttribute("src")).toBeNull();
       expect(revoked).toEqual(["blob:clip-1"]);
-      await act(async () => render.rerender(surface(2)));
-      await act(async () => render.rerender(surface(3, true)));
+      await act(async () => render.rerender(surface("2")));
+      await act(async () => render.rerender(surface("3", true)));
       const nextVideo = registry.getElement("pane")!;
       const played: (string | null)[] = [];
       nextVideo.play = async () => {
@@ -1680,13 +1681,13 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
       await act(async () => finishThird());
       expect(played).toEqual(["blob:clip-3"]);
       await act(async () => finishSecond());
-      expect(loads).toEqual([1, 2, 3]);
+      expect(loads).toEqual(["1", "2", "3"]);
       expect(registry.getElement("pane")!.getAttribute("src")).toBe("blob:clip-3");
       expect(revoked).toEqual(["blob:clip-1", "blob:clip-2"]);
-      await act(async () => render.rerender(surface(4, false, true)));
-      await act(async () => render.rerender(surface(4, false, true)));
+      await act(async () => render.rerender(surface("4", false, true)));
+      await act(async () => render.rerender(surface("4", false, true)));
       expect(registry.getElement("pane")!.getAttribute("src")).toBe("blob:direct-1");
-      expect(loads).toEqual([1, 2, 3]);
+      expect(loads).toEqual(["1", "2", "3"]);
       render.unmount();
       expect(revoked).toEqual(["blob:clip-1", "blob:clip-2", "blob:clip-3", "blob:direct-1"]);
     } finally {
@@ -1708,7 +1709,7 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
     const ctx: MediaSurfaceRenderContext = {
       snapshot: {
         ...createInitialMediaStageSnapshot("pane"),
-        media_generation: 1,
+        media_generation: "1",
         current_target: target,
         playback_state: { state: "playing" },
         playback_intent: "playing",
@@ -1790,11 +1791,11 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
       },
     });
 
-    const chunk = await client.readMediaStageChunk("pane-play", 1, 2, 4);
+    const chunk = await client.readMediaStageChunk("pane-play", "1", 2, 4);
     expect(Array.from(chunk.bytes)).toEqual([0x02, 0x03, 0x04, 0x05]);
     expect(chunk.mimeType).toBe("video/mp4");
 
-    const full = await client.loadMediaStageAsset("pane-play", 1);
+    const full = await client.loadMediaStageAsset("pane-play", "1");
     expect(Array.from(full.bytes)).toEqual(Array.from(sampleBytes));
     expect(counters.reserveCalls).toBe(2);
     expect(counters.finishCalls).toBe(2);
@@ -1815,7 +1816,7 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
       onObserveError: () => {},
       onRestorePositionSettled: () => {},
     };
-    const loadMediaAsset = async (paneId: string, gen: number) => {
+    const loadMediaAsset = async (paneId: string, gen: string) => {
       const loaded = await client.loadMediaStageAsset(paneId, gen);
       expect(loaded.bytes.byteLength).toBe(sampleBytes.byteLength);
       const url = "blob:mock-real-video-1";
@@ -2002,7 +2003,7 @@ describe("P1-8: Persisted workspace media restore, no false 0ms seeked settle, a
     ): MediaSurfaceRenderContext => ({
       snapshot: {
         pane_id: "pane-sync",
-        media_generation: mediaGen,
+        media_generation: String(mediaGen),
         current_target: {
           row_id: "row-1",
           file_id: "file-1",

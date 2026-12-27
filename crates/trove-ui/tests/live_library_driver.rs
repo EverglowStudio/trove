@@ -1540,16 +1540,21 @@ async fn live_action_center_persists_reconciles_applied_not_applied_and_conflict
                 created_at_ms: 1001,
             },
         ])
+        .await
         .unwrap();
 
     // Restart session 1, close WITHOUT reconciling -> `LiveActionCenter::close` MUST persist
     // both unresolved commands back to `store_path` before shutdown!
-    let center1 = LiveActionCenter::start_with_store(library.clone(), file_store.clone()).unwrap();
+    let center1 = LiveActionCenter::start_with_store(library.clone(), file_store.clone())
+        .await
+        .unwrap();
     center1.close().await.unwrap();
-    assert_eq!(file_store.load_unresolved().unwrap().len(), 2);
+    assert_eq!(file_store.load_unresolved().await.unwrap().len(), 2);
 
     // Restart session 2 -> `ReconcilePending` checks authoritative SQLite receipts!
-    let center2 = LiveActionCenter::start_with_store(library.clone(), file_store.clone()).unwrap();
+    let center2 = LiveActionCenter::start_with_store(library.clone(), file_store.clone())
+        .await
+        .unwrap();
     let mut updates = center2.updates();
     center2
         .dispatch(ActionIntent::ReconcilePending)
@@ -1626,8 +1631,11 @@ async fn live_action_center_persists_reconciles_applied_not_applied_and_conflict
             idempotent_reconcilable: true,
             created_at_ms: 2000,
         }])
+        .await
         .unwrap();
-    let center3 = LiveActionCenter::start_with_store(library.clone(), conflict_store).unwrap();
+    let center3 = LiveActionCenter::start_with_store(library.clone(), conflict_store)
+        .await
+        .unwrap();
     let mut updates3 = center3.updates();
     center3
         .dispatch(ActionIntent::ReconcilePending)

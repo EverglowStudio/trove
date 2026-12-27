@@ -246,6 +246,7 @@ pub enum InspectorPhase {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InspectorSnapshot {
+    #[serde(with = "crate::u64_decimal_serde")]
     pub generation: u64,
     pub phase: InspectorPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -314,6 +315,7 @@ pub enum InspectorIntent {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InspectorWork {
     LoadDetail {
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         target: InspectorTarget,
     },
@@ -324,10 +326,12 @@ pub enum InspectorWork {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InspectorReply {
     DetailLoaded {
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         detail: Box<InspectorDetail>,
     },
     LoadFailed {
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         error: UiError,
     },

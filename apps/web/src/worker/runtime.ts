@@ -27,12 +27,14 @@ import {
   normalizeItemVersion,
   normalizeUndoToken,
   normalizeViewSpec,
+  parseU64String,
 } from "@trove/panels";
 import type {
   ActionCategory,
   ActionCenterSnapshot,
   ActionIntent,
   ActionRecord,
+  U64String,
   ActivityIntent,
   ActivitySnapshot,
   ActivityUnavailableReasonCode,
@@ -4298,7 +4300,7 @@ export class TroveWorkerRuntime {
   private createCoordinatorViewFacade(coord: WorkerCoordinatorHandle, paneId: string): WorkerViewSessionHandle {
     const envelope = (json: string): WorkerSnapshotEnvelope => {
       const { revision, generation } = JSON.parse(json) as ViewSessionSnapshot;
-      return { revision, generation, json };
+      return { revision: parseU64String(revision), generation: parseU64String(generation), json };
     };
     return {
       snapshot: () => envelope(coord.viewSnapshotJson(paneId)),
@@ -5025,7 +5027,7 @@ export class TroveWorkerRuntime {
    */
   private async readMediaStageChunk(
     paneId: string,
-    mediaGeneration: number,
+    mediaGeneration: U64String,
     offset: number,
     length: number,
   ): Promise<MediaStageChunkResult> {
@@ -5113,7 +5115,7 @@ export class TroveWorkerRuntime {
    */
   private async loadMediaStageAsset(
     paneId: string,
-    mediaGeneration: number,
+    mediaGeneration: U64String,
     maxBytes = 64 * 1024 * 1024,
   ): Promise<MediaStageAssetResult> {
     const pump = this.mediaStagePumps.get(paneId);

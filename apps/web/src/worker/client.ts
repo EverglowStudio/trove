@@ -33,6 +33,7 @@ import type {
   RouteOpsIntent,
   RouteOpsSnapshot,
   RowActionTarget,
+  U64String,
   SubscriptionOpsIntent,
   SubscriptionOpsSnapshot,
   ThumbnailDerivationKind,
@@ -1350,13 +1351,13 @@ export class TroveUiWorkerClient {
     );
   }
 
-  readMediaStageChunk(paneId: string, mediaGeneration: number, offset: number, length: number): Promise<MediaStageChunkResult> {
+  readMediaStageChunk(paneId: string, mediaGeneration: U64String, offset: number, length: number): Promise<MediaStageChunkResult> {
     return this.sendRequest<MediaStageChunkResult>((id) => ({
       type: "request", id, method: "read_media_stage_chunk", paneId, mediaGeneration, offset, length,
     }));
   }
 
-  loadMediaStageAsset(paneId: string, mediaGeneration: number, maxBytes?: number): Promise<MediaStageAssetResult> {
+  loadMediaStageAsset(paneId: string, mediaGeneration: U64String, maxBytes?: number): Promise<MediaStageAssetResult> {
     return this.sendRequest<MediaStageAssetResult>((id) => ({
       type: "request", id, method: "load_media_stage_asset", paneId, mediaGeneration, ...(maxBytes !== undefined ? { maxBytes } : {}),
     }));
@@ -1656,13 +1657,13 @@ export interface WebTroveHostClient extends TroveHostClient {
   ): Promise<MediaStageSnapshot | null>;
   readMediaStageChunk(
     paneId: string,
-    mediaGeneration: number,
+    mediaGeneration: U64String,
     offset: number,
     length: number,
   ): Promise<MediaStageChunkResult>;
   loadMediaStageAsset(
     paneId: string,
-    mediaGeneration: number,
+    mediaGeneration: U64String,
     maxBytes?: number,
   ): Promise<MediaStageAssetResult>;
   connect(config: WorkerConnectConfig): Promise<ConnectionSnapshot>;

@@ -1783,7 +1783,7 @@ export function createRustConnectionController(params: {
   let state: ConnectionSnapshot = {
     node_id: params.nodeId ?? "web-worker",
     workspace_id: params.workspaceId,
-    route_generation: 1,
+    route_generation: "1",
     phase: "connecting",
     capabilities: {
       local_library: params.mode === "opfs_local",
@@ -1852,7 +1852,7 @@ export function createRustConnectionController(params: {
           return pushState({
             ...state,
             phase: "connected",
-            route_generation: state.route_generation + 1,
+            route_generation: String(BigInt(state.route_generation) + 1n),
           });
         }
         if (intent.kind === "close") {

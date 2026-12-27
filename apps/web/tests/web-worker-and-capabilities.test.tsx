@@ -280,7 +280,7 @@ function createFakeWorkerBackend(options: {
       const connInitial: ConnectionSnapshot = {
         node_id: config.nodeId ?? "web-worker",
         workspace_id: config.workspaceId,
-        route_generation: 1,
+        route_generation: "1",
         phase: "connecting",
         capabilities: {
           local_library: config.mode === "opfs_local",
@@ -302,7 +302,7 @@ function createFakeWorkerBackend(options: {
         connInitial,
         (cur, intent) => {
           if (intent.kind === "connect") {
-            return { ...cur, phase: "connected", route_generation: cur.route_generation + 1 };
+            return { ...cur, phase: "connected", route_generation: String(BigInt(cur.route_generation) + 1n) };
           }
           if (intent.kind === "close") {
             return { ...cur, closed: true, phase: "offline" };
@@ -313,7 +313,7 @@ function createFakeWorkerBackend(options: {
       );
 
       const inspectorInitial: InspectorSnapshot = {
-        generation: 1,
+        generation: "1",
         phase: { phase: "ready" },
         target: { row_id: sampleRow.row_id, work_id: "work-1", file_id: "file-video-1" },
         detail: {
@@ -605,9 +605,9 @@ function createFakeWorkerBackend(options: {
               view_id: viewId,
               title: "Recent Imports",
               source_kind: "works",
-              generation: 1,
-              revision: 1,
-              read_version: { epoch: "ep-1", change_head: 1 },
+              generation: "1",
+              revision: "1",
+              read_version: { epoch: "ep-1", change_head: "1" },
               phase: { phase: "ready" },
               capabilities: {
                 can_search: true,
@@ -985,7 +985,7 @@ describe("Explicit OPFS Local vs HTTPS Remote capability gating", () => {
   const baseConnected: ConnectionSnapshot = {
     node_id: "web-worker",
     workspace_id: "ws-1",
-    route_generation: 2,
+    route_generation: "2",
     phase: "connected",
     capabilities: {
       local_library: true,

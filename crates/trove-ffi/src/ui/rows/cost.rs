@@ -7,8 +7,13 @@ use std::{env, time::Instant};
 use uniffi::{Lift, Lower};
 
 fn dataset(layout: Layout, n: usize) -> Value {
-    let pending =
-        json!([{"session_id":SESSION,"generation":1,"task_id":LARGE,"work":{"kind":"observe"}}]);
+    let pending = json!([{
+        "instance_id": SESSION,
+        "session_id": SESSION,
+        "generation": "1",
+        "task_id": LARGE.to_string(),
+        "work": {"kind": "observe"}
+    }]);
     match layout {
         Layout::Activity => json!({"node_id":"node","workspace_id":"books",
             "jobs":(0..n).map(job).collect::<Vec<_>>(),"pending_work":pending}),
@@ -51,7 +56,7 @@ fn input(layout: Layout, n: usize) -> [Value; 4] {
         }
         _ => unreachable!(),
     }
-    resumed["pending_work"][0]["task_id"] = json!(u64::MAX);
+    resumed["pending_work"][0]["task_id"] = json!(u64::MAX.to_string());
     [initial, edit, reversed, resumed]
 }
 
@@ -264,6 +269,7 @@ fn measure_view_case(
 
     let prior_stage2 = (matches!(mode, CostMode::Stage2Raw) && case != 0).then(|| {
         let env = UiSnapshotEnvelope {
+            instance_id: SESSION.into(),
             revision: rev - 1,
             generation: 1,
             sequence: LARGE + rev - 1,
@@ -296,6 +302,7 @@ fn measure_view_case(
             test_alloc::measure_alloc(|| match mode {
                 CostMode::PreEvolution => {
                     let env = UiSnapshotEnvelope {
+                        instance_id: SESSION.into(),
                         revision: rev,
                         generation: 1,
                         sequence: LARGE + rev,
@@ -310,6 +317,7 @@ fn measure_view_case(
                 }
                 CostMode::Stage2Raw => {
                     let env = UiSnapshotEnvelope {
+                        instance_id: SESSION.into(),
                         revision: rev,
                         generation: 1,
                         sequence: LARGE + rev,
@@ -389,6 +397,7 @@ fn measure_view_case(
         let (delivery, keep_r1, keep_s2, keep_full) = match mode {
             CostMode::PreEvolution => {
                 let env = UiSnapshotEnvelope {
+                    instance_id: SESSION.into(),
                     revision: rev,
                     generation: 1,
                     sequence: LARGE + rev,
@@ -403,6 +412,7 @@ fn measure_view_case(
             }
             CostMode::Stage2Raw => {
                 let env = UiSnapshotEnvelope {
+                    instance_id: SESSION.into(),
                     revision: rev,
                     generation: 1,
                     sequence: LARGE + rev,

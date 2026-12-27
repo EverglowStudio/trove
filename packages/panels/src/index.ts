@@ -1,6 +1,11 @@
 export type * from "./types.ts";
 export {
+  addU64String,
+  compareU64String,
   DEFAULT_LAYOUT_CHROME,
+  formatU64String,
+  isCanonicalU64String,
+  MAX_U64_BIGINT,
   normalizeAppViewQuery,
   normalizeItemPeerVersion,
   normalizeItemVersion,
@@ -10,6 +15,7 @@ export {
   normalizeViewMountSpec,
   normalizeViewPresentation,
   normalizeViewSpec,
+  parseU64String,
 } from "./types.ts";
 
 export type {

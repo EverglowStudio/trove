@@ -14,6 +14,7 @@
  *   aborted task, and cancellation batch acknowledgement before resolving.
  */
 
+import { formatU64String, isCanonicalU64String } from "@trove/panels";
 import type {
   EffectiveRouteDisplay,
   EffectiveRouteSource,
@@ -233,7 +234,7 @@ export function parseAndSanitizeRoutesSnapshot(rawJson: string): ProjectedRoutes
     throw new TypeError("Expected frozen_active_routes in route snapshot");
   }
   const rawCat = (p.catalog as RouteCatalogSnapshot | undefined) ?? {
-    generation: 0, direct_enabled: false, active_leases: 0, queued_leases: 0,
+    generation: "0", direct_enabled: false, active_leases: 0, queued_leases: 0,
     closed: true, candidate_pending: false, failure: null, subscriptions: [], nodes: [], pools: [],
   };
   return {
@@ -638,8 +639,9 @@ function mapWireRouteListToCatalog(raw: unknown): RouteCatalogSnapshot {
       }))
     : [];
   const rawFailure = optStr(getField(obj, "failure"));
+  const rawGen = getField(obj, "generation");
   return {
-    generation: safeInt(getField(obj, "generation")),
+    generation: isCanonicalU64String(rawGen) ? rawGen : formatU64String(safeInt(rawGen)),
     direct_enabled: getField(obj, "directEnabled", "direct_enabled") === true,
     active_leases: safeInt(getField(obj, "active", "active_leases")),
     queued_leases: safeInt(getField(obj, "queued", "queued_leases")),

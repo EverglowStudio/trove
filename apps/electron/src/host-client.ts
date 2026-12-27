@@ -145,7 +145,7 @@ const EMPTY_CAPABILITIES = {
 
 function createInitialConnectionSnapshot(): ConnectionSnapshot {
   return {
-    node_id: "", workspace_id: "", route_generation: 0, phase: "offline",
+    node_id: "", workspace_id: "", route_generation: "0", phase: "offline",
     capabilities: { ...EMPTY_CAPABILITIES }, capability_ceiling: { ...EMPTY_CAPABILITIES },
     remote_confirmed_watermark: null, sync_commits: {}, reconciling_commands: [], last_error: null, closed: false,
   };
@@ -178,7 +178,7 @@ function createInitialSubscriptionsSnapshot(): SubscriptionOpsSnapshot {
 function createInitialRoutesSnapshot(): RouteOpsSnapshot {
   return {
     node_id: "",
-    catalog: { generation: 0, direct_enabled: true, active_leases: 0, queued_leases: 0, closed: false, candidate_pending: false, failure: null, subscriptions: [], nodes: [], pools: [] },
+    catalog: { generation: "0", direct_enabled: true, active_leases: 0, queued_leases: 0, closed: false, candidate_pending: false, failure: null, subscriptions: [], nodes: [], pools: [] },
     provider_overrides: {}, frozen_active_routes: {}, refreshing_subscriptions: [], loading: false, last_error: null, closed: false,
   };
 }
@@ -186,7 +186,7 @@ function createInitialRoutesSnapshot(): RouteOpsSnapshot {
 function createInitialViewSnapshot(sessionId: string): ViewSessionSnapshot {
   return {
     session_id: sessionId, view_id: "", title: "Loading…", source_kind: "works",
-    generation: 0, revision: 0, phase: { phase: "idle" },
+    generation: "0", revision: "0", phase: { phase: "idle" },
     capabilities: { can_search: false, can_rate: false, can_edit_view: false, can_rerandomize: false, supported_layouts: ["list", "gallery", "column"] },
     layout: "list", sections: [], rows: [], selection: null, anchor: null, viewport_anchor: null,
     has_previous: false, has_next: false, resident_page_count: 0, total_rows: 0, pending_actions: [], refresh_notice: null,
@@ -198,7 +198,7 @@ function createInitialViewSnapshot(sessionId: string): ViewSessionSnapshot {
 
 function createInitialMediaStageSnapshot(paneId: string): MediaStageSnapshot {
   return {
-    pane_id: paneId, media_generation: 0, current_target: null, group_index: null, member_index: null,
+    pane_id: paneId, media_generation: "0", current_target: null, group_index: null, member_index: null,
     playback_state: { state: "paused" }, playback_intent: "paused", position_ms: 0, restore_pending_position_ms: null,
     position_is_explicit: false, duration_ms: null, volume: 1, user_muted: false,
     last_rendered_frame_generation: null, boundary_notice: null, has_prev_page: false, has_next_page: false,
@@ -208,7 +208,7 @@ function createInitialMediaStageSnapshot(paneId: string): MediaStageSnapshot {
 
 function createInitialInspectorSnapshot(): InspectorSnapshot {
   return {
-    generation: 0, phase: { phase: "empty" }, target: null, detail: null, can_preview: false, can_rate: false,
+    generation: "0", phase: { phase: "empty" }, target: null, detail: null, can_preview: false, can_rate: false,
     rating_disabled_reason: null, resolved_work_id: null, resolved_artifact_id: null, resolved_binding_id: null, highlighted_member_ids: [],
   };
 }

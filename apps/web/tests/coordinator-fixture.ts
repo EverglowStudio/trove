@@ -197,7 +197,7 @@ export function coordinatorFixture(
             kind: "double_click_media", tab_id: tab.tab_id, pane_id: id, media: view.resolved_media,
           }));
         }
-        return JSON.stringify({ ...view, revision: Number(result.revision) });
+        return JSON.stringify({ ...view, revision: String(result.revision) });
       },
       inspectorSnapshotJson: (id) => inspector(id).snapshot().json,
       inspectorStatesJson: (id) => jsonStream(inspector(id)),
@@ -215,7 +215,7 @@ export function coordinatorFixture(
         (await getStage(id).completeWorkJson!(task.taskId, json)).json,
       acknowledgeMediaStageWork: () => true,
       thumbnailsStatesJson: () => fixtures.thumbnails ? jsonStream(thumbs = own(fixtures.thumbnails())) : empty(),
-      thumbnailsSnapshotJson: () => thumbs?.snapshot().json ?? '{"generation":1,"ready_leases":[]}',
+      thumbnailsSnapshotJson: () => thumbs?.snapshot().json ?? '{"generation":"1","ready_leases":[]}',
       dispatchThumbnailsJson: async (intent) => (await thumbs.dispatchJson(intent)).json,
       thumbnailsPendingWorkJson: () => thumbs?.pendingWorkJson?.() ?? "[]",
       thumbnailsPendingUpdatesJson: empty,

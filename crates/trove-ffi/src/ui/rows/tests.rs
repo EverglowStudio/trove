@@ -13,6 +13,7 @@ const LARGE: u64 = 9_007_199_254_740_993;
 
 fn envelope(value: &Value, revision: u64, generation: u64) -> UiSnapshotEnvelope {
     UiSnapshotEnvelope {
+        instance_id: SESSION.into(),
         revision,
         generation,
         sequence: LARGE + revision,
@@ -75,7 +76,7 @@ fn row(id: usize) -> Value {
 }
 
 fn column(index: u32, rows: Vec<Value>) -> Value {
-    json!({"column_index":index, "generation":LARGE, "path":["collection", index.to_string()],
+    json!({"column_index":index, "generation":LARGE.to_string(), "path":["collection", index.to_string()],
         "directory_key":{"node":"local","id":index},"rows":rows})
 }
 
@@ -87,7 +88,7 @@ fn job(id: usize) -> Value {
 
 fn view() -> Value {
     json!({"column_navigator":{"columns":[column(3,vec![row(0),row(1)]),column(5,vec![])]},
-        "rows":[row(0),row(1)],"pending_work":[{"task_id":LARGE,"kind":"save"}]})
+        "rows":[row(0),row(1)],"pending_work":[{"task_id":LARGE.to_string(),"kind":"save"}]})
 }
 
 #[test]
@@ -96,7 +97,7 @@ fn reordered_arrays_use_display_positions_and_preserve_unmodified_columns() {
     let mut after = before.clone();
     after["rows"] = json!([row(1), row(0), row(2)]);
     after["column_navigator"]["columns"][0]["rows"] = json!([row(1)]);
-    after["pending_work"][0]["task_id"] = json!(u64::MAX);
+    after["pending_work"][0]["task_id"] = json!(u64::MAX.to_string());
     let initial = Frame::new(envelope(&before, 1, 9), Layout::View, SESSION, None).unwrap();
     let next = Frame::new(
         envelope(&after, 2, 9),
@@ -130,7 +131,7 @@ fn each_column_identity_component_and_generation_fences_patches() {
     let original = Frame::new(envelope(&before, 1, 9), Layout::View, SESSION, None).unwrap();
     for (path, changed) in [
         ("column_index", json!(4)),
-        ("generation", json!(LARGE + 1)),
+        ("generation", json!((LARGE + 1).to_string())),
         ("path", json!(["other"])),
         ("directory_key", json!({"node":"remote","id":3})),
         ("directory_key", Value::Null),
@@ -360,6 +361,7 @@ mod subscriptions {
         assert_eq!(first.snapshot.revision, 0);
         assert_eq!(slow.next().await.unwrap().unwrap(), first);
         let task = UiTaskRef {
+            instance_id: first.session_id.clone(),
             session_id: first.session_id.clone(),
             generation: 1,
             task_id: 1,
@@ -368,8 +370,13 @@ mod subscriptions {
         assert_eq!(display, json!({"rows":[row(1)],"pending_work":[]}));
         let response = session.dispatch(Action::Request).await.unwrap();
         assert!(response.decision_json.is_some());
-        let pending =
-            json!([{"session_id":task.session_id,"generation":1,"task_id":1,"work":LARGE}]);
+        let pending = json!([{
+            "instance_id": task.instance_id,
+            "session_id": task.session_id,
+            "generation": "1",
+            "task_id": "1",
+            "work": LARGE
+        }]);
         let work = fast.next().await.unwrap().unwrap();
         assert_eq!(work.base, Some(0));
         assert_eq!(work.snapshot.view_revision, 0);

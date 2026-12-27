@@ -369,7 +369,7 @@ function createControllableBackend(
         {
           node_id: config.nodeId ?? "web-worker",
           workspace_id: config.workspaceId,
-          route_generation: 1,
+          route_generation: "1",
           phase: "connecting",
           capabilities: {
             local_library: config.mode === "opfs_local",
@@ -388,7 +388,7 @@ function createControllableBackend(
         },
         (cur, intent) => {
           if (intent.kind === "connect") {
-            return { ...cur, phase: "connected", route_generation: cur.route_generation + 1 };
+            return { ...cur, phase: "connected", route_generation: String(BigInt(cur.route_generation) + 1n) };
           }
           return cur;
         },
@@ -589,9 +589,9 @@ function createControllableBackend(
                 view_id: viewId,
                 title: viewId === "rated" ? "Rated Works" : "Recent Imports",
                 source_kind: "works",
-                generation: 1,
-                revision: 1,
-                read_version: { epoch: "ep-1", change_head: 1 },
+                generation: "1",
+                revision: "1",
+                read_version: { epoch: "ep-1", change_head: "1" },
                 phase: { phase: "idle" },
                 capabilities: {
                   can_search: true,

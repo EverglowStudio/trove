@@ -339,12 +339,12 @@ function makeFullAppleParityBackend(options: {
           opaqueLedger = json;
         },
         openCoordinator: coordinatorFixture({
-          thumbnails: () => trackHandle(makeMockSession({ generation: 1, ready_leases: [] }, (_, cur) => cur).handle),
+          thumbnails: () => trackHandle(makeMockSession({ generation: "1", ready_leases: [] }, (_, cur) => cur).handle),
           connection: (nId: string, wId: string) => {
             const initial: ConnectionSnapshot = {
               node_id: nId,
               workspace_id: wId,
-              route_generation: 1,
+              route_generation: "1",
               phase: "connected",
               capabilities: {
                 local_library: config.mode === "opfs_local",
@@ -513,7 +513,7 @@ function makeFullAppleParityBackend(options: {
           },
           inspector: () => {
             const initial: InspectorSnapshot = {
-              generation: 1,
+              generation: "1",
               phase: { phase: "empty" },
               target: null,
               detail: null,
@@ -524,14 +524,14 @@ function makeFullAppleParityBackend(options: {
             const box = makeMockSession(initial, (raw, cur) => {
               const intent = raw as InspectorIntent;
               if (intent.kind === "clear") {
-                return { ...cur, generation: cur.generation + 1, phase: { phase: "empty" }, target: null, detail: null, can_rate: false };
+                return { ...cur, generation: String(BigInt(cur.generation) + 1n), phase: { phase: "empty" }, target: null, detail: null, can_rate: false };
               }
               if (intent.kind === "select") {
                 const allRows = [...rowsByView.recent_imports!, ...rowsByView.rated_works!];
                 const match = allRows.find((r) => r.row_id === intent.target.row_id || r.work_id === intent.target.work_id);
                 const workId = match?.work_id ?? intent.target.work_id ?? "work-1";
                 return {
-                  generation: cur.generation + 1,
+                  generation: String(BigInt(cur.generation) + 1n),
                   phase: { phase: "ready" },
                   target: intent.target,
                   resolved_work_id: workId,
@@ -599,9 +599,9 @@ function makeFullAppleParityBackend(options: {
               view_id: viewId,
               title: subscriptions ? "Subscriptions" : viewId === "rated_works" ? "Rated Works" : "Recent Imports",
               source_kind: subscriptions ? "subscriptions" : "works",
-              generation: 1,
-              revision: 1,
-              read_version: { epoch: "ep-1", change_head: 1 },
+              generation: "1",
+              revision: "1",
+              read_version: { epoch: "ep-1", change_head: "1" },
               phase: { phase: "idle" },
               capabilities: {
                 can_search: !subscriptions,
@@ -681,7 +681,7 @@ function makeFullAppleParityBackend(options: {
                   ...cur,
                   resolved_media: row?.media_ref
                     ? {
-                        session_id: sessionId, query_generation: 1, row_id: row.row_id,
+                        session_id: sessionId, query_generation: "1", row_id: row.row_id,
                         work_id: row.work_id ?? null,
                         artifact_id: row.binding?.artifact_id ?? null,
                         binding_id: row.binding?.binding_id ?? null,
@@ -708,7 +708,7 @@ function makeFullAppleParityBackend(options: {
 
             const initial: MediaStageSnapshot = {
               pane_id: paneId,
-              media_generation: 1,
+              media_generation: "1",
               current_target: null,
               group_index: null,
               member_index: null,
@@ -738,7 +738,7 @@ function makeFullAppleParityBackend(options: {
                 ];
                 return {
                   ...cur,
-                  media_generation: cur.media_generation + 1,
+                  media_generation: String(BigInt(cur.media_generation) + 1n),
                   current_target: intent.target,
                   playback_state: { state: "loading" },
                   playback_intent: "playing",
@@ -915,7 +915,7 @@ function makeFullAppleParityBackend(options: {
           const routes: RouteOpsSnapshot = {
             node_id: nId,
             catalog: {
-              generation: 1,
+              generation: "1",
               direct_enabled: true,
               active_leases: 0,
               queued_leases: 0,
@@ -1489,7 +1489,7 @@ describe("WorkspaceShell and WebMediaSurface playback invariants", () => {
       overrides: Partial<MediaStageSnapshot> = {},
     ): MediaStageSnapshot => ({
       pane_id: paneId,
-      media_generation: 3,
+      media_generation: "3",
       current_target: {
         row_id: `row-${paneId}`,
         work_id: `work-${paneId}`,
@@ -1593,7 +1593,7 @@ describe("WorkspaceShell and WebMediaSurface playback invariants", () => {
       fireEvent(video1 as unknown as Element, "seeked");
       expect(dispatchedPane1).toContainEqual({
         kind: "restore_position_settled",
-        media_generation: 3,
+        media_generation: "3",
         position_ms: 42_000,
       });
 
@@ -1629,7 +1629,7 @@ describe("WorkspaceShell and WebMediaSurface playback invariants", () => {
       fireEvent(video1 as unknown as Element, "seeked");
       expect(dispatchedPane1).toContainEqual({
         kind: "observe_position",
-        media_generation: 3,
+        media_generation: "3",
         position_ms: 0,
         duration_ms: 120_000,
       });
@@ -2141,9 +2141,9 @@ describe("Worker hardening: host-only intent rejection, 16ms batch coalescing, s
         const drained = createDeferred<void>();
         return {
           ...coord,
-          thumbnailsSnapshotJson: () => JSON.stringify({ generation: 1, ready_leases: [] }),
+          thumbnailsSnapshotJson: () => JSON.stringify({ generation: "1", ready_leases: [] }),
           thumbnailsPendingWorkJson: () => JSON.stringify(pending ? [{
-            session_id: "thumbs-1", generation: 1, task_id: 701,
+            session_id: "thumbs-1", generation: "1", task_id: "701",
             work: { kind: "release_lease", lease_id: "lease-close-1",
               key: { file_hash: "fh-1", derivation_kind: "image_preview", pixel_tier: "small" } },
           }] : []),

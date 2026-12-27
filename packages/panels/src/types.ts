@@ -85,9 +85,12 @@ import type {
   ThumbnailKey,
   ThumbnailPixelTier,
   ThumbnailRequest,
+  U64String,
   UiDebounceDeadline,
+  UiDispatchDecision,
   UiError,
   UiErrorCode,
+  UiSnapshotEnvelope,
   UndoToken,
   ViewAnchor,
   ViewLayout,
@@ -176,9 +179,12 @@ export type {
   ThumbnailKey,
   ThumbnailPixelTier,
   ThumbnailRequest,
+  U64String,
   UiDebounceDeadline,
+  UiDispatchDecision,
   UiError,
   UiErrorCode,
+  UiSnapshotEnvelope,
   UndoToken,
   ViewAnchor,
   ViewLayout,
@@ -187,6 +193,54 @@ export type {
   WorkRatingInput,
   WorkspaceDebounceSlot,
 };
+
+// ---------------------------------------------------------------------------
+// Lossless canonical U64String helpers (BigInt, never truncates above 2^53)
+// ---------------------------------------------------------------------------
+
+export const MAX_U64_BIGINT = 18446744073709551615n;
+
+const CANONICAL_U64_RE = /^(0|[1-9][0-9]{0,19})$/;
+
+export function isCanonicalU64String(value: unknown): value is U64String {
+  return (
+    typeof value === "string" &&
+    CANONICAL_U64_RE.test(value) &&
+    BigInt(value) <= MAX_U64_BIGINT
+  );
+}
+
+export function parseU64String(value: U64String): bigint {
+  if (!isCanonicalU64String(value)) {
+    throw new RangeError(`Expected canonical decimal u64 string, got ${JSON.stringify(value)}`);
+  }
+  return BigInt(value);
+}
+
+export function formatU64String(value: bigint | number): U64String {
+  if (typeof value === "bigint") {
+    if (value < 0n || value > MAX_U64_BIGINT) {
+      throw new RangeError(`u64 out of range: ${value.toString()}`);
+    }
+    return value.toString(10);
+  }
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`Expected non-negative safe integer for u64, got ${String(value)}`);
+  }
+  return String(value);
+}
+
+export function compareU64String(a: U64String, b: U64String): -1 | 0 | 1 {
+  const lhs = parseU64String(a);
+  const rhs = parseU64String(b);
+  return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+}
+
+export function addU64String(value: U64String, delta: bigint | number): U64String {
+  const base = parseU64String(value);
+  const offset = typeof delta === "bigint" ? delta : BigInt(formatU64String(delta));
+  return formatU64String(base + offset);
+}
 
 // ---------------------------------------------------------------------------
 // Frontend input normalization helpers (PeerId / ItemVersion / UndoToken)
@@ -569,7 +623,7 @@ export interface ColumnState {
   readonly path: readonly string[];
   readonly directory_key?: unknown;
   readonly directory_identity_key?: string;
-  readonly generation: number;
+  readonly generation: U64String;
   readonly rows: readonly ViewRow[];
   readonly selection?: string | null;
   readonly cursor?: string | null;
@@ -594,8 +648,8 @@ export interface ViewSessionSnapshot {
   readonly view_id: string;
   readonly title: string;
   readonly source_kind: ViewSourceKind;
-  readonly generation: number;
-  readonly revision: number;
+  readonly generation: U64String;
+  readonly revision: U64String;
   readonly read_version?: ItemReadVersion | null;
   readonly definition_version?: ItemVersion | null;
   readonly phase: ViewPhase;
@@ -764,7 +818,7 @@ export type InspectorPhase =
   | { readonly phase: "closed" };
 
 export interface InspectorSnapshot {
-  readonly generation: number;
+  readonly generation: U64String;
   readonly phase: InspectorPhase;
   readonly target?: InspectorTarget | null;
   readonly detail?: InspectorDetail | null;
@@ -1040,7 +1094,7 @@ export interface RoutePoolDisplay {
 export type RoutePoolRow = RoutePoolDisplay;
 
 export interface RouteCatalogSnapshot {
-  readonly generation: number;
+  readonly generation: U64String;
   readonly direct_enabled: boolean;
   readonly active_leases: number;
   readonly queued_leases: number;
@@ -1709,9 +1763,9 @@ export interface MediaStageSnapshot
   readonly group_index: number | null;
   readonly member_index: number | null;
   readonly target_position_ms?: number;
-  readonly explicit_seek_epoch?: number;
+  readonly explicit_seek_epoch?: U64String;
   readonly audio_owner?: boolean;
-  readonly last_rendered_frame_generation: number | null;
+  readonly last_rendered_frame_generation: U64String | null;
   readonly has_prev_page?: boolean;
   readonly has_next_page?: boolean;
   readonly loading_boundary?: boolean;
@@ -1756,14 +1810,14 @@ export type MediaStageIntent =
   | { readonly kind: "arm_restore_position"; readonly position_ms: number }
   | {
       readonly kind: "restore_position_settled";
-      readonly media_generation: number;
+      readonly media_generation: U64String;
       readonly position_ms: number;
     }
   | { readonly kind: "update_sequence"; readonly sequence: MediaSequence }
   | { readonly kind: "update_sequence_window"; readonly window: MediaSequenceWindow }
   | {
       readonly kind: "apply_sequence_boundary";
-      readonly request_id: number;
+      readonly request_id: U64String;
       readonly direction: SequenceContinuationDirection;
       readonly page: MediaSequence;
       readonly prev_cursor?: string | null;
@@ -1772,7 +1826,7 @@ export type MediaStageIntent =
     }
   | {
       readonly kind: "sequence_boundary_failed";
-      readonly request_id: number;
+      readonly request_id: U64String;
       readonly direction: SequenceContinuationDirection;
       readonly error: UiError;
     }
@@ -1787,16 +1841,16 @@ export type MediaStageIntent =
   | { readonly kind: "set_volume"; readonly volume: number }
   | { readonly kind: "set_user_muted"; readonly muted: boolean }
   | { readonly kind: "retry_current" }
-  | { readonly kind: "observe_frame"; readonly media_generation: number; readonly position_ms: number }
+  | { readonly kind: "observe_frame"; readonly media_generation: U64String; readonly position_ms: number }
   | {
       readonly kind: "observe_position";
-      readonly media_generation: number;
+      readonly media_generation: U64String;
       readonly position_ms: number;
       readonly duration_ms: number | null;
     }
   | {
       readonly kind: "observe_error";
-      readonly media_generation: number;
+      readonly media_generation: U64String;
       readonly error: MediaStageError;
     }
   | { readonly kind: "close" };
@@ -1917,7 +1971,7 @@ export interface WorkspaceSnapshot {
   readonly unpinned_tabs: readonly string[];
   readonly fixed_bottom: readonly FixedBottomEntry[];
   readonly tabs: Readonly<Record<string, WorkspaceTab>>;
-  readonly next_seq?: number | null;
+  readonly next_seq?: U64String | null;
   readonly closed: boolean;
 }
 

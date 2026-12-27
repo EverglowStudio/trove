@@ -12,10 +12,8 @@ use std::{
     sync::{Arc, Weak},
 };
 use tokio::sync::Mutex;
-use trove_core::library::{
-    ItemFilter, ItemQuery, ItemQueryPageRequest, ItemQueryScope, Library,
-    catalog::{WORK_TYPE, facts::SOURCE_PROVIDER},
-};
+
+pub(super) use super::smoke_fixture::fixture_works;
 
 #[derive(serde::Deserialize)]
 struct Fixture {
@@ -81,53 +79,6 @@ fn denied() -> UiFfiError {
     UiFfiError::PermissionDenied {
         message: "expected the active local UI smoke fixture".into(),
     }
-}
-
-pub(super) async fn fixture_works(
-    library: &Library,
-) -> Result<BTreeMap<String, String>, UiFfiError> {
-    let page = library
-        .query_page(ItemQueryPageRequest {
-            query: ItemQuery {
-                scope: ItemQueryScope::All,
-                predicate: ItemFilter {
-                    types: vec![WORK_TYPE.into()],
-                    ..Default::default()
-                }
-                .into(),
-                order: Vec::new(),
-            },
-            after: String::new(),
-            limit: 4,
-            paths: vec![vec![SOURCE_PROVIDER.into()]],
-        })
-        .await
-        .map_err(|_| failure("cannot verify smoke action fixture"))?;
-    let works = page
-        .page
-        .entries
-        .iter()
-        .map(|entry| (entry.item.title.clone(), entry.item.id.clone()))
-        .collect::<BTreeMap<_, _>>();
-    if page.total != 4
-        || !works.keys().map(String::as_str).eq([
-            "Forest 01",
-            "Sunset 01",
-            "Sunset 02",
-            "Sunset 03",
-        ])
-        || page.properties.len() != 4
-        || page.properties.iter().any(|row| {
-            row.values
-                .first()
-                .and_then(|v| v.value.as_ref())
-                .and_then(serde_json::Value::as_str)
-                != Some("fixture")
-        })
-    {
-        return Err(denied());
-    }
-    Ok(works)
 }
 
 impl TroveUiActionCenter {
@@ -296,7 +247,7 @@ mod tests {
         .unwrap();
         let app = TroveUiApp::from_library(library.clone(), "local".into(), None).unwrap();
         let workspace = app.open_workspace(None).unwrap();
-        let actions = app.open_action_center().unwrap();
+        let actions = app.open_action_center().await.unwrap();
         let engine = actions.session.smoke_engine().unwrap();
         let fixture = trove_ui::smoke_fixture::seed(&actions.core_library)
             .await
@@ -391,7 +342,7 @@ mod tests {
         .await
         .unwrap();
         let app = TroveUiApp::from_library(reopened.clone(), "local".into(), None).unwrap();
-        let actions = app.open_action_center().unwrap();
+        let actions = app.open_action_center().await.unwrap();
         actions
             .start_ui_smoke_recording(app.open_workspace(None).unwrap(), fixture)
             .await

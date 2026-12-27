@@ -19,7 +19,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import type { MediaOpenTarget, MediaSurfaceRenderContext } from "@trove/panels";
+import type { MediaOpenTarget, MediaSurfaceRenderContext, U64String } from "@trove/panels";
 
 export interface WebAudioHandoffEvent {
   readonly kind: "mute" | "unmute" | "stop" | "retire";
@@ -204,7 +204,7 @@ export interface WebMediaSurfaceOptions {
    */
   readonly loadMediaAsset?: (
     paneId: string,
-    mediaGeneration: number,
+    mediaGeneration: U64String,
     target: MediaOpenTarget,
   ) => Promise<LoadedMediaAssetHandle | null>;
   /** Optional hook to open the current target inside the standalone `#/media` stage. */
@@ -213,7 +213,7 @@ export interface WebMediaSurfaceOptions {
   readonly onSurfaceRetired?: (info: {
     readonly paneId: string;
     readonly fileId: string;
-    readonly mediaGeneration: number;
+    readonly mediaGeneration: U64String;
   }) => void;
 }
 
@@ -223,19 +223,19 @@ interface WebMediaSurfaceProps {
   readonly resolveMediaUrl?: (target: MediaOpenTarget) => string | null;
   readonly loadMediaAsset?: (
     paneId: string,
-    mediaGeneration: number,
+    mediaGeneration: U64String,
     target: MediaOpenTarget,
   ) => Promise<LoadedMediaAssetHandle | null>;
   readonly onOpenInStandaloneStage?: (target: MediaOpenTarget) => void | Promise<void>;
   readonly onSurfaceRetired?: (info: {
     readonly paneId: string;
     readonly fileId: string;
-    readonly mediaGeneration: number;
+    readonly mediaGeneration: U64String;
   }) => void;
 }
 
 interface RestoreGuardState {
-  readonly mediaGeneration: number;
+  readonly mediaGeneration: U64String;
   readonly targetMs: number;
   seekDispatched: boolean;
   retryCount: number;

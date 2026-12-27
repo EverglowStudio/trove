@@ -3,6 +3,10 @@ import Foundation
 // MARK: - Single-Source Generated Rust DTO Aliases (`GeneratedModels.swift`)
 
 /// Re-exported directly from `TroveGeneratedModels` (generated from `crates/trove-ffi/src/ui/schema.rs`).
+typealias U64String = TroveGeneratedModels.U64String
+typealias U64StringCodec = TroveGeneratedModels.U64StringCodec
+typealias UiSnapshotEnvelopeWire = TroveGeneratedModels.UiSnapshotEnvelope
+typealias UiDispatchDecisionWire = TroveGeneratedModels.UiDispatchDecision
 typealias JSONValue = TroveGeneratedModels.JSONValue
 typealias ItemPeerVersion = TroveGeneratedModels.ItemPeerVersion
 typealias ItemVersion = TroveGeneratedModels.ItemVersion
@@ -2641,7 +2645,7 @@ struct ColumnState: Sendable, Codable, Equatable, Hashable {
         path = try c.decodeIfPresent([String].self, forKey: .path) ?? []
         directoryKey = try c.decodeIfPresent(JSONValue.self, forKey: .directoryKey)
         directoryIdentityKey = try c.decodeIfPresent(String.self, forKey: .directoryIdentityKey) ?? ""
-        generation = try c.decode(UInt64.self, forKey: .generation)
+        generation = try U64StringCodec.decode(from: c, forKey: .generation)
         rows = try c.decodeIfPresent([ViewRow].self, forKey: .rows) ?? []
         selection = try c.decodeIfPresent(String.self, forKey: .selection)
         cursor = try c.decodeIfPresent(String.self, forKey: .cursor)
@@ -2652,6 +2656,26 @@ struct ColumnState: Sendable, Codable, Equatable, Hashable {
         residentPageCount = try c.decodeIfPresent(Int.self, forKey: .residentPageCount) ?? 0
         anchor = try c.decodeIfPresent(ViewAnchor.self, forKey: .anchor)
         loading = try c.decodeIfPresent(Bool.self, forKey: .loading) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(columnIndex, forKey: .columnIndex)
+        try c.encode(title, forKey: .title)
+        try c.encode(path, forKey: .path)
+        try c.encodeIfPresent(directoryKey, forKey: .directoryKey)
+        try c.encode(directoryIdentityKey, forKey: .directoryIdentityKey)
+        try U64StringCodec.encode(generation, to: &c, forKey: .generation)
+        try c.encode(rows, forKey: .rows)
+        try c.encodeIfPresent(selection, forKey: .selection)
+        try c.encodeIfPresent(cursor, forKey: .cursor)
+        try c.encode(hasMore, forKey: .hasMore)
+        try c.encodeIfPresent(prevCursor, forKey: .prevCursor)
+        try c.encode(hasPrev, forKey: .hasPrev)
+        try c.encode(windowStartIndex, forKey: .windowStartIndex)
+        try c.encode(residentPageCount, forKey: .residentPageCount)
+        try c.encodeIfPresent(anchor, forKey: .anchor)
+        try c.encode(loading, forKey: .loading)
     }
 }
 
@@ -2836,8 +2860,8 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         viewId = try c.decode(String.self, forKey: .viewId)
         title = try c.decode(String.self, forKey: .title)
         sourceKind = try c.decode(ViewSourceKind.self, forKey: .sourceKind)
-        generation = try c.decode(UInt64.self, forKey: .generation)
-        revision = try c.decode(UInt64.self, forKey: .revision)
+        generation = try U64StringCodec.decode(from: c, forKey: .generation)
+        revision = try U64StringCodec.decode(from: c, forKey: .revision)
         readVersion = try c.decodeIfPresent(ItemReadVersion.self, forKey: .readVersion)
         definitionVersion = try c.decodeIfPresent(ItemVersion.self, forKey: .definitionVersion)
         phase = try c.decode(ViewPhase.self, forKey: .phase)
@@ -2867,6 +2891,45 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         lastRefreshError = try c.decodeIfPresent(UiError.self, forKey: .lastRefreshError)
         batchContext = try c.decodeIfPresent(BatchViewOpenContext.self, forKey: .batchContext)
         randomOrderRules = try c.decodeIfPresent([RandomOrderRuleDescriptor].self, forKey: .randomOrderRules) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(sessionId, forKey: .sessionId)
+        try c.encode(viewId, forKey: .viewId)
+        try c.encode(title, forKey: .title)
+        try c.encode(sourceKind, forKey: .sourceKind)
+        try U64StringCodec.encode(generation, to: &c, forKey: .generation)
+        try U64StringCodec.encode(revision, to: &c, forKey: .revision)
+        try c.encodeIfPresent(readVersion, forKey: .readVersion)
+        try c.encodeIfPresent(definitionVersion, forKey: .definitionVersion)
+        try c.encode(phase, forKey: .phase)
+        try c.encode(capabilities, forKey: .capabilities)
+        try c.encode(readOnlyCeiling, forKey: .readOnlyCeiling)
+        try c.encode(layout, forKey: .layout)
+        try c.encode(path, forKey: .path)
+        try c.encodeIfPresent(activeSortField, forKey: .activeSortField)
+        try c.encodeIfPresent(activeSortDirection, forKey: .activeSortDirection)
+        try c.encode(sections, forKey: .sections)
+        try c.encode(renderedGroups, forKey: .renderedGroups)
+        try c.encode(rows, forKey: .rows)
+        try c.encodeIfPresent(selection, forKey: .selection)
+        try c.encodeIfPresent(anchor, forKey: .anchor)
+        try c.encode(hasPrevious, forKey: .hasPrevious)
+        try c.encode(hasNext, forKey: .hasNext)
+        try c.encode(residentPageCount, forKey: .residentPageCount)
+        try c.encode(totalRows, forKey: .totalRows)
+        try c.encode(pendingActions, forKey: .pendingActions)
+        try c.encodeIfPresent(refreshNotice, forKey: .refreshNotice)
+        try c.encode(search, forKey: .search)
+        try c.encodeIfPresent(columnNavigator, forKey: .columnNavigator)
+        try c.encodeIfPresent(columnAnchorRestore, forKey: .columnAnchorRestore)
+        try c.encode(listColumns, forKey: .listColumns)
+        try c.encodeIfPresent(resolvedMedia, forKey: .resolvedMedia)
+        try c.encodeIfPresent(mediaError, forKey: .mediaError)
+        try c.encodeIfPresent(lastRefreshError, forKey: .lastRefreshError)
+        try c.encodeIfPresent(batchContext, forKey: .batchContext)
+        try c.encode(randomOrderRules, forKey: .randomOrderRules)
     }
 }
 
@@ -2941,6 +3004,19 @@ struct ViewAuthorizationRevokedFact: Sendable, Decodable, Equatable {
         case sessionId = "session_id"
         case generation
         case clearedRowIds = "cleared_row_ids"
+    }
+
+    init(sessionId: String, generation: UInt64, clearedRowIds: [String]) {
+        self.sessionId = sessionId
+        self.generation = generation
+        self.clearedRowIds = clearedRowIds
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        generation = try U64StringCodec.decode(from: c, forKey: .generation)
+        clearedRowIds = try c.decode([String].self, forKey: .clearedRowIds)
     }
 }
 
@@ -3600,7 +3676,7 @@ struct InspectorSnapshot: Sendable, Codable, Equatable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        generation = try c.decode(UInt64.self, forKey: .generation)
+        generation = try U64StringCodec.decode(from: c, forKey: .generation)
         phase = try c.decode(InspectorPhase.self, forKey: .phase)
         target = try c.decodeIfPresent(InspectorTarget.self, forKey: .target)
         detail = try c.decodeIfPresent(InspectorDetail.self, forKey: .detail)
@@ -3612,6 +3688,22 @@ struct InspectorSnapshot: Sendable, Codable, Equatable, Hashable {
         resolvedBindingId = try c.decodeIfPresent(String.self, forKey: .resolvedBindingId) ?? detail?.disambiguation.resolvedBindingId
         activeUndoToken = try c.decodeIfPresent(UndoToken.self, forKey: .activeUndoToken)
         consumedUndoCommandIds = try c.decodeIfPresent([String].self, forKey: .consumedUndoCommandIds) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try U64StringCodec.encode(generation, to: &c, forKey: .generation)
+        try c.encode(phase, forKey: .phase)
+        try c.encodeIfPresent(target, forKey: .target)
+        try c.encodeIfPresent(detail, forKey: .detail)
+        try c.encode(canPreview, forKey: .canPreview)
+        try c.encode(canRate, forKey: .canRate)
+        try c.encodeIfPresent(ratingDisabledReason, forKey: .ratingDisabledReason)
+        try c.encodeIfPresent(resolvedWorkId, forKey: .resolvedWorkId)
+        try c.encodeIfPresent(resolvedArtifactId, forKey: .resolvedArtifactId)
+        try c.encodeIfPresent(resolvedBindingId, forKey: .resolvedBindingId)
+        try c.encodeIfPresent(activeUndoToken, forKey: .activeUndoToken)
+        try c.encode(consumedUndoCommandIds, forKey: .consumedUndoCommandIds)
     }
 }
 
@@ -4093,27 +4185,27 @@ enum MediaStageWork: Sendable, Codable, Equatable, Hashable {
         case "retire_native_media":
             self = .retireNativeMedia(
                 paneId: paneId,
-                generation: try c.decode(UInt64.self, forKey: .generation)
+                generation: try U64StringCodec.decode(from: c, forKey: .generation)
             )
         case "stop_audio":
-            self = .stopAudio(paneId: paneId, mediaGeneration: try c.decodeIfPresent(UInt64.self, forKey: .mediaGeneration))
+            self = .stopAudio(paneId: paneId, mediaGeneration: try U64StringCodec.decodeIfPresent(from: c, forKey: .mediaGeneration))
         case "open_media":
             self = .openMedia(
                 paneId: paneId,
-                mediaGeneration: try c.decode(UInt64.self, forKey: .mediaGeneration),
+                mediaGeneration: try U64StringCodec.decode(from: c, forKey: .mediaGeneration),
                 target: try c.decode(MediaOpenTarget.self, forKey: .target),
                 autoPlay: try c.decode(Bool.self, forKey: .autoPlay)
             )
         case "set_playback":
             self = .setPlayback(
                 paneId: paneId,
-                mediaGeneration: try c.decode(UInt64.self, forKey: .mediaGeneration),
+                mediaGeneration: try U64StringCodec.decode(from: c, forKey: .mediaGeneration),
                 playing: try c.decode(Bool.self, forKey: .playing)
             )
         case "seek_media":
             self = .seekMedia(
                 paneId: paneId,
-                mediaGeneration: try c.decode(UInt64.self, forKey: .mediaGeneration),
+                mediaGeneration: try U64StringCodec.decode(from: c, forKey: .mediaGeneration),
                 targetMs: try c.decode(UInt64.self, forKey: .targetMs)
             )
         case "apply_audio":
@@ -4136,26 +4228,26 @@ enum MediaStageWork: Sendable, Codable, Equatable, Hashable {
         case let .retireNativeMedia(paneId, generation):
             try c.encode("retire_native_media", forKey: .kind)
             try c.encode(paneId, forKey: .paneId)
-            try c.encode(generation, forKey: .generation)
+            try U64StringCodec.encode(generation, to: &c, forKey: .generation)
         case let .stopAudio(paneId, gen):
             try c.encode("stop_audio", forKey: .kind)
             try c.encode(paneId, forKey: .paneId)
-            try c.encodeIfPresent(gen, forKey: .mediaGeneration)
+            try U64StringCodec.encodeIfPresent(gen, to: &c, forKey: .mediaGeneration)
         case let .openMedia(paneId, gen, target, autoPlay):
             try c.encode("open_media", forKey: .kind)
             try c.encode(paneId, forKey: .paneId)
-            try c.encode(gen, forKey: .mediaGeneration)
+            try U64StringCodec.encode(gen, to: &c, forKey: .mediaGeneration)
             try c.encode(target, forKey: .target)
             try c.encode(autoPlay, forKey: .autoPlay)
         case let .setPlayback(paneId, gen, playing):
             try c.encode("set_playback", forKey: .kind)
             try c.encode(paneId, forKey: .paneId)
-            try c.encode(gen, forKey: .mediaGeneration)
+            try U64StringCodec.encode(gen, to: &c, forKey: .mediaGeneration)
             try c.encode(playing, forKey: .playing)
         case let .seekMedia(paneId, gen, targetMs):
             try c.encode("seek_media", forKey: .kind)
             try c.encode(paneId, forKey: .paneId)
-            try c.encode(gen, forKey: .mediaGeneration)
+            try U64StringCodec.encode(gen, to: &c, forKey: .mediaGeneration)
             try c.encode(targetMs, forKey: .targetMs)
         case let .applyAudio(paneId, volume, userMuted):
             try c.encode("apply_audio", forKey: .kind)
@@ -4174,32 +4266,75 @@ enum MediaStageWork: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-/// A task number is local to one session. A newly opened pane may reuse it.
+/// 4-tuple host task identity (`instance_id`, `session_id`, `generation`, `task_id`).
+/// A newly opened pane instance changes `instance_id` even when `pane_id` / `session_id` is reused.
 struct HostTask: Sendable, Equatable, Hashable {
+    let instanceId: String
     let sessionId: String
     let generation: UInt64
     let taskId: UInt64
+
+    init(instanceId: String = "", sessionId: String, generation: UInt64, taskId: UInt64) {
+        self.instanceId = instanceId
+        self.sessionId = sessionId
+        self.generation = generation
+        self.taskId = taskId
+    }
 }
 
 struct PendingHostWork<Work: Sendable & Decodable>: Decodable, Sendable {
+    let instanceId: String
     let sessionId: String
     let generation: UInt64
     let taskId: UInt64
     let work: Work
 
+    init(
+        instanceId: String = "",
+        sessionId: String,
+        generation: UInt64,
+        taskId: UInt64,
+        work: Work
+    ) {
+        self.instanceId = instanceId
+        self.sessionId = sessionId
+        self.generation = generation
+        self.taskId = taskId
+        self.work = work
+    }
+
     var identity: HostTask {
-        HostTask(sessionId: sessionId, generation: generation, taskId: taskId)
+        HostTask(instanceId: instanceId, sessionId: sessionId, generation: generation, taskId: taskId)
     }
 
     enum CodingKeys: String, CodingKey {
+        case instanceId = "instance_id"
         case sessionId = "session_id"
         case generation
         case taskId = "task_id"
         case work
     }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        instanceId = try c.decodeIfPresent(String.self, forKey: .instanceId) ?? ""
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        generation = try U64StringCodec.decode(from: c, forKey: .generation)
+        taskId = try U64StringCodec.decode(from: c, forKey: .taskId)
+        work = try c.decode(Work.self, forKey: .work)
+    }
 }
 
-extension PendingHostWork: Encodable where Work: Encodable {}
+extension PendingHostWork: Encodable where Work: Encodable {
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(instanceId, forKey: .instanceId)
+        try c.encode(sessionId, forKey: .sessionId)
+        try U64StringCodec.encode(generation, to: &c, forKey: .generation)
+        try U64StringCodec.encode(taskId, to: &c, forKey: .taskId)
+        try c.encode(work, forKey: .work)
+    }
+}
 extension PendingHostWork: Equatable where Work: Equatable {}
 extension PendingHostWork: Hashable where Work: Hashable {}
 
@@ -4270,7 +4405,7 @@ enum MediaStageReply: Sendable, Encodable, Equatable {
         switch self {
         case let .nativeMediaRetired(generation, error):
             try c.encode("native_media_retired", forKey: .kind)
-            try c.encode(generation, forKey: .generation)
+            try U64StringCodec.encode(generation, to: &c, forKey: .generation)
             try c.encodeIfPresent(error, forKey: .error)
         case let .audioStopped(error):
             try c.encode("audio_stopped", forKey: .kind)
@@ -4437,6 +4572,37 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         activeMediaGeneration = core.activeMediaGeneration
         pendingWork = try c.decodeIfPresent([PendingMediaStageWork].self, forKey: .pendingWork) ?? []
     }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(paneId, forKey: .paneId)
+        try U64StringCodec.encode(mediaGeneration, to: &c, forKey: .mediaGeneration)
+        try c.encodeIfPresent(currentTarget, forKey: .currentTarget)
+        try c.encodeIfPresent(groupIndex, forKey: .groupIndex)
+        try c.encodeIfPresent(memberIndex, forKey: .memberIndex)
+        try c.encode(playbackState, forKey: .playbackState)
+        try c.encode(playbackIntent, forKey: .playbackIntent)
+        try c.encode(positionMs, forKey: .positionMs)
+        try c.encode(targetPositionMs, forKey: .targetPositionMs)
+        try c.encodeIfPresent(restorePendingPositionMs, forKey: .restorePendingPositionMs)
+        try c.encode(positionIsExplicit, forKey: .positionIsExplicit)
+        try U64StringCodec.encode(explicitSeekEpoch, to: &c, forKey: .explicitSeekEpoch)
+        try c.encode(firstFrameRendered, forKey: .firstFrameRendered)
+        try c.encodeIfPresent(durationMs, forKey: .durationMs)
+        try c.encode(volume, forKey: .volume)
+        try c.encode(userMuted, forKey: .userMuted)
+        try c.encode(audioOwner, forKey: .audioOwner)
+        try c.encode(effectiveMuted, forKey: .effectiveMuted)
+        try U64StringCodec.encodeIfPresent(lastRenderedFrameGeneration, to: &c, forKey: .lastRenderedFrameGeneration)
+        try c.encodeIfPresent(boundaryNotice, forKey: .boundaryNotice)
+        try c.encode(hasPrevPage, forKey: .hasPrevPage)
+        try c.encode(hasNextPage, forKey: .hasNextPage)
+        try c.encode(loadingBoundary, forKey: .loadingBoundary)
+        try c.encodeIfPresent(boundaryRequest, forKey: .boundaryRequest)
+        try c.encode(closePhase, forKey: .closePhase)
+        try U64StringCodec.encodeIfPresent(activeMediaGeneration, to: &c, forKey: .activeMediaGeneration)
+        try c.encode(pendingWork, forKey: .pendingWork)
+    }
 }
 
 extension MediaStageSnapshot {
@@ -4518,7 +4684,7 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
             try c.encode(positionMs, forKey: .positionMs)
         case let .restorePositionSettled(mediaGeneration, positionMs):
             try c.encode("restore_position_settled", forKey: .kind)
-            try c.encode(mediaGeneration, forKey: .mediaGeneration)
+            try U64StringCodec.encode(mediaGeneration, to: &c, forKey: .mediaGeneration)
             try c.encode(positionMs, forKey: .positionMs)
         case let .updateSequence(sequence):
             try c.encode("update_sequence", forKey: .kind)
@@ -4531,7 +4697,7 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
         case .pause: try c.encode("pause", forKey: .kind)
         case let .setPlaybackIntent(gen, intent):
             try c.encode("set_playback_intent", forKey: .kind)
-            try c.encode(gen, forKey: .mediaGeneration)
+            try U64StringCodec.encode(gen, to: &c, forKey: .mediaGeneration)
             try c.encode(intent, forKey: .intent)
         case let .seek(targetMs):
             try c.encode("seek", forKey: .kind)
@@ -4548,30 +4714,30 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
             try c.encode(mutedByCoordinator, forKey: .mutedByCoordinator)
         case let .firstFrameRendered(mediaGeneration):
             try c.encode("first_frame_rendered", forKey: .kind)
-            try c.encode(mediaGeneration, forKey: .mediaGeneration)
+            try U64StringCodec.encode(mediaGeneration, to: &c, forKey: .mediaGeneration)
         case .retryCurrent: try c.encode("retry_current", forKey: .kind)
         case let .observeFrame(gen, pos):
             try c.encode("observe_frame", forKey: .kind)
-            try c.encode(gen, forKey: .mediaGeneration)
+            try U64StringCodec.encode(gen, to: &c, forKey: .mediaGeneration)
             try c.encode(pos, forKey: .positionMs)
         case let .observeBackendReady(gen, dur):
             try c.encode("observe_backend_ready", forKey: .kind)
-            try c.encode(gen, forKey: .mediaGeneration)
+            try U64StringCodec.encode(gen, to: &c, forKey: .mediaGeneration)
             try c.encode(dur, forKey: .durationMs)
         case let .observeEnded(gen, backendGen, pos, dur):
             try c.encode("observe_ended", forKey: .kind)
-            try c.encode(gen, forKey: .mediaGeneration)
-            try c.encode(backendGen, forKey: .backendGeneration)
+            try U64StringCodec.encode(gen, to: &c, forKey: .mediaGeneration)
+            try U64StringCodec.encode(backendGen, to: &c, forKey: .backendGeneration)
             try c.encode(pos, forKey: .positionMs)
             try c.encode(dur, forKey: .durationMs)
         case let .observePosition(gen, pos, dur):
             try c.encode("observe_position", forKey: .kind)
-            try c.encode(gen, forKey: .mediaGeneration)
+            try U64StringCodec.encode(gen, to: &c, forKey: .mediaGeneration)
             try c.encode(pos, forKey: .positionMs)
             try c.encode(dur, forKey: .durationMs)
         case let .observeError(gen, err):
             try c.encode("observe_error", forKey: .kind)
-            try c.encode(gen, forKey: .mediaGeneration)
+            try U64StringCodec.encode(gen, to: &c, forKey: .mediaGeneration)
             try c.encode(err, forKey: .error)
         case .close: try c.encode("close", forKey: .kind)
         }
@@ -4611,7 +4777,7 @@ enum ThumbnailWork: Sendable, Codable, Equatable, Hashable {
         case "decode_thumbnail":
             self = .decodeThumbnail(
                 viewportId: try c.decode(String.self, forKey: .viewportId),
-                generation: try c.decode(UInt64.self, forKey: .generation),
+                generation: try U64StringCodec.decode(from: c, forKey: .generation),
                 priority: try c.decode(ThumbnailPriority.self, forKey: .priority),
                 request: try c.decode(ThumbnailRequest.self, forKey: .request)
             )
@@ -4633,7 +4799,7 @@ enum ThumbnailWork: Sendable, Codable, Equatable, Hashable {
         case let .decodeThumbnail(viewportId, generation, priority, request):
             try c.encode("decode_thumbnail", forKey: .kind)
             try c.encode(viewportId, forKey: .viewportId)
-            try c.encode(generation, forKey: .generation)
+            try U64StringCodec.encode(generation, to: &c, forKey: .generation)
             try c.encode(priority, forKey: .priority)
             try c.encode(request, forKey: .request)
         case let .releaseLease(leaseId, key):
@@ -4666,14 +4832,14 @@ enum ThumbnailReply: Sendable, Encodable, Equatable {
         case let .decoded(key, generation, leaseId, decodedBytes, cacheBytes):
             try c.encode("decoded", forKey: .kind)
             try c.encode(key, forKey: .key)
-            try c.encode(generation, forKey: .generation)
+            try U64StringCodec.encode(generation, to: &c, forKey: .generation)
             try c.encode(leaseId, forKey: .leaseId)
             try c.encode(decodedBytes, forKey: .decodedBytes)
             try c.encode(cacheBytes, forKey: .cacheBytes)
         case let .decodeFailed(key, generation, error):
             try c.encode("decode_failed", forKey: .kind)
             try c.encode(key, forKey: .key)
-            try c.encode(generation, forKey: .generation)
+            try U64StringCodec.encode(generation, to: &c, forKey: .generation)
             try c.encode(error, forKey: .error)
         case let .leaseReleased(leaseId):
             try c.encode("lease_released", forKey: .kind)
@@ -4724,7 +4890,7 @@ struct ThumbnailWindowSnapshot: Sendable, Codable, Equatable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         viewportId = try c.decode(String.self, forKey: .viewportId)
-        generation = try c.decode(UInt64.self, forKey: .generation)
+        generation = try U64StringCodec.decode(from: c, forKey: .generation)
         budget = try c.decode(ResourceBudget.self, forKey: .budget)
         activePlayers = try c.decodeIfPresent(Int.self, forKey: .activePlayers) ?? 0
         visibleKeys = try c.decodeIfPresent([ThumbnailKey].self, forKey: .visibleKeys) ?? []
@@ -4739,6 +4905,26 @@ struct ThumbnailWindowSnapshot: Sendable, Codable, Equatable, Hashable {
         lateDiscardedCount = try c.decodeIfPresent(UInt64.self, forKey: .lateDiscardedCount) ?? 0
         closed = try c.decodeIfPresent(Bool.self, forKey: .closed) ?? false
         pendingWork = try c.decodeIfPresent([PendingThumbnailWork].self, forKey: .pendingWork) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(viewportId, forKey: .viewportId)
+        try U64StringCodec.encode(generation, to: &c, forKey: .generation)
+        try c.encode(budget, forKey: .budget)
+        try c.encode(activePlayers, forKey: .activePlayers)
+        try c.encode(visibleKeys, forKey: .visibleKeys)
+        try c.encode(prefetchKeys, forKey: .prefetchKeys)
+        try c.encode(activePaneIds, forKey: .activePaneIds)
+        try c.encode(readyLeases, forKey: .readyLeases)
+        try c.encode(inFlightVisible, forKey: .inFlightVisible)
+        try c.encode(inFlightPrefetch, forKey: .inFlightPrefetch)
+        try c.encode(decodedPixelBytes, forKey: .decodedPixelBytes)
+        try c.encode(cacheBytes, forKey: .cacheBytes)
+        try c.encode(cancelledObsoleteCount, forKey: .cancelledObsoleteCount)
+        try c.encode(lateDiscardedCount, forKey: .lateDiscardedCount)
+        try c.encode(closed, forKey: .closed)
+        try c.encode(pendingWork, forKey: .pendingWork)
     }
 }
 
@@ -4766,13 +4952,13 @@ enum ThumbnailIntent: Sendable, Encodable, Equatable {
         case let .setViewport(viewportId, generation, visible, prefetch):
             try c.encode("set_viewport", forKey: .kind)
             try c.encode(viewportId, forKey: .viewportId)
-            try c.encode(generation, forKey: .generation)
+            try U64StringCodec.encode(generation, to: &c, forKey: .generation)
             try c.encode(visible, forKey: .visible)
             try c.encode(prefetch, forKey: .prefetch)
         case let .setPaneViewport(paneId, generation, visible, prefetch):
             try c.encode("set_pane_viewport", forKey: .kind)
             try c.encode(paneId, forKey: .paneId)
-            try c.encode(generation, forKey: .generation)
+            try U64StringCodec.encode(generation, to: &c, forKey: .generation)
             try c.encode(visible, forKey: .visible)
             try c.encode(prefetch, forKey: .prefetch)
         case let .removePaneViewport(paneId):
@@ -5999,7 +6185,7 @@ struct RouteCatalogSnapshot: Sendable, Codable, Equatable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        generation = try c.decodeIfPresent(UInt64.self, forKey: .generation) ?? 0
+        generation = try U64StringCodec.decodeIfPresent(from: c, forKey: .generation) ?? 0
         directEnabled = try c.decodeIfPresent(Bool.self, forKey: .directEnabled) ?? false
         activeLeases = try c.decodeIfPresent(UInt64.self, forKey: .activeLeases) ?? 0
         queuedLeases = try c.decodeIfPresent(UInt64.self, forKey: .queuedLeases) ?? 0
@@ -6009,6 +6195,20 @@ struct RouteCatalogSnapshot: Sendable, Codable, Equatable, Hashable {
         subscriptions = try c.decodeIfPresent([RouteSubscriptionDisplay].self, forKey: .subscriptions) ?? []
         nodes = try c.decodeIfPresent([RouteNodeDisplay].self, forKey: .nodes) ?? []
         pools = try c.decodeIfPresent([RoutePoolDisplay].self, forKey: .pools) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try U64StringCodec.encode(generation, to: &c, forKey: .generation)
+        try c.encode(directEnabled, forKey: .directEnabled)
+        try c.encode(activeLeases, forKey: .activeLeases)
+        try c.encode(queuedLeases, forKey: .queuedLeases)
+        try c.encode(closed, forKey: .closed)
+        try c.encode(candidatePending, forKey: .candidatePending)
+        try c.encodeIfPresent(failure, forKey: .failure)
+        try c.encode(subscriptions, forKey: .subscriptions)
+        try c.encode(nodes, forKey: .nodes)
+        try c.encode(pools, forKey: .pools)
     }
 }
 

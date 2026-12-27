@@ -15,7 +15,7 @@ use trove_core::library::{
     ItemReadVersion,
     views::{ViewLayout, ViewSourceKind},
 };
-use trove_ffi::{TroveLibrary, TroveUiApp, UiTaskRef};
+use trove_ffi::{TroveLibrary, TroveUiApp, UiDispatchDecision, UiSnapshotEnvelope, UiTaskRef};
 use trove_ui::{
     ListColumnsLayoutSnapshot, MediaItemKind, MediaPaneBinding, MediaStageClosePhase,
     MediaStageSnapshot, PaneKind, PlaybackIntent, PlaybackState, SearchReadinessPhase,
@@ -57,17 +57,16 @@ impl LocalHost {
 }
 
 /// Repro 1A (trove-ffi): Coordinator `workspace_states_json` / `media_stage_states_json`
-/// currently emit raw snapshot JSON without an authoritative ordered `UiSnapshotEnvelope`
-/// (`instance_id`, `sequence`, `revision`, `view_revision`, `pending_revision`, `event_cursor`),
-/// and `dispatch_workspace_json` returns a renderable snapshot directly instead of a pure
-/// `UiDispatchDecision`.
+/// emit canonical ordered `UiSnapshotEnvelope` frames (`instance_id`, `sequence`, `revision`,
+/// `view_revision`, `pending_revision`, `event_cursor`, `json`), and `dispatch_workspace_json`
+/// returns ONLY a pure `UiDispatchDecision` (never embeds a renderable snapshot).
 #[tokio::test]
-#[ignore = "W0B baseline repro: fails until Wave 1 fix"]
 async fn repro1a_coordinator_streams_require_ordered_envelope_and_pure_dispatch_decision() {
     let host = LocalHost::open("ws-repro-1a").await;
     let coord = host
         .app
         .open_coordinator(None, None)
+        .await
         .expect("open coordinator");
     coord.reconcile_panes_json().await.expect("reconcile panes");
 
@@ -79,9 +78,15 @@ async fn repro1a_coordinator_streams_require_ordered_envelope_and_pure_dispatch_
         .expect("workspace stream ok");
     drop(ws_stream);
 
-    let initial_ws: WorkspaceSnapshot =
+    let mut initial_ws_val: Value =
         serde_json::from_str(&coord.workspace_snapshot_json().expect("ws snapshot"))
-            .expect("parse workspace snapshot");
+            .expect("parse workspace projection");
+    initial_ws_val
+        .as_object_mut()
+        .expect("workspace object")
+        .remove("pending_work");
+    let initial_ws: WorkspaceSnapshot =
+        serde_json::from_value(initial_ws_val).expect("parse workspace snapshot");
     let dispatch_return = coord
         .dispatch_workspace_json(
             serde_json::to_string(&WorkspaceIntent::SelectTab {
@@ -145,12 +150,216 @@ async fn repro1a_coordinator_streams_require_ordered_envelope_and_pure_dispatch_
     );
 }
 
-/// Repro 1B (trove-ffi): Pure-pending out-of-commit updates (such as claiming queued host work
-/// without a Store commit) advance `pending_meta().revision`, yet the unified `states_json()`
-/// stream does NOT publish an ordered frame with the incremented `pending_revision`.
+/// Repro 1B (trove-ffi): Pure-pending out-of-commit updates (two-phase receipt acknowledgement
+/// on coordinator thumbnails and out-of-commit host work claims on `TroveUiSubscriptions`)
+/// MUST advance `pending_revision` and publish an ordered `UiSnapshotEnvelope` frame on the
+/// unified stream without requiring a Store commit.
 #[tokio::test]
-#[ignore = "W0B baseline repro: fails until Wave 1 fix"]
 async fn repro1b_pure_pending_out_of_commit_update_must_publish_on_unified_stream() {
+    use trove_ui::{
+        ThumbnailDerivationKind, ThumbnailIntent, ThumbnailKey, ThumbnailPixelTier, ThumbnailReply,
+        ThumbnailRequest,
+    };
+
+    let host = LocalHost::open("ws-repro-1b").await;
+
+    // Part 1: Coordinator `thumbnails_states_json()` publishes an out-of-commit ordered frame
+    // when two-phase `acknowledge_thumbnail_batch` retires a `ReleaseLease` receipt.
+    let coord = host
+        .app
+        .open_coordinator(None, None)
+        .await
+        .expect("open coordinator");
+    coord.reconcile_panes_json().await.expect("reconcile panes");
+
+    let mut thumb_stream = coord.thumbnails_states_json();
+    let first_raw = tokio::time::timeout(Duration::from_secs(5), thumb_stream.next())
+        .await
+        .expect("initial thumb frame timeout")
+        .expect("initial thumb frame")
+        .expect("initial thumb ok");
+    let first_env: UiSnapshotEnvelope =
+        serde_json::from_str(&first_raw).expect("parse initial thumb envelope");
+
+    let key = ThumbnailKey {
+        file_hash: "a".repeat(64),
+        derivation_kind: ThumbnailDerivationKind::VideoPoster,
+        pixel_tier: ThumbnailPixelTier::Medium,
+    };
+    coord
+        .dispatch_thumbnails_json(
+            serde_json::to_string(&ThumbnailIntent::SetPaneViewport {
+                pane_id: "pane-1".into(),
+                generation: 1,
+                visible: vec![ThumbnailRequest {
+                    key: key.clone(),
+                    file_id: "file-1".into(),
+                    expected_size: 1024,
+                }],
+                prefetch: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("enqueue decode");
+    let decode_pending: Value =
+        serde_json::from_str(&coord.thumbnails_pending_work_json().unwrap()).unwrap();
+    let decode_item = &decode_pending.as_array().unwrap()[0];
+    let decode_task = UiTaskRef {
+        instance_id: decode_item["instance_id"].as_str().unwrap().into(),
+        session_id: decode_item["session_id"].as_str().unwrap().into(),
+        generation: trove_ui::u64_decimal_serde::parse_canonical_u64(
+            decode_item["generation"].as_str().unwrap(),
+        )
+        .unwrap(),
+        task_id: trove_ui::u64_decimal_serde::parse_canonical_u64(
+            decode_item["task_id"].as_str().unwrap(),
+        )
+        .unwrap(),
+    };
+    coord
+        .complete_thumbnail_work_json(
+            decode_task,
+            serde_json::to_string(&ThumbnailReply::Decoded {
+                generation: 1,
+                key: key.clone(),
+                lease_id: "lease-repro-1b".into(),
+                decoded_bytes: 512,
+                cache_bytes: 512,
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("complete decode");
+
+    // Clear viewport to trigger a two-phase `ReleaseLease` directive.
+    coord
+        .dispatch_thumbnails_json(
+            serde_json::to_string(&ThumbnailIntent::RemovePaneViewport {
+                pane_id: "pane-1".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("remove viewport");
+    let release_pending: Value =
+        serde_json::from_str(&coord.thumbnails_pending_work_json().unwrap()).unwrap();
+    let release_item = release_pending
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["work"]["kind"] == "release_lease")
+        .expect("release_lease pending directive");
+    let release_task = UiTaskRef {
+        instance_id: release_item["instance_id"].as_str().unwrap().into(),
+        session_id: release_item["session_id"].as_str().unwrap().into(),
+        generation: trove_ui::u64_decimal_serde::parse_canonical_u64(
+            release_item["generation"].as_str().unwrap(),
+        )
+        .unwrap(),
+        task_id: trove_ui::u64_decimal_serde::parse_canonical_u64(
+            release_item["task_id"].as_str().unwrap(),
+        )
+        .unwrap(),
+    };
+
+    // Complete `ReleaseLease` (two-phase: remains unacknowledged until `acknowledge_thumbnail_batch`).
+    coord
+        .complete_thumbnail_work_json(
+            release_task.clone(),
+            serde_json::to_string(&ThumbnailReply::LeaseReleased {
+                lease_id: "lease-repro-1b".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("complete release_lease");
+
+    // Drain stream frames through the commit for `LeaseReleased`.
+    let pre_ack_env = loop {
+        let raw = tokio::time::timeout(Duration::from_secs(5), thumb_stream.next())
+            .await
+            .expect("pre-ack frame timeout")
+            .expect("pre-ack frame")
+            .expect("pre-ack ok");
+        let env: UiSnapshotEnvelope = serde_json::from_str(&raw).unwrap();
+        let snap: Value = serde_json::from_str(&env.json).unwrap();
+        if snap["pending_work"].as_array().is_some_and(Vec::is_empty) {
+            break env;
+        }
+    };
+    assert_eq!(pre_ack_env.instance_id, first_env.instance_id);
+
+    // Pure-pending out-of-commit mutation: `acknowledge_thumbnail_batch` performs NO Store commit,
+    // yet MUST publish a fresh ordered frame with incremented `revision` and `pending_revision`.
+    let acked = coord
+        .acknowledge_thumbnail_batch(vec![release_task])
+        .expect("acknowledge_thumbnail_batch");
+    assert_eq!(acked, 1);
+
+    let post_ack_raw = tokio::time::timeout(Duration::from_secs(2), thumb_stream.next())
+        .await
+        .expect("pure-pending ack must publish on thumbnails_states_json")
+        .expect("stream still open")
+        .expect("stream ok");
+    let post_ack_env: UiSnapshotEnvelope = serde_json::from_str(&post_ack_raw).unwrap();
+    assert_eq!(post_ack_env.instance_id, pre_ack_env.instance_id);
+    assert_eq!(post_ack_env.sequence, pre_ack_env.sequence);
+    assert_eq!(post_ack_env.view_revision, pre_ack_env.view_revision);
+    assert!(post_ack_env.revision > pre_ack_env.revision);
+    assert!(post_ack_env.pending_revision > pre_ack_env.pending_revision);
+    drop(thumb_stream);
+    assert!(coord.close().await.clean);
+
+    // Part 2: Redacted `PublishedSession` (`open_subscriptions`) publishes out-of-commit claim.
+    host.app
+        .set_management_authorization(true, false, Some("node-repro".into()))
+        .await
+        .expect("authorize local management");
+    let subs = host
+        .app
+        .open_subscriptions(Some("node-repro".into()), Some(true))
+        .expect("open_subscriptions");
+    let mut sub_states = subs.states();
+    let _ = tokio::time::timeout(Duration::from_secs(5), sub_states.next())
+        .await
+        .expect("initial subs timeout")
+        .expect("initial subs item")
+        .expect("initial subs ok");
+    let _ = subs
+        .dispatch_json(
+            serde_json::to_string(&SubscriptionOpsIntent::LoadProviderGroups).unwrap(),
+        )
+        .await
+        .expect("dispatch LoadProviderGroups");
+    let before_claim = tokio::time::timeout(Duration::from_secs(5), sub_states.next())
+        .await
+        .expect("post-dispatch subs timeout")
+        .expect("post-dispatch subs item")
+        .expect("post-dispatch subs ok");
+    let claimed_raw = subs
+        .take_pending_work_json()
+        .await
+        .expect("take_pending_work_json");
+    let claimed: Value = serde_json::from_str(&claimed_raw).unwrap();
+    assert!(!claimed.as_array().unwrap().is_empty());
+    let after_claim = tokio::time::timeout(Duration::from_secs(2), sub_states.next())
+        .await
+        .expect("pure-pending claim must publish on unified states()")
+        .expect("subs stream open")
+        .expect("subs stream ok");
+    assert_eq!(after_claim.sequence, before_claim.sequence);
+    assert!(after_claim.revision > before_claim.revision);
+    assert!(after_claim.pending_revision > before_claim.pending_revision);
+    drop(sub_states);
+    let _ = subs.close().await;
+    host.close().await;
+}
+
+/// W1B-1 deferred repro: `TroveUiPortableManagement` migrates onto `PublishedSession` in W1B-1.
+#[tokio::test]
+#[ignore = "W1B-1 repro: TroveUiPortableManagement wires PublishedSession in W1B-1"]
+async fn repro1b_portable_management_pure_pending_out_of_commit_update() {
     let host = LocalHost::open("ws-repro-1b").await;
     host.app
         .set_management_authorization(true, false, Some("node-repro".into()))
@@ -192,7 +401,8 @@ async fn repro1b_pure_pending_out_of_commit_update_must_publish_on_unified_strea
     .expect("parse pending_meta before claim");
     let before_pending_rev = before_meta["revision"]
         .as_u64()
-        .expect("numeric baseline pending_meta revision before claim");
+        .or_else(|| before_meta["revision"].as_str().and_then(|s| s.parse().ok()))
+        .expect("pending_meta revision before claim");
     assert!(
         !before_meta["entries"]
             .as_array()
@@ -220,7 +430,8 @@ async fn repro1b_pure_pending_out_of_commit_update_must_publish_on_unified_strea
     .expect("parse pending_meta after claim");
     let after_pending_rev = after_meta["revision"]
         .as_u64()
-        .expect("numeric baseline pending_meta revision after claim");
+        .or_else(|| after_meta["revision"].as_str().and_then(|s| s.parse().ok()))
+        .expect("pending_meta revision after claim");
     assert!(
         after_pending_rev > before_pending_rev,
         "claim_ready_json must advance pending revision (before={before_pending_rev}, after={after_pending_rev})"
@@ -252,24 +463,28 @@ async fn repro1b_pure_pending_out_of_commit_update_must_publish_on_unified_strea
     );
 }
 
-/// Repro 2 (trove-ffi): The coordinator's workspace driver (`coordinator.rs:259-278`) currently
-/// auto-completes `WorkspaceWork::OpenMediaInPane`, `ApplyAudioState`, `DrainTabResources`, and
-/// `DrainAllSessions` inside Rust with fabricated `DirectiveCompleted` / `TabDrained` /
-/// `AllSessionsDrained` replies without delivering host directives or actually draining child
-/// media panes.
+/// Repro 2 (trove-ffi): The coordinator's workspace driver uses real `Delivery::Host` and
+/// NEVER auto-completes `WorkspaceWork::OpenMediaInPane`, `ApplyAudioState`,
+/// `DrainTabResources`, or `DrainAllSessions` with fabricated replies.
 #[tokio::test]
-#[ignore = "W0B baseline repro: fails until Wave 1 fix"]
 async fn repro2_coordinator_workspace_driver_must_not_fabricate_open_media_or_drain_completion() {
     let host = LocalHost::open("ws-repro-2").await;
     let coord = host
         .app
         .open_coordinator(None, None)
+        .await
         .expect("open coordinator");
     coord.reconcile_panes_json().await.expect("reconcile panes");
 
-    let initial_ws: WorkspaceSnapshot =
-        serde_json::from_str(&coord.workspace_snapshot_json().expect("ws snapshot"))
-            .expect("parse workspace snapshot");
+    let parse_ws_snapshot = |raw: &str| -> WorkspaceSnapshot {
+        let mut val: Value = serde_json::from_str(raw).expect("parse ws json");
+        val.as_object_mut()
+            .expect("workspace object")
+            .remove("pending_work");
+        serde_json::from_value(val).expect("parse WorkspaceSnapshot")
+    };
+    let initial_ws =
+        parse_ws_snapshot(&coord.workspace_snapshot_json().expect("ws snapshot"));
     let source_tab_id = initial_ws.active_tab_id.clone();
     let mut source_pane_ids = Vec::new();
     initial_ws.tabs[&source_tab_id]
@@ -309,8 +524,7 @@ async fn repro2_coordinator_workspace_driver_must_not_fabricate_open_media_or_dr
     let ws_after_open_raw = coord.workspace_snapshot_json().expect("ws snapshot after open");
     let ws_after_open_val: Value =
         serde_json::from_str(&ws_after_open_raw).expect("parse ws json after open");
-    let ws_after_open: WorkspaceSnapshot =
-        serde_json::from_str(&ws_after_open_raw).expect("parse WorkspaceSnapshot after open");
+    let ws_after_open = parse_ws_snapshot(&ws_after_open_raw);
     let split_tab_id = ws_after_open.active_tab_id.clone();
 
     let mut media_pane_id = None;
@@ -408,15 +622,11 @@ async fn repro2_coordinator_workspace_driver_must_not_fabricate_open_media_or_dr
     );
 }
 
-/// Repro 3 (trove-ffi): Lossless `u64` (`> 2^53`) wire encoding gap.
-///
-/// Target behavior (delivery plan §2.1):
-/// - `change_head`, `revision`, `generation`, `media_generation`, `explicit_seek_epoch`, and
-///   `task_id` across boundary values `2^53 - 1`, `2^53`, `2^53 + 1`, and `u64::MAX` MUST
-///   serialize as canonical decimal JSON strings (`U64String`) — including in `rows.rs` manual
-///   JSON serialization (`UiRowFrame.snapshot.json`) — and round-trip losslessly.
+/// Repro 3 (trove-ffi): Lossless `u64` (`> 2^53`) wire encoding (`U64String`) across
+/// `ViewSnapshot`, `MediaStageSnapshot`, 4-tuple `UiTaskRef`, `UiSnapshotEnvelope`,
+/// `UiDispatchDecision`, and `rows.rs` manual JSON serialization — plus strict rejection
+/// of non-canonical, out-of-range, or numeric wire inputs (delivery plan §2.1).
 #[tokio::test]
-#[ignore = "W0B baseline repro: fails until Wave 1 fix"]
 async fn repro3_u64_wire_payloads_must_encode_canonical_decimal_strings_including_rows() {
     const BOUNDARY_U64S: [(&str, u64); 4] = [
         ("2^53 - 1", (1u64 << 53) - 1),
@@ -503,12 +713,20 @@ async fn repro3_u64_wire_payloads_must_encode_canonical_decimal_strings_includin
                 view_json["revision"]
             ));
         }
+        if view_json["generation"] != Value::String(expected.clone()) {
+            failures.push(format!(
+                "ViewSnapshot.generation ({label}): expected JSON string \"{expected}\", got {}",
+                view_json["generation"]
+            ));
+        }
         let view_rt: ViewSnapshot =
             serde_json::from_value(view_json).expect("round-trip ViewSnapshot");
+        assert_eq!(view_rt.generation, value);
         assert_eq!(view_rt.revision, value);
         assert_eq!(view_rt.read_version.as_ref().unwrap().change_head, value);
 
-        // 2) `MediaStageSnapshot` (`media_generation`, `explicit_seek_epoch`)
+        // 2) `MediaStageSnapshot` (`media_generation`, `active_media_generation`,
+        //    `explicit_seek_epoch`, `last_rendered_frame_generation`)
         let stage_snap = MediaStageSnapshot {
             pane_id: "media-u64".into(),
             media_generation: value,
@@ -554,10 +772,13 @@ async fn repro3_u64_wire_payloads_must_encode_canonical_decimal_strings_includin
         let stage_rt: MediaStageSnapshot =
             serde_json::from_value(stage_json).expect("round-trip MediaStageSnapshot");
         assert_eq!(stage_rt.media_generation, value);
+        assert_eq!(stage_rt.active_media_generation, Some(value));
         assert_eq!(stage_rt.explicit_seek_epoch, value);
+        assert_eq!(stage_rt.last_rendered_frame_generation, Some(value));
 
-        // 3) `UiTaskRef` (`generation`, `task_id`)
+        // 3) 4-tuple `UiTaskRef` (`instance_id`, `session_id`, `generation`, `task_id`)
         let task_ref = UiTaskRef {
+            instance_id: "inst-u64".into(),
             session_id: "sess-u64".into(),
             generation: value,
             task_id: value,
@@ -569,15 +790,122 @@ async fn repro3_u64_wire_payloads_must_encode_canonical_decimal_strings_includin
                 task_json["task_id"]
             ));
         }
+        if task_json["generation"] != Value::String(expected.clone()) {
+            failures.push(format!(
+                "UiTaskRef.generation ({label}): expected JSON string \"{expected}\", got {}",
+                task_json["generation"]
+            ));
+        }
         let task_rt: UiTaskRef = serde_json::from_value(task_json).expect("round-trip UiTaskRef");
-        assert_eq!(task_rt.task_id, value);
+        assert_eq!(task_rt, task_ref);
+
+        // 4) `UiSnapshotEnvelope` & `UiDispatchDecision`
+        let envelope = UiSnapshotEnvelope {
+            instance_id: "inst-u64".into(),
+            decision_json: None,
+            sequence: value,
+            revision: value,
+            view_revision: value,
+            pending_revision: value,
+            event_cursor: value,
+            generation: value,
+            json: "{}".into(),
+        };
+        let env_json = serde_json::to_value(&envelope).expect("serialize UiSnapshotEnvelope");
+        for field in [
+            "sequence",
+            "revision",
+            "view_revision",
+            "pending_revision",
+            "event_cursor",
+            "generation",
+        ] {
+            if env_json[field] != Value::String(expected.clone()) {
+                failures.push(format!(
+                    "UiSnapshotEnvelope.{field} ({label}): expected JSON string \"{expected}\", got {}",
+                    env_json[field]
+                ));
+            }
+        }
+        assert!(env_json.get("decision_json").is_none());
+        let env_rt: UiSnapshotEnvelope =
+            serde_json::from_value(env_json).expect("round-trip UiSnapshotEnvelope");
+        assert_eq!(env_rt, envelope);
+
+        let decision = UiDispatchDecision {
+            admission: "applied".into(),
+            instance_id: "inst-u64".into(),
+            sequence: value,
+            revision: value,
+            view_revision: value,
+            pending_revision: value,
+            event_cursor: value,
+            facts_json: vec!["{\"kind\":\"noop\"}".into()],
+        };
+        let dec_json = serde_json::to_value(&decision).expect("serialize UiDispatchDecision");
+        for field in [
+            "sequence",
+            "revision",
+            "view_revision",
+            "pending_revision",
+            "event_cursor",
+        ] {
+            if dec_json[field] != Value::String(expected.clone()) {
+                failures.push(format!(
+                    "UiDispatchDecision.{field} ({label}): expected JSON string \"{expected}\", got {}",
+                    dec_json[field]
+                ));
+            }
+        }
+        let dec_rt: UiDispatchDecision =
+            serde_json::from_value(dec_json).expect("round-trip UiDispatchDecision");
+        assert_eq!(dec_rt, decision);
     }
 
-    // 4) Live `rows.rs` manual JSON output (`serialize_view_header_json` via `view_row_updates`)
+    // 5) Reject non-canonical, overflow, float, and numeric wire inputs on UiTaskRef / Envelope.
+    for bad in [
+        Value::String("01".into()),
+        Value::String("-1".into()),
+        Value::String("+1".into()),
+        Value::String("18446744073709551616".into()),
+        Value::String("1e5".into()),
+        Value::String(" 1 ".into()),
+        Value::String("1.0".into()),
+        serde_json::json!(1),
+        serde_json::json!(1.5),
+    ] {
+        let bad_task = serde_json::json!({
+            "instance_id": "inst-u64",
+            "session_id": "sess-u64",
+            "generation": "1",
+            "task_id": bad,
+        });
+        assert!(
+            serde_json::from_value::<UiTaskRef>(bad_task.clone()).is_err(),
+            "UiTaskRef must reject invalid wire task_id: {bad_task}"
+        );
+        let bad_env = serde_json::json!({
+            "instance_id": "inst-u64",
+            "sequence": bad,
+            "revision": "1",
+            "view_revision": "1",
+            "pending_revision": "0",
+            "event_cursor": "0",
+            "generation": "1",
+            "json": "{}",
+        });
+        assert!(
+            serde_json::from_value::<UiSnapshotEnvelope>(bad_env.clone()).is_err(),
+            "UiSnapshotEnvelope must reject invalid wire sequence: {bad_env}"
+        );
+    }
+
+    // 6) Live `rows.rs` manual JSON output (`serialize_view_header_json` via `view_row_updates`)
     let host = LocalHost::open("ws-repro-3").await;
     let coord = host
         .app
         .open_coordinator(None, None)
+        .await
         .expect("open coordinator");
     coord.reconcile_panes_json().await.expect("reconcile panes");
     let coord_snap: Value =
@@ -612,10 +940,19 @@ async fn repro3_u64_wire_payloads_must_encode_canonical_decimal_strings_includin
             rows_header["revision"]
         ));
     }
+    if let Some(rv) = rows_header.get("read_version")
+        && !rv.is_null()
+        && !rv["change_head"].is_string()
+    {
+        failures.push(format!(
+            "rows.rs UiRowFrame.snapshot.json `read_version.change_head`: expected canonical decimal string, got {}",
+            rv["change_head"]
+        ));
+    }
 
     assert!(
         failures.is_empty(),
-        "target lossless U64String wire contract violated ({} fields serialized as JSON numbers):\n- {}",
+        "target lossless U64String wire contract violated ({} issues):\n- {}",
         failures.len(),
         failures.join("\n- ")
     );
@@ -630,7 +967,6 @@ async fn repro3_u64_wire_payloads_must_encode_canonical_decimal_strings_includin
 ///   `unrecorded == []`, and `"thumbnails"` present in `sessions`.
 #[cfg(feature = "ui-smoke")]
 #[tokio::test]
-#[ignore = "W0B baseline repro: fails until Wave 1 fix"]
 async fn repro4_coordinator_smoke_recording_must_be_m2_causal_closed_with_thumbnails() {
     use serde_json::json;
     use trove_ffi::{LibraryLocation, library::smoke::seed_native};
@@ -647,7 +983,10 @@ async fn repro4_coordinator_smoke_recording_must_be_m2_causal_closed_with_thumbn
         .expect("open seeded smoke fixture");
     let app = TroveUiApp::from_library(library.clone(), "local".into(), None)
         .expect("open TroveUiApp");
-    let handle = app.open_coordinator(None, None).expect("open coordinator");
+    let handle = app
+        .open_coordinator(None, None)
+        .await
+        .expect("open coordinator");
     handle
         .reconcile_panes_json()
         .await
@@ -703,14 +1042,14 @@ async fn repro4_coordinator_smoke_recording_must_be_m2_causal_closed_with_thumbn
 ///   instance MUST either return an error (conflict) or return the exact same active root
 ///   (`Arc::ptr_eq`), never spawn two independent `TroveUiCoordinatorHandle` roots.
 #[tokio::test]
-#[ignore = "W0B baseline repro: fails until Wave 1 fix"]
 async fn repro6b_single_root_coordinator_rejects_second_live_root_for_same_app() {
     let host = LocalHost::open("ws-repro-6b").await;
     let root1 = host
         .app
         .open_coordinator(None, None)
+        .await
         .expect("open first coordinator root");
-    let second = host.app.open_coordinator(None, None);
+    let second = host.app.open_coordinator(None, None).await;
 
     let spawned_distinct_second_root = match &second {
         Ok(root2) => !Arc::ptr_eq(&root1, root2),

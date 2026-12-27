@@ -518,7 +518,10 @@ pub enum ViewPhase {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "notice", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RefreshNotice {
-    NewItemsAvailable { version: ItemReadVersion },
+    NewItemsAvailable {
+        #[serde(with = "crate::item_read_version_serde")]
+        version: ItemReadVersion,
+    },
     DefinitionUpdated { view_id: String },
     SeedUpdated { scope: Vec<String> },
     CursorInvalidated,
@@ -1261,9 +1264,15 @@ pub struct ViewSnapshot {
     pub view_id: String,
     pub title: String,
     pub source_kind: ViewSourceKind,
+    #[serde(with = "crate::u64_decimal_serde")]
     pub generation: u64,
+    #[serde(with = "crate::u64_decimal_serde")]
     pub revision: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::item_read_version_serde::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub read_version: Option<ItemReadVersion>,
     #[serde(
         default,
@@ -1513,6 +1522,7 @@ pub enum ViewIntent {
         width: f64,
     },
     ExternalChangeObserved {
+        #[serde(with = "crate::item_read_version_serde")]
         new_version: ItemReadVersion,
     },
     /// Targeted single-Work invalidation (A06, F02): updates ONLY the matching Work row
@@ -1648,11 +1658,13 @@ pub enum ViewWork {
     QueryPage {
         session_id: ViewSessionId,
         view_id: String,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         spec: Box<ViewSpec>,
         scope: ItemQueryScope,
         direction: PageRequestDirection,
         cursor: Option<String>,
+        #[serde(default, with = "crate::item_read_version_serde::option")]
         expected_read_version: Option<ItemReadVersion>,
         limit: u32,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1670,6 +1682,7 @@ pub enum ViewWork {
     ReRandomizeView {
         session_id: ViewSessionId,
         view_id: String,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         command_id: String,
         spec: Box<ViewSpec>,
@@ -1694,6 +1707,7 @@ pub enum ViewWork {
     },
     ExecuteSearch {
         session_id: ViewSessionId,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         text: String,
         scope: ItemQueryScope,
@@ -1712,6 +1726,7 @@ pub enum ViewWork {
     LoadColumnPage {
         session_id: ViewSessionId,
         column_index: usize,
+        #[serde(with = "crate::u64_decimal_serde")]
         column_generation: u64,
         path: Vec<String>,
         directory_key: Option<DirectoryKey>,
@@ -1724,11 +1739,13 @@ pub enum ViewWork {
     },
     PrefetchWindow {
         session_id: ViewSessionId,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         row_ids: Vec<String>,
     },
     ResolveOpenMedia {
         session_id: ViewSessionId,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         row_id: String,
         row_title: String,
@@ -1741,16 +1758,19 @@ pub enum ViewWork {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         member_index: Option<usize>,
         scope: ItemQueryScope,
+        #[serde(default, with = "crate::item_read_version_serde::option")]
         read_version: Option<ItemReadVersion>,
     },
     PreviewDefinition {
         session_id: ViewSessionId,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         draft: Box<ViewSpec>,
     },
     /// Logical-clock trailing-edge search debounce timer emitted by R4 `DebounceSlot`.
     SearchDebounceTimer {
         session_id: ViewSessionId,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         deadline: UiDebounceDeadline,
     },
@@ -1761,8 +1781,10 @@ pub enum ViewWork {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ViewReply {
     PageLoaded {
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         direction: PageRequestDirection,
+        #[serde(with = "crate::item_read_version_serde")]
         read_version: ItemReadVersion,
         page: ResidentPage,
         total_rows: u64,
@@ -1771,16 +1793,19 @@ pub enum ViewReply {
         directory_mount: Option<Box<DirectoryMountContext>>,
     },
     SearchLoaded {
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         #[serde(default = "default_initial_direction")]
         direction: PageRequestDirection,
         readiness: SearchReadinessPhase,
+        #[serde(default, with = "crate::item_read_version_serde::option")]
         read_version: Option<ItemReadVersion>,
         page: ResidentPage,
         total_rows: u64,
     },
     ColumnPageLoaded {
         column_index: usize,
+        #[serde(with = "crate::u64_decimal_serde")]
         column_generation: u64,
         rows: Vec<ViewRow>,
         next_cursor: Option<String>,
@@ -1790,34 +1815,41 @@ pub enum ViewReply {
         direction: Option<PageRequestDirection>,
     },
     Failed {
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         direction: Option<PageRequestDirection>,
         error: UiError,
     },
     ColumnFailed {
         column_index: usize,
+        #[serde(with = "crate::u64_decimal_serde")]
         column_generation: u64,
         error: UiError,
     },
     PrefetchCompleted {
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
     },
     MediaResolved {
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         target: Box<MediaOpenTarget>,
     },
     MediaResolveFailed {
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         row_id: String,
         error: UiError,
     },
     PreviewCompleted {
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         row_count: usize,
     },
     /// Durable re-randomize commit succeeded. Post-persist refresh success/failure is reported
     /// separately (`page` vs `refresh_error`) so a refresh error NEVER misreports the durable write!
     ReRandomized {
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         command_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1827,7 +1859,11 @@ pub enum ViewReply {
         new_seed: String,
         #[serde(with = "crate::item_version_serde")]
         new_version: ItemVersion,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            with = "crate::item_read_version_serde::option",
+            skip_serializing_if = "Option::is_none"
+        )]
         read_version: Option<ItemReadVersion>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<ResidentPage>,
@@ -1837,12 +1873,14 @@ pub enum ViewReply {
         refresh_error: Option<UiError>,
     },
     ReRandomizeFailed {
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         command_id: String,
         error: UiError,
     },
     /// Logical-clock debounce timer fired for `SearchDebounceTimer` (R4).
     SearchDebounceFired {
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
     },
 }
@@ -1898,6 +1936,7 @@ pub enum ViewFact {
     },
     MediaOpenFailed {
         session_id: ViewSessionId,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         row_id: String,
         error: UiError,
@@ -1906,6 +1945,7 @@ pub enum ViewFact {
     /// sessions immediately drop revoked references (P1-16).
     AuthorizationRevoked {
         session_id: ViewSessionId,
+        #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
         cleared_row_ids: Vec<String>,
     },

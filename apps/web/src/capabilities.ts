@@ -8,6 +8,7 @@
 
 import { connectionPhaseToStatus, syncCommitStateToStatus } from "@trove/components";
 import type { ConnectionSyncStatus } from "@trove/components";
+import { addU64String } from "@trove/panels";
 import type {
   ActivitySnapshot,
   ActivityUnavailableReasonCode,
@@ -457,7 +458,7 @@ export function createRevokedConnectionSnapshot(
   return {
     node_id: target?.nodeId ?? prev.node_id,
     workspace_id: target?.workspaceId ?? prev.workspace_id,
-    route_generation: prev.route_generation + 1,
+    route_generation: addU64String(prev.route_generation, 1),
     phase,
     capabilities: {
       local_library: false,
@@ -809,7 +810,7 @@ export function createUnavailableRoutesSnapshot(
   return {
     node_id: nodeId,
     catalog: {
-      generation: 0,
+      generation: "0",
       direct_enabled: false,
       active_leases: 0,
       queued_leases: 0,
@@ -842,7 +843,7 @@ export function createRevokedMediaStageSnapshot(
 ): MediaStageSnapshot {
   return {
     pane_id: paneId,
-    media_generation: (prev?.media_generation ?? 0) + 1,
+    media_generation: addU64String(prev?.media_generation ?? "0", 1),
     current_target: null,
     group_index: null,
     member_index: null,

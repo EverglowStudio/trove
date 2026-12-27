@@ -1158,7 +1158,11 @@ pub struct WorkspaceSnapshot {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pane_zooms: BTreeMap<PaneId, f64>,
     /// Monotonic persisted sequence watermark preventing post-restart tab/pane/split ID collisions (B01/B05/B07).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::u64_decimal_serde::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub next_seq: Option<u64>,
     pub closed: bool,
 }
@@ -1270,6 +1274,15 @@ pub enum WorkspaceIntent {
         tab_id: TabId,
         pane_id: PaneId,
         target: Box<MediaOpenTarget>,
+    },
+    /// Coordinator-routed media open (`TroveUiCoordinator::open_media_from_view`): spawns or
+    /// reuses the target media pane WITHOUT emitting a duplicate host `OpenMediaInPane` work
+    /// item or a duplicate `MediaOpenRequested` bridge fact, so the coordinator opens the
+    /// backing `MediaStageSession` strictly once.
+    OpenCoordinatorMedia {
+        tab_id: TabId,
+        pane_id: PaneId,
+        media: MediaPaneBinding,
     },
     /// Toggle a media pane's independent `player_pinned` flag (orthogonal to tab `SidebarPinState`).
     SetPlayerPinned {
@@ -1628,6 +1641,7 @@ impl WorkspaceSession {
             WorkspaceIntent::SelectFixedBottom { .. }
             | WorkspaceIntent::DoubleClickMedia { .. }
             | WorkspaceIntent::OpenResolvedMedia { .. }
+            | WorkspaceIntent::OpenCoordinatorMedia { .. }
             | WorkspaceIntent::AddViewTab { .. } => self
                 .tabs
                 .get(&self.active_tab_id)
@@ -1640,7 +1654,7 @@ impl WorkspaceSession {
                 .max()
                 .unwrap_or_default()
                 .saturating_add(3),
-            WorkspaceIntent::CloseWorkspace => 1,
+            WorkspaceIntent::CloseWorkspace => 2,
             WorkspaceIntent::UpdateJobsBadge { .. }
             | WorkspaceIntent::SingleClickRow { .. }
             | WorkspaceIntent::UpdateViewContext { .. }
@@ -2344,7 +2358,8 @@ impl Feature for WorkspaceSession {
             }
             Input::Send(
                 WorkspaceIntent::DoubleClickMedia { .. }
-                | WorkspaceIntent::OpenResolvedMedia { .. },
+                | WorkspaceIntent::OpenResolvedMedia { .. }
+                | WorkspaceIntent::OpenCoordinatorMedia { .. },
             ) if step
                 .facts
                 .iter()
@@ -2592,6 +2607,9 @@ impl Feature for WorkspaceSession {
                 }
                 | WorkspaceIntent::OpenResolvedMedia {
                     tab_id, pane_id, ..
+                }
+                | WorkspaceIntent::OpenCoordinatorMedia {
+                    tab_id, pane_id, ..
                 } => {
                     let Some(source_tab) = self.tabs.get(tab_id).cloned() else {
                         return;
@@ -2606,8 +2624,10 @@ impl Feature for WorkspaceSession {
                     };
 
                     let resolved;
+                    let emit_host_open_work = matches!(intent, WorkspaceIntent::DoubleClickMedia { .. });
                     let media = match intent {
-                        WorkspaceIntent::DoubleClickMedia { media, .. } => media,
+                        WorkspaceIntent::DoubleClickMedia { media, .. }
+                        | WorkspaceIntent::OpenCoordinatorMedia { media, .. } => media,
                         WorkspaceIntent::OpenResolvedMedia { target, .. } => {
                             if source_view.session_id != target.session_id {
                                 return;
@@ -2680,16 +2700,18 @@ impl Feature for WorkspaceSession {
                                 }
                             }
                             self.children.remove(&target_media_pane_id, cx);
-                            self.children.open(
-                                &target_media_pane_id,
-                                &media.file_id,
-                                WorkspaceWork::OpenMediaInPane {
-                                    tab_id: tab_id.clone(),
-                                    pane_id: target_media_pane_id.clone(),
-                                    media: media.clone(),
-                                },
-                                cx,
-                            );
+                            if emit_host_open_work {
+                                self.children.open(
+                                    &target_media_pane_id,
+                                    &media.file_id,
+                                    WorkspaceWork::OpenMediaInPane {
+                                        tab_id: tab_id.clone(),
+                                        pane_id: target_media_pane_id.clone(),
+                                        media: media.clone(),
+                                    },
+                                    cx,
+                                );
+                            }
                             request_open(&target_media_pane_id, cx);
                             cx.fact(WorkspaceFact::PlayerReused {
                                 tab_id: tab_id.clone(),
@@ -2795,16 +2817,18 @@ impl Feature for WorkspaceSession {
                         },
                         cx,
                     );
-                    self.children.open(
-                        &new_media_pane_id,
-                        &media.file_id,
-                        WorkspaceWork::OpenMediaInPane {
-                            tab_id: inserted_tab_id.clone(),
-                            pane_id: new_media_pane_id.clone(),
-                            media: media.clone(),
-                        },
-                        cx,
-                    );
+                    if emit_host_open_work {
+                        self.children.open(
+                            &new_media_pane_id,
+                            &media.file_id,
+                            WorkspaceWork::OpenMediaInPane {
+                                tab_id: inserted_tab_id.clone(),
+                                pane_id: new_media_pane_id.clone(),
+                                media: media.clone(),
+                            },
+                            cx,
+                        );
+                    }
                     request_open(&new_media_pane_id, cx);
                     cx.fact(WorkspaceFact::SplitTabSpawned {
                         tab_id: inserted_tab_id,

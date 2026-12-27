@@ -10,7 +10,7 @@
 
 use crate::{
     action_center::{
-        ActionCategory, ActionCenter, ActionCenterSnapshot, ActionIntent, ActionRecord, ActionWork,
+        ActionCategory, ActionCenter, ActionCenterSnapshot, ActionRecord, ActionWork,
         CommandPersistenceStore, CommandStatus, FrozenActionTarget, PersistedPendingCommand,
         parse_rating_patch_from_params,
     },
@@ -28,29 +28,40 @@ pub const JOURNAL_NS_ORDINARY: &str = "ordinary_commands";
 pub const JOURNAL_NS_SAVE_AS: &str = "save_as_ledger";
 pub const JOURNAL_NS_COLUMN_PREFS: &str = "list_column_preferences";
 
-/// Unified portable storage port for Native (atomic filesystem) and WASM (OPFS / IndexedDB).
+/// Unified portable asynchronous storage port for Native (SQLite / atomic filesystem) and
+/// WASM (OPFS SQLite).
 ///
-/// Supports atomic `load`, `save`, and `compare_and_swap` (CAS) so Save-As checkpoints
-/// and ordinary command journals share one fail-closed durability contract without
-/// client-side JSON schema duplication.
+/// Object-safe and portable across native (`Send`) and `wasm32-unknown-unknown` (`!Send`)
+/// targets via `rust_runtime::BoxFuture`. Supports atomic `load`, `save`, and
+/// `compare_and_swap` (CAS) so Save-As checkpoints and ordinary command journals share one
+/// fail-closed durability contract without client-side JSON schema duplication.
 pub trait CommandJournalStoragePort:
     rust_runtime::SendOutsideWasm + rust_runtime::SyncOutsideWasm + 'static
 {
     /// Load raw JSON payload for `(namespace, key)`, returning `Ok(None)` if absent.
-    fn load(&self, namespace: &str, key: &str) -> Result<Option<String>, UiError>;
+    fn load<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+    ) -> rust_runtime::BoxFuture<'a, Result<Option<String>, UiError>>;
 
     /// Atomically replace (`Some(payload)`) or delete (`None`) the payload for `(namespace, key)`.
-    fn save(&self, namespace: &str, key: &str, payload: Option<&str>) -> Result<(), UiError>;
+    fn save<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+        payload: Option<&'a str>,
+    ) -> rust_runtime::BoxFuture<'a, Result<(), UiError>>;
 
     /// Atomically compare the current stored payload with `expected` and replace it
     /// with `next` only on exact match. Returns `Ok(true)` if swapped, `Ok(false)` on mismatch.
-    fn compare_and_swap(
-        &self,
-        namespace: &str,
-        key: &str,
-        expected: Option<&str>,
-        next: Option<&str>,
-    ) -> Result<bool, UiError>;
+    fn compare_and_swap<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+        expected: Option<&'a str>,
+        next: Option<&'a str>,
+    ) -> rust_runtime::BoxFuture<'a, Result<bool, UiError>>;
 }
 
 /// Portable in-memory [`CommandJournalStoragePort`] with true mutex-serialized CAS.
@@ -70,52 +81,68 @@ impl InMemoryJournalStoragePort {
 }
 
 impl CommandJournalStoragePort for InMemoryJournalStoragePort {
-    fn load(&self, namespace: &str, key: &str) -> Result<Option<String>, UiError> {
-        Ok(self
+    fn load<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+    ) -> rust_runtime::BoxFuture<'a, Result<Option<String>, UiError>> {
+        let result = Ok(self
             .slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(namespace.to_owned(), key.to_owned()))
-            .cloned())
+            .cloned());
+        Box::pin(async move { result })
     }
 
-    fn save(&self, namespace: &str, key: &str, payload: Option<&str>) -> Result<(), UiError> {
-        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = (namespace.to_owned(), key.to_owned());
-        match payload.filter(|s| !s.is_empty()) {
-            Some(text) => {
-                guard.insert(slot, text.to_owned());
-            }
-            None => {
-                guard.remove(&slot);
+    fn save<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+        payload: Option<&'a str>,
+    ) -> rust_runtime::BoxFuture<'a, Result<(), UiError>> {
+        {
+            let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = (namespace.to_owned(), key.to_owned());
+            match payload.filter(|s| !s.is_empty()) {
+                Some(text) => {
+                    guard.insert(slot, text.to_owned());
+                }
+                None => {
+                    guard.remove(&slot);
+                }
             }
         }
-        Ok(())
+        Box::pin(async { Ok(()) })
     }
 
-    fn compare_and_swap(
-        &self,
-        namespace: &str,
-        key: &str,
-        expected: Option<&str>,
-        next: Option<&str>,
-    ) -> Result<bool, UiError> {
-        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = (namespace.to_owned(), key.to_owned());
-        let current = guard.get(&slot).map(String::as_str);
-        let expected_norm = expected.filter(|s| !s.is_empty());
-        if current != expected_norm {
-            return Ok(false);
-        }
-        match next.filter(|s| !s.is_empty()) {
-            Some(text) => {
-                guard.insert(slot, text.to_owned());
+    fn compare_and_swap<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+        expected: Option<&'a str>,
+        next: Option<&'a str>,
+    ) -> rust_runtime::BoxFuture<'a, Result<bool, UiError>> {
+        let swapped = {
+            let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = (namespace.to_owned(), key.to_owned());
+            let current = guard.get(&slot).map(String::as_str);
+            let expected_norm = expected.filter(|s| !s.is_empty());
+            if current != expected_norm {
+                false
+            } else {
+                match next.filter(|s| !s.is_empty()) {
+                    Some(text) => {
+                        guard.insert(slot, text.to_owned());
+                    }
+                    None => {
+                        guard.remove(&slot);
+                    }
+                }
+                true
             }
-            None => {
-                guard.remove(&slot);
-            }
-        }
-        Ok(true)
+        };
+        Box::pin(async move { Ok(swapped) })
     }
 }
 
@@ -281,40 +308,55 @@ impl JsonDirJournalStoragePort {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl CommandJournalStoragePort for JsonDirJournalStoragePort {
-    fn load(&self, namespace: &str, key: &str) -> Result<Option<String>, UiError> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let path = self.file_path(namespace, key);
-        if !self.root.exists() && !path.exists() {
-            return Ok(None);
-        }
-        let _file_lock = self.lock_storage()?;
-        self.read_unlocked(&path)
+    fn load<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+    ) -> rust_runtime::BoxFuture<'a, Result<Option<String>, UiError>> {
+        Box::pin(async move {
+            let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let path = self.file_path(namespace, key);
+            if !self.root.exists() && !path.exists() {
+                return Ok(None);
+            }
+            let _file_lock = self.lock_storage()?;
+            self.read_unlocked(&path)
+        })
     }
 
-    fn save(&self, namespace: &str, key: &str, payload: Option<&str>) -> Result<(), UiError> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _file_lock = self.lock_storage()?;
-        let path = self.file_path(namespace, key);
-        self.write_unlocked(&path, payload)
+    fn save<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+        payload: Option<&'a str>,
+    ) -> rust_runtime::BoxFuture<'a, Result<(), UiError>> {
+        Box::pin(async move {
+            let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _file_lock = self.lock_storage()?;
+            let path = self.file_path(namespace, key);
+            self.write_unlocked(&path, payload)
+        })
     }
 
-    fn compare_and_swap(
-        &self,
-        namespace: &str,
-        key: &str,
-        expected: Option<&str>,
-        next: Option<&str>,
-    ) -> Result<bool, UiError> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _file_lock = self.lock_storage()?;
-        let path = self.file_path(namespace, key);
-        let current = self.read_unlocked(&path)?;
-        let expected_norm = expected.filter(|s| !s.is_empty());
-        if current.as_deref() != expected_norm {
-            return Ok(false);
-        }
-        self.write_unlocked(&path, next)?;
-        Ok(true)
+    fn compare_and_swap<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+        expected: Option<&'a str>,
+        next: Option<&'a str>,
+    ) -> rust_runtime::BoxFuture<'a, Result<bool, UiError>> {
+        Box::pin(async move {
+            let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _file_lock = self.lock_storage()?;
+            let path = self.file_path(namespace, key);
+            let current = self.read_unlocked(&path)?;
+            let expected_norm = expected.filter(|s| !s.is_empty());
+            if current.as_deref() != expected_norm {
+                return Ok(false);
+            }
+            self.write_unlocked(&path, next)?;
+            Ok(true)
+        })
     }
 }
 
@@ -328,7 +370,10 @@ pub enum JournalCommandStatus {
 }
 
 /// One ordinary command entry (rating, undo, or frozen write target) stored in the
-/// unified Rust dual-class command journal (replaces Web `PersistedCommandEntry`, Sink 10a).
+/// unified Rust dual-class command journal.
+///
+/// Unresolved commands are reconciled strictly by original `command_id` after restart;
+/// `replay_intent` is intentionally absent and rejected by `deny_unknown_fields`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OrdinaryJournalEntry {
@@ -341,8 +386,6 @@ pub struct OrdinaryJournalEntry {
     pub idempotent_reconcilable: bool,
     pub created_at_ms: u64,
     pub status: JournalCommandStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replay_intent: Option<ActionIntent>,
 }
 
 impl OrdinaryJournalEntry {
@@ -350,7 +393,6 @@ impl OrdinaryJournalEntry {
         workspace_id: &str,
         rec: &ActionRecord,
         status: JournalCommandStatus,
-        replay_intent: Option<ActionIntent>,
     ) -> Self {
         Self {
             command_id: rec.command_id.clone(),
@@ -362,7 +404,6 @@ impl OrdinaryJournalEntry {
             idempotent_reconcilable: rec.idempotent_reconcilable,
             created_at_ms: rec.created_at_ms,
             status,
-            replay_intent,
         }
     }
 
@@ -439,19 +480,12 @@ struct PreparedSaveAsTicket {
 
 const MAX_ORDINARY_CAS_ATTEMPTS: usize = 16;
 
-#[derive(Default)]
-struct JournalSession {
-    // A Web host must flush its registration to IndexedDB before dispatching.
-    // Only this live journal can hand that specific registration to its writer.
-    prepared_ratings: BTreeMap<(String, String), ActionIntent>,
-}
-
 /// Unified Rust dual-class command journal covering BOTH Save-As ledger checkpoints
-/// AND ordinary `ActionCenter` commands over one portable [`CommandJournalStoragePort`].
+/// AND ordinary `ActionCenter` commands over one portable async [`CommandJournalStoragePort`].
 #[derive(Clone)]
 pub struct DualClassCommandJournal {
     storage: Arc<dyn CommandJournalStoragePort>,
-    serialize_lock: Arc<Mutex<JournalSession>>,
+    serialize_lock: Arc<tokio::sync::Mutex<()>>,
     pending_tickets: Arc<Mutex<BTreeMap<String, PreparedSaveAsTicket>>>,
 }
 
@@ -459,7 +493,7 @@ impl DualClassCommandJournal {
     pub fn new(storage: Arc<dyn CommandJournalStoragePort>) -> Self {
         Self {
             storage,
-            serialize_lock: Arc::default(),
+            serialize_lock: Arc::new(tokio::sync::Mutex::new(())),
             pending_tickets: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -475,20 +509,20 @@ impl DualClassCommandJournal {
     // ---- Class B: Ordinary Commands (Rating / Undo / Frozen Write Targets) ----
 
     /// Load all persisted ordinary command entries for `workspace_id`.
-    pub fn load_ordinary(&self, workspace_id: &str) -> Result<Vec<OrdinaryJournalEntry>, UiError> {
-        let _guard = self
-            .serialize_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let (_, entries) = self.load_ordinary_raw_unlocked(workspace_id)?;
+    pub async fn load_ordinary(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<OrdinaryJournalEntry>, UiError> {
+        let _guard = self.serialize_lock.lock().await;
+        let (_, entries) = self.load_ordinary_raw_unlocked(workspace_id).await?;
         Ok(entries)
     }
 
-    fn load_ordinary_raw_unlocked(
+    async fn load_ordinary_raw_unlocked(
         &self,
         workspace_id: &str,
     ) -> Result<(Option<String>, Vec<OrdinaryJournalEntry>), UiError> {
-        let Some(raw) = self.storage.load(JOURNAL_NS_ORDINARY, workspace_id)? else {
+        let Some(raw) = self.storage.load(JOURNAL_NS_ORDINARY, workspace_id).await? else {
             return Ok((None, Vec::new()));
         };
         let entries: Vec<OrdinaryJournalEntry> = serde_json::from_str(&raw).map_err(|err| {
@@ -497,7 +531,7 @@ impl DualClassCommandJournal {
         Ok((Some(raw), entries))
     }
 
-    fn cas_update_ordinary_unlocked<T, F>(
+    async fn cas_update_ordinary_unlocked<T, F>(
         &self,
         workspace_id: &str,
         mut mutate: F,
@@ -506,7 +540,7 @@ impl DualClassCommandJournal {
         F: FnMut(&mut Vec<OrdinaryJournalEntry>) -> Result<(bool, T), UiError>,
     {
         for _ in 0..MAX_ORDINARY_CAS_ATTEMPTS {
-            let (prior_raw, mut current) = self.load_ordinary_raw_unlocked(workspace_id)?;
+            let (prior_raw, mut current) = self.load_ordinary_raw_unlocked(workspace_id).await?;
             let (changed, output) = mutate(&mut current)?;
             if !changed {
                 return Ok(output);
@@ -521,12 +555,16 @@ impl DualClassCommandJournal {
                     )
                 })?)
             };
-            if self.storage.compare_and_swap(
-                JOURNAL_NS_ORDINARY,
-                workspace_id,
-                prior_raw.as_deref(),
-                next_json.as_deref(),
-            )? {
+            if self
+                .storage
+                .compare_and_swap(
+                    JOURNAL_NS_ORDINARY,
+                    workspace_id,
+                    prior_raw.as_deref(),
+                    next_json.as_deref(),
+                )
+                .await?
+            {
                 return Ok(output);
             }
         }
@@ -538,30 +576,13 @@ impl DualClassCommandJournal {
 
     /// Record a new pending ordinary command atomically via CAS. Rejects duplicate
     /// `command_id` with `UiErrorCode::Conflict` so lost receipts cannot be overwritten.
-    pub fn record_ordinary_pending(&self, mut entry: OrdinaryJournalEntry) -> Result<(), UiError> {
+    pub async fn record_ordinary_pending(&self, entry: OrdinaryJournalEntry) -> Result<(), UiError> {
         if entry.command_id.trim().is_empty() || entry.workspace_id.trim().is_empty() {
             return Err(UiError::invalid_argument(
                 "command_id and workspace_id must not be empty",
             ));
         }
-        // Web flushes before dispatch. Store the same tagged patch as ActionCenter
-        // while keeping the original intent separate for the one live claim.
-        let input = match &entry.replay_intent {
-            Some(ActionIntent::RateWork { .. }) => Some(&mut entry.frozen.params),
-            Some(ActionIntent::DispatchUndo { .. }) => entry.frozen.params.get_mut("patch"),
-            _ => None,
-        };
-        if let Some(params) = input {
-            let input: crate::action_center::WorkRatingInput =
-                serde_json::from_value(params.clone()).map_err(|err| {
-                    UiError::invalid_argument(format!("invalid rating input: {err}"))
-                })?;
-            *params = serde_json::json!(input.to_rating_patch()?);
-        }
-        let mut session = self
-            .serialize_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = self.serialize_lock.lock().await;
         let workspace_id = entry.workspace_id.clone();
         self.cas_update_ordinary_unlocked(&workspace_id, |current| {
             if current
@@ -578,21 +599,13 @@ impl DualClassCommandJournal {
             }
             current.push(entry.clone());
             Ok((true, ()))
-        })?;
-        if let Some(intent @ (ActionIntent::RateWork { .. } | ActionIntent::DispatchUndo { .. })) =
-            entry.replay_intent
-            && entry.status == JournalCommandStatus::Pending
-        {
-            session
-                .prepared_ratings
-                .insert((workspace_id, entry.command_id), intent);
-        }
-        Ok(())
+        })
+        .await
     }
 
-    /// Claim a matching, already flushed rating exactly once, or checkpoint a
-    /// rating sent directly to Rust. A reopened journal has no live claims.
-    pub fn checkpoint_rating(
+    /// Durably checkpoint an active rating write BEFORE sending it to `Library`.
+    /// Rejects duplicate `command_id` or work that does not match the active command.
+    pub async fn checkpoint_rating(
         &self,
         workspace_id: &str,
         snapshot: &ActionCenterSnapshot,
@@ -607,12 +620,6 @@ impl DualClassCommandJournal {
         else {
             return Err(UiError::invalid_argument("expected rating work"));
         };
-        let mut session = self
-            .serialize_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let key = (workspace_id.to_owned(), command_id.clone());
-        let prepared = session.prepared_ratings.remove(&key);
         // Persist only the active command. A snapshot can also contain queued writes
         // and commands owned by other journal claims.
         let record = snapshot
@@ -634,81 +641,21 @@ impl DualClassCommandJournal {
                     "rating work does not match the active command",
                 )
             })?;
-        let Some(intent) = prepared else {
-            drop(session);
-            return self.record_ordinary_pending(OrdinaryJournalEntry::from_record(
-                workspace_id,
-                record,
-                JournalCommandStatus::Pending,
-                None,
-            ));
-        };
-        let (_, current) = self.load_ordinary_raw_unlocked(workspace_id)?;
-        use trove_core::library::catalog::projection::RatingPatch;
-        let matches_intent = match &intent {
-            ActionIntent::RateWork {
-                command_id: prepared_id,
-                work_id: prepared_work,
-                expected_version: prepared_version,
-                input,
-                ..
-            } => {
-                matches!(record.action_key.as_str(), "work.rate" | "work.clearRating")
-                    && prepared_id == command_id
-                    && prepared_work == work_id
-                    && prepared_version == expected_version
-                    && input.to_rating_patch().ok() == Some(*patch)
-            }
-            ActionIntent::DispatchUndo {
-                new_command_id,
-                undo_token,
-            } => {
-                let restore = undo_token
-                    .restore_rating100
-                    .map_or(RatingPatch::Clear, |value| RatingPatch::Set { value });
-                record.action_key == "work.undo_rating"
-                    && new_command_id == command_id
-                    && !undo_token.original_command_id.trim().is_empty()
-                    && !undo_token.confirmed_version.is_empty()
-                    && undo_token.original_command_id != *new_command_id
-                    && record.undo_of_command_id.as_ref() == Some(&undo_token.original_command_id)
-                    && undo_token.work_id == *work_id
-                    && Some(&undo_token.confirmed_version) == expected_version.as_ref()
-                    && *patch == restore
-            }
-            _ => false,
-        };
-        if matches_intent
-            && current.iter().any(|stored| {
-                stored.workspace_id == workspace_id
-                    && stored.matches_record(record)
-                    && stored.frozen == record.frozen
-                    && stored.idempotent_reconcilable == record.idempotent_reconcilable
-                    && stored.status != JournalCommandStatus::UnknownAwaitingReconcile
-                    && stored.replay_intent.as_ref() == Some(&intent)
-            })
-        {
-            return Ok(());
-        }
-        Err(UiError::new(
-            UiErrorCode::Conflict,
-            "rating checkpoint does not match the prepared command",
+        self.record_ordinary_pending(OrdinaryJournalEntry::from_record(
+            workspace_id,
+            record,
+            JournalCommandStatus::Pending,
         ))
+        .await
     }
 
     /// Transition all unresolved ordinary entries in `workspace_id` to
     /// `UnknownAwaitingReconcile` atomically via CAS.
-    pub fn mark_all_ordinary_unknown(
+    pub async fn mark_all_ordinary_unknown(
         &self,
         workspace_id: &str,
     ) -> Result<Vec<OrdinaryJournalEntry>, UiError> {
-        let mut session = self
-            .serialize_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        session
-            .prepared_ratings
-            .retain(|(ws, _), _| ws != workspace_id);
+        let _guard = self.serialize_lock.lock().await;
         self.cas_update_ordinary_unlocked(workspace_id, |current| {
             if current.is_empty() {
                 return Ok((false, Vec::new()));
@@ -722,10 +669,11 @@ impl DualClassCommandJournal {
             }
             Ok((changed, current.clone()))
         })
+        .await
     }
 
     /// Remove settled `command_ids` from `workspace_id`'s ordinary journal atomically via CAS.
-    pub fn remove_ordinary_commands(
+    pub async fn remove_ordinary_commands(
         &self,
         workspace_id: &str,
         command_ids: &[String],
@@ -733,43 +681,25 @@ impl DualClassCommandJournal {
         if command_ids.is_empty() {
             return Ok(0);
         }
-        let mut session = self
-            .serialize_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        session
-            .prepared_ratings
-            .retain(|(ws, id), _| ws != workspace_id || !command_ids.contains(id));
+        let _guard = self.serialize_lock.lock().await;
         self.cas_update_ordinary_unlocked(workspace_id, |current| {
             let before = current.len();
             current.retain(|item| !command_ids.iter().any(|id| id == &item.command_id));
             let removed = before.saturating_sub(current.len());
             Ok((removed > 0, removed))
         })
+        .await
     }
 
     /// Synchronize the durable ordinary journal against a live `ActionCenterSnapshot` via CAS.
     /// Settled (`Succeeded` / `Failed`) commands present in `snapshot` are pruned; unrelated
     /// entries from other handles are preserved; conflicting command identities fail with `Conflict`.
-    pub fn sync_from_action_snapshot(
+    pub async fn sync_from_action_snapshot(
         &self,
         workspace_id: &str,
         snapshot: &ActionCenterSnapshot,
     ) -> Result<Vec<OrdinaryJournalEntry>, UiError> {
-        let mut session = self
-            .serialize_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for record in snapshot.commands.values() {
-            if !matches!(
-                record.status,
-                CommandStatus::Pending | CommandStatus::Queued
-            ) {
-                session
-                    .prepared_ratings
-                    .remove(&(workspace_id.to_owned(), record.command_id.clone()));
-            }
-        }
+        let _guard = self.serialize_lock.lock().await;
         self.cas_update_ordinary_unlocked(workspace_id, |current| {
             let mut by_id: BTreeMap<String, OrdinaryJournalEntry> = current
                 .drain(..)
@@ -806,15 +736,7 @@ impl DualClassCommandJournal {
                             }
                             _ => unreachable!(),
                         };
-                        let replay_intent = by_id
-                            .get(&rec.command_id)
-                            .and_then(|existing| existing.replay_intent.clone());
-                        let updated = OrdinaryJournalEntry::from_record(
-                            workspace_id,
-                            rec,
-                            status,
-                            replay_intent,
-                        );
+                        let updated = OrdinaryJournalEntry::from_record(workspace_id, rec, status);
                         if by_id.get(&rec.command_id) != Some(&updated) {
                             by_id.insert(rec.command_id.clone(), updated);
                             changed = true;
@@ -826,13 +748,14 @@ impl DualClassCommandJournal {
             *current = by_id.into_values().collect();
             Ok((changed, current.clone()))
         })
+        .await
     }
 
     /// Hydrate a fresh `ActionCenter` from persisted ordinary commands for `workspace_id`,
     /// restoring every unresolved entry as `UnknownAwaitingReconcile` with its per-entity
     /// barrier active so new clicks cannot race ahead of lost-receipt reconciliation.
-    pub fn hydrate_action_center(&self, workspace_id: &str) -> Result<ActionCenter, UiError> {
-        let entries = self.load_ordinary(workspace_id)?;
+    pub async fn hydrate_action_center(&self, workspace_id: &str) -> Result<ActionCenter, UiError> {
+        let entries = self.load_ordinary(workspace_id).await?;
         let pending: Vec<PersistedPendingCommand> = entries
             .iter()
             .map(OrdinaryJournalEntry::to_persisted_pending)
@@ -854,11 +777,15 @@ impl DualClassCommandJournal {
 
     // ---- Class A: Save-As Ledger with Opaque Single-Use Atomic CAS Checkpoints ----
 
-    fn load_save_as_raw_unlocked(
+    async fn load_save_as_raw_unlocked(
         &self,
         library_identity: &str,
     ) -> Result<(Option<String>, PendingSaveAsLedger), UiError> {
-        let Some(raw) = self.storage.load(JOURNAL_NS_SAVE_AS, library_identity)? else {
+        let Some(raw) = self
+            .storage
+            .load(JOURNAL_NS_SAVE_AS, library_identity)
+            .await?
+        else {
             return Ok((None, PendingSaveAsLedger::new()));
         };
         let env: SaveAsJournalEnvelope = serde_json::from_str(&raw).map_err(|err| {
@@ -873,22 +800,19 @@ impl DualClassCommandJournal {
     }
 
     /// Load the durable `PendingSaveAsLedger` for `library_identity`.
-    pub fn load_save_as_ledger(
+    pub async fn load_save_as_ledger(
         &self,
         library_identity: &str,
     ) -> Result<PendingSaveAsLedger, UiError> {
-        let _guard = self
-            .serialize_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let (_, ledger) = self.load_save_as_raw_unlocked(library_identity)?;
+        let _guard = self.serialize_lock.lock().await;
+        let (_, ledger) = self.load_save_as_raw_unlocked(library_identity).await?;
         Ok(ledger)
     }
 
     /// Prepare an opaque, single-use Rust-owned CAS checkpoint ticket BEFORE transmitting
     /// any remote write. Rejects BOTH an occupied `PendingSaveAsKey` AND a duplicate
     /// `command_id` (or duplicate ticket token) with `UiErrorCode::Conflict`.
-    pub fn prepare_save_as_checkpoint(
+    pub async fn prepare_save_as_checkpoint(
         &self,
         library_identity: &str,
         token: impl Into<String>,
@@ -904,11 +828,9 @@ impl DualClassCommandJournal {
                 "library_identity, token, and save-as command_id must not be empty",
             ));
         }
-        let _guard = self
-            .serialize_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let (expected_prior_json, ledger) = self.load_save_as_raw_unlocked(library_identity)?;
+        let _guard = self.serialize_lock.lock().await;
+        let (expected_prior_json, ledger) =
+            self.load_save_as_raw_unlocked(library_identity).await?;
         if let Some(existing) = ledger.get(&key) {
             return Err(UiError::new(
                 UiErrorCode::Conflict,
@@ -960,11 +882,13 @@ impl DualClassCommandJournal {
         })
     }
 
-    fn commit_prepared_ticket_unlocked(
+    async fn commit_prepared_ticket_unlocked(
         &self,
         prepared: PreparedSaveAsTicket,
     ) -> Result<(), UiError> {
-        let (current_raw, ledger) = self.load_save_as_raw_unlocked(&prepared.library_identity)?;
+        let (current_raw, ledger) = self
+            .load_save_as_raw_unlocked(&prepared.library_identity)
+            .await?;
         if current_raw != prepared.expected_prior_json {
             return Err(UiError::new(
                 UiErrorCode::Conflict,
@@ -1001,12 +925,15 @@ impl DualClassCommandJournal {
                 format!("failed to serialize save-as ledger envelope: {err}"),
             )
         })?;
-        let swapped = self.storage.compare_and_swap(
-            JOURNAL_NS_SAVE_AS,
-            &prepared.library_identity,
-            prepared.expected_prior_json.as_deref(),
-            Some(&next_envelope_json),
-        )?;
+        let swapped = self
+            .storage
+            .compare_and_swap(
+                JOURNAL_NS_SAVE_AS,
+                &prepared.library_identity,
+                prepared.expected_prior_json.as_deref(),
+                Some(&next_envelope_json),
+            )
+            .await?;
         if !swapped {
             return Err(UiError::new(
                 UiErrorCode::Conflict,
@@ -1019,25 +946,23 @@ impl DualClassCommandJournal {
     /// Atomically commit a previously prepared single-use Save-As checkpoint ticket via CAS.
     /// Recomputes and validates the exact permissible single-entry transition inside Rust;
     /// forged, tampered, reused, or stale tickets are rejected fail-closed.
-    pub fn commit_save_as_checkpoint(
+    pub async fn commit_save_as_checkpoint(
         &self,
         ticket: &SaveAsCheckpointTicket,
     ) -> Result<(), UiError> {
-        let _guard = self
-            .serialize_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prepared = self
-            .pending_tickets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&ticket.token)
-            .ok_or_else(|| {
-                UiError::not_found(format!(
-                    "unknown or already-consumed save-as checkpoint token `{}`",
-                    ticket.token
-                ))
-            })?;
+        let _guard = self.serialize_lock.lock().await;
+        let prepared = {
+            self.pending_tickets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&ticket.token)
+                .ok_or_else(|| {
+                    UiError::not_found(format!(
+                        "unknown or already-consumed save-as checkpoint token `{}`",
+                        ticket.token
+                    ))
+                })?
+        };
         if ticket.library_identity != prepared.library_identity
             || ticket.key != prepared.key
             || ticket.command != prepared.command
@@ -1046,41 +971,38 @@ impl DualClassCommandJournal {
                 "save-as checkpoint ticket does not match Rust-prepared transition",
             ));
         }
-        self.commit_prepared_ticket_unlocked(prepared)
+        self.commit_prepared_ticket_unlocked(prepared).await
     }
 
     /// Atomically commit a previously prepared single-use Save-As checkpoint strictly by
     /// its opaque Rust-issued `token`.
-    pub fn commit_save_as_checkpoint_by_token(&self, token: &str) -> Result<(), UiError> {
-        let _guard = self
-            .serialize_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prepared = self
-            .pending_tickets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(token)
-            .ok_or_else(|| {
-                UiError::not_found(format!(
-                    "unknown or already-consumed save-as checkpoint token `{token}`"
-                ))
-            })?;
-        self.commit_prepared_ticket_unlocked(prepared)
+    pub async fn commit_save_as_checkpoint_by_token(&self, token: &str) -> Result<(), UiError> {
+        let _guard = self.serialize_lock.lock().await;
+        let prepared = {
+            self.pending_tickets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(token)
+                .ok_or_else(|| {
+                    UiError::not_found(format!(
+                        "unknown or already-consumed save-as checkpoint token `{token}`"
+                    ))
+                })?
+        };
+        self.commit_prepared_ticket_unlocked(prepared).await
     }
 
     /// Clear a settled Save-As command strictly by matching `(key, command_id)` via CAS.
-    pub fn settle_save_as_command(
+    pub async fn settle_save_as_command(
         &self,
         library_identity: &str,
         key: &PendingSaveAsKey,
         command_id: &str,
     ) -> Result<bool, UiError> {
-        let _guard = self
-            .serialize_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let (Some(prior_raw), ledger) = self.load_save_as_raw_unlocked(library_identity)? else {
+        let _guard = self.serialize_lock.lock().await;
+        let (Some(prior_raw), ledger) =
+            self.load_save_as_raw_unlocked(library_identity).await?
+        else {
             return Ok(false);
         };
         let matches_cmd = ledger
@@ -1106,12 +1028,15 @@ impl DualClassCommandJournal {
                 })?,
             )
         };
-        let swapped = self.storage.compare_and_swap(
-            JOURNAL_NS_SAVE_AS,
-            library_identity,
-            Some(&prior_raw),
-            next_json.as_deref(),
-        )?;
+        let swapped = self
+            .storage
+            .compare_and_swap(
+                JOURNAL_NS_SAVE_AS,
+                library_identity,
+                Some(&prior_raw),
+                next_json.as_deref(),
+            )
+            .await?;
         if !swapped {
             return Err(UiError::new(
                 UiErrorCode::Conflict,
@@ -1123,12 +1048,12 @@ impl DualClassCommandJournal {
 
     /// Look up an unresolved Save-As entry by its original `command_id` across `library_identity`
     /// for lost-receipt recovery after restart (Sink 10a).
-    pub fn find_save_as_by_command_id(
+    pub async fn find_save_as_by_command_id(
         &self,
         library_identity: &str,
         command_id: &str,
     ) -> Result<Option<(PendingSaveAsKey, PendingSaveAsCommand)>, UiError> {
-        let ledger = self.load_save_as_ledger(library_identity)?;
+        let ledger = self.load_save_as_ledger(library_identity).await?;
         Ok(ledger
             .all_pending()
             .into_iter()
@@ -1137,7 +1062,7 @@ impl DualClassCommandJournal {
 }
 
 /// Adapter exposing one workspace inside [`DualClassCommandJournal`] as an
-/// `ActionCenter` [`CommandPersistenceStore`]. Uses CAS updates and preserves unrelated
+/// `ActionCenter` [`CommandPersistenceStore`]. Uses async CAS updates and preserves unrelated
 /// concurrent ordinary entries written by other journal handles.
 #[derive(Clone)]
 pub struct WorkspaceJournalStore {
@@ -1147,104 +1072,106 @@ pub struct WorkspaceJournalStore {
 }
 
 impl CommandPersistenceStore for WorkspaceJournalStore {
-    fn load_unresolved(&self) -> Result<Vec<PersistedPendingCommand>, UiError> {
-        let entries = self.journal.load_ordinary(&self.workspace_id)?;
-        {
+    fn load_unresolved(
+        &self,
+    ) -> rust_runtime::BoxFuture<'_, Result<Vec<PersistedPendingCommand>, UiError>> {
+        Box::pin(async move {
+            let entries = self.journal.load_ordinary(&self.workspace_id).await?;
+            {
+                let mut observed = self
+                    .observed_command_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for entry in &entries {
+                    observed.insert(entry.command_id.clone());
+                }
+            }
+            Ok(entries
+                .into_iter()
+                .map(|entry| entry.to_persisted_pending())
+                .collect())
+        })
+    }
+
+    fn save_unresolved<'a>(
+        &'a self,
+        commands: &'a [PersistedPendingCommand],
+    ) -> rust_runtime::BoxFuture<'a, Result<(), UiError>> {
+        Box::pin(async move {
+            let _guard = self.journal.serialize_lock.lock().await;
+            let incoming_ids: BTreeSet<String> =
+                commands.iter().map(|c| c.command_id.clone()).collect();
+            let observed_snapshot = self
+                .observed_command_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+
+            self.journal
+                .cas_update_ordinary_unlocked(&self.workspace_id, |current| {
+                    let mut by_id: BTreeMap<String, OrdinaryJournalEntry> = current
+                        .drain(..)
+                        .map(|entry| (entry.command_id.clone(), entry))
+                        .collect();
+                    let mut changed = false;
+
+                    // Prune ONLY entries that this ActionCenter previously observed and has now settled;
+                    // preserve unrelated concurrent entries recorded by other handles!
+                    let to_remove: Vec<String> = by_id
+                        .keys()
+                        .filter(|id| observed_snapshot.contains(*id) && !incoming_ids.contains(*id))
+                        .cloned()
+                        .collect();
+                    for id in to_remove {
+                        if by_id.remove(&id).is_some() {
+                            changed = true;
+                        }
+                    }
+
+                    for cmd in commands {
+                        if let Some(existing) = by_id.get(&cmd.command_id)
+                            && (existing.target_entity_id != cmd.target_entity_id
+                                || existing.category != cmd.category
+                                || existing.action_key != cmd.action_key)
+                        {
+                            return Err(UiError::new(
+                                UiErrorCode::Conflict,
+                                format!(
+                                    "command `{}` identity conflicts with existing durable journal entry",
+                                    cmd.command_id
+                                ),
+                            ));
+                        }
+                        let entry = OrdinaryJournalEntry {
+                            command_id: cmd.command_id.clone(),
+                            workspace_id: self.workspace_id.clone(),
+                            category: cmd.category,
+                            action_key: cmd.action_key.clone(),
+                            target_entity_id: cmd.target_entity_id.clone(),
+                            frozen: cmd.frozen.clone(),
+                            idempotent_reconcilable: cmd.idempotent_reconcilable,
+                            created_at_ms: cmd.created_at_ms,
+                            status: JournalCommandStatus::UnknownAwaitingReconcile,
+                        };
+                        if by_id.get(&cmd.command_id) != Some(&entry) {
+                            by_id.insert(cmd.command_id.clone(), entry);
+                            changed = true;
+                        }
+                    }
+
+                    *current = by_id.into_values().collect();
+                    Ok((changed, ()))
+                })
+                .await?;
+
             let mut observed = self
                 .observed_command_ids
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for entry in &entries {
-                observed.insert(entry.command_id.clone());
-            }
-        }
-        Ok(entries
-            .into_iter()
-            .map(|entry| entry.to_persisted_pending())
-            .collect())
-    }
-
-    fn save_unresolved(&self, commands: &[PersistedPendingCommand]) -> Result<(), UiError> {
-        let _guard = self
-            .journal
-            .serialize_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let incoming_ids: BTreeSet<String> =
-            commands.iter().map(|c| c.command_id.clone()).collect();
-        let observed_snapshot = self
-            .observed_command_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-
-        self.journal
-            .cas_update_ordinary_unlocked(&self.workspace_id, |current| {
-                let mut by_id: BTreeMap<String, OrdinaryJournalEntry> = current
-                    .drain(..)
-                    .map(|entry| (entry.command_id.clone(), entry))
-                    .collect();
-                let mut changed = false;
-
-                // Prune ONLY entries that this ActionCenter previously observed and has now settled;
-                // preserve unrelated concurrent entries recorded by other handles!
-                let to_remove: Vec<String> = by_id
-                    .keys()
-                    .filter(|id| observed_snapshot.contains(*id) && !incoming_ids.contains(*id))
-                    .cloned()
-                    .collect();
-                for id in to_remove {
-                    if by_id.remove(&id).is_some() {
-                        changed = true;
-                    }
-                }
-
-                for cmd in commands {
-                    if let Some(existing) = by_id.get(&cmd.command_id)
-                        && (existing.target_entity_id != cmd.target_entity_id
-                            || existing.category != cmd.category
-                            || existing.action_key != cmd.action_key)
-                    {
-                        return Err(UiError::new(
-                            UiErrorCode::Conflict,
-                            format!(
-                                "command `{}` identity conflicts with existing durable journal entry",
-                                cmd.command_id
-                            ),
-                        ));
-                    }
-                    let replay_intent = by_id
-                        .get(&cmd.command_id)
-                        .and_then(|e| e.replay_intent.clone());
-                    let entry = OrdinaryJournalEntry {
-                        command_id: cmd.command_id.clone(),
-                        workspace_id: self.workspace_id.clone(),
-                        category: cmd.category,
-                        action_key: cmd.action_key.clone(),
-                        target_entity_id: cmd.target_entity_id.clone(),
-                        frozen: cmd.frozen.clone(),
-                        idempotent_reconcilable: cmd.idempotent_reconcilable,
-                        created_at_ms: cmd.created_at_ms,
-                        status: JournalCommandStatus::UnknownAwaitingReconcile,
-                        replay_intent,
-                    };
-                    if by_id.get(&cmd.command_id) != Some(&entry) {
-                        by_id.insert(cmd.command_id.clone(), entry);
-                        changed = true;
-                    }
-                }
-
-                *current = by_id.into_values().collect();
-                Ok((changed, ()))
-            })?;
-
-        let mut observed = self
-            .observed_command_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        observed.retain(|id| incoming_ids.contains(id));
-        observed.extend(incoming_ids);
-        Ok(())
+            observed.retain(|id| incoming_ids.contains(id));
+            observed.extend(incoming_ids);
+            Ok(())
+        })
     }
 }
 
@@ -1287,8 +1214,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rating_checkpoint_restores_only_the_executing_command_and_drains_unknown_undo() {
+    #[tokio::test]
+    async fn rating_checkpoint_restores_only_the_executing_command_and_drains_unknown_undo() {
         use trove_core::library::catalog::projection::RatingPatch;
         let mut clear = rating_intent("write");
         if let ActionIntent::RateWork { input, .. } = &mut clear {
@@ -1328,18 +1255,30 @@ mod tests {
                 queued.view.commands["queued"].status,
                 CommandStatus::Queued
             ));
-            journal.checkpoint_rating("ws", &queued.view, work).unwrap();
-            let saved = journal.load_ordinary("ws").unwrap();
+            journal
+                .checkpoint_rating("ws", &queued.view, work)
+                .await
+                .unwrap();
+            let saved = journal.load_ordinary("ws").await.unwrap();
             assert_eq!(saved.len(), 1);
             assert_eq!(saved[0].action_key, key);
             assert_eq!(saved[0].frozen, first.view.commands["write"].frozen);
-            assert!(saved[0].replay_intent.is_none());
+
+            // Duplicate checkpoint for the same command_id must conflict.
+            assert_eq!(
+                journal
+                    .checkpoint_rating("ws", &queued.view, work)
+                    .await
+                    .unwrap_err()
+                    .code,
+                UiErrorCode::Conflict
+            );
 
             // Crash before settlement: the first lookup must use the original patch and ID.
             let reopened = DualClassCommandJournal::new(storage);
             let store = reopened.workspace_command_store("ws");
             let mut restored = Store::new(ActionCenter::from_persisted(
-                store.load_unresolved().unwrap(),
+                store.load_unresolved().await.unwrap(),
             ));
             let lookup = restored.send(ActionIntent::ReconcilePending);
             let [
@@ -1384,113 +1323,51 @@ mod tests {
             journal
                 .workspace_command_store("ws")
                 .save_unresolved(&center.state().unresolved_commands())
+                .await
                 .unwrap();
             assert_eq!(
-                journal.load_ordinary("ws").unwrap()[0].status,
+                journal.load_ordinary("ws").await.unwrap()[0].status,
                 JournalCommandStatus::UnknownAwaitingReconcile
             );
         }
     }
 
-    fn prepare_web_rating(
-        journal: &DualClassCommandJournal,
-        intent: ActionIntent,
-    ) -> (ActionCenterSnapshot, ActionWork) {
-        let tx = Store::new(ActionCenter::new()).send(intent.clone());
+    #[tokio::test]
+    async fn checkpoint_rating_rejects_mismatched_work_or_inactive_command() {
+        use trove_core::library::catalog::projection::RatingPatch;
+        let journal = DualClassCommandJournal::in_memory();
+        let tx = Store::new(ActionCenter::new()).send(rating_intent("first"));
         let [Effect::Run { work, .. }] = tx.step.effects.as_slice() else {
             panic!("expected one rating write");
         };
-        let record = tx.view.commands.values().next().unwrap();
-        let mut entry = OrdinaryJournalEntry::from_record(
-            "ws",
-            record,
-            JournalCommandStatus::Pending,
-            Some(intent.clone()),
-        );
-        match intent {
-            ActionIntent::RateWork { input, .. } => entry.frozen.params = serde_json::json!(input),
-            ActionIntent::DispatchUndo { undo_token, .. } => {
-                entry.frozen.params["patch"] = serde_json::json!(
-                    undo_token
-                        .restore_rating100
-                        .map_or(crate::WorkRatingInput::Clear, |rating100| {
-                            crate::WorkRatingInput::Exact { rating100 }
-                        })
-                );
-            }
-            _ => unreachable!(),
-        }
-        journal.record_ordinary_pending(entry).unwrap();
-        (tx.view, work.clone())
-    }
-
-    #[test]
-    fn a_prepared_rating_is_bound_to_one_live_writer_and_one_exact_write() {
-        use trove_core::library::catalog::projection::RatingPatch;
-        let storage = Arc::new(InMemoryJournalStoragePort::new());
-        let journal = DualClassCommandJournal::new(storage.clone());
-        let (snapshot, work) = prepare_web_rating(&journal, rating_intent("first"));
-        let fresh = DualClassCommandJournal::new(storage);
-        assert!(fresh.checkpoint_rating("ws", &snapshot, &work).is_err());
-        journal
-            .clone()
-            .checkpoint_rating("ws", &snapshot, &work)
-            .unwrap();
-        assert!(journal.checkpoint_rating("ws", &snapshot, &work).is_err());
-        assert_eq!(journal.load_ordinary("ws").unwrap().len(), 1);
-        let (snapshot, mut other) = prepare_web_rating(&journal, rating_intent("other"));
-        if let ActionWork::ExecuteWorkRating { work_id, .. } = &mut other {
+        let mut wrong_work_id = work.clone();
+        if let ActionWork::ExecuteWorkRating { work_id, .. } = &mut wrong_work_id {
             *work_id = "unrelated".into();
         }
-        assert!(journal.checkpoint_rating("ws", &snapshot, &other).is_err());
-        let (snapshot, original) = prepare_web_rating(&journal, rating_intent("wrong-value"));
-        let mut wrong = original.clone();
-        if let ActionWork::ExecuteWorkRating { patch, .. } = &mut wrong {
+        assert_eq!(
+            journal
+                .checkpoint_rating("ws", &tx.view, &wrong_work_id)
+                .await
+                .unwrap_err()
+                .code,
+            UiErrorCode::Conflict
+        );
+        let mut wrong_patch = work.clone();
+        if let ActionWork::ExecuteWorkRating { patch, .. } = &mut wrong_patch {
             *patch = RatingPatch::Set { value: 60 };
         }
-        assert!(journal.checkpoint_rating("ws", &snapshot, &wrong).is_err());
-        assert!(
+        assert_eq!(
             journal
-                .checkpoint_rating("ws", &snapshot, &original)
-                .is_err()
-        );
-        let (snapshot, unknown) = prepare_web_rating(&journal, rating_intent("lost"));
-        journal.mark_all_ordinary_unknown("ws").unwrap();
-        assert!(
-            journal
-                .checkpoint_rating("ws", &snapshot, &unknown)
-                .is_err()
+                .checkpoint_rating("ws", &tx.view, &wrong_patch)
+                .await
+                .unwrap_err()
+                .code,
+            UiErrorCode::Conflict
         );
     }
 
-    #[test]
-    fn prepared_undo_checks_the_original_command_version_and_restored_value() {
-        let journal = DualClassCommandJournal::new(Arc::new(InMemoryJournalStoragePort::new()));
-        for (id, value) in [("undo", None), ("restore", Some(35))] {
-            let (snapshot, work) = prepare_web_rating(&journal, undo_intent(id, value));
-            journal.checkpoint_rating("ws", &snapshot, &work).unwrap();
-            assert!(journal.checkpoint_rating("ws", &snapshot, &work).is_err());
-        }
-        for id in ["wrong", "value", "version"] {
-            let _ = prepare_web_rating(&journal, undo_intent(id, None));
-            let mut other = undo_intent(id, None);
-            if let ActionIntent::DispatchUndo { undo_token, .. } = &mut other {
-                match id {
-                    "wrong" => undo_token.original_command_id = "unrelated".into(),
-                    "value" => undo_token.restore_rating100 = Some(35),
-                    _ => undo_token.confirmed_version[0].counter += 1,
-                }
-            }
-            let tx = Store::new(ActionCenter::new()).send(other);
-            let [Effect::Run { work, .. }] = tx.step.effects.as_slice() else {
-                panic!("expected an undo write");
-            };
-            assert!(journal.checkpoint_rating("ws", &tx.view, work).is_err());
-        }
-    }
-
-    #[test]
-    fn dual_class_journal_recovers_ordinary_and_save_as_by_original_command_id() {
+    #[tokio::test]
+    async fn dual_class_journal_recovers_ordinary_and_save_as_by_original_command_id() {
         let storage = Arc::new(InMemoryJournalStoragePort::new());
         let journal = DualClassCommandJournal::new(storage.clone());
 
@@ -1517,14 +1394,15 @@ mod tests {
             idempotent_reconcilable: true,
             created_at_ms: 1_700_000_000_000,
             status: JournalCommandStatus::Pending,
-            replay_intent: None,
         };
         journal
             .record_ordinary_pending(entry.clone())
+            .await
             .expect("record pending");
         // Duplicate command_id MUST fail with Conflict!
         let dup_err = journal
             .record_ordinary_pending(entry)
+            .await
             .expect_err("duplicate rejected");
         assert_eq!(dup_err.code, UiErrorCode::Conflict);
 
@@ -1532,6 +1410,7 @@ mod tests {
         let restarted = DualClassCommandJournal::new(storage.clone());
         let center = restarted
             .hydrate_action_center("ws-main")
+            .await
             .expect("hydrate action center");
         let mut store = Store::new(center);
         let rec = store
@@ -1580,6 +1459,7 @@ mod tests {
         );
         let remaining = restarted
             .sync_from_action_snapshot("ws-main", &tx_done.view)
+            .await
             .expect("sync snapshot");
         assert!(remaining.is_empty());
 
@@ -1596,39 +1476,46 @@ mod tests {
         };
         let ticket_a = restarted
             .prepare_save_as_checkpoint("lib-1", "tok-1", key.clone(), save_cmd.clone())
+            .await
             .expect("prepare ticket a");
         let ticket_b = restarted
             .prepare_save_as_checkpoint("lib-1", "tok-2", key.clone(), save_cmd)
+            .await
             .expect("prepare racing ticket b");
         restarted
             .commit_save_as_checkpoint(&ticket_a)
+            .await
             .expect("commit ticket a");
         let cas_err = restarted
             .commit_save_as_checkpoint(&ticket_b)
+            .await
             .expect_err("stale CAS ticket rejected");
         assert_eq!(cas_err.code, UiErrorCode::Conflict);
 
         let found = restarted
             .find_save_as_by_command_id("lib-1", "cmd-save-as-1")
+            .await
             .expect("lookup")
             .expect("present");
         assert_eq!(found.0, key);
         assert!(
             restarted
                 .settle_save_as_command("lib-1", &key, "cmd-save-as-1")
+                .await
                 .expect("settle")
         );
         assert!(
             restarted
                 .load_save_as_ledger("lib-1")
+                .await
                 .expect("empty ledger")
                 .all_pending()
                 .is_empty()
         );
     }
 
-    #[test]
-    fn p0_6_p0_7_p0_8_occupied_key_single_use_tickets_and_cross_instance_flock_cas() {
+    #[tokio::test]
+    async fn p0_6_p0_7_p0_8_occupied_key_single_use_tickets_and_cross_instance_flock_cas() {
         let spec = app_builtin_views().into_iter().next().unwrap().spec;
         let key = PendingSaveAsKey::new("ws-cas", Some("view-1".into()));
 
@@ -1653,15 +1540,18 @@ mod tests {
         };
         let ticket1 = journal
             .prepare_save_as_checkpoint("lib-cas", "tok-a", key.clone(), cmd1.clone())
+            .await
             .expect("prepare cmd1");
         journal
             .commit_save_as_checkpoint(&ticket1)
+            .await
             .expect("commit cmd1");
 
         // Reusing single-use token MUST fail (P0-7).
         assert_eq!(
             journal
                 .commit_save_as_checkpoint(&ticket1)
+                .await
                 .expect_err("reused ticket rejected")
                 .code,
             UiErrorCode::NotFound
@@ -1676,6 +1566,7 @@ mod tests {
         assert_eq!(
             journal
                 .commit_save_as_checkpoint(&forged)
+                .await
                 .expect_err("forged ticket rejected")
                 .code,
             UiErrorCode::NotFound
@@ -1684,6 +1575,7 @@ mod tests {
         // Occupied PendingSaveAsKey with a different command_id MUST fail with Conflict (P0-6)!
         let occupied = journal
             .prepare_save_as_checkpoint("lib-cas", "tok-b", key.clone(), cmd2.clone())
+            .await
             .expect_err("occupied key must conflict");
         assert_eq!(occupied.code, UiErrorCode::Conflict);
 
@@ -1691,11 +1583,13 @@ mod tests {
         let key2 = PendingSaveAsKey::new("ws-cas", Some("view-2".into()));
         let mut ticket2 = journal
             .prepare_save_as_checkpoint("lib-cas", "tok-tamper", key2.clone(), cmd2.clone())
+            .await
             .expect("prepare key2");
         ticket2.command.new_name = "Tampered".into();
         assert_eq!(
             journal
                 .commit_save_as_checkpoint(&ticket2)
+                .await
                 .expect_err("tampered ticket rejected")
                 .code,
             UiErrorCode::InvalidArgument
@@ -1703,7 +1597,7 @@ mod tests {
 
         // P0-8: WorkspaceJournalStore preserves unrelated concurrent entries instead of wiping!
         let ws_store = journal.workspace_command_store("ws-cas");
-        assert!(ws_store.load_unresolved().unwrap().is_empty());
+        assert!(ws_store.load_unresolved().await.unwrap().is_empty());
         let unrelated = OrdinaryJournalEntry {
             command_id: "cmd-unrelated-other-handle".into(),
             workspace_id: "ws-cas".into(),
@@ -1721,14 +1615,14 @@ mod tests {
             idempotent_reconcilable: true,
             created_at_ms: 10,
             status: JournalCommandStatus::Pending,
-            replay_intent: None,
         };
         journal
             .record_ordinary_pending(unrelated)
+            .await
             .expect("record unrelated");
         // Empty save_unresolved from ws_store MUST preserve the unrelated entry!
-        ws_store.save_unresolved(&[]).expect("save empty");
-        let after = journal.load_ordinary("ws-cas").expect("load ordinary");
+        ws_store.save_unresolved(&[]).await.expect("save empty");
+        let after = journal.load_ordinary("ws-cas").await.expect("load ordinary");
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].command_id, "cmd-unrelated-other-handle");
 
@@ -1742,17 +1636,23 @@ mod tests {
             let j_b = DualClassCommandJournal::new(port_b);
             let t_a = j_a
                 .prepare_save_as_checkpoint("lib-disk", "t1", key.clone(), cmd1.clone())
+                .await
                 .expect("prepare a");
             let t_b = j_b
                 .prepare_save_as_checkpoint("lib-disk", "t2", key.clone(), cmd2)
+                .await
                 .expect("prepare b");
-            j_a.commit_save_as_checkpoint(&t_a).expect("commit a");
+            j_a.commit_save_as_checkpoint(&t_a)
+                .await
+                .expect("commit a");
             let err_b = j_b
                 .commit_save_as_checkpoint(&t_b)
+                .await
                 .expect_err("cross-instance stale CAS must fail");
             assert_eq!(err_b.code, UiErrorCode::Conflict);
             let recovered = j_b
                 .find_save_as_by_command_id("lib-disk", "cmd-sa-1")
+                .await
                 .expect("lookup")
                 .expect("persisted across instances");
             assert_eq!(recovered.0, key);

@@ -66,7 +66,7 @@ async fn foreground_catalog_work_stays_off_the_swift_polling_stack() {
                     .await
                     .unwrap();
                 assert!(view.close().await.clean);
-                let coordinator = sidebar.open_coordinator(None, None).unwrap();
+                let coordinator = sidebar.open_coordinator(None, None).await.unwrap();
                 let panes = coordinator.reconcile_panes_json().await.unwrap();
                 let panes: serde_json::Value = serde_json::from_str(&panes).unwrap();
                 assert!(!panes["spawned_view_panes"].as_array().unwrap().is_empty());
@@ -95,7 +95,7 @@ async fn pending_batch_allows_pane_retirement_before_binding_its_works() {
     .await
     .unwrap();
     let app = TroveUiApp::from_library(library.clone(), "phone".into(), None).unwrap();
-    let coordinator = app.open_coordinator(None, None).unwrap();
+    let coordinator = app.open_coordinator(None, None).await.unwrap();
     let reconcile = || async {
         let summary = coordinator.reconcile_panes_json().await.unwrap();
         serde_json::from_str::<serde_json::Value>(&summary).unwrap()

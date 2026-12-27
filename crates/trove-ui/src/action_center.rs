@@ -11,17 +11,23 @@ use std::{
 };
 use trove_core::library::{ItemVersion, catalog::projection::RatingPatch};
 
-/// Injectable persistence backend for unresolved UI commands surviving restart (P1-14).
+/// Injectable asynchronous persistence backend for unresolved UI commands surviving restart (P1-14).
 ///
-/// Portable across native and `wasm32-unknown-unknown` targets.
+/// Object-safe and portable across native (`Send`) and `wasm32-unknown-unknown` (`!Send`) targets
+/// via `rust_runtime::BoxFuture` + `SendOutsideWasm`/`SyncOutsideWasm`.
 pub trait CommandPersistenceStore:
     rust_runtime::SendOutsideWasm + rust_runtime::SyncOutsideWasm + 'static
 {
     /// Load all unresolved commands saved before a prior exit or crash.
-    fn load_unresolved(&self) -> Result<Vec<PersistedPendingCommand>, UiError>;
+    fn load_unresolved(
+        &self,
+    ) -> rust_runtime::BoxFuture<'_, Result<Vec<PersistedPendingCommand>, UiError>>;
 
     /// Atomically replace the persisted set of unresolved commands.
-    fn save_unresolved(&self, commands: &[PersistedPendingCommand]) -> Result<(), UiError>;
+    fn save_unresolved<'a>(
+        &'a self,
+        commands: &'a [PersistedPendingCommand],
+    ) -> rust_runtime::BoxFuture<'a, Result<(), UiError>>;
 }
 
 /// Portable in-memory `CommandPersistenceStore` used as default and in tests / `wasm32`.
@@ -46,14 +52,22 @@ impl InMemoryCommandStore {
 }
 
 impl CommandPersistenceStore for InMemoryCommandStore {
-    fn load_unresolved(&self) -> Result<Vec<PersistedPendingCommand>, UiError> {
-        Ok(self.snapshot())
+    fn load_unresolved(
+        &self,
+    ) -> rust_runtime::BoxFuture<'_, Result<Vec<PersistedPendingCommand>, UiError>> {
+        let result = Ok(self.snapshot());
+        Box::pin(async move { result })
     }
 
-    fn save_unresolved(&self, commands: &[PersistedPendingCommand]) -> Result<(), UiError> {
-        let mut guard = self.commands.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = commands.to_vec();
-        Ok(())
+    fn save_unresolved<'a>(
+        &'a self,
+        commands: &'a [PersistedPendingCommand],
+    ) -> rust_runtime::BoxFuture<'a, Result<(), UiError>> {
+        {
+            let mut guard = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = commands.to_vec();
+        }
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -73,11 +87,8 @@ impl JsonFileCommandStore {
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
-}
 
-#[cfg(not(target_arch = "wasm32"))]
-impl CommandPersistenceStore for JsonFileCommandStore {
-    fn load_unresolved(&self) -> Result<Vec<PersistedPendingCommand>, UiError> {
+    fn load_unresolved_sync(&self) -> Result<Vec<PersistedPendingCommand>, UiError> {
         if !self.path.exists() {
             return Ok(Vec::new());
         }
@@ -95,7 +106,7 @@ impl CommandPersistenceStore for JsonFileCommandStore {
         })
     }
 
-    fn save_unresolved(&self, commands: &[PersistedPendingCommand]) -> Result<(), UiError> {
+    fn save_unresolved_sync(&self, commands: &[PersistedPendingCommand]) -> Result<(), UiError> {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -134,6 +145,22 @@ impl CommandPersistenceStore for JsonFileCommandStore {
             )
         })?;
         Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CommandPersistenceStore for JsonFileCommandStore {
+    fn load_unresolved(
+        &self,
+    ) -> rust_runtime::BoxFuture<'_, Result<Vec<PersistedPendingCommand>, UiError>> {
+        Box::pin(async move { self.load_unresolved_sync() })
+    }
+
+    fn save_unresolved<'a>(
+        &'a self,
+        commands: &'a [PersistedPendingCommand],
+    ) -> rust_runtime::BoxFuture<'a, Result<(), UiError>> {
+        Box::pin(async move { self.save_unresolved_sync(commands) })
     }
 }
 

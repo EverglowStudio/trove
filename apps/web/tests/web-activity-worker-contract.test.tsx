@@ -246,7 +246,7 @@ function createMockWasmBindings(options: {
 
     const inspectorSession = createFakeSession<InspectorSnapshot, InspectorIntent>(
       {
-        generation: 1,
+        generation: "1",
         phase: { phase: "ready" },
         target: { row_id: "row-1", work_id: "work-1", file_id: "file-1" },
         detail: {
@@ -372,9 +372,9 @@ function createMockWasmBindings(options: {
               view_id: viewId,
               title: "Recent Imports",
               source_kind: "works",
-              generation: 1,
-              revision: 1,
-              read_version: { epoch: "ep-1", change_head: 1 },
+              generation: "1",
+              revision: "1",
+              read_version: { epoch: "ep-1", change_head: "1" },
               phase: { phase: "ready" },
               capabilities: {
                 can_search: true,

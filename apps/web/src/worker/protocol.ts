@@ -29,6 +29,7 @@ import type {
   ThumbnailKey,
   ThumbnailPixelTier,
   ThumbnailRequest,
+  U64String,
   UiError,
   ViewEditorIntent,
   ViewEditorSnapshot,
@@ -79,7 +80,7 @@ export interface MediaStageChunkResult {
   readonly totalBytes: number;
   readonly eof: boolean;
   readonly mimeType: string;
-  readonly mediaGeneration: number;
+  readonly mediaGeneration: U64String;
 }
 
 export interface MediaStageAssetResult {
@@ -87,7 +88,7 @@ export interface MediaStageAssetResult {
   readonly totalBytes: number;
   readonly mimeType: string;
   readonly fileId: string;
-  readonly mediaGeneration: number;
+  readonly mediaGeneration: U64String;
 }
 
 export interface WorkerSnapshotMap {
@@ -387,7 +388,7 @@ export type WorkerRequest =
       readonly id: number;
       readonly method: "read_media_stage_chunk";
       readonly paneId: string;
-      readonly mediaGeneration: number;
+      readonly mediaGeneration: U64String;
       readonly offset: number;
       readonly length: number;
     }
@@ -396,7 +397,7 @@ export type WorkerRequest =
       readonly id: number;
       readonly method: "load_media_stage_asset";
       readonly paneId: string;
-      readonly mediaGeneration: number;
+      readonly mediaGeneration: U64String;
       readonly maxBytes?: number;
     }
   | {
@@ -604,7 +605,7 @@ export function createInitialConnectionSnapshot(
   return {
     node_id: nodeId,
     workspace_id: workspaceId,
-    route_generation: 0,
+    route_generation: "0",
     phase: "offline",
     capabilities: {
       local_library: false,
@@ -695,8 +696,8 @@ export function createInitialViewSnapshot(
     view_id: viewId,
     title,
     source_kind: "works",
-    generation: 0,
-    revision: 0,
+    generation: "0",
+    revision: "0",
     read_version: null,
     phase: { phase: "disconnected" },
     capabilities: {
@@ -746,7 +747,7 @@ export function createInitialViewSnapshot(
 export function createInitialMediaStageSnapshot(paneId = "media-pane-1"): MediaStageSnapshot {
   return {
     pane_id: paneId,
-    media_generation: 0,
+    media_generation: "0",
     current_target: null,
     group_index: null,
     member_index: null,
@@ -769,7 +770,7 @@ export function createInitialMediaStageSnapshot(paneId = "media-pane-1"): MediaS
 
 export function createInitialInspectorSnapshot(): InspectorSnapshot {
   return {
-    generation: 0,
+    generation: "0",
     phase: { phase: "empty" },
     target: null,
     detail: null,
@@ -834,7 +835,7 @@ export function createInitialRoutesSnapshot(nodeId = "web-worker"): RouteOpsSnap
   return {
     node_id: nodeId,
     catalog: {
-      generation: 0,
+      generation: "0",
       direct_enabled: false,
       active_leases: 0,
       queued_leases: 0,

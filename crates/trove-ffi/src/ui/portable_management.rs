@@ -334,6 +334,7 @@ impl RetainedDrain for PortableManagementDrain {
 /// - **Native Unix Transport mode** (`UnixUds` / paired `HttpsConnect` Connect RPC).
 #[derive(uniffi::Object)]
 pub struct TroveUiPortableManagement {
+    instance_id: Arc<str>,
     inner: Arc<PortableManagementCore>,
     coordinator: Arc<AppCoordinator>,
     bound_node_id: String,
@@ -352,6 +353,7 @@ impl TroveUiPortableManagement {
         bound_node_id: String,
         initial_authority: Option<(ManagementScope, u64)>,
     ) -> Arc<Self> {
+        let instance_id: Arc<str> = uuid::Uuid::now_v7().to_string().into();
         let closed_flag = Arc::new(AtomicBool::new(false));
         let drain = Arc::new(PortableManagementDrain {
             inner: Arc::clone(&inner),
@@ -364,6 +366,7 @@ impl TroveUiPortableManagement {
             close_once: Arc::default(),
         });
         Arc::new(Self {
+            instance_id,
             inner,
             coordinator,
             bound_node_id,
@@ -387,6 +390,7 @@ impl TroveUiPortableManagement {
         client_handle: Option<Client>,
         on_close: Option<Box<dyn FnOnce() + Send + Sync>>,
     ) -> Arc<Self> {
+        let instance_id: Arc<str> = uuid::Uuid::now_v7().to_string().into();
         let closed_flag = Arc::new(AtomicBool::new(false));
         let drain = Arc::new(PortableManagementDrain {
             inner: Arc::clone(&inner),
@@ -398,6 +402,7 @@ impl TroveUiPortableManagement {
             close_once: Arc::default(),
         });
         Arc::new(Self {
+            instance_id,
             inner,
             coordinator,
             bound_node_id,
@@ -407,6 +412,10 @@ impl TroveUiPortableManagement {
             closed_flag,
             drain,
         })
+    }
+
+    pub(super) fn instance_id(&self) -> &str {
+        &self.instance_id
     }
 
     #[cfg(unix)]
@@ -637,7 +646,7 @@ impl TroveUiPortableManagement {
             Domain::Routes => self.inner.route_pending_meta(),
             Domain::Activity => self.inner.activity_pending_meta(),
         };
-        let wire = PendingWorkSnapshotWire::from_snapshot(label, &snap);
+        let wire = PendingWorkSnapshotWire::from_snapshot(&self.instance_id, label, &snap);
         serde_json::to_string(&wire).map_err(UiFfiError::serialization)
     }
 
@@ -654,19 +663,21 @@ impl TroveUiPortableManagement {
             }));
         };
         let (_, label) = domain_session_owner(domain);
+        let instance_id = Arc::clone(&self.instance_id);
         let stream = match domain {
             Domain::Subscriptions => self.inner.subscription_pending_updates(),
             Domain::Routes => self.inner.route_pending_updates(),
             Domain::Activity => self.inner.activity_pending_updates(),
         };
-        Box::pin(stream.map(move |ev| format_pending_update_event(label, ev)))
+        Box::pin(stream.map(move |ev| format_pending_update_event(&instance_id, label, ev)))
     }
 
     /// Authorized R3 one-shot claim for queued work in `domain`, returning
-    /// `[{"task_id": u64, "work": ...}]`. Sensitive payloads move out of engine vault on claim.
+    /// `[{"task_id": U64String, "work": ...}]`. Sensitive payloads move out of engine vault on claim.
     pub fn claim_ready_json(&self, domain: String) -> Result<String, UiFfiError> {
         #[derive(serde::Serialize)]
         struct ClaimedItem<W> {
+            #[serde(with = "trove_ui::u64_decimal_serde")]
             task_id: u64,
             work: W,
         }
