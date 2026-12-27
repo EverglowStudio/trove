@@ -4,16 +4,23 @@ use tokio::io::AsyncReadExt;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoke_or_drop_while_listing_has_no_response() {
     for direct in [false, true] {
-        for disable in [false, true] {
-            println!("interrupt direct={direct} disable={disable}");
-            timeout(Duration::from_secs(20), interrupt(direct, disable))
+        for mode in [Stop::Background, Stop::Revoke, Stop::Drop] {
+            println!("interrupt direct={direct} mode={mode:?}");
+            timeout(Duration::from_secs(20), interrupt(direct, mode))
                 .await
                 .unwrap();
         }
     }
 }
 
-async fn interrupt(direct: bool, disable: bool) {
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stop {
+    Background,
+    Revoke,
+    Drop,
+}
+
+async fn interrupt(direct: bool, mode: Stop) {
     let root = tempfile::tempdir().unwrap();
     let app = TroveLibrary::initialize_local(
         root.path().join("host").display().to_string(),
@@ -69,7 +76,13 @@ async fn interrupt(direct: bool, disable: bool) {
         }=>call,
     };
     let cancel = async {
-        if disable {
+        if mode == Stop::Background {
+            let mut late = browser.directory_updates(initial.revision);
+            browser.stop_directory_updates().await;
+            browser.subscriptions().stop_scheduler().await.unwrap();
+            assert_eq!(update.await, None);
+            assert_eq!(late.next().await, None);
+        } else if mode == Stop::Revoke {
             let (response, result) = tokio::join!(update, browser.disable(key.clone()));
             result.unwrap();
             assert_eq!(response, None);
@@ -85,7 +98,7 @@ async fn interrupt(direct: bool, disable: bool) {
         assert!(remaining.len() < 16384);
     };
     timeout(Duration::from_secs(3), cancel).await.unwrap();
-    if !disable {
+    if mode != Stop::Revoke {
         assert_eq!(browser.snapshot().revision, initial.revision);
         assert_eq!(browser.snapshot().entries.len(), 1);
         assert!(browser.snapshot().can_watch_directory);

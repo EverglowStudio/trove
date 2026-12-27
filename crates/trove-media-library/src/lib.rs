@@ -26,7 +26,8 @@ use trove_core::library::media::{
     },
 };
 pub use trove_integration_protocol::{MetadataLookupKey, TitleHints};
-use trove_media_script::{CancellationToken, Limits, ScriptError};
+pub use trove_media_script::CancellationToken;
+use trove_media_script::{Limits, ScriptError};
 use url::Url;
 use weft_media::{MediaSession, SourceIdentity};
 
@@ -207,6 +208,14 @@ impl Episode {
     }
 
     pub async fn chapters_page(&self, cursor: Option<&str>) -> Result<Page> {
+        self.chapters_until(cursor, &self.owner.cancel).await
+    }
+
+    pub async fn chapters_until(
+        &self,
+        cursor: Option<&str>,
+        stop: &CancellationToken,
+    ) -> Result<Page> {
         if self.folder() == Some(false) {
             return Err(Error::Unsupported);
         }
@@ -216,7 +225,7 @@ impl Episode {
         let source = &self.owner;
         let _lease = source.lease().await?;
         let value = source
-            .call("detail", json!({"key":self.key,"cursor":cursor}))
+            .call_until("detail", json!({"key":self.key,"cursor":cursor}), stop)
             .await?;
         if string(&value, "key")? != self.key {
             return Err(Error::Invalid);
@@ -385,6 +394,18 @@ impl Source {
     }
 
     async fn call(&self, entry: &str, query: Value) -> Result<Value> {
+        self.call_until(entry, query, &self.cancel).await
+    }
+
+    async fn call_until(
+        &self,
+        entry: &str,
+        query: Value,
+        stop: &CancellationToken,
+    ) -> Result<Value> {
+        if stop.is_cancelled() {
+            return Err(Error::Disabled);
+        }
         if !self.package.capabilities.iter().any(|c| c == entry) {
             return Err(Error::Unsupported);
         }
@@ -393,23 +414,32 @@ impl Source {
             let directory = self.package.directory.clone();
             let config =
                 json!({"baseUrl":http.base(), "provider": self.id(),"scraperId":self.scraper_id});
-            trove_media_script::run(
+            let scope = self.cancel.child_token();
+            let script = trove_media_script::run(
                 script,
                 entry,
                 query,
                 config,
                 Limits::default(),
-                self.cancel.child_token(),
+                scope.clone(),
                 move |request| {
                     let http = http.clone();
                     let directory = directory.clone();
                     async move { http.script(request, directory.as_deref()).await }
                 },
-            )
-            .await
-            .map_err(Error::from)
+            );
+            tokio::pin!(script);
+            // Cancelling a VM is a request. Keep its source lease until the
+            // interpreter and any in-flight transport have actually stopped.
+            tokio::select! {biased;
+                _=stop.cancelled()=>{scope.cancel();let _=script.await;Err(Error::Disabled)}
+                value=&mut script=>value.map_err(Error::from),
+            }
         } else {
-            self.package.evaluate(&self.http, entry, &query).await
+            tokio::select! {biased;
+                _=stop.cancelled()=>Err(Error::Disabled),
+                value=self.package.evaluate(&self.http, entry, &query)=>value,
+            }
         };
         self.check()?;
         value
@@ -425,6 +455,17 @@ impl Source {
         cursor: Option<&str>,
         category: Option<&str>,
     ) -> Result<Page> {
+        self.browse_until(title, cursor, category, &self.cancel)
+            .await
+    }
+
+    pub async fn browse_until(
+        self: &Arc<Self>,
+        title: &str,
+        cursor: Option<&str>,
+        category: Option<&str>,
+        stop: &CancellationToken,
+    ) -> Result<Page> {
         let _lease = self.lease().await?;
         if category.is_some_and(|s| !public_id(s))
             || title.len() > 1024
@@ -433,9 +474,10 @@ impl Source {
             return Err(Error::Invalid);
         }
         let page = self
-            .call(
+            .call_until(
                 "catalog",
                 json!({"title":title,"cursor":cursor,"category":category}),
+                stop,
             )
             .await?;
         self.page(page, cursor)

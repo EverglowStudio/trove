@@ -6,6 +6,28 @@ import TroveFfiApple
 @MainActor
 final class TroveTV: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
+    private weak var shelf: MediaSourcesController?
+
+    private var directoryTask: UIBackgroundTaskIdentifier = .invalid
+
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        guard let drain = shelf?.stopDirectoryWatch(), directoryTask == .invalid else { return }
+        let id = application.beginBackgroundTask(withName: "trove-directory-drain") { [weak self] in
+            self?.endDirectoryTask()
+        }
+        directoryTask = id
+        Task { @MainActor [weak self] in
+            await drain.value
+            if self?.directoryTask == id { self?.endDirectoryTask() }
+        }
+    }
+
+    private func endDirectoryTask() {
+        guard directoryTask != .invalid else { return }
+        let id = directoryTask
+        directoryTask = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         let window = UIWindow(frame: UIScreen.main.bounds)
@@ -32,6 +54,7 @@ final class TroveTV: UIResponder, UIApplicationDelegate {
                 library = try await TroveLibrary.initializeLocal(root: directory.path, workspaceId: "default")
             }
             let shelf = MediaSourcesController(library: library)
+            self.shelf = shelf
             window?.rootViewController = UINavigationController(rootViewController: shelf)
         } catch {
             let panel = UIAlertController(title: "Cannot open media library", message: nil, preferredStyle: .alert)

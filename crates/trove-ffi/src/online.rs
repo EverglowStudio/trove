@@ -274,6 +274,8 @@ struct ParentPage {
 
 #[derive(Default)]
 struct Browser {
+    directory_stop: host::CancellationToken,
+    directory_reads: Arc<tokio::sync::RwLock<()>>,
     imports: std::sync::Weak<NasImportSession>,
     collection: Option<Arc<Entry>>,
     show_all_downloads: bool,
@@ -916,6 +918,7 @@ impl TroveMediaBrowser {
     }
 
     async fn finish_close(&self) -> bool {
+        self.stop_directory_updates().await;
         let imports = self.lock().imports.upgrade();
         if let Some(imports) = imports {
             imports.close().await;

@@ -1,8 +1,10 @@
 //! A read-only, explicitly requested watch on the current directory. The
 //! stream owns the scan. Dropping it cannot commit an unfinished listing.
 use super::*;
+use host::CancellationToken;
 use std::collections::BTreeSet;
-use tokio::time::{Duration, Instant, sleep_until, timeout};
+use tokio::time::{Duration, Instant, sleep, sleep_until};
+use weft_core::task::Owned;
 
 const PERIOD: Duration = Duration::from_secs(178 * 60);
 const SCAN_LIMIT: Duration = Duration::from_secs(60);
@@ -53,9 +55,12 @@ impl Browser {
 }
 
 impl Folder {
-    async fn scan(self) -> Result<Vec<Arc<Entry>>, LibraryError> {
+    async fn scan(self, stop: &CancellationToken) -> Result<Vec<Arc<Entry>>, LibraryError> {
         if let Some(path) = self.dav_path {
-            let rows = self.source.dav_list(&path).await?;
+            let rows = tokio::select! {biased;
+                _=stop.cancelled()=>return Err(LibraryError::Cancelled),
+                rows=self.source.dav_list(&path)=>rows?,
+            };
             if rows.len() > MAX_ITEMS {
                 return Err(LibraryError::Busy);
             }
@@ -72,8 +77,12 @@ impl Folder {
         let mut keys = BTreeSet::new();
         for _ in 0..MAX_PAGES {
             let page = match self.collection.as_deref() {
-                None => self.source.catalog(&self.query, cursor.as_deref()).await?,
-                Some(Entry::Collection(row)) => row.chapters_page(cursor.as_deref()).await?,
+                None => {
+                    self.source
+                        .browse_until(&self.query, cursor.as_deref(), None, stop)
+                        .await?
+                }
+                Some(Entry::Collection(row)) => row.chapters_until(cursor.as_deref(), stop).await?,
                 Some(_) => return Err(LibraryError::InvalidInput),
             };
             if out.len() + page.items.len() > MAX_ITEMS {
@@ -104,14 +113,18 @@ impl TroveMediaBrowser {
         let owner = self.clone();
         // Playback advances the command ticket without replacing the directory.
         // Rechecks must still reject navigation started after this request.
-        let ticket = self.lock().next;
+        let (ticket, session) = {
+            let b = self.lock();
+            (b.next, b.directory_stop.child_token())
+        };
         Box::pin(futures::stream::unfold(
             Some((revision, ticket, None)),
             move |state| {
                 let owner = owner.clone();
+                let session = session.clone();
                 async move {
                     let (revision, ticket, due) = state?;
-                    let result = owner.rescan(revision, ticket, due).await;
+                    let result = owner.rescan(revision, ticket, due, session).await;
                     match result {
                         Ok((revision, next)) => {
                             Some((Ok(revision), Some((revision, revision, Some(next)))))
@@ -123,6 +136,16 @@ impl TroveMediaBrowser {
             },
         ))
     }
+    /// Revoke even streams whose next poll has not started. Wait for commands
+    /// admitted before revocation, including per-call script cancellation.
+    pub async fn stop_directory_updates(&self) {
+        let reads = {
+            let mut state = self.lock();
+            std::mem::take(&mut state.directory_stop).cancel();
+            state.directory_reads.clone()
+        };
+        drop(reads.write().await);
+    }
 }
 
 impl TroveMediaBrowser {
@@ -131,38 +154,63 @@ impl TroveMediaBrowser {
         revision: u64,
         ticket: u64,
         due: Option<Instant>,
+        session: CancellationToken,
     ) -> Result<(u64, Instant), LibraryError> {
-        let mut changes = self.tx.subscribe();
+        let stop = session.child_token();
+        let _cancel = stop.clone().drop_guard();
         let owner = self.clone();
-        let stop = self.pairing_stop.clone();
-        let (rows, next) = catalog_task(move || async move {
-            if changes.borrow().revision != revision {
-                return Err(LibraryError::Cancelled);
-            }
-            let read = async {
-                if let Some(deadline) = due {
-                    sleep_until(deadline).await;
-                }
-                let folder = owner.lock().current_folder(revision, ticket)?;
-                let next = Instant::now() + PERIOD;
-                let rows = timeout(SCAN_LIMIT, folder.scan())
-                    .await
-                    .map_err(|_| LibraryError::Unavailable)??;
-                Ok((rows, next))
-            };
-            tokio::select! {biased;
-                _=stop.cancelled()=>Err(LibraryError::Closed),
-                _=changes.changed()=>Err(LibraryError::Cancelled),
-                value=read=>value,
-            }
-        })
-        .await?;
+        let task = Owned::observe(
+            async move { owner.gather(revision, ticket, due, stop).await },
+            || Err(LibraryError::Worker),
+        );
+        let (rows, next) = task.wait().await?;
         let mut b = self.lock();
+        if session.is_cancelled() {
+            return Err(LibraryError::Cancelled);
+        }
         b.current_folder(revision, ticket)?;
         let new = b.begin()?;
         b.entries = rows;
         b.cursor = None;
         b.publish(&self.tx);
         Ok((new, next))
+    }
+
+    async fn gather(
+        &self,
+        revision: u64,
+        ticket: u64,
+        due: Option<Instant>,
+        stop: CancellationToken,
+    ) -> Result<(Vec<Arc<Entry>>, Instant), LibraryError> {
+        let mut changes = self.tx.subscribe();
+        if changes.borrow().revision != revision {
+            return Err(LibraryError::Cancelled);
+        }
+        if let Some(deadline) = due {
+            tokio::select! {biased;
+                _=stop.cancelled()=>return Err(LibraryError::Cancelled),
+                _=changes.changed()=>return Err(LibraryError::Cancelled),
+                _=sleep_until(deadline)=>{},
+            }
+        }
+        let reads = self.lock().directory_reads.clone();
+        let _reading = reads.read().await;
+        if stop.is_cancelled() {
+            return Err(LibraryError::Cancelled);
+        }
+        let folder = self.lock().current_folder(revision, ticket)?;
+        let next = Instant::now() + PERIOD;
+        let work = folder.scan(&stop);
+        tokio::pin!(work);
+        let error = tokio::select! {biased;
+            _=stop.cancelled()=>LibraryError::Cancelled,
+            _=changes.changed()=>LibraryError::Cancelled,
+            _=sleep(SCAN_LIMIT)=>LibraryError::Unavailable,
+            rows=&mut work=>return Ok((rows?,next)),
+        };
+        stop.cancel();
+        let _ = work.await;
+        Err(error)
     }
 }

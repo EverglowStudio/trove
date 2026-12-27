@@ -5274,6 +5274,7 @@ final class UiHostController {
     /// Called on `sceneDidEnterBackground`: pauses all mounted media stages and withdraws active audio.
     func pauseAllMediaForBackground() async {
         isBackgrounded = true
+        do { try await onlineMedia?.stopDirectoryUpdates() } catch { recordError(error) }
         do { try await onlineMedia?.subscriptions().stopScheduler() } catch { recordError(error) }
         for participant in mediaParticipants.values {
             if let p = participant.value {

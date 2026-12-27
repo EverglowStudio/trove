@@ -7,6 +7,7 @@ final class MediaSourcesController: UITableViewController {
     private var projection: MediaBrowserState
     private var updates: Task<Void, Never>?
     private var directoryWatch: Task<Void, Never>?
+    private var directoryDrain: Task<Void, Never>?
     private var action: Task<Void, Never>?
     private let busy = UIActivityIndicatorView(style: .medium)
 
@@ -270,13 +271,27 @@ final class MediaSourcesController: UITableViewController {
         present(panel, animated: true)
     }
 
-    private func stopDirectoryWatch() {
-        directoryWatch?.cancel()
+    @discardableResult
+    func stopDirectoryWatch() -> Task<Void, Never>? {
+        if let directoryDrain { return directoryDrain }
+        guard let running = directoryWatch else { return nil }
+        running.cancel()
         directoryWatch = nil
+        let drain = Task { @MainActor [weak self, browser] in
+            do { try await browser.stopDirectoryUpdates() } catch { self?.failure(error) }
+            await running.value
+            self?.directoryDrain = nil
+        }
+        directoryDrain = drain
+        return drain
     }
 
     private func watchDirectory() {
-        guard directoryWatch == nil else { return }
+        guard directoryWatch == nil, directoryDrain == nil,
+              UIApplication.shared.applicationState == .active else { return }
+        #if !os(tvOS)
+        guard viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive else { return }
+        #endif
         let revisions = browser.directoryUpdates(revision: projection.revision)
         directoryWatch = Task { @MainActor [weak self] in
             defer {
@@ -293,13 +308,15 @@ final class MediaSourcesController: UITableViewController {
 
     private func perform(_ work: @escaping @MainActor () async throws -> Void) {
         guard action == nil else { return }
-        stopDirectoryWatch()
+        let drain = stopDirectoryWatch()
         busy.startAnimating()
         action = Task { @MainActor [weak self] in
             defer {
                 self?.busy.stopAnimating()
                 self?.action = nil
             }
+            await drain?.value
+            guard !Task.isCancelled else { return }
             do { try await work() } catch { self?.failure(error) }
         }
     }
@@ -449,18 +466,18 @@ final class MediaSourcesController: UITableViewController {
                 perform { [self] in try await browser.browse(id: plugin.key, title: query) }
             })
         }
-        if projection.canWatchDirectory, projection.selected == plugin.key {
-            let revision = projection.revision
-            let label = directoryWatch == nil ? "Recheck this folder every 3 hours while open" : "Stop folder checks"
-            panel.addAction(UIAlertAction(title: label, style: .default) { [weak self] _ in
-                guard let self else { return }
-                if directoryWatch == nil {
-                    guard projection.revision == revision, projection.selected == plugin.key else { return }
+        if projection.canWatchDirectory, projection.selected == plugin.key, directoryDrain == nil {
+            if directoryWatch != nil {
+                panel.addAction(UIAlertAction(title: "Stop folder checks", style: .default) { [weak self] _ in
+                    self?.stopDirectoryWatch()
+                })
+            } else {
+                let revision = projection.revision
+                panel.addAction(UIAlertAction(title: "Recheck this folder every 3 hours while open", style: .default) { [weak self] _ in
+                    guard let self, projection.revision == revision, projection.selected == plugin.key else { return }
                     watchDirectory()
-                } else {
-                    stopDirectoryWatch()
-                }
-            })
+                })
+            }
         }
         if plugin.capabilities.isEmpty {
             panel.addAction(UIAlertAction(title: "Sign in", style: .default) { [weak self] _ in
