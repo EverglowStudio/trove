@@ -3,7 +3,6 @@
 use super::{Entry, TroveMediaBrowser, TroveOnlinePlayback, tracks::Tracks};
 use crate::{LibraryError, LibraryMediaOpenTarget, TroveLibrary};
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use trove_core::library::media::{MediaFile, MediaFileRole, PlaybackStart};
 use trove_media_library::timeline::{MAX_OFFLINE_BYTES, Timeline};
 
@@ -119,10 +118,7 @@ async fn tracks(library: &TroveLibrary, clip: &str) -> Result<Tracks, LibraryErr
             timeline = parsed;
         }
     }
-    Ok(Tracks {
-        subtitle,
-        timeline: Mutex::new(timeline),
-    })
+    Ok(Tracks::new(subtitle, timeline))
 }
 
 #[cfg_attr(feature = "apple-bindings", uniffi::export)]
@@ -274,7 +270,8 @@ impl TroveMediaBrowser {
                 .media()
                 .start(clip, device, PlaybackStart::Resume)
                 .await?;
-            self.track(ticket, &local.media().inner)?;
+            let tracks = Arc::new(tracks);
+            self.track(ticket, &local.media().inner, &tracks)?;
             Ok(Arc::new(TroveOnlinePlayback {
                 authority: self.authority.clone(),
                 entry: entry.clone(),
@@ -282,7 +279,7 @@ impl TroveMediaBrowser {
                 media: local.media(),
                 work: None,
                 progress,
-                tracks: Arc::new(tracks),
+                tracks,
                 _local: Some(local.clone()),
             }))
         }

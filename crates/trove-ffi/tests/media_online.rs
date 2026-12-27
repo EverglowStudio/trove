@@ -91,7 +91,13 @@ async fn online_listing_selection_and_checkpoint() {
         access: None,
     };
     let key = browser
-        .install(preview, grant, String::new())
+        .install(
+            preview,
+            grant,
+            trove_ffi::MediaTrial::Catalog {
+                title: String::new(),
+            },
+        )
         .await
         .unwrap();
     assert_eq!(events.next().await.unwrap().unwrap().plugins.len(), 1);
@@ -120,7 +126,13 @@ async fn online_listing_selection_and_checkpoint() {
         access: None,
     };
     let comment_key = browser
-        .install(comments, grant, "Episode".into())
+        .install(
+            comments,
+            grant,
+            trove_ffi::MediaTrial::Catalog {
+                title: "Episode".into(),
+            },
+        )
         .await
         .unwrap();
     let mut events = browser.states();
@@ -146,7 +158,10 @@ async fn online_listing_selection_and_checkpoint() {
         .comment_matches(comment_key.clone(), "Episode".into(), first.clone())
         .await
         .unwrap();
-    first.merge_comments(matches[0].clone(), -20).await.unwrap();
+    first
+        .merge_comments(matches.items()[0].clone(), -20)
+        .await
+        .unwrap();
     assert_eq!(first.comment_count().await.unwrap(), 5);
     first.offset_sidecar(125).await.unwrap();
     first
@@ -334,7 +349,13 @@ async fn verify_scrapers(browser: &TroveMediaBrowser, playback: &TroveOnlinePlay
         };
         ids.push(
             browser
-                .install(preview, grant, "Episode".into())
+                .install(
+                    preview,
+                    grant,
+                    trove_ffi::MediaTrial::Metadata {
+                        query: "Episode".into(),
+                    },
+                )
                 .await
                 .unwrap(),
         );
@@ -495,7 +516,13 @@ async fn open_chapters_without_leaking_previous_selection() {
         access: None,
     };
     let id = browser
-        .install(preview, grant, "pages".into())
+        .install(
+            preview,
+            grant,
+            trove_ffi::MediaTrial::Catalog {
+                title: "pages".into(),
+            },
+        )
         .await
         .unwrap();
     browser.browse(id, "pages".into()).await.unwrap();
@@ -525,3 +552,9 @@ async fn open_chapters_without_leaking_previous_selection() {
     browser.close().await;
     assert!(library.close().await.media_drained);
 }
+
+#[path = "media_online/trials.rs"]
+mod trials;
+
+#[path = "media_online/comment_binding.rs"]
+mod comment_binding;

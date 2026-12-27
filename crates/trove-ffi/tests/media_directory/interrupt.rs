@@ -53,7 +53,17 @@ async fn interrupt(direct: bool, mode: Stop) {
             }),
         };
         let key = browser
-            .install(package, grant, String::new())
+            .install(
+                package.clone(),
+                grant,
+                if package.info().capabilities.iter().any(|c| c == "webdav") {
+                    trove_ffi::MediaTrial::WebDav
+                } else {
+                    trove_ffi::MediaTrial::Catalog {
+                        title: String::new(),
+                    }
+                },
+            )
             .await
             .unwrap();
         browser.browse(key.clone(), String::new()).await.unwrap();

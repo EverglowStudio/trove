@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::sync::Mutex as AsyncMutex;
 
+mod comments;
+
 const TABLE: &str = "media_installations";
 const MAX_BYTES: usize = 8 + (64 << 10) + (1 << 20);
 
@@ -353,6 +355,7 @@ impl Store {
             .col(ColumnDef::new("approval").text().not_null())
             .to_string(SqliteQueryBuilder);
         db.execute(&schema, []).map_err(storage)?;
+        comments::create_table(&db)?;
         Ok(Self {
             db: Mutex::new(db),
             cache,
@@ -407,19 +410,20 @@ impl Store {
                     .to_owned(),
             )
             .to_string(SqliteQueryBuilder);
-        self.db
-            .lock()
-            .map_err(storage)?
-            .execute(
-                &sql,
-                params![
-                    receipt.key,
-                    serde_json::to_vec(receipt).map_err(storage)?,
-                    receipt.approval_digest()?
-                ],
-            )
-            .map_err(storage)?;
-        Ok(())
+        let approval = receipt.approval_digest()?;
+        let mut db = self.db.lock().map_err(storage)?;
+        let tx = db.transaction().map_err(storage)?;
+        comments::forget(&tx, &receipt.key, Some(&approval))?;
+        tx.execute(
+            &sql,
+            params![
+                receipt.key,
+                serde_json::to_vec(receipt).map_err(storage)?,
+                approval
+            ],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)
     }
 }
 
@@ -605,15 +609,13 @@ impl Installations {
             let result = blocking(move || {
                 let sql = Query::delete()
                     .from_table(TABLE)
-                    .and_where(Expr::col("key").eq(key))
+                    .and_where(Expr::col("key").eq(key.clone()))
                     .to_string(SqliteQueryBuilder);
-                writer
-                    .db
-                    .lock()
-                    .map_err(storage)?
-                    .execute(&sql, [])
-                    .map_err(storage)?;
-                Ok(())
+                let mut db = writer.db.lock().map_err(storage)?;
+                let tx = db.transaction().map_err(storage)?;
+                comments::forget(&tx, &key, None)?;
+                tx.execute(&sql, []).map_err(storage)?;
+                tx.commit().map_err(storage)
             })
             .await;
             if let Some(old) = lane.take() {
@@ -669,6 +671,201 @@ mod tests {
         let p = package(version);
         let g = grant(&p, account, base);
         store.install(p, g, None, Trial::Catalog).await
+    }
+
+    const CLIP: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const OTHER: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn cues(version: &str) -> Package {
+        let manifest = serde_json::json!({"id":"series","version":version,"apiVersion":1,
+            "entry":"main.js","capabilities":["catalog","lookupDanmaku"],"permissions":{"network":[]}});
+        Package::parse(
+            &manifest.to_string(),
+            Some(
+                "export function catalog(){return {items:[{key:'one',title:'Example'}]}}
+             export function lookupDanmaku(){return {}}",
+            ),
+        )
+        .unwrap()
+    }
+
+    async fn install_cues(
+        store: &Installations,
+        version: &str,
+        account: &str,
+        post: bool,
+    ) -> Installed {
+        let p = cues(version);
+        let mut g = grant(&p, account, BASE);
+        g.allow_post = post;
+        store.install(p, g, None, Trial::Catalog).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn comments_require_the_live_account_and_exact_clip_across_restart() {
+        let (_dir, root, cache) = dirs();
+        let store = Installations::open(root.clone(), cache.clone())
+            .await
+            .unwrap();
+        let a = install_cues(&store, "one", "home", false).await;
+        let b = install_cues(&store, "one", "away", false).await;
+        store
+            .remember_comments(&a.source, CLIP, "one", i64::MAX)
+            .await
+            .unwrap();
+        store
+            .remember_comments(&a.source, CLIP, "0023", -150000)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.remembered_comments(&a.source, OTHER).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.remembered_comments(&b.source, CLIP).await.unwrap(),
+            None
+        );
+        let p = cues("one");
+        let g = grant(&p, "home", BASE);
+        let foreign = p.approve(g).unwrap();
+        assert!(foreign.is_active());
+        assert_eq!(
+            store.remembered_comments(&foreign, CLIP).await,
+            Err(Error::Disabled)
+        );
+        assert_eq!(
+            store.remember_comments(&foreign, CLIP, "two", 0).await,
+            Err(Error::Disabled)
+        );
+        drop(store);
+        let store = Installations::open(root, cache).await.unwrap();
+        let fresh = store.reopen(&a.key, None).await.unwrap();
+        assert_eq!(
+            store.remembered_comments(&a.source, CLIP).await,
+            Err(Error::Disabled)
+        );
+        assert_eq!(
+            store
+                .remembered_comments(&fresh.source, CLIP)
+                .await
+                .unwrap(),
+            Some(("0023".into(), -150000))
+        );
+    }
+
+    #[tokio::test]
+    async fn comments_follow_committed_approvals_and_do_not_revive() {
+        let (_dir, root, cache) = dirs();
+        let store = Installations::open(root, cache).await.unwrap();
+        let a = install_cues(&store, "one", "home", false).await;
+        store
+            .remember_comments(&a.source, CLIP, "ep-1", 0)
+            .await
+            .unwrap();
+        assert!(install(&store, "broken", "home", BASE).await.is_err());
+        store
+            .0
+            .db
+            .lock()
+            .unwrap()
+            .pragma_update(None, "query_only", true)
+            .unwrap();
+        assert!(matches!(
+            install(&store, "two", "home", BASE).await,
+            Err(Error::Library)
+        ));
+        store
+            .0
+            .db
+            .lock()
+            .unwrap()
+            .pragma_update(None, "query_only", false)
+            .unwrap();
+        assert_eq!(
+            store.remembered_comments(&a.source, CLIP).await.unwrap(),
+            Some(("ep-1".into(), 0))
+        );
+        let mut current = a;
+        for (version, post) in [
+            ("one", true),
+            ("one", false),
+            ("two", false),
+            ("one", false),
+        ] {
+            let next = install_cues(&store, version, "home", post).await;
+            assert_eq!(next.key, current.key);
+            assert_eq!(
+                store
+                    .remember_comments(&current.source, CLIP, "old", 0)
+                    .await,
+                Err(Error::Disabled)
+            );
+            assert_eq!(
+                store.remembered_comments(&next.source, CLIP).await.unwrap(),
+                None
+            );
+            store
+                .remember_comments(&next.source, CLIP, "ep-2", i64::MIN)
+                .await
+                .unwrap();
+            current = next;
+        }
+        store.disable(&current.key).await.unwrap();
+        let again = install_cues(&store, "one", "home", false).await;
+        assert_eq!(
+            store
+                .remembered_comments(&again.source, CLIP)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn comments_reject_non_public_inputs_and_missing_capability() {
+        let (_dir, root, cache) = dirs();
+        let store = Installations::open(root, cache).await.unwrap();
+        let catalog = install(&store, "one", "home", BASE).await.unwrap();
+        assert_eq!(
+            store
+                .remember_comments(&catalog.source, CLIP, "one", 0)
+                .await,
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            store.remembered_comments(&catalog.source, CLIP).await,
+            Err(Error::Unsupported)
+        );
+        let a = install_cues(&store, "one", "home", false).await;
+        for key in [
+            "",
+            "https://example.invalid",
+            "Title 1",
+            "key=token",
+            "contains/slash",
+            "{json}",
+            &"x".repeat(193),
+        ] {
+            assert_eq!(
+                store.remember_comments(&a.source, CLIP, key, 0).await,
+                Err(Error::Invalid)
+            );
+        }
+        assert_eq!(
+            store
+                .remember_comments(&a.source, "episode", "one", 0)
+                .await,
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            store.remembered_comments(&a.source, CLIP).await.unwrap(),
+            None
+        );
+        a.source.disable().await;
+        assert_eq!(
+            store.remembered_comments(&a.source, CLIP).await,
+            Err(Error::Disabled)
+        );
     }
 
     #[tokio::test]

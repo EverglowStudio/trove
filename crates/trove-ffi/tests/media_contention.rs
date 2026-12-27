@@ -159,7 +159,13 @@ impl Client {
             access: None,
         };
         let plugin = browser
-            .install(preview, grant, String::new())
+            .install(
+                preview,
+                grant,
+                trove_ffi::MediaTrial::Catalog {
+                    title: String::new(),
+                },
+            )
             .await
             .unwrap();
         browser.browse(plugin.clone(), String::new()).await.unwrap();

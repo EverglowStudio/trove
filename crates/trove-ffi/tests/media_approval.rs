@@ -35,9 +35,15 @@ fn basic(name: &str, password: &str) -> MediaPluginAccess {
 
 async fn install(b: &TroveMediaBrowser, access: Option<MediaPluginAccess>) -> String {
     let p = package();
-    b.install(p.clone(), grant(&p, BASE, access), String::new())
-        .await
-        .unwrap()
+    b.install(
+        p.clone(),
+        grant(&p, BASE, access),
+        trove_ffi::MediaTrial::Catalog {
+            title: String::new(),
+        },
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -97,7 +103,11 @@ async fn hanging_trial_cannot_block_disable_or_commit_after_close() {
     .unwrap();
     let request = grant(&p, &base, None);
     let other = browser.clone();
-    let pending = tokio::spawn(async move { other.install(p, request, String::new()).await });
+    let pending = tokio::spawn(async move {
+        other
+            .install(p, request, trove_ffi::MediaTrial::WebDav)
+            .await
+    });
     let timeout = Duration::from_secs(3);
     let (mut socket, _) = tokio::time::timeout(timeout, server.accept())
         .await

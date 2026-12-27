@@ -27,7 +27,7 @@ use std::{
 };
 use tokio::sync::watch;
 use tracks::Tracks;
-pub use tracks::TroveCommentMatch;
+pub use tracks::{TroveCommentMatch, TroveCommentPage};
 use trove_core::library::media::{PlaybackSession, PlaybackStart};
 use trove_media_library as host;
 
@@ -71,6 +71,46 @@ pub struct MediaPluginInfo {
     pub base: Option<String>,
     pub domains: Vec<String>,
     pub capabilities: Vec<String>,
+    pub lookup_keys: Vec<String>,
+}
+
+impl MediaPluginInfo {
+    fn supports(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
+    }
+
+    fn supports_lookup(&self, kind: &str) -> bool {
+        self.supports("lookupMetadata") && self.lookup_keys.iter().any(|k| k == kind)
+    }
+}
+
+#[derive(Clone)]
+#[cfg_attr(feature = "apple-bindings", derive(uniffi::Enum))]
+pub enum MediaTrial {
+    Catalog { title: String },
+    WebDav,
+    Metadata { query: MediaMetadataQuery },
+    Danmaku { episode_key: String },
+}
+
+impl MediaTrial {
+    fn checked(self, info: &MediaPluginInfo) -> Result<host::Trial, LibraryError> {
+        match self {
+            Self::Catalog { title } if info.supports("catalog") => {
+                if title.is_empty() {
+                    Ok(host::Trial::Catalog)
+                } else {
+                    Ok(host::Trial::Search(title))
+                }
+            }
+            Self::WebDav if info.supports("webdav") => Ok(host::Trial::WebDav),
+            Self::Metadata { query } => Ok(host::Trial::Metadata(Box::new(query.checked(info)?))),
+            Self::Danmaku { episode_key } if info.supports("lookupDanmaku") => {
+                Ok(host::Trial::Danmaku(episode_key))
+            }
+            _ => Err(LibraryError::Unsupported),
+        }
+    }
 }
 
 impl From<&host::Preview> for MediaPluginInfo {
@@ -84,6 +124,7 @@ impl From<&host::Preview> for MediaPluginInfo {
             base: p.base.clone(),
             domains: p.domains.clone(),
             capabilities: p.capabilities.clone(),
+            lookup_keys: p.lookup_keys.clone(),
         }
     }
 }
@@ -281,6 +322,7 @@ struct Browser {
     show_all_downloads: bool,
     saved_origin: Option<Arc<TroveLibrary>>,
     sessions: Vec<std::sync::Weak<weft_media::MediaSession>>,
+    overlays: Vec<std::sync::Weak<Tracks>>,
     parents: Vec<ParentPage>,
     next: u64,
     trials: BTreeMap<String, weft_core::CancellationToken>,
@@ -378,6 +420,7 @@ impl Browser {
                     base: Some(r.base.clone()),
                     domains: vec![],
                     capabilities: vec![],
+                    lookup_keys: vec![],
                 })
                 .collect(),
             entries: self.entries.iter().map(|e| e.listing()).collect(),
@@ -620,20 +663,10 @@ impl TroveMediaBrowser {
         &self,
         preview: Arc<TroveMediaPreview>,
         grant: MediaPluginGrant,
-        trial_title: String,
+        trial: MediaTrial,
     ) -> Result<String, LibraryError> {
         let info = preview.info();
-        let trial = if info.capabilities.iter().any(|s| s == "catalog") {
-            if trial_title.is_empty() {
-                host::Trial::Catalog
-            } else {
-                host::Trial::Search(trial_title)
-            }
-        } else if info.capabilities.iter().any(|s| s == "webdav") {
-            host::Trial::WebDav
-        } else {
-            host::Trial::Metadata(Box::new(title_key(trial_title)?))
-        };
+        let trial = trial.checked(&info)?;
         let credential = grant
             .access
             .map(MediaPluginAccess::credential)
@@ -675,6 +708,7 @@ impl TroveMediaBrowser {
                 let active = store
                     .install_until(package, approval, credential, trial, stop.cancelled())
                     .await?;
+                owner.prune_comments().await;
                 let mut b = owner.lock();
                 b.begin()?;
                 if !active.source.is_active() {
@@ -699,6 +733,7 @@ impl TroveMediaBrowser {
         let guard = self.store().await?;
         let store = guard.as_ref().ok_or(LibraryError::Closed)?;
         store.disable(&id).await?;
+        self.prune_comments().await;
         let mut b = self.lock();
         b.begin()?;
         b.installed.remove(&id);
@@ -858,7 +893,7 @@ impl TroveMediaBrowser {
                     .media()
                     .start(&binding.clip_id, &device, PlaybackStart::Resume)
                     .await?;
-                owner.track(ticket, &opened.session)?;
+                owner.track(ticket, &opened.session, &tracks)?;
                 Ok(Arc::new(TroveOnlinePlayback {
                     authority: owner.authority.clone(),
                     library: owner.library.clone(),
@@ -891,11 +926,14 @@ impl TroveMediaBrowser {
         &self,
         ticket: u64,
         session: &Arc<weft_media::MediaSession>,
+        tracks: &Arc<Tracks>,
     ) -> Result<(), LibraryError> {
         let mut b = self.lock();
         b.check(ticket)?;
         b.sessions.retain(|s| s.strong_count() > 0);
         b.sessions.push(Arc::downgrade(session));
+        b.overlays.retain(|o| o.strong_count() > 0);
+        b.overlays.push(Arc::downgrade(tracks));
         Ok(())
     }
 

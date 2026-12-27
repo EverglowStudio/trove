@@ -45,7 +45,13 @@ async fn play(browser: &TroveMediaBrowser) -> Arc<TroveOnlinePlayback> {
         access: None,
     };
     let key = browser
-        .install(preview, grant, String::new())
+        .install(
+            preview,
+            grant,
+            trove_ffi::MediaTrial::Catalog {
+                title: String::new(),
+            },
+        )
         .await
         .unwrap();
     browser.browse(key, String::new()).await.unwrap();
@@ -158,7 +164,13 @@ async fn selected_nfo_and_field_undo_on_native_playback() {
         access: None,
     };
     let key = browser
-        .install(preview, grant, "Original".into())
+        .install(
+            preview,
+            grant,
+            trove_ffi::MediaTrial::Metadata {
+                query: "Original".into(),
+            },
+        )
         .await
         .unwrap();
     let row = browser

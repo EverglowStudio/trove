@@ -174,7 +174,7 @@ impl Timeline {
     }
 
     /// A background match must not reset a user-selected track or its offset.
-    pub fn add_match(&mut self, track: Track) -> Result<bool> {
+    pub fn add_match(&mut self, track: Track, offset_us: i64) -> Result<bool> {
         self.check_clip(&track.clip_id)?;
         if self
             .saved
@@ -184,26 +184,31 @@ impl Timeline {
         {
             return Ok(false);
         }
-        self.set_track(track, 0)?;
+        self.set_track(track, offset_us)?;
         Ok(true)
     }
 
     /// Positive offsets delay comments. Negative targets are omitted rather
     /// than clamped into a burst at zero. Invalid updates leave old tracks intact.
     pub fn set_track(&mut self, mut track: Track, offset_us: i64) -> Result<()> {
-        self.check_clip(&track.clip_id)?;
+        self.check_replacement(&track)?;
         track.offset_us = offset_us;
+        self.saved.tracks.retain(|t| t.source_id != track.source_id);
+        self.saved.tracks.push(track);
+        self.rebuild();
+        Ok(())
+    }
+
+    /// Validate under the timeline lock before storing a confirmed selection.
+    pub fn check_replacement(&self, track: &Track) -> Result<()> {
+        self.check_clip(&track.clip_id)?;
         Self::validate_tracks(
             self.saved
                 .tracks
                 .iter()
                 .filter(|t| t.source_id != track.source_id)
-                .chain([&track]),
-        )?;
-        self.saved.tracks.retain(|t| t.source_id != track.source_id);
-        self.saved.tracks.push(track);
-        self.rebuild();
-        Ok(())
+                .chain([track]),
+        )
     }
 
     fn validate_tracks<'a>(tracks: impl Iterator<Item = &'a Track>) -> Result<()> {

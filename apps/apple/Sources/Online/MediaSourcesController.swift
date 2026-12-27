@@ -1,6 +1,45 @@
 import UIKit
 import TroveFfiApple
 
+private enum TrialInput {
+    case catalog
+    case webDav
+    case metadata(MetadataInput)
+    case danmaku
+
+    var label: String {
+        switch self {
+        case .catalog: "Catalog"
+        case .webDav: "WebDAV folder"
+        case .metadata(let input): "Metadata · \(input.label)"
+        case .danmaku: "Danmaku"
+        }
+    }
+
+    var fields: [String] {
+        switch self {
+        case .catalog: ["Search or leave blank to browse"]
+        case .webDav: []
+        case .metadata(let input): input.fields
+        case .danmaku: ["Episode key"]
+        }
+    }
+
+    func trial(_ values: [String]) -> MediaTrial? {
+        guard values.count == fields.count else { return nil }
+        switch self {
+        case .catalog: return .catalog(title: values[0])
+        case .webDav: return .webDav
+        case .metadata(let input):
+            guard let query = input.query(values) else { return nil }
+            return .metadata(query: query)
+        case .danmaku:
+            guard !values[0].isEmpty else { return nil }
+            return .danmaku(episodeKey: values[0])
+        }
+    }
+}
+
 @MainActor
 final class MediaSourcesController: UITableViewController {
     private let browser: TroveMediaBrowser
@@ -169,8 +208,14 @@ final class MediaSourcesController: UITableViewController {
                 } else if page.entries[row].folder {
                     try await browser.folder(revision: page.revision, index: UInt32(row))
                 } else {
-                    let playback = try await browser.play(revision: page.revision, index: UInt32(row),
+                    let playback: TroveOnlinePlayback
+                    do {
+                        playback = try await browser.play(revision: page.revision, index: UInt32(row),
                                                           device: UIDevice.current.identifierForVendor?.uuidString ?? "local")
+                    } catch {
+                        showResult("Playback unavailable", "Check the source, its permissions and the selected media version.")
+                        return
+                    }
                     guard !Task.isCancelled, viewIfLoaded?.window != nil else {
                         _ = try? await playback.media().close()
                         return
@@ -199,7 +244,7 @@ final class MediaSourcesController: UITableViewController {
             guard let self, let field = panel?.textFields?.first, let input = field.text else { return }
             field.text = nil
             do { confirmPairing(try browser.previewPairing(invitation: input)) }
-            catch { showPairingResult("Invalid invitation", "Check the workspace, HTTPS address and certificate.") }
+            catch { showResult("Invalid invitation", "Check the workspace, HTTPS address and certificate.") }
         })
         panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         present(panel, animated: true)
@@ -224,11 +269,11 @@ final class MediaSourcesController: UITableViewController {
             perform { [weak self] in
                 do {
                     try await pairing.confirm(libraryToken: token)
-                    self?.showPairingResult("Library paired", "Use \(pairing.pairingId()) in Paired library to browse episodes.")
+                    self?.showResult("Library paired", "Use \(pairing.pairingId()) in Paired library to browse episodes.")
                 } catch LibraryError.VersionChanged {
-                    self?.showPairingResult("Pairing ID in use", "Choose another ID. The existing pairing has been kept.")
+                    self?.showResult("Pairing ID in use", "Choose another ID. The existing pairing has been kept.")
                 } catch {
-                    self?.showPairingResult("Could not confirm pairing", "Check the Library permission, certificate and network. Check existing IDs before retrying.")
+                    self?.showResult("Could not confirm pairing", "Check the Library permission, certificate and network. Check existing IDs before retrying.")
                 }
             }
         })
@@ -236,7 +281,7 @@ final class MediaSourcesController: UITableViewController {
         present(panel, animated: true)
     }
 
-    private func showPairingResult(_ title: String, _ message: String) {
+    private func showResult(_ title: String, _ message: String) {
         guard !Task.isCancelled, viewIfLoaded?.window != nil else { return }
         let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default))
@@ -404,7 +449,32 @@ final class MediaSourcesController: UITableViewController {
 
     private func approve(_ preview: TroveMediaPreview, local: Bool) {
         let info = preview.info()
-        let details = [info.id, info.capabilities.joined(separator: ", "), info.base,
+        var choices = [TrialInput]()
+        if info.capabilities.contains("catalog") { choices.append(.catalog) }
+        if info.capabilities.contains("webdav") { choices.append(.webDav) }
+        if info.capabilities.contains("lookupDanmaku") { choices.append(.danmaku) }
+        choices += MetadataInput.available(for: info).map(TrialInput.metadata)
+        guard let first = choices.first else {
+            showResult(info.name, "This package has no supported read-only test.")
+            return
+        }
+        guard choices.count > 1 else {
+            approve(preview, local: local, input: first)
+            return
+        }
+        let panel = UIAlertController(title: info.name, message: "Choose one test before installation.", preferredStyle: .alert)
+        for choice in choices {
+            panel.addAction(UIAlertAction(title: choice.label, style: .default) { [weak self] _ in
+                self?.approve(preview, local: local, input: choice)
+            })
+        }
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func approve(_ preview: TroveMediaPreview, local: Bool, input: TrialInput) {
+        let info = preview.info()
+        let details = ["Test only · \(input.label)", info.id, info.capabilities.joined(separator: ", "), info.base,
                        info.domains.joined(separator: ", "), local ? "Local network allowed" : "Public HTTPS only",
                        "Digest \(info.digest.prefix(16))"].compactMap { $0 }.filter { !$0.isEmpty }
         let panel = UIAlertController(title: "\(info.name) \(info.version)", message: details.joined(separator: "\n"), preferredStyle: .alert)
@@ -414,22 +484,24 @@ final class MediaSourcesController: UITableViewController {
             field.isEnabled = info.base == nil
             field.autocapitalizationType = .none
         }
-        panel.addTextField { $0.placeholder = "Test query (if required)" }
-        panel.addTextField { $0.placeholder = "Server scraper ID (optional)" }
-        panel.addTextField {
-            $0.placeholder = "Account label (no secrets)"
-            $0.autocapitalizationType = .none
-            $0.autocorrectionType = .no
-        }
+        panel.addLookupFields(["Account label (no secrets)"])
+        let hasScraper = info.capabilities.contains("lookupMetadata")
+        if hasScraper { panel.addLookupFields(["Server scraper ID (optional)"]) }
+        panel.addLookupFields(input.fields)
         for (name, post, login) in [
             ("Install and test", false, false), ("Sign in and test", false, true),
             ("Allow POST and test", true, false), ("Sign in and allow POST", true, true),
         ] {
             panel.addAction(UIAlertAction(title: name, style: .default) { [weak self, weak panel] _ in
-                guard let self, let fields = panel?.textFields, let base = fields[0].text else { return }
-                let scraper = fields[2].text ?? ""
-                let query = fields[1].text ?? ""
-                let label = (fields[3].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let inputStart = hasScraper ? 3 : 2
+                guard let self, let values = panel?.lookupValues, values.count >= inputStart else { return }
+                let base = values[0]
+                let label = values[1]
+                let scraper = hasScraper ? values[2] : ""
+                guard let trial = input.trial(Array(values.dropFirst(inputStart))) else {
+                    showResult(input.label, "Enter all required test fields.")
+                    return
+                }
                 guard !login || !label.isEmpty else {
                     let alert = UIAlertController(title: "Name this account",
                         message: "Use a different label for each account, for example home or work.", preferredStyle: .alert)
@@ -443,9 +515,12 @@ final class MediaSourcesController: UITableViewController {
                                                  allowLocal: local, allowPost: post,
                                                  scraperId: scraper.isEmpty ? nil : scraper, access: access)
                     perform { [self] in
-                        let key = try await browser.install(preview: preview, grant: grant, trialTitle: query)
-                        if info.capabilities.contains("catalog") || info.capabilities.contains("webdav") {
-                            try await browser.browse(id: key, title: query)
+                        do {
+                            let key = try await browser.install(preview: preview, grant: grant, trial: trial)
+                            installed(key, trial: trial, label: input.label)
+                        } catch {
+                            showResult("Could not install · \(input.label)",
+                                       "Check the test input, source and permissions.")
                         }
                     }
                 }
@@ -456,10 +531,32 @@ final class MediaSourcesController: UITableViewController {
         present(panel, animated: true)
     }
 
+    private func installed(_ key: String, trial: MediaTrial, label: String) {
+        guard !Task.isCancelled, viewIfLoaded?.window != nil else { return }
+        let panel = UIAlertController(title: "Installed", message: "Tested only · \(label)", preferredStyle: .alert)
+        let title: String?
+        switch trial {
+        case .catalog(let query): title = query
+        case .webDav: title = ""
+        case .metadata, .danmaku: title = nil
+        @unknown default: title = nil
+        }
+        if let title {
+            panel.addAction(UIAlertAction(title: "Browse", style: .default) { [weak self] _ in
+                guard let self else { return }
+                perform { [browser] in try await browser.browse(id: key, title: title) }
+            })
+        }
+        panel.addAction(UIAlertAction(title: "Done", style: .cancel))
+        present(panel, animated: true)
+    }
+
     private func actions(for plugin: MediaPluginInfo) {
         let panel = UIAlertController(title: plugin.name, message: plugin.base, preferredStyle: .alert)
         if plugin.capabilities.contains("catalog") || plugin.capabilities.contains("webdav") {
-            panel.addTextField { $0.placeholder = "Search or leave blank to browse" }
+            if plugin.capabilities.contains("catalog") {
+                panel.addLookupFields(["Search or leave blank to browse"])
+            }
             panel.addAction(UIAlertAction(title: "Browse", style: .default) { [weak self, weak panel] _ in
                 guard let self else { return }
                 let query = panel?.textFields?.first?.text ?? ""

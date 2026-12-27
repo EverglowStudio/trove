@@ -16,9 +16,16 @@ use trove_ffi::{MediaPluginGrant, TroveLibrary, TroveMediaBrowser, TroveMediaPre
 use weft_core::CancellationToken;
 
 const SCRIPT: &str = r#"
-export async function catalog({title}, ctx) {
+export async function catalog({title, cursor}, ctx) {
     const id = ctx.config.provider;
     if (title && id === "normal") await ctx.http.getJson("/search");
+    if (title && (id === "paged" || id === "ambiguous" || id === "incomplete")) {
+        const page = Number(cursor || 1);
+        const more = page < (id === "incomplete" ? 9 : 2);
+        const exact = id === "ambiguous" || (id === "incomplete" ? page === 1 : page === 2);
+        return {items:[{key:"page"+page,title:"Episode", timelineKey:exact ? "series:1:cut1" : "series:1:cut2",stream:"/episode"}],
+                cursor:more ? String(page+1) : null};
+    }
     const timelineKey = id === "alternate" ? "series:1:cut2" : "series:1:cut1";
     return {items:[{key:"one", title:"Episode", timelineKey, stream:"/episode"}]};
 }
@@ -29,9 +36,15 @@ export async function lookupDanmaku({key}, ctx) {
 "#;
 
 async fn install(browser: &TroveMediaBrowser, base: &str, id: &str) -> String {
+    let direct = id == "direct";
+    let capabilities = if direct {
+        vec!["lookupDanmaku"]
+    } else {
+        vec!["catalog", "lookupDanmaku"]
+    };
     let manifest = json!({
         "id":id, "version":"1", "apiVersion":1, "entry":"main.js",
-        "permissions":{"network":[]}, "capabilities":["catalog","lookupDanmaku"]
+        "permissions":{"network":[]}, "capabilities":capabilities
     });
     let preview = TroveMediaPreview::local(manifest.to_string(), Some(SCRIPT.into())).unwrap();
     let grant = MediaPluginGrant {
@@ -44,7 +57,19 @@ async fn install(browser: &TroveMediaBrowser, base: &str, id: &str) -> String {
         access: None,
     };
     browser
-        .install(preview, grant, String::new())
+        .install(
+            preview,
+            grant,
+            if direct {
+                trove_ffi::MediaTrial::Danmaku {
+                    episode_key: "direct-one".into(),
+                }
+            } else {
+                trove_ffi::MediaTrial::Catalog {
+                    title: String::new(),
+                }
+            },
+        )
         .await
         .unwrap()
 }
@@ -56,6 +81,8 @@ struct Requests {
     normal: usize,
     alternate: usize,
     recover: usize,
+    paged: usize,
+    direct: usize,
 }
 
 impl Requests {
@@ -95,6 +122,20 @@ impl Requests {
                     r#"{"xml":"<i><d p='1,1,25,16777215'>replacement</d></i>"}"#
                 };
                 (response, body)
+            }
+            "/paged" => {
+                self.paged += 1;
+                (
+                    response,
+                    r#"{"xml":"<i><d p='3,1,25,16777215'>exact</d></i>"}"#,
+                )
+            }
+            "/direct" => {
+                self.direct += 1;
+                (
+                    response,
+                    r#"{"xml":"<i><d p='4,1,25,16777215'>explicit</d></i>"}"#,
+                )
             }
             "/alternate" => {
                 self.alternate += 1;
@@ -175,7 +216,7 @@ async fn limited_comments_preserve_matches_and_closed_playback_rejects_requests(
         .comment_matches(alternate, "Episode".into(), playback.clone())
         .await
         .unwrap();
-    let selected = matches[0].clone();
+    let selected = matches.items()[0].clone();
     playback
         .merge_comments(selected.clone(), -100)
         .await
@@ -197,6 +238,44 @@ async fn limited_comments_preserve_matches_and_closed_playback_rejects_requests(
     assert_eq!(attempt().await.unwrap(), 1);
     assert_eq!(requests.lock().unwrap().recover, 2);
     assert_eq!(playback.comment_count().await.unwrap(), 2);
+
+    // An exact hit counts only after all pages have been considered.
+    let mut paged = vec![];
+    for id in ["ambiguous", "incomplete", "paged"] {
+        paged.push(install(&browser, &base, id).await);
+    }
+    let added = browser
+        .match_comments(paged, "Episode".into(), playback.clone())
+        .await
+        .unwrap();
+    assert_eq!(added, 1);
+    assert_eq!(requests.lock().unwrap().paged, 1);
+    assert_eq!(playback.comment_count().await.unwrap(), 3);
+
+    let direct = install(&browser, &base, "direct").await;
+    assert_eq!(requests.lock().unwrap().direct, 1);
+    let choice = browser
+        .comment_matches(direct.clone(), "direct-one".into(), playback.clone())
+        .await
+        .unwrap();
+    assert!(!choice.has_more());
+    assert_eq!(choice.items().len(), 1);
+    assert_eq!(requests.lock().unwrap().direct, 1);
+    playback
+        .merge_comments(choice.items()[0].clone(), 0)
+        .await
+        .unwrap();
+    assert_eq!(requests.lock().unwrap().direct, 2);
+    assert_eq!(playback.comment_count().await.unwrap(), 4);
+    browser.disable(direct).await.unwrap();
+    assert_eq!(playback.comment_count().await.unwrap(), 3);
+    assert!(
+        playback
+            .merge_comments(choice.items()[0].clone(), 0)
+            .await
+            .is_err()
+    );
+    assert_eq!(requests.lock().unwrap().direct, 2);
 
     // Reject a late response even if the source itself is still approved.
     let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();

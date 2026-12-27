@@ -187,7 +187,7 @@ impl Save {
             ));
         }
         {
-            let timeline = self.tracks.timeline.lock().await;
+            let timeline = &self.tracks.overlay.lock().await.timeline;
             if !timeline
                 .range(&self.clip, 0, u64::MAX)
                 .map_err(|_| LibraryError::Integrity)?

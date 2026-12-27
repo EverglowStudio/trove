@@ -1,6 +1,7 @@
 //! An explicit search discloses only the selected key to the selected instance.
 use super::{
-    LibraryError, MediaAuthority, TroveMediaBrowser, TroveOnlinePlayback, host, title_key,
+    LibraryError, MediaAuthority, MediaPluginInfo, TroveMediaBrowser, TroveOnlinePlayback, host,
+    title_key,
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use std::{collections::BTreeSet, sync::Arc};
@@ -22,7 +23,20 @@ impl From<&str> for MediaMetadataQuery {
 }
 
 impl MediaMetadataQuery {
-    fn checked(self) -> Result<host::MetadataLookupKey, LibraryError> {
+    pub(super) fn checked(
+        self,
+        info: &MediaPluginInfo,
+    ) -> Result<host::MetadataLookupKey, LibraryError> {
+        let kind = match &self {
+            Self::Title { .. } => "title_hints",
+            Self::PublicPage { .. } => "url",
+            Self::External { .. } => "canonical_external_id",
+            Self::Release { .. } => "release_code",
+            Self::Fingerprint { .. } => "content_hash",
+        };
+        if !info.supports_lookup(kind) {
+            return Err(LibraryError::Unsupported);
+        }
         fn identifier(value: &str) -> bool {
             !value.is_empty()
                 && value.len() <= 192
@@ -125,15 +139,19 @@ impl TroveMediaBrowser {
         id: String,
         query: MediaMetadataQuery,
     ) -> Result<Vec<Arc<TroveMediaCandidate>>, LibraryError> {
-        let (source, version) = {
+        let (source, version, query) = {
             let b = self.lock();
             if b.closed {
                 return Err(LibraryError::Closed);
             }
             let plugin = b.installed.get(&id).ok_or(LibraryError::NotFound)?;
-            (plugin.source.clone(), plugin.info.digest.clone())
+            (
+                plugin.source.clone(),
+                plugin.info.digest.clone(),
+                query.checked(&plugin.info)?,
+            )
         };
-        let rows = source.lookup(query.checked()?).await?;
+        let rows = source.lookup(query).await?;
         Ok(rows
             .into_iter()
             .map(|candidate| {
@@ -162,9 +180,7 @@ impl TroveMediaBrowser {
             let mut seen = BTreeSet::new();
             for key in &instances {
                 let p = b.installed.get(key).ok_or(LibraryError::NotFound)?;
-                if !seen.insert(&p.info.id)
-                    || !p.info.capabilities.iter().any(|c| c == "lookupMetadata")
-                {
+                if !seen.insert(&p.info.id) || !p.info.supports_lookup("title_hints") {
                     return Err(LibraryError::InvalidInput);
                 }
             }

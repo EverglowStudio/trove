@@ -162,6 +162,10 @@ impl Opened {
 }
 
 impl Episode {
+    pub fn has_timeline_key(&self) -> bool {
+        self.timeline_key.is_some()
+    }
+
     /// Both plugins must supply the same namespaced edition and time base.
     /// Provider-local episode numbers and titles do not establish a match.
     pub fn same_timeline(&self, other: &Self) -> bool {
@@ -242,26 +246,7 @@ impl Episode {
         clip_id: &str,
         stop: &CancellationToken,
     ) -> Result<timeline::Track> {
-        let source = &self.owner;
-        let _lease = source.lease().await?;
-        let key = MetadataLookupKey::CanonicalExternalId {
-            provider: source.id().into(),
-            key: self.key.clone(),
-        };
-        let value = source
-            .call_until("lookupDanmaku", json!({"key":key}), stop)
-            .await?;
-        if string(&value, "id")? != self.key {
-            return Err(Error::Invalid);
-        }
-        let track = timeline::Track::parse_xml(
-            clip_id,
-            &source.instance,
-            string(&value, "xml")?.as_bytes(),
-        )
-        .map_err(|_| Error::Invalid)?;
-        source.check()?;
-        Ok(track)
+        self.owner.comments_until(clip_id, &self.key, stop).await
     }
 
     pub async fn open(&self) -> Result<Opened> {
@@ -356,6 +341,53 @@ fn public_link(value: Option<String>) -> Result<Option<String>> {
 }
 
 impl Source {
+    /// Opaque local account identity used by the comment timeline.
+    pub fn instance_key(&self) -> &str {
+        &self.instance
+    }
+
+    pub fn check_comment_key(key: &str) -> Result<()> {
+        if public_id(key) {
+            Ok(())
+        } else {
+            Err(Error::Invalid)
+        }
+    }
+
+    /// A comment identifier is never a stream or a catalog URL.
+    pub async fn comments_until(
+        &self,
+        clip_id: &str,
+        episode_key: &str,
+        stop: &CancellationToken,
+    ) -> Result<timeline::Track> {
+        if !self
+            .package
+            .capabilities
+            .iter()
+            .any(|c| c == "lookupDanmaku")
+        {
+            return Err(Error::Unsupported);
+        }
+        Self::check_comment_key(episode_key)?;
+        let _lease = self.lease().await?;
+        let key = MetadataLookupKey::CanonicalExternalId {
+            provider: self.id().into(),
+            key: episode_key.into(),
+        };
+        let value = self
+            .call_until("lookupDanmaku", json!({"key":key}), stop)
+            .await?;
+        if string(&value, "id")? != episode_key {
+            return Err(Error::Invalid);
+        }
+        let track =
+            timeline::Track::parse_xml(clip_id, &self.instance, string(&value, "xml")?.as_bytes())
+                .map_err(|_| Error::Invalid)?;
+        self.check()?;
+        Ok(track)
+    }
+
     pub fn id(&self) -> &str {
         &self.package.id
     }
@@ -596,6 +628,7 @@ impl Source {
         }
         if !self
             .package
+            .preview()
             .lookup_keys
             .iter()
             .any(|kind| Some(kind.as_str()) == key["kind"].as_str())

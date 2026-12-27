@@ -48,6 +48,7 @@ pub struct Preview {
     pub version: String,
     pub digest: String,
     pub capabilities: Vec<String>,
+    pub lookup_keys: Vec<String>,
     pub domains: Vec<String>,
     pub base: Option<String>,
 }
@@ -66,7 +67,6 @@ pub struct Package {
     pub(super) manifest: String,
     pub(super) id: String,
     pub(super) capabilities: Vec<String>,
-    pub(super) lookup_keys: Vec<String>,
     pub(super) script: Option<String>,
     pub(super) directory: Option<Arc<Directory>>,
     template: Option<Template>,
@@ -214,6 +214,7 @@ impl Package {
             version: m.version,
             digest: digest.finalize().to_hex().to_string(),
             capabilities: capabilities.clone(),
+            lookup_keys,
             domains,
             base: m.base,
         };
@@ -221,7 +222,6 @@ impl Package {
             manifest: manifest.to_owned(),
             id: m.id,
             capabilities,
-            lookup_keys,
             script: script.map(str::to_owned),
             directory: m.directory.map(Arc::new),
             template,

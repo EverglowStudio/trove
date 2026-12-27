@@ -1,6 +1,69 @@
 import UIKit
 import TroveFfiApple
 
+enum MetadataInput: String, CaseIterable {
+    case title = "title_hints"
+    case page = "url"
+    case external = "canonical_external_id"
+    case release = "release_code"
+    case fingerprint = "content_hash"
+
+    static func available(for plugin: MediaPluginInfo) -> [Self] {
+        guard plugin.capabilities.contains("lookupMetadata") else { return [] }
+        return allCases.filter { plugin.lookupKeys.contains($0.rawValue) }
+    }
+
+    var label: String {
+        switch self {
+        case .title: "Title"
+        case .page: "Public page"
+        case .external: "External ID"
+        case .release: "Release code"
+        case .fingerprint: "Share a fingerprint"
+        }
+    }
+
+    var fields: [String] {
+        switch self {
+        case .title: ["Title"]
+        case .page: ["Public URL without credentials or query"]
+        case .external: ["Provider", "ID"]
+        case .release: ["Release code"]
+        case .fingerprint: ["Algorithm", "Hex digest"]
+        }
+    }
+
+    func query(_ values: [String]) -> MediaMetadataQuery? {
+        guard values.count == fields.count, values.allSatisfy({ !$0.isEmpty }) else { return nil }
+        switch self {
+        case .title: return .title(text: values[0])
+        case .page: return .publicPage(address: values[0])
+        case .external: return .external(provider: values[0], key: values[1])
+        case .release: return .release(code: values[0])
+        case .fingerprint: return .fingerprint(algorithm: values[0], digest: values[1])
+        }
+    }
+}
+
+@MainActor
+extension UIAlertController {
+    func addLookupFields(_ names: [String]) {
+        for name in names {
+            addTextField {
+                $0.placeholder = name
+                $0.autocapitalizationType = .none
+                $0.autocorrectionType = .no
+                $0.smartQuotesType = .no
+                $0.smartDashesType = .no
+            }
+        }
+    }
+
+    var lookupValues: [String] {
+        (textFields ?? []).map { ($0.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+}
+
 @MainActor
 extension OnlinePlayerController {
     func confirmPreferredSearch(_ title: String, sources: [MediaPluginInfo]) {
@@ -30,28 +93,28 @@ extension OnlinePlayerController {
 
     func searchByKey(_ plugin: MediaPluginInfo, title: String) {
         let panel = UIAlertController(title: plugin.name, message: plugin.base, preferredStyle: .alert)
-        panel.addAction(UIAlertAction(title: "Search for “\(title)”", style: .default) { [weak self] _ in
-            self?.query(plugin, .title(text: title))
-        })
-        @MainActor func key(_ label: String, _ first: String, _ second: String? = nil,
-                            _ build: @escaping (String, String) -> MediaMetadataQuery) {
-            panel.addAction(UIAlertAction(title: label, style: .default) { [weak self] _ in
+        for input in MetadataInput.available(for: plugin) {
+            if input == .title, let query = input.query([title]) {
+                panel.addAction(UIAlertAction(title: "Search for “\(title)”", style: .default) { [weak self] _ in
+                    self?.query(plugin, query)
+                })
+                continue
+            }
+            panel.addAction(UIAlertAction(title: input.label, style: .default) { [weak self] _ in
                 guard let self else { return }
-                let edit = UIAlertController(title: label, message: "Send to \(plugin.name)", preferredStyle: .alert)
-                edit.addTextField { $0.placeholder = first }
-                if let second { edit.addTextField { $0.placeholder = second } }
+                let edit = UIAlertController(title: input.label, message: "Send to \(plugin.name)", preferredStyle: .alert)
+                edit.addLookupFields(input.fields)
                 edit.addAction(UIAlertAction(title: "Search", style: .default) { [weak self, weak edit] _ in
-                    guard let fields = edit?.textFields, let value = fields.first?.text else { return }
-                    self?.query(plugin, build(value, fields.count > 1 ? fields[1].text ?? "" : ""))
+                    guard let values = edit?.lookupValues, let query = input.query(values) else {
+                        self?.message("Enter all search fields")
+                        return
+                    }
+                    self?.query(plugin, query)
                 })
                 edit.addAction(UIAlertAction(title: "Cancel", style: .cancel))
                 self.present(edit, animated: true)
             })
         }
-        key("Public page", "URL without credentials or query") { value, _ in .publicPage(address: value) }
-        key("External ID", "Provider", "ID") { .external(provider: $0, key: $1) }
-        key("Release code", "Code") { value, _ in .release(code: value) }
-        key("Share a fingerprint", "Algorithm", "Hex digest") { .fingerprint(algorithm: $0, digest: $1) }
         panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         present(panel, animated: true)
     }

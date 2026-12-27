@@ -45,7 +45,7 @@ final class MediaSourceContracts: XCTestCase {
         // This in-memory catalog performs no HTTP calls.
         let grant = MediaPluginGrant(digest: preview.info().digest, instance: "test", base: "https://example.invalid/",
                                      allowLocal: false, allowPost: false, scraperId: nil, access: nil)
-        let key = try await browser.install(preview: preview, grant: grant, trialTitle: "")
+        let key = try await browser.install(preview: preview, grant: grant, trial: .catalog(title: ""))
         try await browser.close()
         let reopened = TroveMediaBrowser(library: library)
         try await reopened.restore()

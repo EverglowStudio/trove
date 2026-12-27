@@ -42,6 +42,12 @@ pub struct TroveMetalPresenter {
 }
 
 impl TroveMetalPresenter {
+    pub(super) fn update_comments(&self, xml: Option<String>) {
+        if self.player.set_comments(xml).is_err() {
+            let _ = self.player.set_comments(None);
+        }
+    }
+
     pub fn observations(&self) -> weft_liberika::live::Observations {
         self.player.observations()
     }
@@ -72,7 +78,8 @@ impl TroveMetalPresenter {
 
     pub async fn refresh_comments(&self) -> Result<(), LibraryError> {
         let tracks = self.tracks.as_ref().ok_or(LibraryError::Unsupported)?;
-        Ok(self.player.set_comments(tracks.xml().await?)?)
+        let overlay = tracks.overlay.lock().await;
+        Ok(self.player.set_comments(overlay.xml()?)?)
     }
 
     pub fn draw(
@@ -121,14 +128,17 @@ impl TroveOnlinePlayback {
         scale: f64,
         output_channels: u32,
     ) -> Result<Arc<TroveMetalPresenter>, LibraryError> {
+        let mut overlay = self.tracks.overlay.lock().await;
         let presenter = self.media.attach(
             width,
             height,
             scale,
             output_channels,
             Some(self.tracks.clone()),
-            self.tracks.xml().await?,
+            overlay.xml()?,
         )?;
+        overlay.presenter = Arc::downgrade(&presenter);
+        drop(overlay);
         if self.progress.position_ms > 0 {
             self.media.inner.command(MediaCommand::Seek {
                 position_us: self.progress.position_ms.saturating_mul(1000),

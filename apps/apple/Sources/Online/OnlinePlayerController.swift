@@ -21,6 +21,7 @@ final class OnlinePlayerController: UIViewController {
     #endif
     private var opening: Task<Void, Never>?
     private var states: Task<Void, Never>?
+    private var restoringComments: Task<Void, Never>?
     private var closing: Task<Void, Never>?
     private let controls = UIStackView()
     private var videoControls: [UIButton] = []
@@ -128,6 +129,12 @@ final class OnlinePlayerController: UIViewController {
                 guard closing == nil, await video.setAudio(muted: false, volume: 1), closing == nil else { return }
                 video.mount()
                 observe()
+                restoringComments = Task { @MainActor [weak self, browser, playback] in
+                    guard browser.canMatchComments(playback: playback),
+                          let added = try? await browser.restoreComments(playback: playback),
+                          added > 0, !Task.isCancelled, let self, self.closing == nil else { return }
+                    try? await self.backend?.refreshComments()
+                }
             } catch {
                 guard closing == nil else { return }
                 #if os(tvOS)
@@ -224,6 +231,7 @@ final class OnlinePlayerController: UIViewController {
         floating?.close()
         floating = nil
         backend?.stopDrawing()
+        restoringComments?.cancel()
         states?.cancel()
         closing = Task { @MainActor [self] in
             _ = try? await playback.checkpoint()
@@ -355,12 +363,15 @@ final class OnlinePlayerController: UIViewController {
     }
 
     @objc private func comments() {
-        let panel = UIAlertController(title: "Comments", message: "Search for the matching cut or adjust this episode.", preferredStyle: .alert)
+        let allowed = browser.canMatchComments(playback: playback)
+        let hint = allowed ? "Choose a source or adjust this episode." : "Source matching is unavailable for this library. Local filters still apply."
+        let panel = UIAlertController(title: "Comments", message: hint, preferredStyle: .alert)
         panel.addTextField { $0.text = self.playback.title() }
         panel.addTextField { $0.placeholder = "Offset in milliseconds" }
         panel.addTextField { $0.placeholder = "Blocked words, separated by commas" }
-        let providers = browser.snapshot().plugins.filter { $0.capabilities.contains("lookupDanmaku") }
-        if !providers.isEmpty && !playback.isFiled() && providers.count <= 16 {
+        let available = browser.snapshot().plugins.filter { allowed && $0.capabilities.contains("lookupDanmaku") }
+        let providers = available.filter { $0.capabilities.contains("catalog") }
+        if !providers.isEmpty && providers.count <= 16 {
             let names = providers.map(\.name).joined(separator: ", ")
             panel.addAction(UIAlertAction(title: "Match title with \(names)", style: .default) { [weak self, weak panel] _ in
                 guard let self, let query = panel?.textFields?.first?.text else { return }
@@ -383,6 +394,13 @@ final class OnlinePlayerController: UIViewController {
                 }
             })
         }
+        for plugin in available where !plugin.capabilities.contains("catalog") {
+            panel.addAction(UIAlertAction(title: "Episode ID for \(plugin.name)…", style: .default) { [weak self, weak panel] _ in
+                guard let self else { return }
+                let offset = Int64(panel?.textFields?[1].text ?? "") ?? 0
+                self.askForCommentKey(plugin, offset: offset)
+            })
+        }
         panel.addAction(UIAlertAction(title: "Adjust sidecar timing", style: .default) { [weak self, weak panel] _ in
             guard let self, let value = panel?.textFields?[1].text, let offset = Int64(value) else { return }
             updateComments { [playback] in try await playback.offsetSidecar(offsetMs: offset) }
@@ -400,9 +418,40 @@ final class OnlinePlayerController: UIViewController {
         present(panel, animated: true)
     }
 
-    private func chooseComments(_ matches: [TroveCommentMatch], offset: Int64) {
+    private func askForCommentKey(_ plugin: MediaPluginInfo, offset: Int64) {
+        let panel = UIAlertController(title: plugin.name, message: "Enter this provider’s episode ID.", preferredStyle: .alert)
+        panel.addTextField { field in
+            field.placeholder = "Episode ID"
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+        }
+        panel.addAction(UIAlertAction(title: "Review", style: .default) { [weak self, weak panel] _ in
+            guard let self, let key = panel?.textFields?.first?.text else { return }
+            Task {
+                do {
+                    let page = try await browser.commentMatches(id: plugin.key, title: key, playback: playback)
+                    chooseComments(page, offset: offset)
+                } catch { message("Check the episode ID") }
+            }
+        })
+        panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(panel, animated: true)
+    }
+
+    private func chooseComments(_ page: TroveCommentPage, offset: Int64) {
         guard closing == nil else { return }
-        let panel = UIAlertController(title: matches.isEmpty ? "No matches" : "Merge comments from", message: nil, preferredStyle: .alert)
+        let matches = page.items()
+        let panel = UIAlertController(title: matches.isEmpty ? "No matches on this page" : "Merge comments from",
+                                      message: "This device will remember your choice for this file version and account.", preferredStyle: .alert)
+        if page.hasMore() {
+            panel.addAction(UIAlertAction(title: "Next page", style: .default) { [weak self] _ in
+                guard let self else { return }
+                Task {
+                    do { chooseComments(try await page.nextPage(), offset: offset) }
+                    catch { message("Could not load more matches") }
+                }
+            })
+        }
         for match in matches {
             panel.addAction(UIAlertAction(title: match.title(), style: .default) { [weak self] _ in
                 guard let self else { return }
@@ -414,9 +463,12 @@ final class OnlinePlayerController: UIViewController {
     }
 
     @objc private func metadata() {
-        let sources = browser.snapshot().plugins.filter { $0.capabilities.contains("lookupMetadata") }
+        let sources = browser.snapshot().plugins.filter { !MetadataInput.available(for: $0).isEmpty }
+        let titleSources = sources.filter { MetadataInput.available(for: $0).contains(.title) }
         let panel = UIAlertController(title: "Find metadata", message: nil, preferredStyle: .alert)
-        panel.addTextField { $0.text = self.playback.title() }
+        if !titleSources.isEmpty {
+            panel.addTextField { $0.text = self.playback.title() }
+        }
         panel.addAction(UIAlertAction(title: "Fields and sources", style: .default) { [weak self] _ in
             self?.showMetadataFields()
         })
@@ -428,14 +480,18 @@ final class OnlinePlayerController: UIViewController {
             self?.chooseMetadataFile()
         })
         #endif
-        panel.addAction(UIAlertAction(title: "Search preferred sources", style: .default) { [weak self, weak panel] _ in
-            guard let self, let title = panel?.textFields?.first?.text else { return }
-            self.confirmPreferredSearch(title, sources: sources)
-        })
+        if !titleSources.isEmpty {
+            panel.addAction(UIAlertAction(title: "Search preferred sources", style: .default) { [weak self, weak panel] _ in
+                guard let title = panel?.lookupValues.first, !title.isEmpty else {
+                    self?.message("Enter a title")
+                    return
+                }
+                self?.confirmPreferredSearch(title, sources: titleSources)
+            })
+        }
         for plugin in sources {
             panel.addAction(UIAlertAction(title: plugin.name, style: .default) { [weak self, weak panel] _ in
-                guard let self, let title = panel?.textFields?.first?.text else { return }
-                self.searchByKey(plugin, title: title)
+                self?.searchByKey(plugin, title: panel?.lookupValues.first ?? "")
             })
         }
         panel.addAction(UIAlertAction(title: "Cancel", style: .cancel))

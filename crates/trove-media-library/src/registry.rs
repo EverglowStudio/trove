@@ -83,6 +83,7 @@ pub enum Trial {
     Search(String),
     WebDav,
     Metadata(Box<MetadataLookupKey>),
+    Danmaku(String),
 }
 
 /// One logical installation per account. Changes are serialized, reads of the current
@@ -115,6 +116,10 @@ impl Slot {
             Trial::Search(title) => next.catalog(&title, None).await.map(drop),
             Trial::WebDav => next.dav_list("").await.map(drop),
             Trial::Metadata(key) => next.lookup(*key).await.map(drop),
+            Trial::Danmaku(key) => next
+                .comments_until("trial", &key, &next.cancel)
+                .await
+                .map(drop),
         };
         if let Err(error) = result {
             next.disable().await;

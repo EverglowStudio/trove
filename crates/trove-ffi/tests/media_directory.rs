@@ -184,7 +184,17 @@ async fn round_trip(data: &[Bytes; 2], direct: bool) -> Vec<String> {
             }),
         };
         let key = browser
-            .install(package, grant, String::new())
+            .install(
+                package.clone(),
+                grant,
+                if package.info().capabilities.iter().any(|c| c == "webdav") {
+                    trove_ffi::MediaTrial::WebDav
+                } else {
+                    trove_ffi::MediaTrial::Catalog {
+                        title: String::new(),
+                    }
+                },
+            )
             .await
             .unwrap();
         browser.browse(key.clone(), String::new()).await.unwrap();
@@ -340,7 +350,17 @@ async fn check_folder(direct: bool, timed: bool) {
             }),
         };
         let key = browser
-            .install(package, grant, String::new())
+            .install(
+                package.clone(),
+                grant,
+                if package.info().capabilities.iter().any(|c| c == "webdav") {
+                    trove_ffi::MediaTrial::WebDav
+                } else {
+                    trove_ffi::MediaTrial::Catalog {
+                        title: String::new(),
+                    }
+                },
+            )
             .await
             .unwrap();
         browser.browse(key.clone(), String::new()).await.unwrap();

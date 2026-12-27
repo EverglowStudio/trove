@@ -72,7 +72,16 @@ mod mac {
                 scraper_id: None,
                 access: None,
             };
-            keys.push(browser.install(preview, grant, "A&B".into()).await?);
+            let trial = if n == 0 {
+                ffi::MediaTrial::Catalog {
+                    title: "A&B".into(),
+                }
+            } else {
+                ffi::MediaTrial::Metadata {
+                    query: "A&B".into(),
+                }
+            };
+            keys.push(browser.install(preview, grant, trial).await?);
         }
         browser.close().await;
         let browser = ffi::TroveMediaBrowser::new(library.clone());

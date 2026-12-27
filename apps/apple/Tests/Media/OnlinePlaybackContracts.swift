@@ -37,7 +37,8 @@ final class OnlinePlaybackContracts: XCTestCase {
             let preview = try await repo.inspect(index: UInt32(index))
             let grant = MediaPluginGrant(digest: preview.info().digest, instance: "test", base: base,
                                          allowLocal: true, allowPost: false, scraperId: nil, access: nil)
-            keys.append(try await browser.install(preview: preview, grant: grant, trialTitle: "A&B"))
+            let trial: MediaTrial = index == 0 ? .catalog(title: "A&B") : .metadata(query: .title(text: "A&B"))
+            keys.append(try await browser.install(preview: preview, grant: grant, trial: trial))
         }
         try await browser.browse(id: keys[0], title: "")
         let page = browser.snapshot()
