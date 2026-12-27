@@ -9,10 +9,23 @@ use trove_ffi::{
 };
 use weft_core::proto::weft::items::v1::{ItemSpaceKey, PairRequest};
 
+#[path = "paired_load.rs"]
+mod paired_load;
+
 async fn seed_clip(
     h: &support::Harness,
     library: &Library,
     fixtures: &std::path::Path,
+) -> (String, String) {
+    seed_episode(h, library, fixtures, "e1", true).await
+}
+
+async fn seed_episode(
+    h: &support::Harness,
+    library: &Library,
+    fixtures: &std::path::Path,
+    episode: &str,
+    subtitle: bool,
 ) -> (String, String) {
     let media = library.media();
     media.initialize().await.unwrap();
@@ -20,18 +33,22 @@ async fn seed_clip(
         instance: "paired.library".into(),
         work: "work".into(),
         season: "s1".into(),
-        episode: "e1".into(),
+        episode: episode.into(),
         cut: "full".into(),
         source: "main".into(),
         revision: "v1".into(),
     };
     let binding = media.register(&source, "Episode").await.unwrap();
     let clip = binding.clip_id;
-    for (name, mime, role) in [
-        ("e1.mp4", "video/mp4", MediaFileRole::Primary),
-        ("e1.srt", "application/x-subrip", MediaFileRole::Subtitle),
+    for (extension, mime, role) in [
+        ("mp4", "video/mp4", MediaFileRole::Primary),
+        ("srt", "application/x-subrip", MediaFileRole::Subtitle),
     ] {
-        let file = h.import_path(&fixtures.join(name), mime).await;
+        if role == MediaFileRole::Subtitle && !subtitle {
+            continue;
+        }
+        let name = format!("{episode}.{extension}");
+        let file = h.import_path(&fixtures.join(&name), mime).await;
         let created = library
             .apply(
                 h.command(),
@@ -40,7 +57,7 @@ async fn seed_clip(
                     temp_id: "file".into(),
                     kind: ItemContentKind::File,
                     types: vec![FILE_TYPE.into()],
-                    title: name.into(),
+                    title: name,
                     properties: Default::default(),
                     file: Some(file),
                 }],
