@@ -5,28 +5,37 @@
 
 use super::{
     AppCoordinator, ClosableSession, MANAGEMENT_OPS_CLOSE_TIMEOUT, ManagementScope, RetainedDrain,
-    UiCloseReport, UiDiagnostics, UiFfiError,
+    TroveUiApp, UiCloseReport, UiDiagnostics, UiFactEvent, UiFfiError, UiSnapshotEnvelope,
     coordinator::barrier_report_to_ui_close,
+    publisher::RevocablePublisher,
     session::{PendingWorkSnapshotWire, format_pending_update_event},
 };
+#[cfg(unix)]
+use super::LiveManagementRecord;
 use crate::MediaReadCancellation;
 #[cfg(unix)]
 use crate::library::{LibraryError, TroveLibrary};
-use futures::StreamExt;
-#[cfg(unix)]
-use futures::stream;
+use connectrpc::client::ClientTransport;
+use connectrpc::http_body::Body as HttpBody;
+use futures::{StreamExt, stream};
 use rust_runtime::{BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SyncOutsideWasm};
-use rust_state::{ClaimError, TaskRef};
-use std::sync::{
-    Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
+use rust_state::{ClaimError, Event, TaskRef};
+use std::{
+    fmt,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use trove_ui::{
     ActivityIntent, ActivityReply, Capabilities, ManagementTransportExecutor,
     ManagementTransportKind, ManagementTransportRequest, ManagementTransportResponse,
     PortableManagementCore, RouteOpsIntent, RouteOpsReply, SubscriptionOpsIntent,
-    SubscriptionOpsReply, UiError, UiErrorCode, sanitize_activity_reply, sanitize_route_reply,
-    sanitize_subscription_reply, static_management_error_message,
+    SubscriptionOpsReply, UiError, UiErrorCode,
+    driver::{ManagementAuthHandle, RestrictedManagementFetchConfig, RestrictedManagementTransport},
+    management_ops::portable::{PortableManagementFactEvent, PortablePublishedSnapshot},
+    sanitize_activity_reply, sanitize_route_reply, sanitize_subscription_reply,
+    static_management_error_message,
 };
 #[cfg(unix)]
 use weft_core::{ConnectError, client::Client, transport::Transport};
@@ -173,6 +182,7 @@ pub(super) struct PortableManagementDrain {
     client_handle: Mutex<Option<Client>>,
     on_close: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
     closed_flag: Arc<AtomicBool>,
+    stream_revoked: Arc<AtomicBool>,
     handle_dropped: Arc<AtomicBool>,
     terminal: AtomicBool,
     close_once: Arc<OnceLock<rust_runtime::SharedTask<UiCloseReport>>>,
@@ -196,6 +206,7 @@ impl PortableManagementDrain {
 
     async fn close_retained(&self) -> UiCloseReport {
         self.closed_flag.store(true, Ordering::Release);
+        self.stream_revoked.store(true, Ordering::Release);
         let inner = Arc::clone(&self.inner);
         let notify = Arc::clone(self.inner.settled_notify());
 
@@ -277,6 +288,7 @@ impl PortableManagementDrain {
 
     fn on_handle_drop(&self) {
         self.closed_flag.store(true, Ordering::Release);
+        self.stream_revoked.store(true, Ordering::Release);
         self.handle_dropped.store(true, Ordering::Release);
         self.inner.begin_close_engines();
         if let Some(cb) = self
@@ -325,13 +337,124 @@ impl RetainedDrain for PortableManagementDrain {
     }
 }
 
+/// Atomic observation cut pairing an initial authoritative [`UiSnapshotEnvelope`] with its
+/// strictly subsequent ordered update stream and non-coalescible fact stream starting after
+/// `event_cursor` (matching [`super::coordinator::TroveUiObservedStream`]).
+#[derive(uniffi::Object)]
+pub struct TroveUiPortableObservedStream {
+    initial: UiSnapshotEnvelope,
+    stream: Mutex<Option<BoxStream<'static, Result<UiSnapshotEnvelope, UiFfiError>>>>,
+    facts: Mutex<Option<BoxStream<'static, Result<UiFactEvent, UiFfiError>>>>,
+}
+
+#[uniffi::export]
+impl TroveUiPortableObservedStream {
+    pub fn initial_envelope(&self) -> UiSnapshotEnvelope {
+        self.initial.clone()
+    }
+
+    pub fn initial_envelope_json(&self) -> Result<String, UiFfiError> {
+        serde_json::to_string(&self.initial).map_err(UiFfiError::serialization)
+    }
+
+    pub fn instance_id(&self) -> String {
+        self.initial.instance_id.clone()
+    }
+
+    pub fn event_cursor(&self) -> u64 {
+        self.initial.event_cursor
+    }
+
+    pub fn updates(
+        &self,
+    ) -> Result<BoxStream<'static, Result<UiSnapshotEnvelope, UiFfiError>>, UiFfiError> {
+        self.stream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| UiFfiError::FailedPrecondition {
+                message: "observed update stream already consumed".into(),
+            })
+    }
+
+    pub fn updates_json(
+        &self,
+    ) -> Result<BoxStream<'static, Result<String, UiFfiError>>, UiFfiError> {
+        let stream = self.updates()?;
+        Ok(Box::pin(stream.map(|item| {
+            item.and_then(|env| serde_json::to_string(&env).map_err(UiFfiError::serialization))
+        })))
+    }
+
+    pub fn facts(
+        &self,
+    ) -> Result<BoxStream<'static, Result<UiFactEvent, UiFfiError>>, UiFfiError> {
+        self.facts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| UiFfiError::FailedPrecondition {
+                message: "observed fact stream already consumed".into(),
+            })
+    }
+}
+
+fn frame_to_envelope(
+    instance_id: &str,
+    domain: Option<Domain>,
+    frame: PortablePublishedSnapshot,
+) -> Result<UiSnapshotEnvelope, UiFfiError> {
+    let json = match domain {
+        None => serde_json::to_string(&frame.snapshot).map_err(UiFfiError::serialization)?,
+        Some(Domain::Subscriptions) => serde_json::to_string(&frame.snapshot.subscriptions)
+            .map_err(UiFfiError::serialization)?,
+        Some(Domain::Routes) => {
+            serde_json::to_string(&frame.snapshot.routes).map_err(UiFfiError::serialization)?
+        }
+        Some(Domain::Activity) => {
+            serde_json::to_string(&frame.snapshot.activity).map_err(UiFfiError::serialization)?
+        }
+    };
+    Ok(UiSnapshotEnvelope {
+        instance_id: instance_id.to_owned(),
+        decision_json: None,
+        sequence: frame.sequence,
+        revision: frame.revision,
+        view_revision: frame.view_revision,
+        pending_revision: frame.pending_revision,
+        event_cursor: frame.event_cursor,
+        generation: frame.generation,
+        json,
+    })
+}
+
+fn fact_event_to_ui_fact(ev: Event<PortableManagementFactEvent>) -> UiFactEvent {
+    match ev {
+        Event::Item { cursor, value } => UiFactEvent {
+            cursor,
+            kind: format!("{}.{}", value.domain, value.kind),
+            json: value.json,
+        },
+        Event::Gap { after, through } => UiFactEvent {
+            cursor: through,
+            kind: "delivery_gap".into(),
+            json: serde_json::json!({
+                "after": after.to_string(),
+                "through": through.to_string(),
+            })
+            .to_string(),
+        },
+    }
+}
+
 /// Portable UniFFI handle over Rust's [`PortableManagementCore`] (Native + WASM).
 ///
 /// Works across ALL modes with a single unified handle (ZERO Unix dual-track):
-/// - **R3 Host-Claim mode** (`pending_meta_json` / `pending_updates_json` / `claim_ready_json`
-///   / `complete_work_json` / `acknowledge_cancelled_batch` / `acknowledge_activity_batch`),
+/// - **Direct Rust Connect mode** (`UnixUds`, paired `HttpsConnect`, and `wasm32` hardened
+///   browser Fetch `RestrictedManagementFetchTransport`),
 /// - **Foreign Transport-Executor mode** (backed by [`UiManagementTransportCallback`]), AND
-/// - **Native Unix Transport mode** (`UnixUds` / paired `HttpsConnect` Connect RPC).
+/// - **R3 Host-Claim mode** (`pending_meta_json` / `pending_updates_json` / `claim_ready_json`
+///   / `complete_work_json` / `acknowledge_cancelled_batch` / `acknowledge_activity_batch`).
 #[derive(uniffi::Object)]
 pub struct TroveUiPortableManagement {
     instance_id: Arc<str>,
@@ -343,6 +466,7 @@ pub struct TroveUiPortableManagement {
     #[cfg(unix)]
     paired_library: Option<Arc<TroveLibrary>>,
     closed_flag: Arc<AtomicBool>,
+    stream_revoked: Arc<AtomicBool>,
     pub(super) drain: Arc<PortableManagementDrain>,
 }
 
@@ -353,14 +477,26 @@ impl TroveUiPortableManagement {
         bound_node_id: String,
         initial_authority: Option<(ManagementScope, u64)>,
     ) -> Arc<Self> {
+        Self::from_core_with_on_close(inner, coordinator, bound_node_id, initial_authority, None)
+    }
+
+    pub(super) fn from_core_with_on_close(
+        inner: Arc<PortableManagementCore>,
+        coordinator: Arc<AppCoordinator>,
+        bound_node_id: String,
+        initial_authority: Option<(ManagementScope, u64)>,
+        on_close: Option<Box<dyn FnOnce() + Send + Sync>>,
+    ) -> Arc<Self> {
         let instance_id: Arc<str> = uuid::Uuid::now_v7().to_string().into();
         let closed_flag = Arc::new(AtomicBool::new(false));
+        let stream_revoked = Arc::new(AtomicBool::new(false));
         let drain = Arc::new(PortableManagementDrain {
             inner: Arc::clone(&inner),
             #[cfg(unix)]
             client_handle: Mutex::new(None),
-            on_close: Mutex::new(None),
+            on_close: Mutex::new(on_close),
             closed_flag: Arc::clone(&closed_flag),
+            stream_revoked: Arc::clone(&stream_revoked),
             handle_dropped: Arc::new(AtomicBool::new(false)),
             terminal: AtomicBool::new(false),
             close_once: Arc::default(),
@@ -375,6 +511,7 @@ impl TroveUiPortableManagement {
             #[cfg(unix)]
             paired_library: None,
             closed_flag,
+            stream_revoked,
             drain,
         })
     }
@@ -392,11 +529,13 @@ impl TroveUiPortableManagement {
     ) -> Arc<Self> {
         let instance_id: Arc<str> = uuid::Uuid::now_v7().to_string().into();
         let closed_flag = Arc::new(AtomicBool::new(false));
+        let stream_revoked = Arc::new(AtomicBool::new(false));
         let drain = Arc::new(PortableManagementDrain {
             inner: Arc::clone(&inner),
             client_handle: Mutex::new(client_handle),
             on_close: Mutex::new(on_close),
             closed_flag: Arc::clone(&closed_flag),
+            stream_revoked: Arc::clone(&stream_revoked),
             handle_dropped: Arc::new(AtomicBool::new(false)),
             terminal: AtomicBool::new(false),
             close_once: Arc::default(),
@@ -410,6 +549,7 @@ impl TroveUiPortableManagement {
             revoked_by_retarget: AtomicBool::new(false),
             paired_library,
             closed_flag,
+            stream_revoked,
             drain,
         })
     }
@@ -418,7 +558,6 @@ impl TroveUiPortableManagement {
         &self.instance_id
     }
 
-    #[cfg(unix)]
     pub(super) fn refresh_bound_authority(&self, authority: Option<(ManagementScope, u64)>) {
         let mut bound = self
             .bound_authority
@@ -435,7 +574,8 @@ impl TroveUiPortableManagement {
 
     /// Atomically recompute and enforce the authoritative capability ceiling from
     /// `AppCoordinator` (bound target, epoch, scope, and read-only ceiling), propagating
-    /// permanent revocation on target retarget or scope change (P0-2 & P0-5).
+    /// permanent revocation on target retarget, scope change, or explicit scope disable
+    /// (P0-2 & P0-5).
     pub(super) fn sync_live_capabilities_sync(&self) -> Capabilities {
         if self.is_closed() {
             return Capabilities::none();
@@ -444,7 +584,7 @@ impl TroveUiPortableManagement {
             .bound_authority
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        let (live_auth, retargeted_away, mut ceiling, read_only) = {
+        let (live_auth, retargeted_away, mut ceiling, read_only, explicit_local, explicit_remote) = {
             let state = self
                 .coordinator
                 .target_state
@@ -458,7 +598,14 @@ impl TroveUiPortableManagement {
                 &self.coordinator.node_id,
                 self.coordinator.library_is_remote,
             );
-            (live_auth, retargeted_away, caps, state.read_only_ceiling)
+            (
+                live_auth,
+                retargeted_away,
+                caps,
+                state.read_only_ceiling,
+                state.explicit_local_mgmt,
+                state.explicit_remote_mgmt,
+            )
         };
 
         if self.revoked_by_retarget.load(Ordering::Acquire) || self.inner.is_revoked() {
@@ -469,7 +616,12 @@ impl TroveUiPortableManagement {
             (Some((prev_scope, _)), Some((next_scope, _))) => prev_scope != next_scope,
             _ => false,
         };
-        if bound.is_some() && (retargeted_away || scope_changed) {
+        let explicitly_revoked = match *bound {
+            Some((ManagementScope::Local, _)) => explicit_local == Some(false),
+            Some((ManagementScope::Remote, _)) => explicit_remote == Some(false),
+            None => false,
+        };
+        if bound.is_some() && (retargeted_away || scope_changed || explicitly_revoked) {
             self.revoked_by_retarget.store(true, Ordering::Release);
             *bound = None;
             self.inner.revoke_authorization();
@@ -504,10 +656,95 @@ impl TroveUiPortableManagement {
         }
         Ok(())
     }
+
+    fn observe_domain(
+        &self,
+        domain: Option<Domain>,
+    ) -> Result<Arc<TroveUiPortableObservedStream>, UiFfiError> {
+        if self.is_closed() || self.stream_revoked.load(Ordering::Acquire) {
+            return Err(UiFfiError::Closed);
+        }
+        let (initial_frame, tail, raw_facts) = self.inner.observe_published_with_facts()?;
+        let initial = frame_to_envelope(&self.instance_id, domain, initial_frame)?;
+        let instance_id = Arc::clone(&self.instance_id);
+        let stream_revoked = Arc::clone(&self.stream_revoked);
+        let mapped_stream: BoxStream<'static, Result<UiSnapshotEnvelope, UiFfiError>> = Box::pin(
+            stream::unfold(
+                (tail, instance_id, stream_revoked, domain),
+                |(mut tail, inst, revoked, dom)| async move {
+                    if revoked.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    let next = tail.next().await?;
+                    if revoked.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    let res = next
+                        .map_err(UiFfiError::from)
+                        .and_then(|frame| frame_to_envelope(&inst, dom, frame));
+                    Some((res, (tail, inst, revoked, dom)))
+                },
+            ),
+        );
+        let fact_revoked = Arc::clone(&self.stream_revoked);
+        let domain_filter = domain.map(|d| domain_session_owner(d).1);
+        let mapped_facts: BoxStream<'static, Result<UiFactEvent, UiFfiError>> = Box::pin(
+            stream::unfold(
+                (raw_facts, fact_revoked, domain_filter),
+                |(mut raw, revoked, filter)| async move {
+                    loop {
+                        if revoked.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        let ev = raw.next().await?;
+                        if revoked.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        if let Some(expected_domain) = filter
+                            && let Event::Item { ref value, .. } = ev
+                            && value.domain != expected_domain
+                        {
+                            continue;
+                        }
+                        return Some((Ok(fact_event_to_ui_fact(ev)), (raw, revoked, filter)));
+                    }
+                },
+            ),
+        );
+        Ok(Arc::new(TroveUiPortableObservedStream {
+            initial,
+            stream: Mutex::new(Some(mapped_stream)),
+            facts: Mutex::new(Some(mapped_facts)),
+        }))
+    }
+}
+
+impl RevocablePublisher for TroveUiPortableManagement {
+    fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    fn session_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    fn revoke(&self) {
+        self.stream_revoked.store(true, Ordering::Release);
+        self.revoke_authorization();
+    }
+
+    fn is_revoked(&self) -> bool {
+        self.stream_revoked.load(Ordering::Acquire) || self.inner.is_revoked()
+    }
 }
 
 #[uniffi::export]
 impl TroveUiPortableManagement {
+    /// Per-open UUIDv7 instance identifier bound to every `UiSnapshotEnvelope` emitted by this handle.
+    pub fn management_instance_id(&self) -> String {
+        self.instance_id.to_string()
+    }
+
     /// Combined read-only `PortableManagementSnapshot` JSON across subscriptions, routes & activity.
     pub fn snapshot_json(&self) -> Result<String, UiFfiError> {
         if self.is_closed() {
@@ -517,13 +754,60 @@ impl TroveUiPortableManagement {
         serde_json::to_string(&snap).map_err(UiFfiError::serialization)
     }
 
-    /// Stream combined `PortableManagementSnapshot` JSON updates across subscriptions,
-    /// routes, and activity (portable across Native and `wasm32-unknown-unknown`).
+    /// Authoritative ordered [`UiSnapshotEnvelope`] wrapping `PortableManagementSnapshot` JSON.
+    pub fn snapshot_envelope(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if self.is_closed() || self.stream_revoked.load(Ordering::Acquire) {
+            return Err(UiFfiError::Closed);
+        }
+        let frame = self.inner.published_snapshot()?;
+        frame_to_envelope(&self.instance_id, None, frame)
+    }
+
+    /// Atomic observation cut returning `(initial_envelope, updates, facts)` from one serialized
+    /// publication lock cut covering Store commits AND out-of-commit pure-pending updates.
+    pub fn observe_states(&self) -> Result<Arc<TroveUiPortableObservedStream>, UiFfiError> {
+        self.observe_domain(None)
+    }
+
+    /// Atomic observation cut scoped to `SubscriptionOpsSnapshot` envelopes & facts.
+    pub fn observe_subscriptions(&self) -> Result<Arc<TroveUiPortableObservedStream>, UiFfiError> {
+        self.observe_domain(Some(Domain::Subscriptions))
+    }
+
+    /// Atomic observation cut scoped to `RouteOpsSnapshot` envelopes & facts.
+    pub fn observe_routes(&self) -> Result<Arc<TroveUiPortableObservedStream>, UiFfiError> {
+        self.observe_domain(Some(Domain::Routes))
+    }
+
+    /// Atomic observation cut scoped to `ActivitySnapshot` envelopes & facts.
+    pub fn observe_activity(&self) -> Result<Arc<TroveUiPortableObservedStream>, UiFfiError> {
+        self.observe_domain(Some(Domain::Activity))
+    }
+
+    /// Stream canonical ordered [`UiSnapshotEnvelope`] JSON frames across subscriptions,
+    /// routes, and activity (covering BOTH Store commits and out-of-commit pure-pending
+    /// mutations such as `claim_ready_json`, `acknowledge_cancelled_batch`, and
+    /// `acknowledge_activity_batch`).
     pub fn states_json(&self) -> BoxStream<'static, Result<String, UiFfiError>> {
-        Box::pin(self.inner.states().map(|item| {
-            let snap = item.map_err(UiFfiError::from)?;
-            serde_json::to_string(&snap).map_err(UiFfiError::serialization)
-        }))
+        match self.observe_states() {
+            Ok(obs) => {
+                let first = obs.initial_envelope_json();
+                match obs.updates_json() {
+                    Ok(tail) => Box::pin(stream::once(async move { first }).chain(tail)),
+                    Err(err) => Box::pin(stream::once(async move { Err(err) })),
+                }
+            }
+            Err(err) => Box::pin(stream::once(async move { Err(err) })),
+        }
+    }
+
+    /// Export a sanitized R3 lifecycle proof JSON verifying monotonic sequence continuity,
+    /// zero eviction, cursor alignment, revocation generation, and terminal receipt settlement
+    /// WITHOUT faking `integrity_verified`. Safe both while active and after `close()`.
+    pub fn export_sanitized_lifecycle_proof_json(&self) -> Result<String, UiFfiError> {
+        self.inner
+            .export_sanitized_lifecycle_proof_json()
+            .map_err(UiFfiError::from)
     }
 
     pub fn transport_kind(&self) -> String {
@@ -675,6 +959,11 @@ impl TroveUiPortableManagement {
     /// Authorized R3 one-shot claim for queued work in `domain`, returning
     /// `[{"task_id": U64String, "work": ...}]`. Sensitive payloads move out of engine vault on claim.
     pub fn claim_ready_json(&self, domain: String) -> Result<String, UiFfiError> {
+        if self.inner.transport_kind() != ManagementTransportKind::HostClaim {
+            return Err(UiFfiError::FailedPrecondition {
+                message: "host-claim work loop is disabled when direct Rust Connect transport is active".into(),
+            });
+        }
         #[derive(serde::Serialize)]
         struct ClaimedItem<W> {
             #[serde(with = "trove_ui::u64_decimal_serde")]
@@ -735,6 +1024,11 @@ impl TroveUiPortableManagement {
         task_id: u64,
         reply_json: String,
     ) -> Result<String, UiFfiError> {
+        if self.inner.transport_kind() != ManagementTransportKind::HostClaim {
+            return Err(UiFfiError::FailedPrecondition {
+                message: "host-claim completion is disabled when direct Rust Connect transport is active".into(),
+            });
+        }
         let domain = parse_domain(&domain)?;
         let (owner, _) = domain_session_owner(domain);
         let task = TaskRef {
@@ -823,6 +1117,232 @@ impl Drop for TroveUiPortableManagement {
                 let _ = drain.close_retained().await;
             });
         }
+    }
+}
+
+// ============================================================================
+// Portable Security-Hardened Browser Fetch & Restricted Connect Constructors
+// ============================================================================
+
+#[uniffi::export]
+impl TroveUiApp {
+    /// Open a unified `TroveUiPortableManagement` session backed directly by Rust ConnectRPC
+    /// over the security-hardened browser Fetch transport (`RestrictedManagementFetchTransport`,
+    /// P0-01 + P1-01).
+    ///
+    /// Enforces identical security validation across all targets:
+    /// - Endpoint normalized strictly to `https://` or explicit loopback `http://` with zero
+    ///   embedded credentials, query parameters, or fragments;
+    /// - Distinct non-empty `bearer_token` and `management_token`;
+    /// - Exact `workspace_id` match against the connected `TroveLibrary` workspace;
+    /// - On `wasm32`: executes directly via hardened browser `fetch` (`credentials: "omit"`,
+    ///   `redirect: "error"`, `cache: "no-store"`, `referrerPolicy: "no-referrer"`, live
+    ///   authorization-generation abort controller, and strict error redaction).
+    pub fn open_portable_management_browser_fetch(
+        &self,
+        endpoint: String,
+        management_node_id: String,
+        workspace_id: String,
+        bearer_token: String,
+        management_token: String,
+    ) -> Result<Arc<TroveUiPortableManagement>, UiFfiError> {
+        let _guard = self
+            .coordinator
+            .registry
+            .enter_factory(&self.coordinator.library)?;
+        if management_node_id.trim().is_empty() || management_node_id.contains('\0') {
+            return Err(UiFfiError::invalid_input(
+                "management_node_id must be non-empty and valid",
+            ));
+        }
+        if workspace_id.trim().is_empty() || workspace_id.contains('\0') {
+            return Err(UiFfiError::invalid_input("invalid workspace_id"));
+        }
+        if workspace_id != self.coordinator.library.workspace_id() {
+            return Err(UiFfiError::PermissionDenied {
+                message: format!(
+                    "management workspace_id '{workspace_id}' does not match connected library workspace '{}'",
+                    self.coordinator.library.workspace_id()
+                ),
+            });
+        }
+        {
+            let state = self
+                .coordinator
+                .target_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if state.explicit_remote_mgmt == Some(false) {
+                return Err(UiFfiError::PermissionDenied {
+                    message: "remote management authorization is explicitly disabled".into(),
+                });
+            }
+        }
+        let (config, auth) = RestrictedManagementFetchConfig::new(
+            &endpoint,
+            management_node_id.trim().to_owned(),
+            workspace_id,
+            &bearer_token,
+            &management_token,
+        )?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let inner = trove_ui::driver::WasmFetchTransport::new(
+                auth.clone(),
+                config.bound_generation(),
+            );
+            self.open_portable_management_with_restricted_transport(config, auth, inner)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (config, auth);
+            Err(UiFfiError::Unsupported {
+                message: "browser fetch management transport is only available on wasm32; use open_portable_management_unix or open_portable_management_paired on native".into(),
+            })
+        }
+    }
+}
+
+impl TroveUiApp {
+    /// Open a unified `TroveUiPortableManagement` session backed directly by Rust ConnectRPC
+    /// through [`RestrictedManagementTransport<T>`], usable both on `wasm32` (browser Fetch)
+    /// and in native security integration tests against isolated local HTTP Connect servers.
+    pub fn open_portable_management_with_restricted_transport<T>(
+        &self,
+        config: RestrictedManagementFetchConfig,
+        auth: ManagementAuthHandle,
+        inner: T,
+    ) -> Result<Arc<TroveUiPortableManagement>, UiFfiError>
+    where
+        T: ClientTransport,
+        T::ResponseBody: Unpin,
+        <T::ResponseBody as HttpBody>::Error: fmt::Display,
+    {
+        let _guard = self
+            .coordinator
+            .registry
+            .enter_factory(&self.coordinator.library)?;
+        let workspace_id = config.workspace_id().to_owned();
+        let management_node_id = config.target_node_id().to_owned();
+        if workspace_id != self.coordinator.library.workspace_id() {
+            return Err(UiFfiError::PermissionDenied {
+                message: format!(
+                    "management workspace_id '{workspace_id}' does not match connected library workspace '{}'",
+                    self.coordinator.library.workspace_id()
+                ),
+            });
+        }
+        let (mut caps, read_only) = {
+            let state = self
+                .coordinator
+                .target_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if state.explicit_remote_mgmt == Some(false) {
+                return Err(UiFfiError::PermissionDenied {
+                    message: "remote management authorization is explicitly disabled".into(),
+                });
+            }
+            (
+                state.capabilities(&self.coordinator.node_id, self.coordinator.library_is_remote),
+                state.read_only_ceiling,
+            )
+        };
+        caps.local_management = false;
+        caps.remote_management = !read_only;
+
+        let transport = RestrictedManagementTransport::new(config, auth.clone(), inner)?;
+        let client = Arc::new(transport.client());
+
+        #[cfg(unix)]
+        let (handle_id, on_close): (u64, Option<Box<dyn FnOnce() + Send + Sync>>) = {
+            let handle_id = self.coordinator.next_management_handle_id();
+            let on_close_coord = self.coordinator.clone();
+            let cb: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                {
+                    let mut state = on_close_coord
+                        .target_state
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    state.live_managements.remove(&handle_id);
+                    state.bump_management_authority_epoch();
+                }
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let broadcast_coord = on_close_coord.clone();
+                    let _ = rust_runtime::spawn(async move {
+                        broadcast_coord.broadcast_capabilities_and_editors().await;
+                    });
+                }
+            });
+            (handle_id, Some(cb))
+        };
+        #[cfg(not(unix))]
+        let on_close: Option<Box<dyn FnOnce() + Send + Sync>> = None;
+
+        let core = PortableManagementCore::start_with_backend_and_auth(
+            management_node_id.clone(),
+            workspace_id,
+            caps,
+            ManagementTransportKind::HttpsConnect,
+            client,
+            Some(self.coordinator.core_library.clone()),
+            Arc::new(trove_management::runtime_unix_ms),
+            Some(auth),
+        )?;
+        let handle = TroveUiPortableManagement::from_core_with_on_close(
+            core,
+            self.coordinator.clone(),
+            management_node_id.clone(),
+            None,
+            on_close,
+        );
+        self.coordinator
+            .registry
+            .try_register_portable_management(&handle)?;
+
+        let (denied_after_connect, live_auth) = {
+            let mut state = self
+                .coordinator
+                .target_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if state.explicit_remote_mgmt == Some(false) {
+                (true, None)
+            } else {
+                #[cfg(unix)]
+                state.live_managements.insert(
+                    handle_id,
+                    LiveManagementRecord {
+                        is_remote: true,
+                        node_id: management_node_id.clone(),
+                        handle: Arc::downgrade(&handle),
+                    },
+                );
+                #[cfg(not(unix))]
+                if state.explicit_remote_mgmt.is_none() {
+                    state.explicit_remote_mgmt = Some(true);
+                    if state.explicit_mgmt_node_id.is_none() {
+                        state.explicit_mgmt_node_id = Some(management_node_id.clone());
+                    }
+                }
+                state.bump_management_authority_epoch();
+                let auth = state.authorize_target(&self.coordinator.node_id, &management_node_id);
+                (false, auth)
+            }
+        };
+        if denied_after_connect {
+            handle.revoke_authorization();
+            let to_close = handle.clone();
+            let _ = rust_runtime::spawn(async move {
+                let _ = to_close.close().await;
+            });
+            return Err(UiFfiError::PermissionDenied {
+                message: "remote management authorization is explicitly disabled".into(),
+            });
+        }
+        handle.refresh_bound_authority(live_auth);
+        let _ = handle.sync_live_capabilities_sync();
+        Ok(handle)
     }
 }
 

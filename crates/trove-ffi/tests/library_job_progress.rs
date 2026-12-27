@@ -675,7 +675,11 @@ async fn revocation_ends_live_paired_progress_and_discards_unread_frames() {
             .unwrap();
         let mut states = management.states_json();
         let progress = |json: String| {
-            let state: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let payload = match serde_json::from_str::<trove_ffi::UiSnapshotEnvelope>(&json) {
+                Ok(envelope) => envelope.json,
+                Err(_) => json,
+            };
+            let state: serde_json::Value = serde_json::from_str(&payload).unwrap();
             let activity: trove_ui::ActivitySnapshot =
                 serde_json::from_value(state["activity"].clone()).unwrap();
             activity

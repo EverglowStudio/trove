@@ -4917,7 +4917,11 @@ pub async fn execute_action_work_with_store(
         } => {
             if matches!(
                 action_key.as_str(),
-                "work.rate" | "work.clearRating" | "work.undoRating" | "work.undo_rating"
+                "work.rate"
+                    | "work.clearRating"
+                    | "work.clear_rating"
+                    | "work.undoRating"
+                    | "work.undo_rating"
             ) {
                 let patch: RatingPatch =
                     match crate::action_center::parse_rating_patch_from_params(&frozen.params) {

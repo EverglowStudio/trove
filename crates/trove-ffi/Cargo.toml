@@ -11,7 +11,16 @@ name = "ui_smoke"
 required-features = ["ui-smoke"]
 
 [features]
-ui-smoke = ["trove-ui/ui-smoke"]
+ui-smoke = [
+    "trove-ui/ui-smoke",
+    "dep:png",
+    "dep:tempfile",
+    "dep:blake3",
+    "dep:js-sys",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:web-sys",
+]
 native-file-bindings = ["weft-archive/native-libarchive"]
 apple-bindings = ["native-file-bindings"]
 owned-byte-bindings = []
@@ -25,8 +34,14 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
 trove-core = { path = "../trove-core" }
+trove-management = { path = "../trove-management" }
 trove-ui = { path = "../trove-ui" }
+connectrpc.workspace = true
+http = "1"
+sea-query = { version = "=1.0.2", default-features = false, features = ["backend-sqlite"] }
+url = "2"
 weft-core.workspace = true
+weft-storage.workspace = true
 weft-host-logging.workspace = true
 weft-media.workspace = true
 weft-archive.workspace = true
@@ -40,10 +55,14 @@ futures.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 web-time = "1"
+blake3 = { version = "1", optional = true }
 png = { version = "=0.18.1", optional = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sea-orm = { version = "=2.0.2", default-features = false, features = ["macros", "sqlx-sqlite", "runtime-tokio", "sqlite-use-returning-for-3_35"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-blake3 = { version = "1", optional = true }
+sea-orm-sync = { version = "=2.0.2", default-features = false, features = ["sync", "macros", "rusqlite", "sqlite-use-returning-for-3_35"] }
 js-sys = { version = "0.3", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
@@ -67,7 +86,6 @@ required-features = ["native-file-bindings"]
 trove-media-library = { path = "../trove-media-library" }
 sha2 = "=0.10.9"
 tempfile = { version = "3", optional = true }
-trove-management = { path = "../trove-management" }
 trove-browser-contract = { path = "../trove-browser-contract" }
 weft-plugin-host.workspace = true
 trove-host = { path = "../trove-host" }
@@ -83,7 +101,6 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"]
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "time", "net"] }
 bytes = "1"
-http = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
@@ -94,4 +111,3 @@ tower = { version = "0.5", features = ["util"] }
 nix = { version = "0.31", default-features = false, features = ["fs"] }
 png = "=0.18.1"
 tokio = { workspace = true, features = ["signal"] }
-url = "2"

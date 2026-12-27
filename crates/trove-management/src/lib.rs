@@ -52,8 +52,8 @@ pub mod recently_deleted;
 
 /// Sample the wall-clock Unix timestamp (ms) at the authorized management runtime boundary.
 pub fn runtime_unix_ms() -> Option<u64> {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .ok()?
         .as_millis()
         .try_into()

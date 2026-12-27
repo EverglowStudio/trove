@@ -1,12 +1,11 @@
 //! Live async session runtime drivers bridging `rust-state` features to
-//! `trove_core::library::Library` (all targets including `wasm32`) and
-//! `trove_management` (native targets only).
+//! `trove_core::library::Library` and `trove_management` across native and `wasm32` targets.
 
 pub mod library;
+pub mod management;
+pub mod management_fetch;
 mod projection;
 pub use projection::RowProjection;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod management;
 
 pub use library::{
     ActionSnapshot, CANONICAL_BUILTIN_SIMILAR_SEED, CommitSettlementCheck, LiveActionCenter,
@@ -31,8 +30,15 @@ pub use library::{
     resolve_similar_cluster_members_prefer_store, resolve_view_reference,
     resolve_work_members_prefer_store, try_hydrate_search_page_to_resident,
 };
-#[cfg(not(target_arch = "wasm32"))]
 pub use management::{
     ClockFn, ManagementBackend, ManagementOpsDriver, execute_activity_work, execute_route_work,
     execute_subscription_work, resolve_authoritative_node_id,
+};
+#[cfg(target_arch = "wasm32")]
+pub use management_fetch::{RestrictedManagementFetchTransport, WasmFetchBody, WasmFetchTransport};
+pub use management_fetch::{
+    MANAGEMENT_HEADER_NAME, MANAGEMENT_SERVICE_PREFIX, MAX_MANAGEMENT_ELEMENT_MEMORY_BYTES,
+    MAX_MANAGEMENT_MESSAGE_BYTES, ManagementAuthHandle, RestrictedManagementFetchConfig,
+    RestrictedManagementTransport, RevocableRedactedBody, redact_management_connect_error,
+    redact_management_error, static_connect_error_message, validate_management_endpoint,
 };

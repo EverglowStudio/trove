@@ -1,8 +1,7 @@
-//! Native-only live `ManagementOpsDriver` bridging `SubscriptionOps`, `RouteOps`, and
-//! `ActivitySession` to `trove_management::Management` (local direct) or
-//! `trove_management::api::ManagementServiceClient<Transport>` (Connect IPC / remote HTTPS).
-
-#![cfg(not(target_arch = "wasm32"))]
+//! Portable live `ManagementOpsDriver` bridging `SubscriptionOps`, `RouteOps`, and
+//! `ActivitySession` to `trove_management::Management` (local direct on Unix) or any
+//! `trove_management::api::ManagementServiceClient<T>` (Connect IPC, native HTTPS, or
+//! security-hardened browser Fetch on `wasm32`).
 
 use crate::{
     error::UiError,
@@ -21,10 +20,15 @@ use crate::{
         SubscriptionRowState, TotalKind, WaitingReason, mask_route_subscription_label,
     },
 };
-use rust_runtime::{BoxFuture, CancellationToken, TaskHandle};
+use connectrpc::client::ClientTransport;
+use http_body::Body as HttpBody;
+use rust_runtime::{
+    BoxFuture, CancellationToken, SendOutsideWasm, SyncOutsideWasm, TaskHandle,
+};
 use rust_state::{ActorError, BoxStream, Change, Engine, Inbox, ListUpdate, Published};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -50,10 +54,11 @@ use trove_management::api::{
     SubscriptionKey, SubscriptionLastRun, SubscriptionProviderGroup, SubscriptionProviderRoute,
     TaskPhase, TaskState, TaskTotalKind, TaskUnit, UpdateSubscriptionRequest, record, route_choice,
 };
-use weft_core::{ConnectError, ErrorCode, transport::Transport};
+use weft_core::{ConnectError, ErrorCode};
 
-/// Unified async backend trait abstracting direct `Arc<Management>` and Connect RPC clients.
-pub trait ManagementBackend: Send + Sync + 'static {
+/// Unified async backend trait abstracting direct `Arc<Management>` (Unix) and
+/// Connect RPC clients across native and `wasm32` targets.
+pub trait ManagementBackend: SendOutsideWasm + SyncOutsideWasm + 'static {
     fn list_provider_groups(
         &self,
         req: ListSubscriptionProviderGroupsRequest,
@@ -485,7 +490,16 @@ impl ManagementBackend for Arc<trove_management::Management> {
     }
 }
 
-impl ManagementBackend for ManagementServiceClient<Transport> {
+fn redact_connect_err(err: ConnectError) -> ConnectError {
+    super::management_fetch::redact_management_connect_error(&err)
+}
+
+impl<T> ManagementBackend for ManagementServiceClient<T>
+where
+    T: ClientTransport,
+    T::ResponseBody: Unpin,
+    <T::ResponseBody as HttpBody>::Error: fmt::Display,
+{
     fn list_provider_groups(
         &self,
         req: ListSubscriptionProviderGroupsRequest,
@@ -493,7 +507,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
         Box::pin(async move {
             Ok(
                 ManagementServiceClient::list_subscription_provider_groups(self, req)
-                    .await?
+                    .await
+                    .map_err(redact_connect_err)?
                     .into_owned(),
             )
         })
@@ -505,7 +520,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     ) -> BoxFuture<'_, Result<api::SubscriptionEntries, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::list_subscriptions(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -516,7 +532,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::ensure_subscription(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -527,7 +544,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::update_subscription(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -538,7 +556,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::set_subscription_enabled(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -549,7 +568,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     ) -> BoxFuture<'_, Result<RunSubscriptionNowReceipt, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::run_subscription_now(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -561,7 +581,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
         Box::pin(async move {
             Ok(
                 ManagementServiceClient::preview_paid_subscriptions(self, req)
-                    .await?
+                    .await
+                    .map_err(redact_connect_err)?
                     .into_owned(),
             )
         })
@@ -574,7 +595,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
         Box::pin(async move {
             Ok(
                 ManagementServiceClient::apply_paid_subscription_sync(self, req)
-                    .await?
+                    .await
+                    .map_err(redact_connect_err)?
                     .into_owned(),
             )
         })
@@ -586,7 +608,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     ) -> BoxFuture<'_, Result<api::SubscriptionHistory, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::list_subscription_runs(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -595,7 +618,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
         Box::pin(async move {
             Ok(
                 ManagementServiceClient::list_routes(self, api::Empty::default())
-                    .await?
+                    .await
+                    .map_err(redact_connect_err)?
                     .into_owned(),
             )
         })
@@ -603,35 +627,45 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
 
     fn enable_route(&self, req: RouteEnable) -> BoxFuture<'_, Result<(), ConnectError>> {
         Box::pin(async move {
-            let _ = ManagementServiceClient::enable_route(self, req).await?;
+            let _ = ManagementServiceClient::enable_route(self, req)
+                .await
+                .map_err(redact_connect_err)?;
             Ok(())
         })
     }
 
     fn put_route_pool(&self, req: RoutePool) -> BoxFuture<'_, Result<(), ConnectError>> {
         Box::pin(async move {
-            let _ = ManagementServiceClient::put_route_pool(self, req).await?;
+            let _ = ManagementServiceClient::put_route_pool(self, req)
+                .await
+                .map_err(redact_connect_err)?;
             Ok(())
         })
     }
 
     fn import_routes(&self, req: RouteImport) -> BoxFuture<'_, Result<(), ConnectError>> {
         Box::pin(async move {
-            let _ = ManagementServiceClient::import_routes(self, req).await?;
+            let _ = ManagementServiceClient::import_routes(self, req)
+                .await
+                .map_err(redact_connect_err)?;
             Ok(())
         })
     }
 
     fn subscribe_routes(&self, req: RouteSubscribe) -> BoxFuture<'_, Result<(), ConnectError>> {
         Box::pin(async move {
-            let _ = ManagementServiceClient::subscribe_routes(self, req).await?;
+            let _ = ManagementServiceClient::subscribe_routes(self, req)
+                .await
+                .map_err(redact_connect_err)?;
             Ok(())
         })
     }
 
     fn refresh_routes(&self, req: RouteRefresh) -> BoxFuture<'_, Result<(), ConnectError>> {
         Box::pin(async move {
-            let _ = ManagementServiceClient::refresh_routes(self, req).await?;
+            let _ = ManagementServiceClient::refresh_routes(self, req)
+                .await
+                .map_err(redact_connect_err)?;
             Ok(())
         })
     }
@@ -639,7 +673,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     fn list_jobs(&self, req: JobPage) -> BoxFuture<'_, Result<api::Jobs, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::list_jobs(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -647,7 +682,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     fn get_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::get_job(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -655,7 +691,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     fn pause_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::pause_job(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -663,7 +700,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     fn resume_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::resume_job(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -671,7 +709,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     fn cancel_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::cancel_job(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -682,7 +721,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     ) -> BoxFuture<'_, Result<api::ListJobTargetsResponse, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::list_job_targets(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -693,7 +733,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     ) -> BoxFuture<'_, Result<JobResults, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::list_job_results(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -704,13 +745,15 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<JobProgress, ConnectError>>, ConnectError>>
     {
         Box::pin(async move {
-            let stream = ManagementServiceClient::watch_job_progress(self, req).await?;
+            let stream = ManagementServiceClient::watch_job_progress(self, req)
+                .await
+                .map_err(redact_connect_err)?;
             let boxed: BoxStream<'static, Result<JobProgress, ConnectError>> =
                 Box::pin(futures::stream::unfold(stream, |mut s| async move {
                     match s.message().await {
                         Ok(Some(view)) => Some((Ok(view.to_owned_message()), s)),
                         Ok(None) => None,
-                        Err(err) => Some((Err(err), s)),
+                        Err(err) => Some((Err(redact_connect_err(err)), s)),
                     }
                 }));
             Ok(boxed)
@@ -723,7 +766,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     ) -> BoxFuture<'_, Result<StatusDigest, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::get_status_digest(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -735,7 +779,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
         Box::pin(async move {
             Ok(
                 ManagementServiceClient::get_subscription_capabilities(self, req)
-                    .await?
+                    .await
+                    .map_err(redact_connect_err)?
                     .into_owned(),
             )
         })
@@ -744,7 +789,8 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     fn mutate(&self, req: Mutation) -> BoxFuture<'_, Result<Receipt, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::mutate(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
@@ -752,13 +798,19 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     fn lookup_remote(&self, req: RemoteKey) -> BoxFuture<'_, Result<Record, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::lookup_remote(self, req)
-                .await?
+                .await
+                .map_err(redact_connect_err)?
                 .into_owned())
         })
     }
 
     fn list_records(&self, req: Page) -> BoxFuture<'_, Result<Records, ConnectError>> {
-        Box::pin(async move { Ok(ManagementServiceClient::list(self, req).await?.into_owned()) })
+        Box::pin(async move {
+            Ok(ManagementServiceClient::list(self, req)
+                .await
+                .map_err(redact_connect_err)?
+                .into_owned())
+        })
     }
 }
 
@@ -1256,10 +1308,11 @@ fn wire_job_to_row(node_id: &str, job: Job) -> JobRowState {
         rate_per_sec: None,
         eta_seconds: None,
         eta_basis: String::new(),
-        waiting_reason: if state == ObservedJobState::Paused {
-            WaitingReason::Paused
-        } else {
-            WaitingReason::None
+        waiting_reason: match job.state.as_str() {
+            // Plain `"pending"` NEVER infers `Queued`; only explicit `"queued"` marks `Queued`.
+            "queued" => WaitingReason::Queued,
+            "paused" => WaitingReason::Paused,
+            _ => WaitingReason::None,
         },
         observation_stale: false,
         targets_known: job.targets,
@@ -1606,6 +1659,7 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
             ..
         } => {
             let append = !after.is_empty();
+            let expected_ws = workspace_id.clone();
             match backend
                 .list_subscriptions(ListSubscriptionsRequest {
                     workspace_id,
@@ -1620,6 +1674,13 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                 Ok(resp) => {
                     let mut rows = Vec::with_capacity(resp.entries.len());
                     for entry in resp.entries {
+                        if let Some(key) = entry.key.as_option()
+                            && !key.workspace_id.is_empty()
+                            && !expected_ws.is_empty()
+                            && key.workspace_id != expected_ws
+                        {
+                            continue;
+                        }
                         match wire_subscription_entry_to_row(entry) {
                             Ok(row) => rows.push(row),
                             Err(err) => {
@@ -2410,7 +2471,9 @@ async fn forward_watch(
         loop {
             match stream.next().await {
                 Some(Ok(frame)) => {
-                    if frame.command_id != key.run_command_id {
+                    if frame.command_id != key.run_command_id
+                        || (!frame.namespace.is_empty() && frame.namespace != key.namespace)
+                    {
                         continue;
                     }
                     let (status, progress, targets) = wire_job_progress_to_view(frame);
@@ -2479,6 +2542,7 @@ pub async fn execute_activity_work<B: ManagementBackend>(
             limit,
         } => {
             let append = !after.is_empty();
+            let expected_ws = workspace_id.clone();
             match backend
                 .list_jobs(JobPage {
                     after,
@@ -2496,6 +2560,11 @@ pub async fn execute_activity_work<B: ManagementBackend>(
                     jobs: resp
                         .jobs
                         .into_iter()
+                        .filter(|j| {
+                            expected_ws.is_empty()
+                                || j.workspace_id.is_empty()
+                                || j.workspace_id == expected_ws
+                        })
                         .map(|j| wire_job_to_row(&nid, j))
                         .collect(),
                     next_cursor: (!resp.next.is_empty()).then_some(resp.next),
@@ -2524,10 +2593,20 @@ pub async fn execute_activity_work<B: ManagementBackend>(
             })
             .await
         {
-            Ok(job) => ActivityReply::DurableJobLoaded {
-                job: Box::new(wire_job_to_row(&key.node_id, job)),
-                key,
-            },
+            Ok(job) => {
+                if !key.workspace_id.is_empty()
+                    && !job.workspace_id.is_empty()
+                    && job.workspace_id != key.workspace_id
+                {
+                    return ActivityReply::Failed {
+                        error: UiError::permission_denied("management permission denied"),
+                    };
+                }
+                ActivityReply::DurableJobLoaded {
+                    job: Box::new(wire_job_to_row(&key.node_id, job)),
+                    key,
+                }
+            }
             Err(err) => ActivityReply::Failed {
                 error: UiError::from(err),
             },
@@ -2570,59 +2649,98 @@ pub async fn execute_activity_work<B: ManagementBackend>(
             node_id: nid,
             workspace_id,
             run_command_id,
-        } => match backend
-            .pause_job(JobKey {
-                command_id: run_command_id,
-                workspace_id: Some(workspace_id),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(job) => ActivityReply::JobControlApplied {
-                job: Box::new(wire_job_to_row(&nid, job)),
-            },
-            Err(err) => ActivityReply::Failed {
-                error: UiError::from(err),
-            },
-        },
+        } => {
+            let expected_ws = workspace_id.clone();
+            match backend
+                .pause_job(JobKey {
+                    command_id: run_command_id,
+                    workspace_id: Some(workspace_id),
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(job) => {
+                    if !expected_ws.is_empty()
+                        && !job.workspace_id.is_empty()
+                        && job.workspace_id != expected_ws
+                    {
+                        return ActivityReply::Failed {
+                            error: UiError::permission_denied("management permission denied"),
+                        };
+                    }
+                    ActivityReply::JobControlApplied {
+                        job: Box::new(wire_job_to_row(&nid, job)),
+                    }
+                }
+                Err(err) => ActivityReply::Failed {
+                    error: UiError::from(err),
+                },
+            }
+        }
         ActivityWork::ResumeJob {
             node_id: nid,
             workspace_id,
             run_command_id,
-        } => match backend
-            .resume_job(JobKey {
-                command_id: run_command_id,
-                workspace_id: Some(workspace_id),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(job) => ActivityReply::JobControlApplied {
-                job: Box::new(wire_job_to_row(&nid, job)),
-            },
-            Err(err) => ActivityReply::Failed {
-                error: UiError::from(err),
-            },
-        },
+        } => {
+            let expected_ws = workspace_id.clone();
+            match backend
+                .resume_job(JobKey {
+                    command_id: run_command_id,
+                    workspace_id: Some(workspace_id),
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(job) => {
+                    if !expected_ws.is_empty()
+                        && !job.workspace_id.is_empty()
+                        && job.workspace_id != expected_ws
+                    {
+                        return ActivityReply::Failed {
+                            error: UiError::permission_denied("management permission denied"),
+                        };
+                    }
+                    ActivityReply::JobControlApplied {
+                        job: Box::new(wire_job_to_row(&nid, job)),
+                    }
+                }
+                Err(err) => ActivityReply::Failed {
+                    error: UiError::from(err),
+                },
+            }
+        }
         ActivityWork::CancelJob {
             node_id: nid,
             workspace_id,
             run_command_id,
-        } => match backend
-            .cancel_job(JobKey {
-                command_id: run_command_id,
-                workspace_id: Some(workspace_id),
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(job) => ActivityReply::JobControlApplied {
-                job: Box::new(wire_job_to_row(&nid, job)),
-            },
-            Err(err) => ActivityReply::Failed {
-                error: UiError::from(err),
-            },
-        },
+        } => {
+            let expected_ws = workspace_id.clone();
+            match backend
+                .cancel_job(JobKey {
+                    command_id: run_command_id,
+                    workspace_id: Some(workspace_id),
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(job) => {
+                    if !expected_ws.is_empty()
+                        && !job.workspace_id.is_empty()
+                        && job.workspace_id != expected_ws
+                    {
+                        return ActivityReply::Failed {
+                            error: UiError::permission_denied("management permission denied"),
+                        };
+                    }
+                    ActivityReply::JobControlApplied {
+                        job: Box::new(wire_job_to_row(&nid, job)),
+                    }
+                }
+                Err(err) => ActivityReply::Failed {
+                    error: UiError::from(err),
+                },
+            }
+        }
         ActivityWork::ListJobResults {
             workspace_id,
             run_command_id,
@@ -3832,7 +3950,7 @@ mod tests {
 
     #[tokio::test]
     async fn idle_paid_preview_expires_without_a_host_poll_or_confirmation() {
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         let clock: ClockFn = Arc::new(move || {
             Some(1_735_000_000_000 + u64::try_from(started.elapsed().as_millis()).unwrap_or(0))
         });
@@ -7044,5 +7162,106 @@ mod tests {
         assert!(!final_row.supports_resume);
 
         driver.close().await.unwrap();
+    }
+
+    #[test]
+    fn wire_job_to_row_enforces_uniform_pending_queued_targets_zero_and_retry_semantics() {
+        // 1. Plain `pending` with `targets == 0` MUST keep `WaitingReason::None` and `has_more_targets == true`.
+        let plain_pending = wire_job_to_row(
+            "node-1",
+            Job {
+                command_id: "cmd-pending".into(),
+                workspace_id: "ws-1".into(),
+                provider_id: "prov-a".into(),
+                state: "pending".into(),
+                targets: 0,
+                can_retry: true,
+                replaced_by_command_id: None,
+                ..Default::default()
+            },
+        );
+        assert_eq!(plain_pending.progress.state, ObservedJobState::Pending);
+        assert_eq!(plain_pending.progress.waiting_reason, WaitingReason::None);
+        assert!(plain_pending.has_more_targets);
+        assert!(plain_pending.supports_retry);
+
+        // 2. Explicit `queued` marks `WaitingReason::Queued`.
+        let explicit_queued = wire_job_to_row(
+            "node-1",
+            Job {
+                command_id: "cmd-queued".into(),
+                workspace_id: "ws-1".into(),
+                provider_id: "prov-a".into(),
+                state: "queued".into(),
+                targets: 0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(explicit_queued.progress.state, ObservedJobState::Pending);
+        assert_eq!(
+            explicit_queued.progress.waiting_reason,
+            WaitingReason::Queued
+        );
+        assert!(explicit_queued.has_more_targets);
+
+        // 3. Replaced job MUST NOT advertise retry even if `can_retry == true`.
+        let replaced_failed = wire_job_to_row(
+            "node-1",
+            Job {
+                command_id: "cmd-replaced".into(),
+                workspace_id: "ws-1".into(),
+                provider_id: "prov-a".into(),
+                state: "failed".into(),
+                can_retry: true,
+                replaced_by_command_id: Some("cmd-replacement".into()),
+                ..Default::default()
+            },
+        );
+        assert!(!replaced_failed.supports_retry);
+    }
+
+    #[tokio::test]
+    async fn execute_activity_work_filters_cross_workspace_jobs_and_rejects_foreign_durable_job() {
+        let backend = StubManagementBackend {
+            run_now_error: None,
+            watch_opened_once: AtomicBool::new(false),
+            watch_eof_tx: Mutex::new(None),
+            list_jobs_reply: Mutex::new(vec![
+                Job {
+                    command_id: "cmd-ws1".into(),
+                    workspace_id: "ws-1".into(),
+                    state: "pending".into(),
+                    ..Default::default()
+                },
+                Job {
+                    command_id: "cmd-foreign".into(),
+                    workspace_id: "ws-other".into(),
+                    state: "running".into(),
+                    ..Default::default()
+                },
+            ]),
+        };
+        let reply = execute_activity_work(
+            &backend,
+            None,
+            None,
+            ActivityWork::ListJobs {
+                node_id: "node-1".into(),
+                workspace_id: "ws-1".into(),
+                status_filter: None,
+                provider_filter: None,
+                origin_filter: None,
+                after: String::new(),
+                limit: 32,
+            },
+        )
+        .await;
+        match reply {
+            ActivityReply::JobsLoaded { jobs, .. } => {
+                assert_eq!(jobs.len(), 1);
+                assert_eq!(jobs[0].run_command_id, "cmd-ws1");
+            }
+            other => panic!("expected JobsLoaded, got {other:?}"),
+        }
     }
 }

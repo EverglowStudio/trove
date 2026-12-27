@@ -666,9 +666,23 @@ async fn wait_json_stream<T: serde::de::DeserializeOwned>(
         while let Some(item) = stream.next().await {
             let json = item.expect("ui json state stream error");
             last_json = json.clone();
-            let parsed: T = serde_json::from_str(&json).expect("valid snapshot JSON");
+            let payload = match serde_json::from_str::<trove_ffi::UiSnapshotEnvelope>(&json) {
+                Ok(envelope) => envelope.json,
+                Err(_) => json.clone(),
+            };
+            let parsed: T = match serde_json::from_str(&payload) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    let mut val: serde_json::Value =
+                        serde_json::from_str(&payload).expect("valid snapshot JSON");
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.remove("pending_work");
+                    }
+                    serde_json::from_value(val).expect("valid snapshot JSON")
+                }
+            };
             if predicate(&parsed) {
-                return (json, parsed);
+                return (payload, parsed);
             }
         }
         panic!("ui json state stream ended before predicate matched; last={last_json}");

@@ -1,9 +1,17 @@
-//! Bounded, launch-scoped recording for the isolated UI smoke fixture.
+//! Bounded, launch-scoped recording for the isolated UI smoke fixtures.
 
 use super::{TroveUiCoordinatorHandle, UiFfiError};
-use rust_state::recording::{DispatchMeta, OpaqueCorrelation, TapeMeta};
-use std::sync::atomic::{AtomicU64, Ordering};
+use rust_state::recording::{DispatchMeta, OpaqueCorrelation, TapeMeta, bundle::ConsistencyMode};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 use trove_ui::{ActionIntent, InspectorIntent, ViewIntent, WorkRatingInput, WorkspaceIntent};
+
+/// Bounded quiescence budget before final bundle cut so in-flight Bridge deliveries settle
+/// cleanly into `ConsistencyMode::M2CausalClosed` under load.
+const SMOKE_EXPORT_QUIESCENCE_BUDGET: Duration = Duration::from_millis(1_500);
+const SMOKE_EXPORT_RETRY_INTERVAL: Duration = Duration::from_millis(15);
 
 fn user(action: &'static str) -> DispatchMeta {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -16,6 +24,13 @@ fn user(action: &'static str) -> DispatchMeta {
 pub(super) fn workspace_action(intent: &WorkspaceIntent) -> DispatchMeta {
     match intent {
         WorkspaceIntent::SingleClickRow { .. } => user("select_row"),
+        WorkspaceIntent::OpenResolvedMedia { .. }
+        | WorkspaceIntent::OpenCoordinatorMedia { .. }
+        | WorkspaceIntent::DoubleClickMedia { .. } => user("open_media"),
+        WorkspaceIntent::SplitPaneAtEdge { .. } => user("split_pane"),
+        WorkspaceIntent::CloseTab { .. } => user("close_tab"),
+        WorkspaceIntent::ActivateAudioPane { .. } => user("activate_audio"),
+        WorkspaceIntent::FocusPane { .. } => user("focus_pane"),
         _ => DispatchMeta::default(),
     }
 }
@@ -29,6 +44,9 @@ pub(super) fn view_action(intent: &ViewIntent) -> DispatchMeta {
         ViewIntent::SubmitSearch => user("submit_search"),
         ViewIntent::ExitSearch => user("exit_search"),
         ViewIntent::Select { row_id: Some(_) } => user("select"),
+        ViewIntent::OpenMedia { .. } => user("open_media"),
+        ViewIntent::RequestPage { .. } => user("request_page"),
+        ViewIntent::SortByField { .. } => user("sort"),
         _ => DispatchMeta::default(),
     }
 }
@@ -37,6 +55,11 @@ pub(super) fn inspector_action(intent: &InspectorIntent) -> DispatchMeta {
     match intent {
         InspectorIntent::PrepareWriteAction { action_key, .. } if action_key == "work.rate" => {
             user("work.rate")
+        }
+        InspectorIntent::PrepareWriteAction { action_key, .. }
+            if matches!(action_key.as_str(), "work.clearRating" | "work.clear_rating") =>
+        {
+            user("work.clearRating")
         }
         _ => DispatchMeta::default(),
     }
@@ -65,7 +88,8 @@ impl TroveUiCoordinatorHandle {
     // A caller-supplied workspace name alone cannot establish fixture provenance.
     async fn check_smoke_fixture(&self) -> Result<(), UiFfiError> {
         self.check_smoke_scope()?;
-        super::smoke_fixture::fixture_works(&self.smoke_context().1.core_library).await?;
+        super::smoke_fixture::verify_any_smoke_fixture(&self.smoke_context().1.core_library)
+            .await?;
         self.check_smoke_scope()
     }
 
@@ -128,20 +152,40 @@ impl TroveUiCoordinatorHandle {
         // revocation drains, even when scope validation or export fails.
         let bytes = rust_runtime::spawn(async move {
             let exported = match scope {
-                Ok(()) => inner
-                    .export_bundle_with_auth(
-                        TapeMeta {
-                            dto_version: 1,
-                            app_version: env!("CARGO_PKG_VERSION").into(),
-                            ..TapeMeta::default()
-                        },
-                        auth,
-                        Vec::new(),
-                    )
-                    .await
-                    .map_err(|error| UiFfiError::FailedPrecondition {
-                        message: format!("smoke bundle export failed: {error}"),
-                    }),
+                Ok(()) => {
+                    let meta = TapeMeta {
+                        dto_version: 1,
+                        app_version: env!("CARGO_PKG_VERSION").into(),
+                        ..TapeMeta::default()
+                    };
+                    let deadline = web_time::Instant::now() + SMOKE_EXPORT_QUIESCENCE_BUDGET;
+                    loop {
+                        match inner
+                            .export_bundle_with_auth(meta.clone(), auth, Vec::new())
+                            .await
+                        {
+                            Ok(bundle) => {
+                                let unrecoverable = bundle
+                                    .manifest
+                                    .sessions
+                                    .iter()
+                                    .any(|s| s.evicted_prefix_events > 0 || !s.integrity_verified);
+                                if bundle.manifest.consistency == ConsistencyMode::M2CausalClosed
+                                    || unrecoverable
+                                    || web_time::Instant::now() >= deadline
+                                {
+                                    break Ok(bundle);
+                                }
+                                weft_core::sleep(SMOKE_EXPORT_RETRY_INTERVAL).await;
+                            }
+                            Err(error) => {
+                                break Err(UiFfiError::FailedPrecondition {
+                                    message: format!("smoke bundle export failed: {error}"),
+                                });
+                            }
+                        }
+                    }
+                }
                 Err(error) => Err(error),
             };
             inner

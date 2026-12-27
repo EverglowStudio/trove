@@ -7,12 +7,19 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-ui-smoke = ["flight-recording"]
+ui-smoke = ["flight-recording", "dep:png"]
 flight-recording = ["rust-state/runtime-recording"]
 
 [dependencies]
 blake3 = "1"
+buffa = { version = "0.9.2", default-features = false, features = ["std", "fast-utf8", "json"] }
+bytes = "1"
+connectrpc.workspace = true
 futures.workspace = true
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+png = { version = "=0.18.1", optional = true }
 rust-runtime.workspace = true
 rust-state = { workspace = true, features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
@@ -20,13 +27,32 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 trove-core = { path = "../trove-core" }
+trove-management = { path = "../trove-management" }
+url = "2"
 uuid.workspace = true
 web-time = "1"
 weft-core.workspace = true
 weft-ui.workspace = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-trove-management = { path = "../trove-management" }
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+send_wrapper = { version = "0.6", features = ["futures"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "AbortController",
+    "AbortSignal",
+    "Headers",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "Request",
+    "RequestCache",
+    "RequestCredentials",
+    "RequestInit",
+    "RequestRedirect",
+    "ReferrerPolicy",
+    "Response",
+] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rust-state = { workspace = true, features = ["runtime-recording"] }

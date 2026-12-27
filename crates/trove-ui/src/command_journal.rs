@@ -2,11 +2,10 @@
 //! - Class A: `PendingSaveAsCommand` / `PendingSaveAsLedger` (Save-As CAS checkpoints), AND
 //! - Class B: ordinary `ActionCenter` commands (rating / undo / frozen write targets).
 //!
-//! Portable across Native (`JsonDirJournalStoragePort`) and `wasm32-unknown-unknown`
-//! (host-supplied `CommandJournalStoragePort` over OPFS / IndexedDB). Guarantees
-//! duplicate-command conflict detection, per-entity reconcile barriers, restart
-//! hydration as `UnknownAwaitingReconcile`, and lost-receipt recovery strictly by
-//! original `command_id` (Sink 10a).
+//! Portable across Native SQLite and `wasm32-unknown-unknown` OPFS SQLite via the async
+//! [`CommandJournalStoragePort`]. Guarantees duplicate-command conflict detection,
+//! per-entity reconcile barriers, restart hydration as `UnknownAwaitingReconcile`, and
+//! lost-receipt recovery strictly by original `command_id` (Sink 10a / P1-06).
 
 use crate::{
     action_center::{
@@ -27,6 +26,7 @@ use std::{
 pub const JOURNAL_NS_ORDINARY: &str = "ordinary_commands";
 pub const JOURNAL_NS_SAVE_AS: &str = "save_as_ledger";
 pub const JOURNAL_NS_COLUMN_PREFS: &str = "list_column_preferences";
+pub const JOURNAL_NS_WORKSPACE: &str = "workspace_snapshot";
 
 /// Unified portable asynchronous storage port for Native (SQLite / atomic filesystem) and
 /// WASM (OPFS SQLite).
@@ -146,10 +146,15 @@ impl CommandJournalStoragePort for InMemoryJournalStoragePort {
     }
 }
 
-/// Native filesystem-backed [`CommandJournalStoragePort`] using hashed filenames,
+/// Transitional native filesystem-backed [`CommandJournalStoragePort`] using hashed filenames,
 /// atomic temp-file + `sync_all` + `rename`, cross-instance OS file locking (`File::lock`),
 /// and linearizable CAS.
+///
+/// Scheduled for atomic deletion in Barrier B2; production paths use `SqliteJournalStoragePort`.
 #[cfg(not(target_arch = "wasm32"))]
+#[deprecated(
+    note = "Transitional JSON directory storage shim — scheduled for atomic deletion in Barrier B2; use SqliteJournalStoragePort instead"
+)]
 #[derive(Debug)]
 pub struct JsonDirJournalStoragePort {
     root: std::path::PathBuf,
@@ -158,6 +163,7 @@ pub struct JsonDirJournalStoragePort {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(deprecated)]
 impl JsonDirJournalStoragePort {
     pub fn new(root: impl Into<std::path::PathBuf>) -> Self {
         Self {
@@ -307,6 +313,7 @@ impl JsonDirJournalStoragePort {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(deprecated)]
 impl CommandJournalStoragePort for JsonDirJournalStoragePort {
     fn load<'a>(
         &'a self,
@@ -672,6 +679,32 @@ impl DualClassCommandJournal {
         .await
     }
 
+    /// Transition a single unresolved ordinary entry (`command_id`) in `workspace_id` to
+    /// `UnknownAwaitingReconcile` atomically via CAS. Never resurrects an already-settled entry.
+    pub async fn mark_ordinary_unknown(
+        &self,
+        workspace_id: &str,
+        command_id: &str,
+    ) -> Result<bool, UiError> {
+        if workspace_id.trim().is_empty() || command_id.trim().is_empty() {
+            return Err(UiError::invalid_argument(
+                "workspace_id and command_id must not be empty",
+            ));
+        }
+        let _guard = self.serialize_lock.lock().await;
+        self.cas_update_ordinary_unlocked(workspace_id, |current| {
+            let Some(item) = current.iter_mut().find(|e| e.command_id == command_id) else {
+                return Ok((false, false));
+            };
+            if item.status == JournalCommandStatus::UnknownAwaitingReconcile {
+                return Ok((false, true));
+            }
+            item.status = JournalCommandStatus::UnknownAwaitingReconcile;
+            Ok((true, true))
+        })
+        .await
+    }
+
     /// Remove settled `command_ids` from `workspace_id`'s ordinary journal atomically via CAS.
     pub async fn remove_ordinary_commands(
         &self,
@@ -807,6 +840,162 @@ impl DualClassCommandJournal {
         let _guard = self.serialize_lock.lock().await;
         let (_, ledger) = self.load_save_as_raw_unlocked(library_identity).await?;
         Ok(ledger)
+    }
+
+    /// Look up the durable Save-As entry scoped to `(library_identity, key)`, if any.
+    pub async fn get_save_as_for_key(
+        &self,
+        library_identity: &str,
+        key: &PendingSaveAsKey,
+    ) -> Result<Option<PendingSaveAsCommand>, UiError> {
+        let ledger = self.load_save_as_ledger(library_identity).await?;
+        Ok(ledger.get(key))
+    }
+
+    /// Atomically checkpoint a Save-As command via CAS BEFORE transmitting any library write.
+    ///
+    /// - If `key` is unoccupied and `command.command_id` is unused, records the command via
+    ///   atomic `compare_and_swap` and returns `Ok(())` only after durable commit.
+    /// - If `key` ALREADY holds the exact same `(command_id, source_item_id, new_name, spec)`
+    ///   (reconciling an uncertain previous attempt), updates its reason/reconcile marker via
+    ///   CAS without creating any duplicate entry.
+    /// - If `key` holds a different command OR `command.command_id` belongs to another entry,
+    ///   fails closed with `UiErrorCode::Conflict`.
+    pub async fn checkpoint_save_as_for_execution(
+        &self,
+        library_identity: &str,
+        key: PendingSaveAsKey,
+        mut command: PendingSaveAsCommand,
+    ) -> Result<(), UiError> {
+        if library_identity.trim().is_empty() || command.command_id.trim().is_empty() {
+            return Err(UiError::invalid_argument(
+                "library_identity and save-as command_id must not be empty",
+            ));
+        }
+        command.awaiting_reconcile = true;
+        let _guard = self.serialize_lock.lock().await;
+        let (expected_prior_json, ledger) =
+            self.load_save_as_raw_unlocked(library_identity).await?;
+        if let Some(existing) = ledger.get(&key) {
+            let same_command = existing.command_id == command.command_id
+                && existing.source_item_id == command.source_item_id
+                && existing.new_name == command.new_name
+                && existing.spec == command.spec;
+            if !same_command {
+                return Err(UiError::new(
+                    UiErrorCode::Conflict,
+                    format!(
+                        "save-as scope already has pending command `{}` awaiting reconciliation",
+                        existing.command_id
+                    ),
+                ));
+            }
+            if existing == command {
+                return Ok(());
+            }
+            ledger.record(key, command);
+            let next_env = SaveAsJournalEnvelope::from_ledger(library_identity, &ledger);
+            let next_json = serde_json::to_string(&next_env).map_err(|err| {
+                UiError::new(
+                    UiErrorCode::Internal,
+                    format!("failed to serialize save-as ledger envelope: {err}"),
+                )
+            })?;
+            let swapped = self
+                .storage
+                .compare_and_swap(
+                    JOURNAL_NS_SAVE_AS,
+                    library_identity,
+                    expected_prior_json.as_deref(),
+                    Some(&next_json),
+                )
+                .await?;
+            if !swapped {
+                return Err(UiError::new(
+                    UiErrorCode::Conflict,
+                    "save-as ledger changed concurrently during CAS checkpoint update",
+                ));
+            }
+            return Ok(());
+        }
+        if ledger
+            .all_pending()
+            .iter()
+            .any(|(_, existing)| existing.command_id == command.command_id)
+        {
+            return Err(UiError::new(
+                UiErrorCode::Conflict,
+                format!(
+                    "save-as command `{}` is already persisted awaiting reconciliation",
+                    command.command_id
+                ),
+            ));
+        }
+        let prepared = PreparedSaveAsTicket {
+            library_identity: library_identity.to_owned(),
+            key,
+            command,
+            expected_prior_json,
+        };
+        self.commit_prepared_ticket_unlocked(prepared).await
+    }
+
+    /// Mark an already-persisted Save-As entry matching `(library_identity, key, command_id)` as
+    /// `awaiting_reconcile = true` with `reason` via atomic CAS. Never resurrects settled entries.
+    pub async fn mark_save_as_unknown(
+        &self,
+        library_identity: &str,
+        key: &PendingSaveAsKey,
+        command_id: &str,
+        reason: String,
+    ) -> Result<bool, UiError> {
+        if library_identity.trim().is_empty() || command_id.trim().is_empty() {
+            return Err(UiError::invalid_argument(
+                "library_identity and save-as command_id must not be empty",
+            ));
+        }
+        let _guard = self.serialize_lock.lock().await;
+        let (Some(prior_raw), ledger) = self.load_save_as_raw_unlocked(library_identity).await?
+        else {
+            return Ok(false);
+        };
+        let Some(mut existing) = ledger.get(key) else {
+            return Ok(false);
+        };
+        if existing.command_id != command_id {
+            return Ok(false);
+        }
+        let next_reason = Some(reason);
+        if existing.awaiting_reconcile && existing.reason == next_reason {
+            return Ok(true);
+        }
+        existing.awaiting_reconcile = true;
+        existing.reason = next_reason;
+        ledger.record(key.clone(), existing);
+        let next_json =
+            serde_json::to_string(&SaveAsJournalEnvelope::from_ledger(library_identity, &ledger))
+                .map_err(|err| {
+                    UiError::new(
+                        UiErrorCode::Internal,
+                        format!("failed to serialize save-as ledger: {err}"),
+                    )
+                })?;
+        let swapped = self
+            .storage
+            .compare_and_swap(
+                JOURNAL_NS_SAVE_AS,
+                library_identity,
+                Some(&prior_raw),
+                Some(&next_json),
+            )
+            .await?;
+        if !swapped {
+            return Err(UiError::new(
+                UiErrorCode::Conflict,
+                "save-as ledger changed concurrently while marking unknown",
+            ));
+        }
+        Ok(true)
     }
 
     /// Prepare an opaque, single-use Rust-owned CAS checkpoint ticket BEFORE transmitting
@@ -1628,6 +1817,7 @@ mod tests {
 
         // Cross-instance JsonDirJournalStoragePort OS flock CAS!
         #[cfg(not(target_arch = "wasm32"))]
+        #[allow(deprecated)]
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let port_a = Arc::new(JsonDirJournalStoragePort::new(dir.path()));
@@ -1657,5 +1847,156 @@ mod tests {
                 .expect("persisted across instances");
             assert_eq!(recovered.0, key);
         }
+    }
+
+    #[tokio::test]
+    async fn save_as_execution_checkpoint_and_unknown_transitions_enforce_cas_and_no_resurrection() {
+        let storage = Arc::new(InMemoryJournalStoragePort::new());
+        let journal = DualClassCommandJournal::new(storage.clone());
+        let spec = app_builtin_views().into_iter().next().unwrap().spec;
+        let key = PendingSaveAsKey::new("ws-exec", Some("view-orig".into()));
+        let cmd1 = PendingSaveAsCommand {
+            command_id: "cmd-exec-1".into(),
+            source_item_id: Some("view-orig".into()),
+            new_name: "Copy One".into(),
+            spec: spec.clone(),
+            awaiting_reconcile: false,
+            reason: Some("in_flight".into()),
+        };
+
+        // 1. Fresh execution checkpoint persists atomically with awaiting_reconcile = true.
+        journal
+            .checkpoint_save_as_for_execution("lib-exec", key.clone(), cmd1.clone())
+            .await
+            .expect("fresh checkpoint");
+        let persisted = journal
+            .get_save_as_for_key("lib-exec", &key)
+            .await
+            .expect("load")
+            .expect("present");
+        assert_eq!(persisted.command_id, "cmd-exec-1");
+        assert!(persisted.awaiting_reconcile);
+
+        // 2. Reconciling the exact same command_id + spec updates reason idempotently.
+        let mut retry_same = cmd1.clone();
+        retry_same.reason = Some("reconciling".into());
+        journal
+            .checkpoint_save_as_for_execution("lib-exec", key.clone(), retry_same)
+            .await
+            .expect("same command idempotent");
+
+        // 3. Different command_id or altered spec on same key conflicts fail-closed!
+        let mut diff_id = cmd1.clone();
+        diff_id.command_id = "cmd-exec-2".into();
+        assert_eq!(
+            journal
+                .checkpoint_save_as_for_execution("lib-exec", key.clone(), diff_id)
+                .await
+                .unwrap_err()
+                .code,
+            UiErrorCode::Conflict
+        );
+        let mut diff_name = cmd1.clone();
+        diff_name.new_name = "Tampered Name".into();
+        assert_eq!(
+            journal
+                .checkpoint_save_as_for_execution("lib-exec", key.clone(), diff_name)
+                .await
+                .unwrap_err()
+                .code,
+            UiErrorCode::Conflict
+        );
+
+        // 4. Duplicate command_id on a different key conflicts fail-closed!
+        let other_key = PendingSaveAsKey::new("ws-exec", Some("view-other".into()));
+        assert_eq!(
+            journal
+                .checkpoint_save_as_for_execution("lib-exec", other_key, cmd1.clone())
+                .await
+                .unwrap_err()
+                .code,
+            UiErrorCode::Conflict
+        );
+
+        // 5. Mark unknown updates reason; settle removes; late mark_unknown NEVER resurrects!
+        assert!(
+            journal
+                .mark_save_as_unknown("lib-exec", &key, "cmd-exec-1", "timeout".into())
+                .await
+                .expect("mark unknown")
+        );
+        assert_eq!(
+            journal
+                .get_save_as_for_key("lib-exec", &key)
+                .await
+                .unwrap()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("timeout")
+        );
+        assert!(
+            journal
+                .settle_save_as_command("lib-exec", &key, "cmd-exec-1")
+                .await
+                .expect("settle")
+        );
+        assert!(
+            !journal
+                .mark_save_as_unknown("lib-exec", &key, "cmd-exec-1", "late".into())
+                .await
+                .expect("no resurrection")
+        );
+        assert!(
+            journal
+                .get_save_as_for_key("lib-exec", &key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 6. mark_ordinary_unknown transitions one entry without resurrecting settled commands.
+        let ordinary = OrdinaryJournalEntry {
+            command_id: "ord-1".into(),
+            workspace_id: "ws-exec".into(),
+            category: ActionCategory::WorkWrite,
+            action_key: "work.rate".into(),
+            target_entity_id: "work-1".into(),
+            frozen: FrozenActionTarget {
+                target_entity_id: "work-1".into(),
+                binding_id: None,
+                expected_version: None,
+                params: serde_json::json!({ "stars": 4 }),
+                previous_rating100: None,
+                active_filter_may_exclude: false,
+            },
+            idempotent_reconcilable: true,
+            created_at_ms: 42,
+            status: JournalCommandStatus::Pending,
+        };
+        journal.record_ordinary_pending(ordinary).await.unwrap();
+        assert!(
+            journal
+                .mark_ordinary_unknown("ws-exec", "ord-1")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            journal.load_ordinary("ws-exec").await.unwrap()[0].status,
+            JournalCommandStatus::UnknownAwaitingReconcile
+        );
+        assert_eq!(
+            journal
+                .remove_ordinary_commands("ws-exec", &["ord-1".into()])
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            !journal
+                .mark_ordinary_unknown("ws-exec", "ord-1")
+                .await
+                .unwrap()
+        );
     }
 }

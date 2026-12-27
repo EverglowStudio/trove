@@ -1856,6 +1856,10 @@ impl Feature for ViewEditorSession {
                         && self.save_slot.is_some()
                     {
                         cx.cancel_slot(&mut self.save_slot);
+                        if let Some(pending) = &mut self.pending_save_as_command {
+                            pending.awaiting_reconcile = true;
+                            pending.reason = Some("revoked_while_save_as_pending".into());
+                        }
                         if matches!(self.phase, ViewEditorPhase::Saving) {
                             self.phase = ViewEditorPhase::Editing;
                         }
@@ -1873,6 +1877,10 @@ impl Feature for ViewEditorSession {
                     self.recompute_validation();
                     if !self.writes_allowed() && self.save_slot.is_some() {
                         cx.cancel_slot(&mut self.save_slot);
+                        if let Some(pending) = &mut self.pending_save_as_command {
+                            pending.awaiting_reconcile = true;
+                            pending.reason = Some("read_only_while_save_as_pending".into());
+                        }
                         if matches!(self.phase, ViewEditorPhase::Saving) {
                             self.phase = ViewEditorPhase::Editing;
                         }

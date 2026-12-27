@@ -41,6 +41,9 @@ pub const DEFAULT_MAX_RETIRED_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_RETIRED_EVENTS: u64 = 100_000;
 /// Maximum number of concurrent `RSB1` bundle exports allowed per coordinator.
 pub const MAX_CONCURRENT_EXPORTS: usize = 2;
+/// Default bounded quiescence wait (ms) before cutting an `M2CausalClosed` bundle under load.
+#[allow(dead_code)]
+pub const DEFAULT_QUIESCENCE_TIMEOUT_MS: u64 = 1_500;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SessionMeta {
@@ -590,6 +593,8 @@ impl CoordinatorRecording {
             meta.recorded = false;
             meta.fact_cursor_baseline_zero = false;
         }
+        // Wake any bounded quiescence waiters immediately so revocation fails closed.
+        self.delivery_notify.notify_waiters();
         next
     }
 
@@ -598,6 +603,88 @@ impl CoordinatorRecording {
             Ok(())
         } else {
             Err(FlightError::Revoked)
+        }
+    }
+
+    /// True when no Bridge deliveries are in flight and no retiring sessions are pending archive.
+    pub fn is_quiescent(&self) -> bool {
+        self.in_flight_deliveries.load(Ordering::Acquire) == 0 && self.retiring_sessions.is_empty()
+    }
+
+    /// Notify bounded quiescence waiters after retiring session drain completes.
+    #[allow(dead_code)]
+    pub fn notify_quiescence_waiters(&self) {
+        self.delivery_notify.notify_waiters();
+    }
+
+    /// Wait cleanly (bounded by `max_wait`) until `in_flight_deliveries == 0` and
+    /// `retiring_sessions.is_empty()`, plus a brief stability check on `global_sequence`
+    /// and `topology_version`, so `M2CausalClosed` bundle cuts are deterministic under load.
+    ///
+    /// Fails closed immediately with `FlightError::Revoked` if recording is disabled or
+    /// revoked while waiting. Returns `Ok(true)` if quiescent, `Ok(false)` on bounded timeout.
+    #[allow(dead_code)]
+    pub async fn wait_for_quiescence(
+        state: &Arc<Mutex<Self>>,
+        expected_auth_gen: u64,
+        max_wait: std::time::Duration,
+    ) -> Result<bool, FlightError> {
+        let deadline = web_time::Instant::now() + max_wait;
+        loop {
+            let (notify, snapshot_stable) = {
+                let rec = state.lock().unwrap_or_else(|e| e.into_inner());
+                rec.validate_enabled_generation(expected_auth_gen)?;
+                if rec.is_quiescent() {
+                    let gseq = rec.global_sequence.load(Ordering::Acquire);
+                    let topo = rec.topology_version;
+                    (Arc::clone(&rec.delivery_notify), Some((gseq, topo)))
+                } else {
+                    (Arc::clone(&rec.delivery_notify), None)
+                }
+            };
+
+            if let Some((gseq0, topo0)) = snapshot_stable {
+                // Yield once so any ready Bridge callback on the same executor turn settles.
+                let mut yielded = false;
+                std::future::poll_fn(|cx| {
+                    if yielded {
+                        std::task::Poll::Ready(())
+                    } else {
+                        yielded = true;
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                let rec = state.lock().unwrap_or_else(|e| e.into_inner());
+                rec.validate_enabled_generation(expected_auth_gen)?;
+                if rec.is_quiescent()
+                    && rec.global_sequence.load(Ordering::Acquire) == gseq0
+                    && rec.topology_version == topo0
+                {
+                    return Ok(true);
+                }
+            }
+
+            let now = web_time::Instant::now();
+            if now >= deadline {
+                let rec = state.lock().unwrap_or_else(|e| e.into_inner());
+                rec.validate_enabled_generation(expected_auth_gen)?;
+                return Ok(rec.is_quiescent());
+            }
+
+            let remaining = deadline.saturating_duration_since(now);
+            let slice = remaining.min(std::time::Duration::from_millis(10));
+            // Register listener before re-checking state so a wake cannot be missed.
+            let notified = notify.notified();
+            {
+                let rec = state.lock().unwrap_or_else(|e| e.into_inner());
+                rec.validate_enabled_generation(expected_auth_gen)?;
+                if rec.is_quiescent() {
+                    continue;
+                }
+            }
+            let _ = weft_core::timeout(slice, notified).await;
         }
     }
 }
@@ -904,7 +991,8 @@ pub(crate) fn assemble_bundle(
         authorized_logs,
     };
 
-    let closed = conditions.topology_unchanged
+    let closed = !bundle.manifest.sessions.is_empty()
+        && conditions.topology_unchanged
         && conditions.quiescent_in_flight
         && conditions.quiescent_global_seq
         && conditions.no_retiring_sessions
@@ -1253,5 +1341,71 @@ mod tests {
         assert_eq!(rec.retired_sessions.len(), 1);
         assert!(rec.retired_sessions_evicted);
         assert!(rec.retired_bytes <= decoded.estimated_bytes);
+    }
+
+    #[tokio::test]
+    async fn wait_for_quiescence_settles_revokes_and_bounds_timeout() {
+        use std::time::Duration;
+
+        let state = Arc::new(Mutex::new(CoordinatorRecording::new()));
+        let auth_gen = {
+            let mut rec = state.lock().unwrap();
+            rec.enabled = true;
+            rec.auth_generation.load(Ordering::Acquire)
+        };
+
+        // Already quiescent returns Ok(true) immediately.
+        assert_eq!(
+            CoordinatorRecording::wait_for_quiescence(&state, auth_gen, Duration::from_millis(200))
+                .await,
+            Ok(true)
+        );
+
+        // In-flight delivery blocks until decremented, then completes Ok(true).
+        {
+            let mut rec = state.lock().unwrap();
+            rec.increment_in_flight(7);
+        }
+        let state_bg = Arc::clone(&state);
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut rec = state_bg.lock().unwrap();
+            rec.decrement_in_flight(7);
+        });
+        assert_eq!(
+            CoordinatorRecording::wait_for_quiescence(&state, auth_gen, Duration::from_millis(500))
+                .await,
+            Ok(true)
+        );
+        releaser.await.unwrap();
+
+        // Stuck in-flight delivery hits bounded timeout cleanly with Ok(false).
+        {
+            let mut rec = state.lock().unwrap();
+            rec.increment_in_flight(8);
+        }
+        assert_eq!(
+            CoordinatorRecording::wait_for_quiescence(&state, auth_gen, Duration::from_millis(35))
+                .await,
+            Ok(false)
+        );
+
+        // Revocation while waiting fails closed immediately with Err(FlightError::Revoked).
+        let state_revoke = Arc::clone(&state);
+        let revoker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let mut rec = state_revoke.lock().unwrap();
+            rec.revoke_sync();
+        });
+        assert!(matches!(
+            CoordinatorRecording::wait_for_quiescence(
+                &state,
+                auth_gen,
+                Duration::from_millis(500),
+            )
+            .await,
+            Err(FlightError::Revoked)
+        ));
+        revoker.await.unwrap();
     }
 }

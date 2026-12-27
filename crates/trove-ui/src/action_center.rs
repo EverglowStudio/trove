@@ -71,14 +71,20 @@ impl CommandPersistenceStore for InMemoryCommandStore {
     }
 }
 
-/// Native file-backed JSON `CommandPersistenceStore` using atomic temp-file replacement.
+/// Transitional native file-backed JSON `CommandPersistenceStore` using atomic temp-file replacement.
+///
+/// Scheduled for atomic deletion in Barrier B2; production paths use `SqliteJournalStoragePort`.
 #[cfg(not(target_arch = "wasm32"))]
+#[deprecated(
+    note = "Transitional JSON file command store — scheduled for atomic deletion in Barrier B2; use SqliteJournalStoragePort instead"
+)]
 #[derive(Clone, Debug)]
 pub struct JsonFileCommandStore {
     path: std::path::PathBuf,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(deprecated)]
 impl JsonFileCommandStore {
     pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
         Self { path: path.into() }
@@ -149,6 +155,7 @@ impl JsonFileCommandStore {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(deprecated)]
 impl CommandPersistenceStore for JsonFileCommandStore {
     fn load_unresolved(
         &self,

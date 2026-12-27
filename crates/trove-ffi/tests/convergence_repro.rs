@@ -356,9 +356,9 @@ async fn repro1b_pure_pending_out_of_commit_update_must_publish_on_unified_strea
     host.close().await;
 }
 
-/// W1B-1 deferred repro: `TroveUiPortableManagement` migrates onto `PublishedSession` in W1B-1.
+/// Repro 1B (portable management): `TroveUiPortableManagement` publishes out-of-commit
+/// pure-pending updates on its unified ordered `UiSnapshotEnvelope` stream.
 #[tokio::test]
-#[ignore = "W1B-1 repro: TroveUiPortableManagement wires PublishedSession in W1B-1"]
 async fn repro1b_portable_management_pure_pending_out_of_commit_update() {
     let host = LocalHost::open("ws-repro-1b").await;
     host.app

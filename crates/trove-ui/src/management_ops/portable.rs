@@ -6,6 +6,7 @@
 
 use crate::{
     connection::Capabilities,
+    driver::ManagementAuthHandle,
     error::{UiError, UiErrorCode},
     management_ops::{
         ActivityIntent, ActivityReply, ActivitySession, ActivitySnapshot, ActivityWork, RouteOps,
@@ -19,20 +20,18 @@ use rust_runtime::{
 };
 use rust_state::{
     ActorError, BarrierReport, ClaimAuthority, ClaimError, ClaimToken, ClaimedTask, CloseBarrier,
-    Decision, Engine, Event, PendingSnapshot, PendingUpdate, Published, TaskRef,
-    WorkClassification,
+    Command, Decision, Engine, Event, EventLog, PendingSnapshot, PendingUpdate,
+    RedactedPublication, RuntimeFeature, TaskRef, WorkClassification,
 };
 use serde::{Deserialize, Serialize};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::OnceLock;
 use std::{
     num::NonZeroUsize,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use trove_core::scoped_calls::{
     CAP_LOCAL_MANAGEMENT, CAP_REMOTE_MANAGEMENT, ScopedCallHub, scoped_source_id,
 };
@@ -484,6 +483,449 @@ pub struct PortableManagementSnapshot {
     pub closed: bool,
 }
 
+/// Ordered publication frame emitted by [`PortableManagementCore`]'s single-writer publisher.
+///
+/// Unifies Store commits (`observe_redacted`) and external out-of-commit pending updates
+/// (`claim_ready`, `acknowledge`, `acknowledge_cancelled`, capability/revocation updates)
+/// under one monotonic revision and aligned fact cursor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortablePublishedSnapshot {
+    pub sequence: u64,
+    pub revision: u64,
+    pub view_revision: u64,
+    pub pending_revision: u64,
+    pub event_cursor: u64,
+    pub generation: u64,
+    pub snapshot: PortableManagementSnapshot,
+}
+
+/// Non-coalescible redacted domain fact emitted on [`PortableManagementCore`]'s fact log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableManagementFactEvent {
+    pub domain: String,
+    pub kind: String,
+    pub json: String,
+}
+
+/// Per-domain R3 redacted lifecycle proof metrics (never contains secrets or raw replay inputs).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DomainLifecycleProof {
+    pub domain: String,
+    pub recording_class: String,
+    #[serde(with = "crate::u64_decimal_serde")]
+    pub commit_count: u64,
+    #[serde(with = "crate::u64_decimal_serde")]
+    pub last_sequence: u64,
+    #[serde(with = "crate::u64_decimal_serde")]
+    pub last_view_revision: u64,
+    #[serde(with = "crate::u64_decimal_serde")]
+    pub last_pending_revision: u64,
+    #[serde(with = "crate::u64_decimal_serde")]
+    pub pending_cursor: u64,
+    pub sequence_monotonic: bool,
+    pub zero_eviction: bool,
+    pub cursor_aligned: bool,
+    pub unsettled_claimed_count: usize,
+    pub unacknowledged_receipt_count: usize,
+    pub terminal_receipts_settled: bool,
+}
+
+/// Sanitized R3 management lifecycle proof verifying sequence continuity, zero eviction,
+/// cursor alignment, revocation generation, and terminal receipt settlement WITHOUT ever
+/// faking deterministic `ReplayPlayer` `integrity_verified`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableManagementLifecycleProof {
+    pub proof_kind: String,
+    pub recording_policy: String,
+    /// Explicitly `false`: R3 `MetadataOnly` management vaults omit sensitive replay payloads
+    /// and MUST NEVER fabricate `integrity_verified = true`.
+    pub replay_integrity_verified: bool,
+    pub node_id: String,
+    pub workspace_id: String,
+    pub transport_kind: ManagementTransportKind,
+    #[serde(with = "crate::u64_decimal_serde")]
+    pub revocation_generation: u64,
+    pub revoked: bool,
+    pub closed: bool,
+    #[serde(with = "crate::u64_decimal_serde")]
+    pub published_revision: u64,
+    #[serde(with = "crate::u64_decimal_serde")]
+    pub combined_sequence: u64,
+    #[serde(with = "crate::u64_decimal_serde")]
+    pub combined_pending_revision: u64,
+    #[serde(with = "crate::u64_decimal_serde")]
+    pub event_cursor: u64,
+    pub sequence_monotonic: bool,
+    pub zero_eviction: bool,
+    pub cursor_aligned: bool,
+    pub terminal_receipts_settled: bool,
+    pub domains: Vec<DomainLifecycleProof>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MgmtDomain {
+    Subscriptions,
+    Routes,
+    Activity,
+}
+
+impl MgmtDomain {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Subscriptions => "subscriptions",
+            Self::Routes => "routes",
+            Self::Activity => "activity",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DomainPubState {
+    commit_count: u64,
+    sequence: u64,
+    view_revision: u64,
+    pending_revision: u64,
+    pending_cursor: u64,
+    sequence_monotonic: bool,
+    eviction_detected: bool,
+}
+
+impl Default for DomainPubState {
+    fn default() -> Self {
+        Self {
+            commit_count: 0,
+            sequence: 0,
+            view_revision: 0,
+            pending_revision: 0,
+            pending_cursor: 0,
+            sequence_monotonic: true,
+            eviction_detected: false,
+        }
+    }
+}
+
+fn apply_live_auth_to_activity(activity: &mut ActivitySnapshot, can_manage: bool) {
+    if !can_manage {
+        for job in &mut activity.jobs {
+            job.supports_pause = false;
+            job.supports_resume = false;
+            job.supports_cancel = false;
+            job.supports_retry = false;
+        }
+    }
+}
+
+struct CorePublicationState {
+    node_id: Arc<Mutex<String>>,
+    workspace_id: String,
+    transport_kind: ManagementTransportKind,
+    route_generation: Arc<AtomicU64>,
+    auth: Arc<Mutex<ManagementAuthState>>,
+    closed: Arc<AtomicBool>,
+    stream_closed: bool,
+    revision: u64,
+    ack_pending_bumps: u64,
+    sub: DomainPubState,
+    route: DomainPubState,
+    act: DomainPubState,
+    sub_view: SubscriptionOpsSnapshot,
+    route_view: RouteOpsSnapshot,
+    act_view: ActivitySnapshot,
+    tx: watch::Sender<Option<PortablePublishedSnapshot>>,
+    facts: EventLog<PortableManagementFactEvent>,
+}
+
+impl CorePublicationState {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        node_id: Arc<Mutex<String>>,
+        workspace_id: String,
+        transport_kind: ManagementTransportKind,
+        route_generation: Arc<AtomicU64>,
+        auth: Arc<Mutex<ManagementAuthState>>,
+        closed: Arc<AtomicBool>,
+        sub_view: SubscriptionOpsSnapshot,
+        route_view: RouteOpsSnapshot,
+        act_view: ActivitySnapshot,
+    ) -> Arc<Mutex<Self>> {
+        let facts = EventLog::new(NonZeroUsize::new(PORTABLE_EVENT_CAPACITY).unwrap());
+        let (tx, _rx) = watch::channel(None);
+        let st = Self {
+            node_id,
+            workspace_id,
+            transport_kind,
+            route_generation,
+            auth,
+            closed,
+            stream_closed: false,
+            revision: 0,
+            ack_pending_bumps: 0,
+            sub: DomainPubState::default(),
+            route: DomainPubState::default(),
+            act: DomainPubState::default(),
+            sub_view,
+            route_view,
+            act_view,
+            tx,
+            facts,
+        };
+        let initial = st.build_published(0);
+        st.tx.send_replace(Some(initial));
+        Arc::new(Mutex::new(st))
+    }
+
+    fn domain_mut(&mut self, domain: MgmtDomain) -> &mut DomainPubState {
+        match domain {
+            MgmtDomain::Subscriptions => &mut self.sub,
+            MgmtDomain::Routes => &mut self.route,
+            MgmtDomain::Activity => &mut self.act,
+        }
+    }
+
+    fn combined_sequence(&self) -> u64 {
+        self.sub
+            .sequence
+            .saturating_add(self.route.sequence)
+            .saturating_add(self.act.sequence)
+    }
+
+    fn combined_view_revision(&self) -> u64 {
+        self.sub
+            .view_revision
+            .saturating_add(self.route.view_revision)
+            .saturating_add(self.act.view_revision)
+    }
+
+    fn combined_pending_revision(&self) -> u64 {
+        self.sub
+            .pending_revision
+            .saturating_add(self.route.pending_revision)
+            .saturating_add(self.act.pending_revision)
+            .saturating_add(self.ack_pending_bumps)
+    }
+
+    fn build_snapshot(&self) -> PortableManagementSnapshot {
+        let closed = self.closed.load(Ordering::Acquire);
+        let (capabilities, can_manage) = {
+            let guard = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.effective(), !closed && guard.can_manage())
+        };
+        let node_id = self.node_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut activity = self.act_view.clone();
+        apply_live_auth_to_activity(&mut activity, can_manage);
+        PortableManagementSnapshot {
+            node_id,
+            workspace_id: self.workspace_id.clone(),
+            transport_kind: self.transport_kind,
+            route_generation: self.route_generation.load(Ordering::Acquire),
+            capabilities,
+            subscriptions: self.sub_view.clone(),
+            routes: self.route_view.clone(),
+            activity,
+            closed,
+        }
+    }
+
+    fn build_published(&self, revision: u64) -> PortablePublishedSnapshot {
+        PortablePublishedSnapshot {
+            sequence: self.combined_sequence(),
+            revision,
+            view_revision: self.combined_view_revision(),
+            pending_revision: self.combined_pending_revision(),
+            event_cursor: self.facts.cursor(),
+            generation: self.route_generation.load(Ordering::Acquire),
+            snapshot: self.build_snapshot(),
+        }
+    }
+
+    fn publish_next(&mut self) {
+        if self.stream_closed {
+            return;
+        }
+        self.revision = self.revision.saturating_add(1);
+        let published = self.build_published(self.revision);
+        self.tx.send_replace(Some(published));
+    }
+
+    fn record_commit<S>(
+        &mut self,
+        domain: MgmtDomain,
+        frame: &RedactedPublication<'_, S>,
+        apply_view: impl FnOnce(&mut Self, S::View),
+    ) -> Result<(), ActorError>
+    where
+        S: RuntimeFeature,
+        S::Fact: Serialize,
+        S::View: Clone,
+    {
+        if self.stream_closed {
+            return Ok(());
+        }
+        for fact in frame.facts {
+            let value = serde_json::to_value(fact).map_err(|_| ActorError::ExecutorStopped)?;
+            let kind = value
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("fact")
+                .to_owned();
+            self.facts.push(PortableManagementFactEvent {
+                domain: domain.as_str().to_owned(),
+                kind,
+                json: value.to_string(),
+            });
+        }
+        let d = self.domain_mut(domain);
+        d.commit_count = d.commit_count.saturating_add(1);
+        if frame.sequence < d.sequence || frame.sequence > d.sequence.saturating_add(1) {
+            d.sequence_monotonic = false;
+        }
+        d.sequence = frame.sequence;
+        d.view_revision = frame.revision;
+        let pending_advanced = frame.pending_changed || frame.pending_revision > d.pending_revision;
+        if frame.pending_revision > d.pending_revision {
+            d.pending_revision = frame.pending_revision;
+        }
+        if frame.changed {
+            apply_view(self, frame.view.clone());
+        }
+        if frame.changed || pending_advanced {
+            self.publish_next();
+        }
+        Ok(())
+    }
+
+    fn sync_pending(&mut self, domain: MgmtDomain, snap: &PendingSnapshot) {
+        if self.stream_closed {
+            return;
+        }
+        let d = self.domain_mut(domain);
+        if snap.cursor > d.pending_cursor {
+            d.pending_cursor = snap.cursor;
+        }
+        if snap.revision > d.pending_revision {
+            d.pending_revision = snap.revision;
+            self.publish_next();
+        }
+    }
+
+    fn mark_eviction(&mut self, domain: MgmtDomain) {
+        self.domain_mut(domain).eviction_detected = true;
+    }
+
+    fn bump_ack_pending(&mut self) {
+        if self.stream_closed {
+            return;
+        }
+        self.ack_pending_bumps = self.ack_pending_bumps.saturating_add(1);
+        self.publish_next();
+    }
+
+    fn mark_closed(&mut self) {
+        self.stream_closed = true;
+        self.tx.send_replace(None);
+        self.facts.close();
+    }
+}
+
+fn spawn_domain_pending_observer<S>(
+    engine: &Arc<Engine<S>>,
+    pub_state: Arc<Mutex<CorePublicationState>>,
+    domain: MgmtDomain,
+    cancel: CancellationToken,
+) -> TaskHandle<()>
+where
+    S: RuntimeFeature,
+    S::Work: Clone + SyncOutsideWasm,
+    S::Reply: Clone + PartialEq + SyncOutsideWasm,
+{
+    let (_initial, mut stream) = engine.observe_pending();
+    let weak_engine = Arc::downgrade(engine);
+    rust_runtime::spawn(async move {
+        loop {
+            let next_event = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                ev = stream.next() => match ev {
+                    Some(ev) => ev,
+                    None => break,
+                },
+            };
+            let Some(engine) = weak_engine.upgrade() else {
+                break;
+            };
+            let target_rev = match &next_event {
+                Event::Item { cursor, value } => {
+                    let covered = {
+                        let mut st = pub_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.stream_closed {
+                            break;
+                        }
+                        let d = st.domain_mut(domain);
+                        if *cursor > d.pending_cursor {
+                            d.pending_cursor = *cursor;
+                        }
+                        value.revision <= d.pending_revision
+                    };
+                    if covered {
+                        continue;
+                    }
+                    Some(value.revision)
+                }
+                Event::Gap { .. } => {
+                    engine.delivery_gap(false);
+                    pub_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_eviction(domain);
+                    None
+                }
+            };
+
+            // Linearize behind any in-flight Store commit without holding `pub_state`.
+            let barrier = engine.request(Command::Inspect, |_, _| ()).await;
+            if let Some(rev) = target_rev {
+                let covered = {
+                    let st = pub_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.stream_closed {
+                        break;
+                    }
+                    let d = match domain {
+                        MgmtDomain::Subscriptions => &st.sub,
+                        MgmtDomain::Routes => &st.route,
+                        MgmtDomain::Activity => &st.act,
+                    };
+                    rev <= d.pending_revision
+                };
+                if covered {
+                    continue;
+                }
+            }
+            let fresh = engine.pending_meta();
+            let pub_for_apply = Arc::clone(&pub_state);
+            let mut apply = Some(move || {
+                pub_for_apply
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sync_pending(domain, &fresh);
+            });
+            if barrier.is_ok() {
+                let _ = engine
+                    .request(Command::Inspect, move |_, _| {
+                        if let Some(run) = apply.take() {
+                            run();
+                        }
+                    })
+                    .await;
+            } else if let Some(run) = apply.take() {
+                run();
+            }
+        }
+    })
+}
+
 fn is_mutating_subscription_intent(intent: &SubscriptionOpsIntent) -> bool {
     matches!(
         intent,
@@ -529,21 +971,23 @@ pub struct PortableManagementCore {
     workspace_id: String,
     source_id: u64,
     transport_kind: ManagementTransportKind,
-    route_generation: AtomicU64,
+    route_generation: Arc<AtomicU64>,
     auth: Arc<Mutex<ManagementAuthState>>,
+    auth_handle: Option<ManagementAuthHandle>,
     subscriptions: Arc<Engine<SubscriptionOps>>,
     routes: Arc<Engine<RouteOps>>,
     activity: Arc<Engine<ActivitySession>>,
     sub_authority: ClaimAuthority,
     route_authority: ClaimAuthority,
     activity_authority: ClaimAuthority,
+    pub_state: Arc<Mutex<CorePublicationState>>,
     scoped_calls: ScopedCallHub<(), ()>,
     clock: PortableClockFn,
     bg_cancel: CancellationToken,
     bg_tasks: Mutex<Vec<TaskHandle<()>>>,
     in_flight_settlements: Arc<AtomicUsize>,
     settled_notify: Arc<Notify>,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
 }
 
 impl PortableManagementCore {
@@ -584,22 +1028,19 @@ impl PortableManagementCore {
         let capacity = NonZeroUsize::new(PORTABLE_PENDING_CAPACITY).unwrap();
         let events = NonZeroUsize::new(PORTABLE_EVENT_CAPACITY).unwrap();
 
-        let subscriptions =
+        let active_node_id = Arc::new(Mutex::new(node_id.clone()));
+        let route_generation = Arc::new(AtomicU64::new(1));
+        let auth = Arc::new(Mutex::new(ManagementAuthState::new(capabilities)));
+        let closed = Arc::new(AtomicBool::new(false));
+
+        let sub_builder =
             Engine::builder(SubscriptionOps::new(node_id.clone(), workspace_id.clone()))
                 .events(events)
                 .external(1, |_| Some(1), capacity)
                 .classify_host_work(classify_subscription_work)
                 .claim_authority(sub_authority.clone())
-                .pending_log(capacity)
-                .start(|_, _, _| async { Err(ActorError::ExecutorStopped) })
-                .map_err(|err| {
-                    UiError::new(
-                        UiErrorCode::Internal,
-                        format!("start subscriptions: {err:?}"),
-                    )
-                })?;
-
-        let routes = Engine::builder(RouteOps::for_workspace(
+                .pending_log(capacity);
+        let route_builder = Engine::builder(RouteOps::for_workspace(
             node_id.clone(),
             workspace_id.clone(),
         ))
@@ -607,11 +1048,8 @@ impl PortableManagementCore {
         .external(2, |_| Some(1), capacity)
         .classify_host_work(classify_route_work)
         .claim_authority(route_authority.clone())
-        .pending_log(capacity)
-        .start(|_, _, _| async { Err(ActorError::ExecutorStopped) })
-        .map_err(|err| UiError::new(UiErrorCode::Internal, format!("start routes: {err:?}")))?;
-
-        let activity = Engine::builder(
+        .pending_log(capacity);
+        let act_builder = Engine::builder(
             ActivitySession::new(node_id.clone(), workspace_id.clone())
                 .with_management_control(can_manage),
         )
@@ -621,30 +1059,118 @@ impl PortableManagementCore {
         .claim_authority(activity_authority.clone())
         .pending_log(capacity)
         .reserve_host(ActivitySession::host_slots)
-        .reserve_followups(ActivitySession::reply_slots, |_| 0)
-        .start(|_, _, _| async { Err(ActorError::ExecutorStopped) })
-        .map_err(|err| UiError::new(UiErrorCode::Internal, format!("start activity: {err:?}")))?;
+        .reserve_followups(ActivitySession::reply_slots, |_| 0);
+
+        let pub_state = CorePublicationState::new(
+            Arc::clone(&active_node_id),
+            workspace_id.clone(),
+            ManagementTransportKind::HostClaim,
+            Arc::clone(&route_generation),
+            Arc::clone(&auth),
+            Arc::clone(&closed),
+            sub_builder.view().clone(),
+            route_builder.view().clone(),
+            act_builder.view().clone(),
+        );
+
+        let sub_pub = Arc::clone(&pub_state);
+        let subscriptions = Arc::new(
+            sub_builder
+                .observe_redacted(move |frame| {
+                    sub_pub
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_commit(MgmtDomain::Subscriptions, &frame, |st, view| {
+                            st.sub_view = view;
+                        })
+                })
+                .start(|_, _, _| async { Err(ActorError::ExecutorStopped) })
+                .map_err(|err| {
+                    UiError::new(
+                        UiErrorCode::Internal,
+                        format!("start subscriptions: {err:?}"),
+                    )
+                })?,
+        );
+
+        let route_pub = Arc::clone(&pub_state);
+        let routes = Arc::new(
+            route_builder
+                .observe_redacted(move |frame| {
+                    route_pub
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_commit(MgmtDomain::Routes, &frame, |st, view| {
+                            st.route_view = view;
+                        })
+                })
+                .start(|_, _, _| async { Err(ActorError::ExecutorStopped) })
+                .map_err(|err| {
+                    UiError::new(UiErrorCode::Internal, format!("start routes: {err:?}"))
+                })?,
+        );
+
+        let act_pub = Arc::clone(&pub_state);
+        let activity = Arc::new(
+            act_builder
+                .observe_redacted(move |frame| {
+                    act_pub
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_commit(MgmtDomain::Activity, &frame, |st, view| {
+                            st.act_view = view;
+                        })
+                })
+                .start(|_, _, _| async { Err(ActorError::ExecutorStopped) })
+                .map_err(|err| {
+                    UiError::new(UiErrorCode::Internal, format!("start activity: {err:?}"))
+                })?,
+        );
+
+        let bg_cancel = CancellationToken::new();
+        let bg_tasks = vec![
+            spawn_domain_pending_observer(
+                &subscriptions,
+                Arc::clone(&pub_state),
+                MgmtDomain::Subscriptions,
+                bg_cancel.clone(),
+            ),
+            spawn_domain_pending_observer(
+                &routes,
+                Arc::clone(&pub_state),
+                MgmtDomain::Routes,
+                bg_cancel.clone(),
+            ),
+            spawn_domain_pending_observer(
+                &activity,
+                Arc::clone(&pub_state),
+                MgmtDomain::Activity,
+                bg_cancel.clone(),
+            ),
+        ];
 
         Ok(Arc::new(Self {
             source_id: scoped_source_id(&format!("mgmt:{node_id}:{workspace_id}")),
-            node_id: Arc::new(Mutex::new(node_id)),
+            node_id: active_node_id,
             workspace_id,
             transport_kind: ManagementTransportKind::HostClaim,
-            route_generation: AtomicU64::new(1),
-            auth: Arc::new(Mutex::new(ManagementAuthState::new(capabilities))),
-            subscriptions: Arc::new(subscriptions),
-            routes: Arc::new(routes),
-            activity: Arc::new(activity),
+            route_generation,
+            auth,
+            auth_handle: None,
+            subscriptions,
+            routes,
+            activity,
             sub_authority,
             route_authority,
             activity_authority,
+            pub_state,
             scoped_calls: ScopedCallHub::new(),
             clock,
-            bg_cancel: CancellationToken::new(),
-            bg_tasks: Mutex::new(Vec::new()),
+            bg_cancel,
+            bg_tasks: Mutex::new(bg_tasks),
             in_flight_settlements: Arc::new(AtomicUsize::new(0)),
             settled_notify: Arc::new(Notify::new()),
-            closed: AtomicBool::new(false),
+            closed,
         }))
     }
 
@@ -676,19 +1202,59 @@ impl PortableManagementCore {
     ) -> Result<Arc<Self>, UiError> {
         let node_id = node_id.into();
         let workspace_id = workspace_id.into();
+        let active_node_id = Arc::new(Mutex::new(node_id.clone()));
+        let route_generation = Arc::new(AtomicU64::new(1));
         let auth = Arc::new(Mutex::new(ManagementAuthState::new(capabilities)));
+        let closed = Arc::new(AtomicBool::new(false));
         let can_manage = capabilities.local_management || capabilities.remote_management;
         let transport_kind = executor.transport_kind();
         let events = NonZeroUsize::new(PORTABLE_EVENT_CAPACITY).unwrap();
+
+        let sub_builder =
+            Engine::builder(SubscriptionOps::new(node_id.clone(), workspace_id.clone()))
+                .events(events)
+                .classify_host_work(classify_subscription_work);
+        let route_builder = Engine::builder(RouteOps::for_workspace(
+            node_id.clone(),
+            workspace_id.clone(),
+        ))
+        .events(events)
+        .classify_host_work(classify_route_work);
+        let act_builder = Engine::builder(
+            ActivitySession::new(node_id.clone(), workspace_id.clone())
+                .with_management_control(can_manage),
+        )
+        .events(events)
+        .classify_host_work(classify_activity_work);
+
+        let pub_state = CorePublicationState::new(
+            Arc::clone(&active_node_id),
+            workspace_id.clone(),
+            transport_kind,
+            Arc::clone(&route_generation),
+            Arc::clone(&auth),
+            Arc::clone(&closed),
+            sub_builder.view().clone(),
+            route_builder.view().clone(),
+            act_builder.view().clone(),
+        );
 
         let sub_exec = Arc::clone(&executor);
         let sub_node = node_id.clone();
         let sub_ws = workspace_id.clone();
         let sub_auth = Arc::clone(&auth);
         let sub_clock = Arc::clone(&clock);
-        let subscriptions =
-            Engine::builder(SubscriptionOps::new(node_id.clone(), workspace_id.clone()))
-                .events(events)
+        let sub_pub = Arc::clone(&pub_state);
+        let subscriptions = Arc::new(
+            sub_builder
+                .observe_redacted(move |frame| {
+                    sub_pub
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_commit(MgmtDomain::Subscriptions, &frame, |st, view| {
+                            st.sub_view = view;
+                        })
+                })
                 .start(move |_id, work, cancel| {
                     let exec = Arc::clone(&sub_exec);
                     let auth = Arc::clone(&sub_auth);
@@ -746,89 +1312,110 @@ impl PortableManagementCore {
                         UiErrorCode::Internal,
                         format!("start subscriptions: {err:?}"),
                     )
-                })?;
+                })?,
+        );
 
         let route_exec = Arc::clone(&executor);
         let route_node = node_id.clone();
         let route_auth = Arc::clone(&auth);
-        let routes = Engine::builder(RouteOps::for_workspace(
-            node_id.clone(),
-            workspace_id.clone(),
-        ))
-        .events(events)
-        .start(move |_id, work, cancel| {
-            let exec = Arc::clone(&route_exec);
-            let auth = Arc::clone(&route_auth);
-            let req = ManagementTransportRequest::Route {
-                node_id: route_node.clone(),
-                work: Box::new(work.clone()),
-            };
-            async move {
-                if classify_route_work(&work).privileged
-                    && !auth.lock().unwrap_or_else(|e| e.into_inner()).can_manage()
-                {
-                    let mut err = UiError::permission_denied("management permission denied");
-                    sanitize_management_error(&mut err);
-                    return Ok(route_error_reply(&work, err));
-                }
-                let mut reply = match exec.execute(req, cancel).await {
-                    Ok(ManagementTransportResponse::Route { reply }) => *reply,
-                    Ok(_) => route_error_reply(
-                        &work,
-                        UiError::new(UiErrorCode::Internal, "management request failed"),
-                    ),
-                    Err(mut err) => {
-                        sanitize_management_error(&mut err);
-                        route_error_reply(&work, err)
+        let route_pub = Arc::clone(&pub_state);
+        let routes = Arc::new(
+            route_builder
+                .observe_redacted(move |frame| {
+                    route_pub
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_commit(MgmtDomain::Routes, &frame, |st, view| {
+                            st.route_view = view;
+                        })
+                })
+                .start(move |_id, work, cancel| {
+                    let exec = Arc::clone(&route_exec);
+                    let auth = Arc::clone(&route_auth);
+                    let req = ManagementTransportRequest::Route {
+                        node_id: route_node.clone(),
+                        work: Box::new(work.clone()),
+                    };
+                    async move {
+                        if classify_route_work(&work).privileged
+                            && !auth.lock().unwrap_or_else(|e| e.into_inner()).can_manage()
+                        {
+                            let mut err =
+                                UiError::permission_denied("management permission denied");
+                            sanitize_management_error(&mut err);
+                            return Ok(route_error_reply(&work, err));
+                        }
+                        let mut reply = match exec.execute(req, cancel).await {
+                            Ok(ManagementTransportResponse::Route { reply }) => *reply,
+                            Ok(_) => route_error_reply(
+                                &work,
+                                UiError::new(UiErrorCode::Internal, "management request failed"),
+                            ),
+                            Err(mut err) => {
+                                sanitize_management_error(&mut err);
+                                route_error_reply(&work, err)
+                            }
+                        };
+                        sanitize_route_reply(&mut reply);
+                        Ok(reply)
                     }
-                };
-                sanitize_route_reply(&mut reply);
-                Ok(reply)
-            }
-        })
-        .map_err(|err| UiError::new(UiErrorCode::Internal, format!("start routes: {err:?}")))?;
+                })
+                .map_err(|err| {
+                    UiError::new(UiErrorCode::Internal, format!("start routes: {err:?}"))
+                })?,
+        );
 
         let act_exec = Arc::clone(&executor);
         let act_node = node_id.clone();
         let act_ws = workspace_id.clone();
         let act_auth = Arc::clone(&auth);
-        let activity = Engine::builder(
-            ActivitySession::new(node_id.clone(), workspace_id.clone())
-                .with_management_control(can_manage),
-        )
-        .events(events)
-        .start(move |_id, work, cancel| {
-            let exec = Arc::clone(&act_exec);
-            let auth = Arc::clone(&act_auth);
-            let req = ManagementTransportRequest::Activity {
-                node_id: act_node.clone(),
-                workspace_id: act_ws.clone(),
-                work: Box::new(work.clone()),
-            };
-            async move {
-                if classify_activity_work(&work).privileged
-                    && !auth.lock().unwrap_or_else(|e| e.into_inner()).can_manage()
-                {
-                    let mut err = UiError::permission_denied("management permission denied");
-                    sanitize_management_error(&mut err);
-                    return Ok(activity_error_reply(&work, err));
-                }
-                let mut reply = match exec.execute(req, cancel).await {
-                    Ok(ManagementTransportResponse::Activity { reply }) => *reply,
-                    Ok(_) => activity_error_reply(
-                        &work,
-                        UiError::new(UiErrorCode::Internal, "management request failed"),
-                    ),
-                    Err(mut err) => {
-                        sanitize_management_error(&mut err);
-                        activity_error_reply(&work, err)
+        let act_pub = Arc::clone(&pub_state);
+        let activity = Arc::new(
+            act_builder
+                .observe_redacted(move |frame| {
+                    act_pub
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_commit(MgmtDomain::Activity, &frame, |st, view| {
+                            st.act_view = view;
+                        })
+                })
+                .start(move |_id, work, cancel| {
+                    let exec = Arc::clone(&act_exec);
+                    let auth = Arc::clone(&act_auth);
+                    let req = ManagementTransportRequest::Activity {
+                        node_id: act_node.clone(),
+                        workspace_id: act_ws.clone(),
+                        work: Box::new(work.clone()),
+                    };
+                    async move {
+                        if classify_activity_work(&work).privileged
+                            && !auth.lock().unwrap_or_else(|e| e.into_inner()).can_manage()
+                        {
+                            let mut err =
+                                UiError::permission_denied("management permission denied");
+                            sanitize_management_error(&mut err);
+                            return Ok(activity_error_reply(&work, err));
+                        }
+                        let mut reply = match exec.execute(req, cancel).await {
+                            Ok(ManagementTransportResponse::Activity { reply }) => *reply,
+                            Ok(_) => activity_error_reply(
+                                &work,
+                                UiError::new(UiErrorCode::Internal, "management request failed"),
+                            ),
+                            Err(mut err) => {
+                                sanitize_management_error(&mut err);
+                                activity_error_reply(&work, err)
+                            }
+                        };
+                        sanitize_activity_reply(&mut reply);
+                        Ok(reply)
                     }
-                };
-                sanitize_activity_reply(&mut reply);
-                Ok(reply)
-            }
-        })
-        .map_err(|err| UiError::new(UiErrorCode::Internal, format!("start activity: {err:?}")))?;
+                })
+                .map_err(|err| {
+                    UiError::new(UiErrorCode::Internal, format!("start activity: {err:?}"))
+                })?,
+        );
 
         let sub_authority = ClaimAuthority::new();
         sub_authority.set_privileged(can_manage);
@@ -839,31 +1426,33 @@ impl PortableManagementCore {
 
         Ok(Arc::new(Self {
             source_id: scoped_source_id(&format!("mgmt:{node_id}:{workspace_id}")),
-            node_id: Arc::new(Mutex::new(node_id)),
+            node_id: active_node_id,
             workspace_id,
             transport_kind,
-            route_generation: AtomicU64::new(1),
+            route_generation,
             auth,
-            subscriptions: Arc::new(subscriptions),
-            routes: Arc::new(routes),
-            activity: Arc::new(activity),
+            auth_handle: None,
+            subscriptions,
+            routes,
+            activity,
             sub_authority,
             route_authority,
             activity_authority,
+            pub_state,
             scoped_calls: ScopedCallHub::new(),
             clock,
             bg_cancel: CancellationToken::new(),
             bg_tasks: Mutex::new(Vec::new()),
             in_flight_settlements: Arc::new(AtomicUsize::new(0)),
             settled_notify: Arc::new(Notify::new()),
-            closed: AtomicBool::new(false),
+            closed,
         }))
     }
 
-    /// Start a portable management core directly backed by a native `ManagementBackend`
-    /// (`UnixUds` or paired `HttpsConnect`), reusing the unified `PortableManagementCore`
-    /// state machines, capability clamping, R2 `CloseBarrier`, and R4 `ScopedCallHub`.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Start a portable management core directly backed by a `ManagementBackend`
+    /// (`UnixUds`, paired `HttpsConnect`, or `wasm32` browser Fetch Connect), reusing the
+    /// unified `PortableManagementCore` state machines, capability clamping, R2 `CloseBarrier`,
+    /// R3 `MetadataOnly` classification, and R4 `ScopedCallHub`.
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_backend<B: crate::driver::ManagementBackend>(
         node_id: impl Into<String>,
@@ -874,19 +1463,84 @@ impl PortableManagementCore {
         library: Option<Arc<trove_core::library::Library>>,
         clock: crate::driver::ClockFn,
     ) -> Result<Arc<Self>, UiError> {
+        Self::start_with_backend_and_auth(
+            node_id,
+            workspace_id,
+            capabilities,
+            transport_kind,
+            backend,
+            library,
+            clock,
+            None,
+        )
+    }
+
+    /// Start a portable management core backed by a `ManagementBackend` paired with a live
+    /// [`ManagementAuthHandle`] so revoking authorization immediately aborts all in-flight
+    /// ConnectRPC fetches and streaming watches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_backend_and_auth<B: crate::driver::ManagementBackend>(
+        node_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+        capabilities: Capabilities,
+        transport_kind: ManagementTransportKind,
+        backend: Arc<B>,
+        library: Option<Arc<trove_core::library::Library>>,
+        clock: crate::driver::ClockFn,
+        auth_handle: Option<ManagementAuthHandle>,
+    ) -> Result<Arc<Self>, UiError> {
         let node_id = node_id.into();
         let workspace_id = workspace_id.into();
+        let active_node_id = Arc::new(Mutex::new(node_id.clone()));
+        let route_generation = Arc::new(AtomicU64::new(1));
         let auth = Arc::new(Mutex::new(ManagementAuthState::new(capabilities)));
+        let closed = Arc::new(AtomicBool::new(false));
         let can_manage = capabilities.local_management || capabilities.remote_management;
         let events = NonZeroUsize::new(PORTABLE_EVENT_CAPACITY).unwrap();
-        let active_node_id = Arc::new(Mutex::new(node_id.clone()));
+
+        let sub_builder =
+            Engine::builder(SubscriptionOps::new(node_id.clone(), workspace_id.clone()))
+                .events(events)
+                .classify_host_work(classify_subscription_work);
+        let route_builder = Engine::builder(RouteOps::for_workspace(
+            node_id.clone(),
+            workspace_id.clone(),
+        ))
+        .events(events)
+        .classify_host_work(classify_route_work);
+        let act_builder = Engine::builder(
+            ActivitySession::new(node_id.clone(), workspace_id.clone())
+                .with_management_control(can_manage),
+        )
+        .events(events)
+        .classify_host_work(classify_activity_work);
+
+        let pub_state = CorePublicationState::new(
+            Arc::clone(&active_node_id),
+            workspace_id.clone(),
+            transport_kind,
+            Arc::clone(&route_generation),
+            Arc::clone(&auth),
+            Arc::clone(&closed),
+            sub_builder.view().clone(),
+            route_builder.view().clone(),
+            act_builder.view().clone(),
+        );
 
         let sub_backend = backend.clone();
         let sub_clock = clock.clone();
         let sub_auth = Arc::clone(&auth);
+        let sub_pub = Arc::clone(&pub_state);
         let subscriptions = Arc::new(
-            Engine::builder(SubscriptionOps::new(node_id.clone(), workspace_id.clone()))
-                .events(events)
+            sub_builder
+                .observe_redacted(move |frame| {
+                    sub_pub
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_commit(MgmtDomain::Subscriptions, &frame, |st, view| {
+                            st.sub_view = view;
+                        })
+                })
                 .start(move |_id, work, _cancel| {
                     let b = sub_backend.clone();
                     let c = sub_clock.clone();
@@ -916,65 +1570,79 @@ impl PortableManagementCore {
 
         let route_backend = backend.clone();
         let route_auth = Arc::clone(&auth);
+        let route_pub = Arc::clone(&pub_state);
         let routes = Arc::new(
-            Engine::builder(RouteOps::for_workspace(
-                node_id.clone(),
-                workspace_id.clone(),
-            ))
-            .events(events)
-            .start(move |_id, work, _cancel| {
-                let b = route_backend.clone();
-                let auth = Arc::clone(&route_auth);
-                async move {
-                    if classify_route_work(&work).privileged
-                        && !auth.lock().unwrap_or_else(|e| e.into_inner()).can_manage()
-                    {
-                        let mut err = UiError::permission_denied("management permission denied");
-                        sanitize_management_error(&mut err);
-                        return Ok(route_error_reply(&work, err));
+            route_builder
+                .observe_redacted(move |frame| {
+                    route_pub
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_commit(MgmtDomain::Routes, &frame, |st, view| {
+                            st.route_view = view;
+                        })
+                })
+                .start(move |_id, work, _cancel| {
+                    let b = route_backend.clone();
+                    let auth = Arc::clone(&route_auth);
+                    async move {
+                        if classify_route_work(&work).privileged
+                            && !auth.lock().unwrap_or_else(|e| e.into_inner()).can_manage()
+                        {
+                            let mut err =
+                                UiError::permission_denied("management permission denied");
+                            sanitize_management_error(&mut err);
+                            return Ok(route_error_reply(&work, err));
+                        }
+                        let mut reply = crate::driver::execute_route_work(&*b, work).await;
+                        sanitize_route_reply(&mut reply);
+                        Ok(reply)
                     }
-                    let mut reply = crate::driver::execute_route_work(&*b, work).await;
-                    sanitize_route_reply(&mut reply);
-                    Ok(reply)
-                }
-            })
-            .map_err(|err| UiError::new(UiErrorCode::Internal, format!("start routes: {err:?}")))?,
+                })
+                .map_err(|err| {
+                    UiError::new(UiErrorCode::Internal, format!("start routes: {err:?}"))
+                })?,
         );
 
         let act_backend = backend.clone();
         let act_library = library;
         let act_auth = Arc::clone(&auth);
+        let act_pub = Arc::clone(&pub_state);
         let activity_slot = Arc::new(OnceLock::<rust_state::Inbox<ActivitySession>>::new());
         let activity_slot_driver = activity_slot.clone();
         let activity = Arc::new(
-            Engine::builder(
-                ActivitySession::new(node_id.clone(), workspace_id.clone())
-                    .with_management_control(can_manage),
-            )
-            .events(events)
-            .start(move |_id, work, _cancel| {
-                let b = act_backend.clone();
-                let lib = act_library.clone();
-                let slot = activity_slot_driver.clone();
-                let auth = Arc::clone(&act_auth);
-                async move {
-                    if classify_activity_work(&work).privileged
-                        && !auth.lock().unwrap_or_else(|e| e.into_inner()).can_manage()
-                    {
-                        let mut err = UiError::permission_denied("management permission denied");
-                        sanitize_management_error(&mut err);
-                        return Ok(activity_error_reply(&work, err));
+            act_builder
+                .observe_redacted(move |frame| {
+                    act_pub
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_commit(MgmtDomain::Activity, &frame, |st, view| {
+                            st.act_view = view;
+                        })
+                })
+                .start(move |_id, work, _cancel| {
+                    let b = act_backend.clone();
+                    let lib = act_library.clone();
+                    let slot = activity_slot_driver.clone();
+                    let auth = Arc::clone(&act_auth);
+                    async move {
+                        if classify_activity_work(&work).privileged
+                            && !auth.lock().unwrap_or_else(|e| e.into_inner()).can_manage()
+                        {
+                            let mut err =
+                                UiError::permission_denied("management permission denied");
+                            sanitize_management_error(&mut err);
+                            return Ok(activity_error_reply(&work, err));
+                        }
+                        let mut reply =
+                            crate::driver::execute_activity_work(&*b, lib.as_ref(), slot.get(), work)
+                                .await;
+                        sanitize_activity_reply(&mut reply);
+                        Ok(reply)
                     }
-                    let mut reply =
-                        crate::driver::execute_activity_work(&*b, lib.as_ref(), slot.get(), work)
-                            .await;
-                    sanitize_activity_reply(&mut reply);
-                    Ok(reply)
-                }
-            })
-            .map_err(|err| {
-                UiError::new(UiErrorCode::Internal, format!("start activity: {err:?}"))
-            })?,
+                })
+                .map_err(|err| {
+                    UiError::new(UiErrorCode::Internal, format!("start activity: {err:?}"))
+                })?,
         );
         let _ = activity_slot.set(activity.inbox());
 
@@ -1002,21 +1670,23 @@ impl PortableManagementCore {
             node_id: active_node_id,
             workspace_id,
             transport_kind,
-            route_generation: AtomicU64::new(1),
+            route_generation,
             auth,
+            auth_handle,
             subscriptions,
             routes,
             activity,
             sub_authority,
             route_authority,
             activity_authority,
+            pub_state,
             scoped_calls: ScopedCallHub::new(),
             clock,
             bg_cancel,
             bg_tasks: Mutex::new(bg_tasks),
             in_flight_settlements: Arc::new(AtomicUsize::new(0)),
             settled_notify: Arc::new(Notify::new()),
-            closed: AtomicBool::new(false),
+            closed,
         }))
     }
 
@@ -1100,7 +1770,7 @@ impl PortableManagementCore {
     /// read-only ceiling) and revoke affected R3 claim privileges and R4 `Calls` scopes
     /// strictly outside locks (P0-2).
     pub fn set_capability_ceiling(&self, ceiling: Capabilities) {
-        let revoked_bits = {
+        let (revoked_bits, changed) = {
             let mut guard = self.auth.lock().unwrap_or_else(|e| e.into_inner());
             let prev = guard.effective();
             if !guard.revoked {
@@ -1113,17 +1783,23 @@ impl PortableManagementCore {
                 self.route_authority.set_privileged(can_manage);
                 self.activity_authority.set_privileged(can_manage);
             }
-            prev.revoked_bits(next)
+            (prev.revoked_bits(next), prev != next)
         };
         if revoked_bits != 0 {
             let _ = self.scoped_calls.revoke_capability(revoked_bits);
+        }
+        if changed {
+            self.pub_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .publish_next();
         }
     }
 
     /// Update caller-requested capabilities, ALWAYS clamped to the authoritative ceiling
     /// and never overriding permanent revocation (P0-2).
     pub fn update_capabilities(&self, requested: Capabilities) {
-        let revoked_bits = {
+        let (revoked_bits, changed) = {
             let mut guard = self.auth.lock().unwrap_or_else(|e| e.into_inner());
             let prev = guard.effective();
             if !guard.revoked {
@@ -1136,17 +1812,28 @@ impl PortableManagementCore {
                 self.route_authority.set_privileged(can_manage);
                 self.activity_authority.set_privileged(can_manage);
             }
-            prev.revoked_bits(next)
+            (prev.revoked_bits(next), prev != next)
         };
         if revoked_bits != 0 {
             let _ = self.scoped_calls.revoke_capability(revoked_bits);
         }
+        if changed {
+            self.pub_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .publish_next();
+        }
     }
 
     /// Permanently revoke management authorization (e.g. target retarget or de-auth),
-    /// revoking all R3 claim authorities and dropping R4 `Calls` resources outside lock.
+    /// aborting all in-flight remote fetches/streams, cancelling background observers,
+    /// revoking all R3 claim authorities, and dropping R4 `Calls` resources outside lock.
     pub fn revoke_authorization(&self) {
         self.route_generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(handle) = &self.auth_handle {
+            handle.revoke();
+        }
+        self.bg_cancel.cancel();
         {
             let mut guard = self.auth.lock().unwrap_or_else(|e| e.into_inner());
             guard.revoked = true;
@@ -1160,6 +1847,10 @@ impl PortableManagementCore {
             .scoped_calls
             .revoke_capability(CAP_LOCAL_MANAGEMENT | CAP_REMOTE_MANAGEMENT);
         let _ = self.scoped_calls.revoke_source(self.source_id);
+        self.pub_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .publish_next();
     }
 
     pub fn snapshot(&self) -> Result<PortableManagementSnapshot, UiError> {
@@ -1176,11 +1867,12 @@ impl PortableManagementCore {
             .snapshot()
             .ok_or_else(|| UiError::new(UiErrorCode::Closed, "routes closed"))?
             .view;
-        let activity = self
+        let mut activity = self
             .activity
             .snapshot()
             .ok_or_else(|| UiError::new(UiErrorCode::Closed, "activity closed"))?
             .view;
+        apply_live_auth_to_activity(&mut activity, self.can_manage());
         let node_id = self.node_id();
         Ok(PortableManagementSnapshot {
             node_id,
@@ -1195,153 +1887,179 @@ impl PortableManagementCore {
         })
     }
 
+    /// Capture the current ordered publication frame from the single-writer publisher.
+    pub fn published_snapshot(&self) -> Result<PortablePublishedSnapshot, UiError> {
+        if self.is_closed() {
+            return Err(UiError::new(UiErrorCode::Closed, "management closed"));
+        }
+        let st = self.pub_state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stream_closed {
+            return Err(UiError::new(UiErrorCode::Closed, "management closed"));
+        }
+        st.tx
+            .borrow()
+            .clone()
+            .ok_or_else(|| UiError::new(UiErrorCode::Closed, "management closed"))
+    }
+
+    /// Atomic observation cut returning `(initial_frame, strictly_subsequent_stream, facts_stream)`
+    /// from the single-writer publication lock (covering Store commits AND pure-pending updates).
+    pub fn observe_published_with_facts(
+        &self,
+    ) -> Result<
+        (
+            PortablePublishedSnapshot,
+            BoxStream<'static, Result<PortablePublishedSnapshot, UiError>>,
+            BoxStream<'static, Event<PortableManagementFactEvent>>,
+        ),
+        UiError,
+    > {
+        if self.is_closed() {
+            return Err(UiError::new(UiErrorCode::Closed, "management closed"));
+        }
+        let (initial, rx, facts) = {
+            let st = self.pub_state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.stream_closed {
+                return Err(UiError::new(UiErrorCode::Closed, "management closed"));
+            }
+            let mut rx = st.tx.subscribe();
+            let mut initial = rx
+                .borrow_and_update()
+                .clone()
+                .ok_or_else(|| UiError::new(UiErrorCode::Closed, "management closed"))?;
+            let cursor = st.facts.cursor();
+            initial.event_cursor = cursor;
+            let facts = st.facts.after(cursor);
+            (initial, rx, facts)
+        };
+        let initial_rev = initial.revision;
+        let tail = Box::pin(stream::unfold(
+            (rx, initial_rev),
+            |(mut rx, last_rev)| async move {
+                loop {
+                    rx.changed().await.ok()?;
+                    let frame = rx.borrow_and_update().clone()?;
+                    if frame.revision <= last_rev {
+                        continue;
+                    }
+                    let next_rev = frame.revision;
+                    return Some((Ok(frame), (rx, next_rev)));
+                }
+            },
+        ));
+        Ok((initial, tail, facts))
+    }
+
     /// Stream combined `PortableManagementSnapshot` updates across subscriptions, routes,
     /// and activity (portable across Native and `wasm32-unknown-unknown`).
     pub fn states(
         self: &Arc<Self>,
     ) -> BoxStream<'static, Result<PortableManagementSnapshot, UiError>> {
-        enum DomainUpdate {
-            Sub(Published<SubscriptionOpsSnapshot>),
-            Route(Published<RouteOpsSnapshot>),
-            Act(Published<ActivitySnapshot>),
-        }
-
-        let Ok(initial_sub) = self
-            .subscriptions
-            .snapshot()
-            .ok_or_else(|| UiError::new(UiErrorCode::Closed, "subscriptions closed"))
-        else {
-            return Box::pin(stream::empty());
-        };
-        let Ok(initial_route) = self
-            .routes
-            .snapshot()
-            .ok_or_else(|| UiError::new(UiErrorCode::Closed, "routes closed"))
-        else {
-            return Box::pin(stream::empty());
-        };
-        let Ok(initial_act) = self
-            .activity
-            .snapshot()
-            .ok_or_else(|| UiError::new(UiErrorCode::Closed, "activity closed"))
-        else {
-            return Box::pin(stream::empty());
-        };
-
-        let sub_s = self
-            .subscriptions
-            .updates()
-            .filter_map(|item| async move { item.ok().map(DomainUpdate::Sub) });
-        let route_s = self
-            .routes
-            .updates()
-            .filter_map(|item| async move { item.ok().map(DomainUpdate::Route) });
-        let act_s = self
-            .activity
-            .updates()
-            .filter_map(|item| async move { item.ok().map(DomainUpdate::Act) });
-        let merged = stream::select(sub_s, stream::select(route_s, act_s));
-
-        struct State<S> {
-            core: Arc<PortableManagementCore>,
-            stream: S,
-            emitted_initial: bool,
-            sub_rev: u64,
-            route_rev: u64,
-            act_rev: u64,
-            subs: SubscriptionOpsSnapshot,
-            routes: RouteOpsSnapshot,
-            activity: ActivitySnapshot,
-        }
-
-        let state = State {
-            core: Arc::clone(self),
-            stream: Box::pin(merged),
-            emitted_initial: false,
-            sub_rev: initial_sub.revision,
-            route_rev: initial_route.revision,
-            act_rev: initial_act.revision,
-            subs: initial_sub.view,
-            routes: initial_route.view,
-            activity: initial_act.view,
-        };
-
-        Box::pin(stream::unfold(state, |mut st| async move {
-            if !st.emitted_initial {
-                st.emitted_initial = true;
-                if st.core.is_closed() {
-                    return None;
-                }
-                let snap = PortableManagementSnapshot {
-                    node_id: st.core.node_id(),
-                    workspace_id: st.core.workspace_id.clone(),
-                    transport_kind: st.core.transport_kind,
-                    route_generation: st.core.route_generation.load(Ordering::Acquire),
-                    capabilities: st.core.capabilities(),
-                    subscriptions: st.subs.clone(),
-                    routes: st.routes.clone(),
-                    activity: st.activity.clone(),
-                    closed: st.core.is_closed(),
-                };
-                return Some((Ok(snap), st));
+        match self.observe_published_with_facts() {
+            Ok((initial, tail, _facts)) => {
+                let first = Ok(initial.snapshot);
+                let rest = tail.map(|item| item.map(|frame| frame.snapshot));
+                Box::pin(stream::once(async move { first }).chain(rest))
             }
-            loop {
-                let update = st.stream.next().await?;
-                let changed = match update {
-                    DomainUpdate::Sub(p) => {
-                        if p.revision > st.sub_rev
-                            || (p.revision == st.sub_rev && p.view != st.subs)
-                        {
-                            st.sub_rev = p.revision;
-                            st.subs = p.view;
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    DomainUpdate::Route(p) => {
-                        if p.revision > st.route_rev
-                            || (p.revision == st.route_rev && p.view != st.routes)
-                        {
-                            st.route_rev = p.revision;
-                            st.routes = p.view;
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    DomainUpdate::Act(p) => {
-                        if p.revision > st.act_rev
-                            || (p.revision == st.act_rev && p.view != st.activity)
-                        {
-                            st.act_rev = p.revision;
-                            st.activity = p.view;
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                };
-                if !changed {
-                    continue;
-                }
-                if st.core.is_closed() {
-                    return None;
-                }
-                let snap = PortableManagementSnapshot {
-                    node_id: st.core.node_id(),
-                    workspace_id: st.core.workspace_id.clone(),
-                    transport_kind: st.core.transport_kind,
-                    route_generation: st.core.route_generation.load(Ordering::Acquire),
-                    capabilities: st.core.capabilities(),
-                    subscriptions: st.subs.clone(),
-                    routes: st.routes.clone(),
-                    activity: st.activity.clone(),
-                    closed: st.core.is_closed(),
-                };
-                return Some((Ok(snap), st));
+            Err(_) => Box::pin(stream::empty()),
+        }
+    }
+
+    /// Export a sanitized R3 lifecycle proof recording monotonic sequence continuity,
+    /// zero eviction, cursor alignment, revocation generation, and terminal receipt
+    /// settlement WITHOUT ever faking `integrity_verified`.
+    ///
+    /// Safe to invoke both while open and after `close()` to verify terminal settlement.
+    pub fn export_sanitized_lifecycle_proof(&self) -> PortableManagementLifecycleProof {
+        let sub_meta = self.subscriptions.pending_meta();
+        let route_meta = self.routes.pending_meta();
+        let act_meta = self.activity.pending_meta();
+
+        let sub_unack = self.subscriptions.unacknowledged().len();
+        let route_unack = self.routes.unacknowledged().len();
+        let act_unack = self.activity.unacknowledged().len();
+
+        let count_unsettled = |snap: &PendingSnapshot| -> usize {
+            snap.entries
+                .iter()
+                .filter(|m| {
+                    matches!(
+                        m.status,
+                        rust_state::HostWorkStatus::Claimed
+                            | rust_state::HostWorkStatus::CancelRequested
+                    )
+                })
+                .count()
+        };
+        let sub_unsettled = count_unsettled(&sub_meta);
+        let route_unsettled = count_unsettled(&route_meta);
+        let act_unsettled = count_unsettled(&act_meta);
+
+        let st = self.pub_state.lock().unwrap_or_else(|e| e.into_inner());
+        let build_domain = |domain: &str,
+                            d: &DomainPubState,
+                            meta: &PendingSnapshot,
+                            unsettled: usize,
+                            unack: usize|
+         -> DomainLifecycleProof {
+            let zero_eviction = !d.eviction_detected;
+            let cursor_aligned = d.pending_revision == meta.revision && d.pending_cursor <= meta.cursor;
+            let terminal_receipts_settled = unsettled == 0 && unack == 0;
+            DomainLifecycleProof {
+                domain: domain.to_owned(),
+                recording_class: "r3_metadata_only".into(),
+                commit_count: d.commit_count,
+                last_sequence: d.sequence,
+                last_view_revision: d.view_revision,
+                last_pending_revision: d.pending_revision,
+                pending_cursor: meta.cursor,
+                sequence_monotonic: d.sequence_monotonic,
+                zero_eviction,
+                cursor_aligned,
+                unsettled_claimed_count: unsettled,
+                unacknowledged_receipt_count: unack,
+                terminal_receipts_settled,
             }
-        }))
+        };
+
+        let domains = vec![
+            build_domain("subscriptions", &st.sub, &sub_meta, sub_unsettled, sub_unack),
+            build_domain("routes", &st.route, &route_meta, route_unsettled, route_unack),
+            build_domain("activity", &st.act, &act_meta, act_unsettled, act_unack),
+        ];
+        let sequence_monotonic = domains.iter().all(|d| d.sequence_monotonic);
+        let zero_eviction = domains.iter().all(|d| d.zero_eviction);
+        let cursor_aligned = domains.iter().all(|d| d.cursor_aligned);
+        let terminal_receipts_settled = domains.iter().all(|d| d.terminal_receipts_settled)
+            && self.in_flight_settlements.load(Ordering::Acquire) == 0;
+
+        let revoked = self.auth.lock().unwrap_or_else(|e| e.into_inner()).revoked;
+        let node_id = self.node_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        PortableManagementLifecycleProof {
+            proof_kind: "r3_sanitized_lifecycle_proof".into(),
+            recording_policy: "metadata_only".into(),
+            replay_integrity_verified: false,
+            node_id,
+            workspace_id: self.workspace_id.clone(),
+            transport_kind: self.transport_kind,
+            revocation_generation: self.route_generation.load(Ordering::Acquire),
+            revoked,
+            closed: self.closed.load(Ordering::Acquire),
+            published_revision: st.revision,
+            combined_sequence: st.combined_sequence(),
+            combined_pending_revision: st.combined_pending_revision(),
+            event_cursor: st.facts.cursor(),
+            sequence_monotonic,
+            zero_eviction,
+            cursor_aligned,
+            terminal_receipts_settled,
+            domains,
+        }
+    }
+
+    pub fn export_sanitized_lifecycle_proof_json(&self) -> Result<String, UiError> {
+        serde_json::to_string(&self.export_sanitized_lifecycle_proof())
+            .map_err(|_| UiError::new(UiErrorCode::Internal, "management request failed"))
     }
 
     // ---- Intents with centralized capability enforcement ----
@@ -1523,6 +2241,11 @@ impl PortableManagementCore {
         if claimed.is_empty() {
             return Ok(claimed);
         }
+        let fresh_meta = self.subscriptions.pending_meta();
+        self.pub_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sync_pending(MgmtDomain::Subscriptions, &fresh_meta);
         let mut live = Vec::with_capacity(claimed.len());
         let mut expired = Vec::new();
         for item in claimed {
@@ -1570,31 +2293,51 @@ impl PortableManagementCore {
     }
 
     pub fn claim_route_work(&self) -> Result<Vec<ClaimedTask<RouteOpsWork>>, ClaimError> {
-        let guard = self.auth.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.revoked {
-            return Err(ClaimError::Unauthorized);
-        }
-        let can_manage = !self.closed.load(Ordering::Acquire) && guard.can_manage();
-        let token = if can_manage && self.route_authority.is_privileged() {
-            self.route_authority.privileged_token()
-        } else {
-            self.route_authority.token()
+        let claimed = {
+            let guard = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.revoked {
+                return Err(ClaimError::Unauthorized);
+            }
+            let can_manage = !self.closed.load(Ordering::Acquire) && guard.can_manage();
+            let token = if can_manage && self.route_authority.is_privileged() {
+                self.route_authority.privileged_token()
+            } else {
+                self.route_authority.token()
+            };
+            self.routes.claim_ready(&token)?
         };
-        self.routes.claim_ready(&token)
+        if !claimed.is_empty() {
+            let fresh_meta = self.routes.pending_meta();
+            self.pub_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sync_pending(MgmtDomain::Routes, &fresh_meta);
+        }
+        Ok(claimed)
     }
 
     pub fn claim_activity_work(&self) -> Result<Vec<ClaimedTask<ActivityWork>>, ClaimError> {
-        let guard = self.auth.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.revoked {
-            return Err(ClaimError::Unauthorized);
-        }
-        let can_manage = !self.closed.load(Ordering::Acquire) && guard.can_manage();
-        let token = if can_manage && self.activity_authority.is_privileged() {
-            self.activity_authority.privileged_token()
-        } else {
-            self.activity_authority.token()
+        let claimed = {
+            let guard = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.revoked {
+                return Err(ClaimError::Unauthorized);
+            }
+            let can_manage = !self.closed.load(Ordering::Acquire) && guard.can_manage();
+            let token = if can_manage && self.activity_authority.is_privileged() {
+                self.activity_authority.privileged_token()
+            } else {
+                self.activity_authority.token()
+            };
+            self.activity.claim_ready(&token)?
         };
-        self.activity.claim_ready(&token)
+        if !claimed.is_empty() {
+            let fresh_meta = self.activity.pending_meta();
+            self.pub_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sync_pending(MgmtDomain::Activity, &fresh_meta);
+        }
+        Ok(claimed)
     }
 
     pub async fn complete_subscription_work(
@@ -1652,24 +2395,51 @@ impl PortableManagementCore {
 
     pub fn acknowledge_cancelled_subscriptions(&self, tasks: &[TaskRef]) -> usize {
         let n = self.subscriptions.acknowledge_cancelled_batch(tasks);
+        if n > 0 {
+            let fresh_meta = self.subscriptions.pending_meta();
+            self.pub_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sync_pending(MgmtDomain::Subscriptions, &fresh_meta);
+        }
         self.settled_notify.notify_waiters();
         n
     }
 
     pub fn acknowledge_cancelled_routes(&self, tasks: &[TaskRef]) -> usize {
         let n = self.routes.acknowledge_cancelled_batch(tasks);
+        if n > 0 {
+            let fresh_meta = self.routes.pending_meta();
+            self.pub_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sync_pending(MgmtDomain::Routes, &fresh_meta);
+        }
         self.settled_notify.notify_waiters();
         n
     }
 
     pub fn acknowledge_cancelled_activity(&self, tasks: &[TaskRef]) -> usize {
         let n = self.activity.acknowledge_cancelled_batch(tasks);
+        if n > 0 {
+            let fresh_meta = self.activity.pending_meta();
+            self.pub_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sync_pending(MgmtDomain::Activity, &fresh_meta);
+        }
         self.settled_notify.notify_waiters();
         n
     }
 
     pub fn acknowledge_activity_batch(&self, tasks: &[TaskRef]) -> usize {
         let n = self.activity.acknowledge_batch(tasks);
+        if n > 0 {
+            self.pub_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bump_ack_pending();
+        }
         self.settled_notify.notify_waiters();
         n
     }
@@ -1716,6 +2486,13 @@ impl PortableManagementCore {
         let _ = self.subscriptions.begin_close();
         let _ = self.routes.begin_close();
         let _ = self.activity.begin_close();
+        let sub_meta = self.subscriptions.pending_meta();
+        let route_meta = self.routes.pending_meta();
+        let act_meta = self.activity.pending_meta();
+        let mut st = self.pub_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.sync_pending(MgmtDomain::Subscriptions, &sub_meta);
+        st.sync_pending(MgmtDomain::Routes, &route_meta);
+        st.sync_pending(MgmtDomain::Activity, &act_meta);
     }
 
     pub fn scoped_calls(&self) -> &ScopedCallHub<(), ()> {
@@ -1726,6 +2503,13 @@ impl PortableManagementCore {
     /// order and retire scoped calls strictly outside locks.
     pub async fn close(&self) -> BarrierReport {
         self.closed.store(true, Ordering::Release);
+        if let Some(handle) = &self.auth_handle {
+            handle.revoke();
+        }
+        self.pub_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_closed();
         self.bg_cancel.cancel();
         let bg_tasks =
             std::mem::take(&mut *self.bg_tasks.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1744,6 +2528,19 @@ impl PortableManagementCore {
         barrier.add_session(0, "routes", Arc::clone(&self.routes));
         barrier.add_session(1, "activity", Arc::clone(&self.activity));
         let report = barrier.drain().await;
+        // Align final pending cursor metadata for post-close sanitized lifecycle proof export.
+        let sub_meta = self.subscriptions.pending_meta();
+        let route_meta = self.routes.pending_meta();
+        let act_meta = self.activity.pending_meta();
+        {
+            let mut st = self.pub_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.sub.pending_revision = sub_meta.revision;
+            st.sub.pending_cursor = sub_meta.cursor;
+            st.route.pending_revision = route_meta.revision;
+            st.route.pending_cursor = route_meta.cursor;
+            st.act.pending_revision = act_meta.revision;
+            st.act.pending_cursor = act_meta.cursor;
+        }
         self.scoped_calls.retire();
         report
     }
