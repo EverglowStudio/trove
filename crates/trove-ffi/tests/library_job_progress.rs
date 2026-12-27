@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "library_job_progress/catalog_snapshot.rs"]
+mod catalog_snapshot;
+
 #[path = "library_job_progress/paired_media.rs"]
 mod paired_media;
 
