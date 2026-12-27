@@ -26,6 +26,9 @@ use tokio::{
 use trove_ffi::*;
 use weft_core::CancellationToken;
 
+#[path = "media_contention/local.rs"]
+mod local;
+
 const BUNDLE: &str = r#"
 export function catalog() {
     const items = ["a","b"].map(key=>({key,title:key,stream:"/play/"+key}));
