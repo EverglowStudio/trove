@@ -365,6 +365,45 @@ class ElectronBindingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             electron_bindings.build_command(generator, self.target, profile="custom")
 
+    def smoke_build(self, target):
+        smoke = load_electron_bindings(smoke=True)
+        package = self.target / "bindings/ui-smoke-electron"
+        with (
+            patch.multiple(smoke, ROOT=self.root, MANIFEST=self.manifest, PACKAGE=package,
+                           RECEIPT=self.root / ".artifacts/ui-smoke-electron/bindings.json"),
+            patch.dict(os.environ, CARGO_BUILD_BUILD_DIR=str(self.target)),
+            patch.object(apple_sources, "binary_artifact", return_value=self.root / "weft-bindgen") as generator,
+            patch.object(smoke, "run_build") as run,
+            patch.object(smoke, "build_plan", return_value={"host_metadata": self.raw_metadata}),
+            patch.object(smoke, "artifacts", return_value={}),
+            patch.object(sys, "stdout", io.StringIO()),
+        ):
+            override = [] if target == self.target else ["--target-dir", str(target)]
+            smoke.build(smoke.parse_args(["build", "--offline", *override]))
+        directory = target / "binding-cache/generator" / PLATFORM_REV
+        self.assertEqual(generator.call_args.args[3:], ("--target-dir", str(directory)))
+        self.assertEqual(generator.call_args.args[2]["CARGO_BUILD_BUILD_DIR"], str(directory))
+        return run.call_args.args
+
+    def test_smoke_host_and_napi_follow_separate_targets(self):
+        for target in (self.target, self.root / "custom"):
+            with self.subTest(target=target):
+                if target != self.target:
+                    (target / "binding-cache/ui-smoke/debug/examples").mkdir(parents=True)
+                argv, _, env = self.smoke_build(target)
+                self.assertEqual(env["WEFT_CARGO_CONSUMER_TARGET"], str(self.target / "bindings"))
+                self.assertEqual(env["CARGO_TARGET_DIR"], str(target / "binding-cache/ui-smoke"))
+                self.assertEqual(argv[argv.index("--napi-target-dir") + 1], str(target / "binding-cache/trove-electron"))
+                # Pinned UniFFI overrides only CARGO_TARGET_DIR when spawning the N-API build.
+                self.assertNotIn("CARGO_BUILD_BUILD_DIR", env)
+
+    def test_smoke_rejects_redirected_host(self):
+        host = self.target / "binding-cache/ui-smoke"
+        host.parent.mkdir(parents=True)
+        host.symlink_to(self.platform)
+        with self.assertRaisesRegex(RuntimeError, "outside"):
+            self.smoke_build(self.target)
+
     def test_parse_args_and_profile_resolution(self):
         args_before = electron_bindings.parse_args(["--offline", "build", "--release"])
         self.assertTrue(args_before.offline)
@@ -614,6 +653,7 @@ class ElectronBindingsTests(unittest.TestCase):
 
         def fake_run_build(argv: list[str], evidence: Path, env: dict[str, str]) -> None:
             captured_argv.extend(argv)
+            self.assertEqual(env["CARGO_TARGET_DIR"], str(self.target))
             self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
             self.assertEqual(env["WEFT_CARGO_CONSUMER_TARGET"], str(self.package.parent))
             populate_generated_package(self.package)

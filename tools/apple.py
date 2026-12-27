@@ -284,7 +284,13 @@ def bindings(args, evidence: Path, env: dict) -> None:
                            "--managed-layout", "--package-dir", staged_bindings, "--no-format", "--crate", "trove_ffi"]
                 for apple_target in targets:
                     command += ["--apple-target", apple_target]
-                run(command, evidence, "bindings", env=env)
+                build_env = env
+                if SMOKE:
+                    host = Path(target) / "binding-cache/ui-smoke"
+                    if owned_target(host / "debug") != host / "debug":
+                        raise RuntimeError("Redirected UI smoke host directory")
+                    build_env = dict(env, CARGO_TARGET_DIR=str(host), CARGO_BUILD_BUILD_DIR=str(host))
+                run(command, evidence, "bindings", env=build_env)
                 artifacts = check_package(staged_package, targets)
             after = sources(args.offline)
             write(evidence / "sources-after.json", after)

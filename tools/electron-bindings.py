@@ -549,6 +549,13 @@ def build(args: argparse.Namespace) -> None:
                 if directory.is_dir():
                     for rel, sha in dir_hashes_excluding_target(directory).items():
                         pre_build_files[f"{top}/{rel}"] = sha
+            if SMOKE:
+                host = target / "binding-cache/ui-smoke"
+                if owned_target(host / profile) != host / profile:
+                    raise RuntimeError("Redirected UI smoke host directory")
+                env["CARGO_TARGET_DIR"] = str(host)
+                # UniFFI changes only CARGO_TARGET_DIR for N-API. Let build-dir follow each target.
+                env.pop("CARGO_BUILD_BUILD_DIR", None)
             run_build(command, evidence, env)
             plan = build_plan(profile, args.offline, command)
             generated = artifacts(origin, args.offline, plan)

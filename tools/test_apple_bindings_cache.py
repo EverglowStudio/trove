@@ -206,7 +206,11 @@ class AppleBindingsCacheTests(unittest.TestCase):
 
         def fake_run(argv, ev, name, *, env, cwd=root):
             self.assertEqual(name, "bindings")
-            self.assertEqual(env["CARGO_TARGET_DIR"], facts["cargo_target_directory"])
+            target = Path(facts["cargo_target_directory"])
+            if apple.SMOKE:
+                target /= "binding-cache/ui-smoke"
+                self.assertEqual(env.get("CARGO_BUILD_BUILD_DIR"), str(target))
+            self.assertEqual(env["CARGO_TARGET_DIR"], str(target))
             self.assertEqual(env["WEFT_CARGO_CONSUMER_ROOT"], str(root))
             self.assertEqual(env["WEFT_CARGO_CONSUMER_TARGET"], facts["cargo_target_directory"])
             if build_counter is not None:
@@ -235,8 +239,7 @@ class AppleBindingsCacheTests(unittest.TestCase):
             patch.object(apple, "sources", return_value=facts),
             patch.object(apple, "native_dependencies", side_effect=[{"sha256": native_sha},
                                                                   {"sha256": verified_sha or native_sha}]) as native,
-            patch.object(apple, "owned_target", side_effect=lambda v: Path(v).resolve()),
-            patch.object(apple, "build_generator", return_value=self.gen_bin) as mock_gen,
+            patch.object(apple_sources, "binary_artifact", return_value=self.gen_bin) as mock_gen,
             patch.object(apple, "run", side_effect=fake_run),
             patch.object(apple_sources, "output", side_effect=_fake_vtool),
             patch.object(apple, "output", side_effect=_fake_vtool),
@@ -244,9 +247,32 @@ class AppleBindingsCacheTests(unittest.TestCase):
             patch.object(sys, "stderr", io.StringIO()) as stderr,
         ):
             apple.bindings(args, evidence, env)
+            self.assertEqual(native.call_args.args[2]["CARGO_TARGET_DIR"], facts["cargo_target_directory"])
+            if mock_gen.called:
+                directory = (Path(facts["cargo_target_directory"]) / "binding-cache/generator"
+                             / facts["platform"]["revision"])
+                self.assertEqual(mock_gen.call_args.args[3:], ("--target-dir", str(directory)))
+                self.assertEqual(mock_gen.call_args.args[2]["CARGO_BUILD_BUILD_DIR"], str(directory))
             self.assertEqual([c.args[4] if len(c.args) > 4 else "verify" for c in native.call_args_list],
                              ["prepare", "verify"])
         return json.loads(report.read_text()), evidence, mock_gen.call_count, stderr.getvalue()
+
+    def test_smoke_host_before_and_after_cli(self):
+        for cli_first in (False, True):
+            with self.subTest(cli_first=cli_first), patch.object(apple, "SMOKE", True):
+                root, facts = self._make_worktree(str(cli_first), revision="a" * 40)
+                if cli_first:
+                    (root / "target/binding-cache/ui-smoke/debug/examples").mkdir(parents=True)
+                self._run_bindings(root, facts, no_cache=True,
+                                   extra_env={"CARGO_BUILD_BUILD_DIR": str(root / "target")})
+
+    def test_smoke_rejects_redirected_host(self):
+        root, facts = self._make_worktree("redirect", revision="a" * 40)
+        host = root / "target/binding-cache/ui-smoke"
+        host.mkdir(parents=True)
+        (host / "debug").symlink_to(self.tmp)
+        with patch.object(apple, "SMOKE", True), self.assertRaisesRegex(RuntimeError, "outside"):
+            self._run_bindings(root, facts, no_cache=True)
 
     def test_smoke_uses_debug_and_checks_profile_inputs_separately(self):
         root, facts = self._make_worktree("smoke", revision="a" * 40)
