@@ -1474,6 +1474,27 @@ message MediaFeedAdminReceipt {
   string subscription = 2;
   string origin = 3;
   string scope = 4;
+  // Local admin only. No paths, URLs or executable download tickets.
+  MediaDirectoryIndex directory_index = 5;
+  string directory_source_id = 6;
+}
+message MediaDirectoryIndex {
+  int64 indexed_at_ms = 1;
+  int64 matched_at_ms = 2;
+  uint32 scanned = 3;
+  repeated MediaDirectoryHit hits = 4;
+}
+message MediaDirectoryHit {
+  uint32 season = 1;
+  uint32 number = 2;
+  string edition = 3;
+  string source_id = 4;
+  string kind = 5; // episode, special, upper, lower
+  uint32 original_number = 6;
+  uint32 release_order = 7;
+  uint64 start_ms = 8;
+  uint64 end_ms = 9; // Exclusive. Zero denotes the rest of the media.
+  bool manual = 10;
 }
 
 message ListMediaImportsRequest { string workspace_id = 1; }

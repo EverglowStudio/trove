@@ -1090,3 +1090,6 @@ async fn media_feed_admin_is_local_explicit_and_calendar_only() {
     );
     assert!(h.finish().await.is_none());
 }
+
+#[path = "media_directory.rs"]
+mod media_directory;

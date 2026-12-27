@@ -52,15 +52,9 @@ impl TryFrom<api::MediaImport> for Choice {
             "failed" => NasImportPhase::Failed,
             _ => return Err(LibraryError::Integrity),
         };
-        let edition = row.edition.as_str();
-        let version = edition.strip_prefix('v').is_some_and(|v| {
-            !v.starts_with('0')
-                && v.bytes().all(|b| b.is_ascii_digit())
-                && matches!(v.parse::<u8>(), Ok(2..=99))
-        });
         if !(1..=999).contains(&row.season)
             || !(1..=99_999).contains(&row.number)
-            || (edition != "original" && !version)
+            || !trove_management::media_schedule::valid_edition(&row.edition)
             || [&row.subscription, &row.ticket, &row.title]
                 .into_iter()
                 .any(|s| s.trim().is_empty() || s.len() > 1024 || s.chars().any(char::is_control))

@@ -248,13 +248,16 @@ async fn manual_submission(interrupted: bool) {
     std::fs::rename(path.with_extension("held"), path).unwrap();
     let expected = &ticket;
     let cancel = &stop;
-    let run = LocalRss::run_nas(store, "media", cancel, |subscription, request| async move {
-        assert_eq!(request.as_ref(), Some(expected));
+    let run = MediaSchedule::run_nas(store, "media", cancel, |subscription, request| async move {
+        let NasRefresh::Import(request) = request else {
+            panic!("expected a manual import")
+        };
+        assert_eq!(&request, expected);
         let driver = MediaSchedule::open(store, "media", &subscription)
             .await
             .unwrap();
         let report = Box::pin(driver.refresh_requested_rss(
-            request.unwrap(),
+            request,
             root.into(),
             VideoProbe::Portable,
             cancel,

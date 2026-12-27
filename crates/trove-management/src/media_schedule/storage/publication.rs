@@ -73,6 +73,9 @@ impl MediaSchedule {
         item: &SubscriptionItem,
     ) -> Result<()> {
         self.local_executor(item)?;
+        if item.subscription.source_provider == super::directory::SOURCE {
+            return Err(Error::Disabled);
+        }
         if source == super::rss::SOURCE {
             super::rss::authorized(self, state, item)?;
             if let Some(ticket) = &self.import_ticket {

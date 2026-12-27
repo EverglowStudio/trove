@@ -367,7 +367,7 @@ impl RollingMedia {
                 "rolling NAS media requires the exclusive active writer",
             ));
         }
-        // LocalRss::run_nas scans durable pending tickets before due feeds.
+        // MediaSchedule::run_nas checks durable tickets before feeds and collections.
         // Each refresh reconciles publication by command ID before new I/O.
         let (driver, lifetime) = super::launch_media(
             management,

@@ -99,6 +99,7 @@ pub struct ManagementStore {
     // compare their original input before consulting today's deployment.
     pub(crate) plugin_defaults: std::sync::Arc<tokio::sync::RwLock<Option<ExecutionDefaults>>>,
     pub(crate) active_holds: provider_calls::ActiveHolds,
+    pub(crate) directory_reads: crate::media_schedule::DirectoryReads,
     pub(crate) subscription_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) paid_sync_commands: std::sync::Arc<
         std::sync::Mutex<
@@ -238,6 +239,7 @@ impl ManagementStore {
             pull_receiver: Default::default(),
             plugin_defaults: Default::default(),
             active_holds: Default::default(),
+            directory_reads: Default::default(),
             subscription_gate: Default::default(),
             paid_sync_commands: Default::default(),
             operations: None,
@@ -309,6 +311,7 @@ impl ManagementStore {
             pull_receiver: Default::default(),
             plugin_defaults: Default::default(),
             active_holds: Default::default(),
+            directory_reads: Default::default(),
             subscription_gate: Default::default(),
             paid_sync_commands: Default::default(),
             operations: None,
@@ -358,6 +361,7 @@ impl ManagementStore {
             pull_receiver: Default::default(),
             plugin_defaults: Default::default(),
             active_holds: Default::default(),
+            directory_reads: Default::default(),
             subscription_gate: Default::default(),
             operations: None,
             schedule_changed: Default::default(),

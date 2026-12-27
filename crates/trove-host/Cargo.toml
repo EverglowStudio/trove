@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-nas = ["postgres", "dep:axum"]
+nas = ["postgres", "dep:axum", "dep:trove-media-library"]
 postgres = ["trove-management/postgres", "weft-ingest/postgres", "weft-route/postgres", "weft-account-private/postgres"]
 
 [[bin]]
@@ -63,6 +63,7 @@ blake3 = "1"
 tempfile = "3"
 async-stream = "0.3"
 trove-management = { path = "../trove-management" }
+trove-media-library = { path = "../trove-media-library", optional = true }
 trove-browser-helper = { path = "../../browser-helper/receiver" }
 weft-file-host.workspace = true
 weft-host-logging.workspace = true

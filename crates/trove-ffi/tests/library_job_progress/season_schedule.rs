@@ -53,8 +53,11 @@ async fn three_current_series_and_one_booking_survive_restart() {
         }
         let mut polled = BTreeSet::new();
         let stop = CancellationToken::new();
-        let poll = LocalRss::run_nas(&store, WORKSPACE, &stop, |id, request| {
-            assert!(request.is_none() && polled.insert(id.clone()));
+        let poll = MediaSchedule::run_nas(&store, WORKSPACE, &stop, |id, request| {
+            assert!(
+                matches!(request, trove_management::media_schedule::NasRefresh::Feed)
+                    && polled.insert(id.clone())
+            );
             let last = polled.len() == origins.len();
             let (listener, name) = &origins[&id];
             let (store, stop, bytes, probe, stage) = (&store, &stop, &bytes, &probe, stage.path());

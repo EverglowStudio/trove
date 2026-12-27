@@ -17,6 +17,9 @@ use trove_host::nas_rollout::Command as Rollout;
 use trove_management::{api, rpc};
 use weft_core::{ErrorCode, client::Client};
 
+#[path = "test_directory_handoff.rs"]
+pub(super) mod directory;
+
 const ADMIN: &str = "rolling-media-management-test-0123456789abcdef";
 
 fn tool(name: &str) -> PathBuf {
@@ -271,7 +274,7 @@ pub async fn publish_after_handoff() {
     handoff(Some(&data)).await;
 }
 
-async fn handoff(episode: Option<&[u8]>) {
+async fn environment() -> IsolatedEnv {
     let video = json!({
         "worker_executable": tool("WEFT_M12_DERIVE_EXECUTABLE"),
         "ffmpeg": tool("WEFT_M10_FFMPEG"),
@@ -293,6 +296,11 @@ async fn handoff(episode: Option<&[u8]>) {
         0o600,
     );
 
+    env
+}
+
+async fn handoff(episode: Option<&[u8]>) {
+    let env = environment().await;
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let blue = spawn(&env, "blue", false).await;
     let initial = env.host_status("blue").await;

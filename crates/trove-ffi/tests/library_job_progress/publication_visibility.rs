@@ -188,8 +188,11 @@ async fn measure_discovery(feed_delay: Duration) {
     };
     let mut calls = 0;
     let start = Instant::now();
-    let driver = LocalRss::run_nas(store, WORKSPACE, &stop, |_, ticket| {
-        assert!(ticket.is_none());
+    let driver = MediaSchedule::run_nas(store, WORKSPACE, &stop, |_, ticket| {
+        assert!(matches!(
+            ticket,
+            trove_management::media_schedule::NasRefresh::Feed
+        ));
         calls += 1;
         let number = calls;
         let feed = &feed;

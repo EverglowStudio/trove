@@ -1,4 +1,4 @@
-//! Lifetime of the local RSS driver on the active NAS owner.
+//! One active NAS owner for feed imports and approved directory scans.
 use std::{
     path::PathBuf,
     sync::{Arc, OnceLock},
@@ -6,7 +6,7 @@ use std::{
 use tracing::instrument::WithSubscriber;
 use trove_management::{
     Error, Management, Result,
-    media_schedule::{LocalRss, MediaSchedule},
+    media_schedule::{DirectoryFile, LocalDirectory, MediaSchedule, NasRefresh, RefreshReport},
 };
 use weft_core::{CancellationToken, task::Owned};
 
@@ -28,13 +28,13 @@ struct Driver {
 impl Driver {
     fn record(&self, error: Error) {
         let diagnostic = error.diagnostic();
-        tracing::warn!(target: "trove::nas", operation = "refresh_rss",
+        tracing::warn!(target: "trove::nas", operation = "refresh_media",
             kind = %diagnostic.primary, cleanup = %diagnostic.cleanup,
             "automatic media refresh failed");
         let _ = self.first_failure.set(error);
     }
 
-    async fn refresh(&self, id: String, ticket: Option<String>) {
+    async fn refresh(&self, id: String, task: NasRefresh) {
         let Ok(_work) = self.management.admit_work() else {
             // Draining or paused. Leave the deadline available for a later round.
             return;
@@ -46,19 +46,32 @@ impl Driver {
                 .map_err(|error| Error::Catalog(error.into()))?;
             let schedule =
                 MediaSchedule::open(&self.management.store, &self.workspace, &id).await?;
-            if let Some(ticket) = ticket {
-                schedule
-                    .refresh_requested_rss(
-                        ticket,
-                        self.staging.clone(),
-                        self.probe.clone(),
-                        &self.stop,
-                    )
-                    .await
-            } else {
-                schedule
-                    .refresh_due_rss(self.staging.clone(), self.probe.clone(), &self.stop)
-                    .await
+            match task {
+                NasRefresh::Import(ticket) => {
+                    schedule
+                        .refresh_requested_rss(
+                            ticket,
+                            self.staging.clone(),
+                            self.probe.clone(),
+                            &self.stop,
+                        )
+                        .await
+                }
+                NasRefresh::Feed => {
+                    schedule
+                        .refresh_due_rss(self.staging.clone(), self.probe.clone(), &self.stop)
+                        .await
+                }
+                NasRefresh::Directory => {
+                    let index = schedule
+                        .refresh_due_directory(&self.stop, list_collection)
+                        .await?;
+                    Ok(RefreshReport {
+                        discovered: index.scanned as usize,
+                        unmatched: index.unmatched_files(),
+                        ..Default::default()
+                    })
+                }
             }
         }
         .await;
@@ -78,11 +91,11 @@ impl Driver {
 
     async fn run(self) -> Result<()> {
         let epoch = self.management.owner_epoch_token();
-        let run = LocalRss::run_nas(
+        let run = MediaSchedule::run_nas(
             &self.management.store,
             &self.workspace,
             &self.stop,
-            |id, ticket| self.refresh(id, ticket),
+            |id, task| self.refresh(id, task),
         );
         tokio::pin!(run);
         tokio::select! {
@@ -146,4 +159,47 @@ impl Drop for NasMedia {
     fn drop(&mut self) {
         self.done.shutdown();
     }
+}
+
+// The admin grant is restricted to one depth-one listing. Reuse the same
+// transport, redirect checks and path validation as the mobile browser.
+async fn list_collection(
+    scope: LocalDirectory,
+    cancel: CancellationToken,
+) -> Result<Vec<DirectoryFile>> {
+    use trove_media_library::{Approval, Package};
+    let manifest = serde_json::json!({
+        "type":"webdav", "id":"directory", "version":"1", "base":scope.base
+    })
+    .to_string();
+    let package =
+        Package::parse(&manifest, None).map_err(|_| Error::Invalid("invalid directory source"))?;
+    let grant = Approval {
+        digest: package.preview().digest.clone(),
+        instance: "directory".into(),
+        base: scope.base,
+        allow_local: scope.allow_local,
+        allow_post: false,
+        scraper_id: None,
+    };
+    let source = package.approve(grant).map_err(|_| Error::Disabled)?;
+    let result = tokio::select! {
+        biased;
+        _=cancel.cancelled()=>Err(Error::Closed),
+        entries=source.dav_list("")=>entries.map_err(|_|Error::Evidence("directory listing failed")),
+    };
+    // End the listing future before awaiting the source's exclusive drain.
+    source.disable().await;
+    Ok(result?
+        .into_iter()
+        .filter(|entry| !entry.is_dir)
+        .map(|entry| {
+            let validator = entry.listing_etag().map(str::to_owned);
+            DirectoryFile {
+                leaf: entry.path,
+                length: entry.size,
+                validator,
+            }
+        })
+        .collect())
 }

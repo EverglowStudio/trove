@@ -1,6 +1,16 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Canonical release labels emitted by the single-episode matcher.
+pub fn valid_edition(edition: &str) -> bool {
+    edition == "original"
+        || edition.strip_prefix('v').is_some_and(|v| {
+            !v.starts_with('0')
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && matches!(v.parse::<u8>(), Ok(2..=99))
+        })
+}
+
 /// A canonical season and installment after resolving aliases, parts and absolute numbering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct Episode {

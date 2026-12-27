@@ -9,6 +9,16 @@ mod tests;
 
 use crate::{Error, ManagementStore, Result, store};
 pub use policy::*;
+pub(crate) use storage::directory::{
+    Correction as DirectoryCorrection, DirectoryReads, Segment as DirectorySegment,
+};
+pub use storage::directory::{DirectoryFile, DirectoryHit, DirectoryIndex, LocalDirectory};
+
+pub enum NasRefresh {
+    Feed,
+    Import(String),
+    Directory,
+}
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[cfg(feature = "media-bt")]
@@ -342,6 +352,7 @@ impl Slot {
 #[serde(deny_unknown_fields)]
 struct State {
     rss: Option<storage::rss::Grant>,
+    directory: Option<storage::directory::Grant>,
     revision: u64,
     retired: Option<u64>,
     preferences: Option<Preferences>,

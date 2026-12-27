@@ -1,10 +1,54 @@
 use super::*;
-use crate::media_schedule::{LocalRss, MediaSchedule};
+use crate::media_schedule::{
+    DirectoryCorrection, DirectoryIndex, DirectorySegment, LocalDirectory, LocalRss, MediaSchedule,
+};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    PreviewDirectory {
+        workspace_id: String,
+        title: String,
+        url: String,
+        season: Option<u32>,
+        allow_local: bool,
+    },
+    ApproveDirectory {
+        workspace_id: String,
+        title: String,
+        url: String,
+        season: Option<u32>,
+        allow_local: bool,
+    },
+    EnableDirectory {
+        workspace_id: String,
+        subscription: String,
+    },
+    DisableDirectory {
+        workspace_id: String,
+        subscription: String,
+    },
+    InspectDirectory {
+        workspace_id: String,
+        subscription: String,
+        file: Option<String>,
+    },
+    MapDirectory {
+        workspace_id: String,
+        subscription: String,
+        file: String,
+        source_id: String,
+        original_number: u32,
+        release_order: u32,
+        segments: Vec<DirectorySegment>,
+    },
+    UnmapDirectory {
+        workspace_id: String,
+        subscription: String,
+        file: String,
+        source_id: String,
+    },
     Preview {
         workspace_id: String,
         title: String,
@@ -55,6 +99,122 @@ pub(super) async fn admin(
     let store = &management.store;
     let mut reply = MediaFeedAdminReceipt::default();
     match command {
+        Command::PreviewDirectory {
+            ref workspace_id,
+            ref title,
+            ref url,
+            season,
+            allow_local,
+        }
+        | Command::ApproveDirectory {
+            ref workspace_id,
+            ref title,
+            ref url,
+            season,
+            allow_local,
+        } => {
+            crate::store::text(workspace_id, 256)?;
+            reply.origin = LocalDirectory::preview(title, url, season, allow_local)?;
+            reply.scope = "directory_index_only".into();
+            if matches!(command, Command::ApproveDirectory { .. }) {
+                active()?;
+                reply.subscription = LocalDirectory::approve(
+                    store,
+                    workspace_id,
+                    title.clone(),
+                    url.clone(),
+                    season,
+                    allow_local,
+                )
+                .await?;
+                reply.action = "approve_directory".into();
+            } else {
+                reply.action = "preview_directory".into();
+            }
+        }
+        Command::EnableDirectory {
+            ref workspace_id,
+            ref subscription,
+        }
+        | Command::DisableDirectory {
+            ref workspace_id,
+            ref subscription,
+        } => {
+            let schedule = MediaSchedule::open(store, workspace_id, subscription).await?;
+            active()?;
+            let enabled = matches!(command, Command::EnableDirectory { .. });
+            schedule.set_directory_automatic(enabled).await?;
+            reply.subscription = subscription.clone();
+            reply.scope = "directory_index_only".into();
+            reply.action = if enabled {
+                "enable_directory"
+            } else {
+                "disable_directory"
+            }
+            .into();
+        }
+        Command::InspectDirectory {
+            workspace_id,
+            subscription,
+            file,
+        } => {
+            let schedule = MediaSchedule::open(store, &workspace_id, &subscription).await?;
+            active()?;
+            let (index, source) = schedule.inspect_directory(file.as_deref()).await?;
+            reply.subscription = subscription;
+            reply.scope = "directory_index_only".into();
+            reply.action = "inspect_directory".into();
+            if let Some(source) = source {
+                reply.directory_source_id = source;
+            }
+            if let Some(index) = index {
+                reply.directory_index = wire_directory(index).into();
+            }
+        }
+        Command::MapDirectory {
+            ref workspace_id,
+            ref subscription,
+            ref file,
+            ref source_id,
+            ..
+        }
+        | Command::UnmapDirectory {
+            ref workspace_id,
+            ref subscription,
+            ref file,
+            ref source_id,
+        } => {
+            let schedule = MediaSchedule::open(store, workspace_id, subscription).await?;
+            active()?;
+            let mapping = if let Command::MapDirectory {
+                original_number,
+                release_order,
+                segments,
+                ..
+            } = command
+            {
+                Some(DirectoryCorrection {
+                    source_id: source_id.clone(),
+                    original_number,
+                    release_order,
+                    segments,
+                })
+            } else {
+                None
+            };
+            reply.action = if mapping.is_some() {
+                "map_directory"
+            } else {
+                "unmap_directory"
+            }
+            .into();
+            let index = schedule
+                .edit_directory_mapping(file, source_id, mapping)
+                .await?;
+            reply.subscription = subscription.clone();
+            reply.scope = "directory_index_only".into();
+            reply.directory_index = wire_directory(index).into();
+        }
         Command::Preview {
             workspace_id,
             title,
@@ -119,6 +279,41 @@ pub(super) async fn admin(
     Ok(reply)
 }
 
+fn wire_directory(index: DirectoryIndex) -> MediaDirectoryIndex {
+    MediaDirectoryIndex {
+        indexed_at_ms: index.indexed_at_ms,
+        matched_at_ms: index.matched_at_ms,
+        scanned: index.scanned,
+        hits: index
+            .hits
+            .into_iter()
+            .map(|hit| {
+                let mut row = MediaDirectoryHit {
+                    season: hit.episode.season,
+                    number: hit.episode.number,
+                    edition: hit.edition,
+                    source_id: hit.source_id,
+                    kind: "episode".into(),
+                    ..Default::default()
+                };
+                if let Some(edit) = hit.annotation {
+                    row.manual = true;
+                    row.original_number = edit.original_number;
+                    row.release_order = edit.release_order;
+                    row.kind = edit.part.label().into();
+                    row.start_ms = edit.start_ms;
+                    row.end_ms = edit.end_ms.unwrap_or(0);
+                }
+                row
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod corrections;
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -157,3 +352,6 @@ mod tests {
         host.close().await;
     }
 }
+
+#[cfg(all(test, unix))]
+mod folders;

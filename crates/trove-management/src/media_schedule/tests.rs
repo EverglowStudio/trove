@@ -978,13 +978,16 @@ async fn verify_manual_import(
     let cancel = &stop;
     let expected_ticket = &ticket;
     let verifier = &probe;
-    let run = LocalRss::run_nas(store, "media", cancel, |subscription, request| async move {
-        assert_eq!(request.as_ref(), Some(expected_ticket));
+    let run = MediaSchedule::run_nas(store, "media", cancel, |subscription, request| async move {
+        let NasRefresh::Import(request) = request else {
+            panic!("expected a manual import")
+        };
+        assert_eq!(&request, expected_ticket);
         let schedule = MediaSchedule::open(store, "media", &subscription)
             .await
             .unwrap();
         let report = schedule
-            .refresh_requested_rss(request.unwrap(), root.into(), verifier.clone(), cancel)
+            .refresh_requested_rss(request, root.into(), verifier.clone(), cancel)
             .await
             .unwrap();
         assert_eq!(report.published.len(), 1);
@@ -1559,6 +1562,9 @@ async fn rss_episode_requests_recheck_consent_and_enclosure_before_transfer() {
 mod rss_receipt;
 #[cfg(feature = "media-bt")]
 mod torrent_load;
+
+mod directory;
+mod directory_revisions;
 
 mod editions;
 mod selection;

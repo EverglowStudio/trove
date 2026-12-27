@@ -27,6 +27,12 @@ struct File {
 }
 
 impl DavEntry {
+    /// A listing validator is only an index hint. Playback still checks the
+    /// original against its first response before accepting any bytes.
+    pub fn listing_etag(&self) -> Option<&str> {
+        self.file.as_ref()?.etag.as_deref()
+    }
+
     /// Access companion tracks for a file. Use DavEntry::open for playback
     /// so the original is checked against the listing's validators.
     pub fn episode(&self) -> Option<&super::Episode> {

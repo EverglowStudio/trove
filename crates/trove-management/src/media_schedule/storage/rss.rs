@@ -1,13 +1,13 @@
 //! A synced Catalog item alone never grants permission to contact a feed.
 //! Only the approving node stores the stable, credential-free endpoint.
 use super::{
-    MediaSchedule, State, SubscriptionItem,
+    MediaSchedule, State, SubscriptionItem, directory,
     http::{HttpFeed, safe_url},
     refresh::RefreshReport,
 };
 use crate::{
     Error, ManagementStore, Result,
-    media_schedule::{Episode, Preferences, Scope, id},
+    media_schedule::{Episode, NasRefresh, Preferences, Scope, id},
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -89,7 +89,7 @@ fn catalog(e: weft_core::ConnectError) -> Error {
     Error::Catalog(e.into())
 }
 
-fn endpoint(raw: &str) -> Result<Url> {
+pub(super) fn endpoint(raw: &str) -> Result<Url> {
     let invalid = Error::Invalid("expected a stable RSS endpoint");
     let url = Url::parse(raw).map_err(|_| invalid.clone())?;
     if raw.len() > 2048
@@ -232,31 +232,8 @@ impl LocalRss {
         let url = endpoint(&url)?.to_string();
         let mut prefs = Preferences::online_only();
         scope.apply(&mut prefs, &[])?;
-        let library = store.library(workspace)?;
-        library.catalog().initialize().await.map_err(catalog)?;
-        let draft = SubscriptionDraft {
-            kind: SubscriptionKind::Collection,
-            external_id: identity(&title, &url),
-            title,
-            source_provider: SOURCE.into(),
-            config: SubscriptionConfig {
-                enabled: true,
-                interval_secs: 3600,
-                manual_only: true,
-                filters: SubscriptionFilters::default(),
-                route_policy: SubscriptionRoute::Direct,
-                execution_node_id: store.node_id.clone(),
-                parent_item_id: None,
-                account_ref: None,
-                initial_window: None,
-            },
-        };
-        let created = library
-            .catalog()
-            .ensure_subscription(id(), draft.clone())
-            .await
-            .map_err(catalog)?;
-        let s = MediaSchedule::open(store, workspace, &created.item_id).await?;
+        let external_id = identity(&title, &url);
+        let (s, draft) = collection(store, workspace, SOURCE, title, external_id).await?;
         s.change(|state, item, _| {
             s.local_executor(item)?;
             if item.subscription != draft || state.retired == Some(item.revision) {
@@ -325,6 +302,61 @@ impl LocalRss {
         workspace: &str,
         mut visit: impl FnMut(&MediaSchedule, &State, &SubscriptionItem, &Grant, i64) -> Result<()>,
     ) -> Result<()> {
+        MediaSchedule::visit_local(store, workspace, SOURCE, |s, state, item, now| {
+            if let Ok(grant) = binding(state, item) {
+                visit(s, state, item, grant, now)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+pub(super) async fn collection(
+    store: &ManagementStore,
+    workspace: &str,
+    provider: &str,
+    title: String,
+    external_id: ExternalId,
+) -> Result<(MediaSchedule, SubscriptionDraft)> {
+    if cfg!(target_os = "tvos") {
+        return Err(Error::Disabled);
+    }
+    let library = store.library(workspace)?;
+    library.catalog().initialize().await.map_err(catalog)?;
+    let draft = SubscriptionDraft {
+        kind: SubscriptionKind::Collection,
+        external_id,
+        title,
+        source_provider: provider.into(),
+        config: SubscriptionConfig {
+            enabled: true,
+            interval_secs: 3600,
+            manual_only: true,
+            filters: SubscriptionFilters::default(),
+            route_policy: SubscriptionRoute::Direct,
+            execution_node_id: store.node_id.clone(),
+            parent_item_id: None,
+            account_ref: None,
+            initial_window: None,
+        },
+    };
+    let created = library
+        .catalog()
+        .ensure_subscription(id(), draft.clone())
+        .await
+        .map_err(catalog)?;
+    let s = MediaSchedule::open(store, workspace, &created.item_id).await?;
+    Ok((s, draft))
+}
+
+impl MediaSchedule {
+    pub(super) async fn visit_local(
+        store: &ManagementStore,
+        workspace: &str,
+        provider: &str,
+        mut visit: impl FnMut(&MediaSchedule, &State, &SubscriptionItem, i64) -> Result<()>,
+    ) -> Result<()> {
         let library = store.library(workspace)?;
         library.catalog().initialize().await.map_err(catalog)?;
         let mut after = String::new();
@@ -335,15 +367,13 @@ impl LocalRss {
                 .await
                 .map_err(catalog)?;
             for entry in page.entries {
-                if entry.subscription.source_provider != SOURCE {
+                if entry.subscription.source_provider != provider {
                     continue;
                 }
                 let s = MediaSchedule::open(store, workspace, &entry.item_id).await?;
                 s.change(|state, item, now| {
-                    if s.local_executor(item).is_ok()
-                        && let Ok(grant) = binding(state, item)
-                    {
-                        visit(&s, state, item, grant, now)?;
+                    if s.local_executor(item).is_ok() {
+                        visit(&s, state, item, now)?;
                     }
                     Ok(())
                 })
@@ -426,10 +456,12 @@ impl LocalRss {
         F: FnMut(String) -> Fut,
         Fut: Future<Output = ()>,
     {
-        Self::drive(store, workspace, stop, Some(wake), |id, _| refresh(id)).await
+        MediaSchedule::drive(store, workspace, stop, Some(wake), |id, _| refresh(id)).await
     }
+}
 
-    /// The exclusive NAS owner serializes explicit requests with automatic polls.
+impl MediaSchedule {
+    /// The exclusive NAS owner serializes explicit requests, feeds and directory scans.
     pub async fn run_nas<F, Fut>(
         store: &ManagementStore,
         workspace: &str,
@@ -437,7 +469,7 @@ impl LocalRss {
         refresh: F,
     ) -> Result<()>
     where
-        F: FnMut(String, Option<String>) -> Fut,
+        F: FnMut(String, NasRefresh) -> Fut,
         Fut: Future<Output = ()>,
     {
         Self::drive(store, workspace, stop, None, refresh).await
@@ -451,7 +483,7 @@ impl LocalRss {
         mut refresh: F,
     ) -> Result<()>
     where
-        F: FnMut(String, Option<String>) -> Fut,
+        F: FnMut(String, NasRefresh) -> Fut,
         Fut: Future<Output = ()>,
     {
         if cfg!(target_os = "tvos") {
@@ -461,17 +493,18 @@ impl LocalRss {
             MediaSchedule::ensure_table(store).await?;
         }
         let mut next_scan = i64::MIN;
+        let mut next_directory = i64::MIN;
         while !stop.is_cancelled() {
             if foreground.is_none() {
-                for (subscription, ticket) in Self::pending_imports(store, workspace).await? {
+                for (subscription, ticket) in LocalRss::pending_imports(store, workspace).await? {
                     if stop.is_cancelled() {
                         return Ok(());
                     }
-                    refresh(subscription, Some(ticket)).await;
+                    refresh(subscription, NasRefresh::Import(ticket)).await;
                 }
             }
             if store.now_ms() >= next_scan {
-                let rows = Self::list(store, workspace).await?;
+                let rows = LocalRss::list(store, workspace).await?;
                 let mut deadline = store.now_ms().saturating_add(RSS_INTERVAL_MS);
                 for row in rows {
                     if stop.is_cancelled() {
@@ -485,7 +518,7 @@ impl LocalRss {
                     };
                     let now = store.now_ms();
                     if due <= now {
-                        refresh(row.id, None).await;
+                        refresh(row.id, NasRefresh::Feed).await;
                         deadline = deadline.min(now.saturating_add(RSS_INTERVAL_MS));
                     } else {
                         deadline = deadline.min(due)
@@ -493,7 +526,28 @@ impl LocalRss {
                 }
                 next_scan = deadline;
             }
-            let wait = next_scan
+            if foreground.is_none() && store.now_ms() >= next_directory {
+                next_directory = store.now_ms().saturating_add(directory::PERIOD_MS);
+                for (id, due) in directory::LocalDirectory::deadlines(store, workspace).await? {
+                    if stop.is_cancelled() {
+                        return Ok(());
+                    }
+                    let now = store.now_ms();
+                    if due <= now {
+                        refresh(id, NasRefresh::Directory).await;
+                        next_directory =
+                            next_directory.min(now.saturating_add(directory::RETRY_MS));
+                    } else {
+                        next_directory = next_directory.min(due);
+                    }
+                }
+            }
+            let deadline = if foreground.is_some() {
+                next_scan
+            } else {
+                next_scan.min(next_directory)
+            };
+            let wait = deadline
                 .saturating_sub(store.now_ms())
                 .clamp(1, RSS_INTERVAL_MS) as u64;
             if let Some(wake) = foreground {
@@ -506,6 +560,7 @@ impl LocalRss {
             } else {
                 tokio::select! {biased;
                     _=stop.cancelled()=>break,
+                    _=store.directory_reads.changed.notified()=>next_directory=i64::MIN,
                     _=tokio::time::sleep(Duration::from_millis(wait.min(10_000)))=>{},
                 }
             }

@@ -14,6 +14,9 @@ use trove_management::{
     media_schedule::{LocalRss, MediaSchedule, RssScope},
 };
 
+#[path = "media_runtime/directories.rs"]
+mod directories;
+
 const WORKSPACE: &str = "personal";
 const WAIT: Duration = Duration::from_secs(10);
 

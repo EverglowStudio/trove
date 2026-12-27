@@ -1,5 +1,6 @@
 #[cfg(feature = "media-bt")]
 pub(super) mod bt;
+pub(super) mod directory;
 pub(super) mod http;
 mod publication;
 pub(super) mod refresh;
@@ -154,7 +155,11 @@ impl MediaSchedule {
         let config = &item.subscription.config;
         if cfg!(target_os = "tvos")
             || !config.enabled
-            || config.manual_only != (item.subscription.source_provider == rss::SOURCE)
+            || config.manual_only
+                != matches!(
+                    item.subscription.source_provider.as_str(),
+                    rss::SOURCE | directory::SOURCE
+                )
             || config.execution_node_id != self.store.node_id
         {
             return Err(Error::Disabled);
@@ -198,7 +203,9 @@ impl MediaSchedule {
             }
             Ok(())
         })
-        .await
+        .await?;
+        self.store.directory_reads.drain(&self.subscription).await;
+        Ok(())
     }
 
     pub async fn preferences(&self) -> Result<Option<Preferences>> {
