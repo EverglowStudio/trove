@@ -250,10 +250,11 @@ impl Package {
             return Err(Error::Denied);
         }
         let cancel = CancellationToken::new();
-        let instance = grant.account_key(&self.id, credential.as_ref())?;
+        let receipt = grant.receipt(&self.preview, &credential)?;
         let http = Transport::new(&grant, &self.preview.domains, cancel.clone(), credential)?;
         Ok(Arc::new(Source {
-            instance,
+            approval: receipt.approval_digest()?,
+            instance: receipt.key,
             scraper_id: grant.scraper_id,
             package: self,
             http: Arc::new(http),

@@ -16,6 +16,7 @@ use weft_media::MediaPhase;
 pub(super) struct Tracks {
     pub subtitle: Option<Arc<Vec<u8>>>,
     pub overlay: Mutex<Overlay>,
+    selection: Mutex<()>,
 }
 
 // Keep only weak handles to live sources. An offline copy and a local
@@ -55,6 +56,7 @@ impl Tracks {
     pub(super) fn new(subtitle: Option<Arc<Vec<u8>>>, timeline: Timeline) -> Self {
         Self {
             subtitle,
+            selection: Mutex::new(()),
             overlay: Mutex::new(Overlay {
                 timeline,
                 owners: Default::default(),
@@ -208,13 +210,6 @@ fn closed(phase: MediaPhase) -> bool {
 }
 
 impl TroveOnlinePlayback {
-    fn comment_scope(&self) -> String {
-        super::Installations::comment_scope(
-            &self.progress.clip_id,
-            &self.media.inner.snapshot().source.identity,
-        )
-    }
-
     fn check_comments(&self) -> Result<(), LibraryError> {
         if closed(self.media.inner.snapshot().phase) {
             return Err(LibraryError::Closed);
@@ -353,7 +348,7 @@ impl TroveMediaBrowser {
         if sources.is_empty() {
             return Ok(0);
         }
-        let scope = playback.comment_scope();
+        let scope = playback.comment_scope.clone();
         let clip = playback.clip_id();
         let selected = match playback.entry.as_ref() {
             Entry::Catalog(e) => Some(e),
@@ -379,6 +374,7 @@ impl TroveMediaBrowser {
                                 store.remembered_comments(&source,scope).await.ok()
                             }=>choice?,
                         };
+                        let confirmed = previous.is_some();
                         let (key, offset) = match previous {
                             Some(confirmed) => confirmed,
                             None if catalog => {
@@ -390,7 +386,7 @@ impl TroveMediaBrowser {
                             return None;
                         }
                         let track = source.comments_until(clip, &key, stop).await.ok()?;
-                        Some((source, track, offset))
+                        Some((source, track, offset, confirmed))
                     }
                 };
                 let mut jobs = stream::iter(sources.into_values())
@@ -398,15 +394,30 @@ impl TroveMediaBrowser {
                     .buffer_unordered(3);
                 let mut added = 0;
                 while let Some(result) = jobs.next().await {
-                    let Some((source, track, offset)) = result else {
+                    let Some((source, track, offset, confirmed)) = result else {
                         continue;
                     };
+                    let _choice = tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => continue,
+                        choice = playback.tracks.selection.lock() => choice,
+                    };
                     let mut overlay = playback.tracks.overlay.lock().await;
-                    if !stop.is_cancelled()
-                        && playback.check_comments().is_ok()
-                        && source.is_active()
-                        && overlay.timeline.add_match(track, offset).unwrap_or(false)
+                    if stop.is_cancelled()
+                        || playback.check_comments().is_err()
+                        || !source.is_active()
                     {
+                        continue;
+                    }
+                    // A confirmed choice supersedes the downloaded snapshot,
+                    // but never a live edit made while this request was pending.
+                    let changed =
+                        if confirmed && !overlay.owners.contains_key(source.instance_key()) {
+                            overlay.timeline.set_track(track, offset).is_ok()
+                        } else {
+                            overlay.timeline.add_match(track, offset).unwrap_or(false)
+                        };
+                    if changed {
                         overlay.attach(&source);
                         added += 1;
                     }
@@ -531,15 +542,22 @@ impl TroveOnlinePlayback {
             .as_ref()
             .cloned()
             .ok_or(LibraryError::Closed)?;
-        let mut overlay = self.tracks.overlay.lock().await;
+        // Serialize additions, but never hold the overlay lock across the
+        // installation lane. An upgrade may be draining a transfer that must
+        // snapshot its sidecars before it can surrender the media lease.
+        let _choice = self.tracks.selection.lock().await;
         self.check_comments()?;
-        overlay
+        self.tracks
+            .overlay
+            .lock()
+            .await
             .timeline
             .check_replacement(&track)
             .map_err(|_| LibraryError::InvalidInput)?;
         store
-            .remember_comments(&source, &self.comment_scope(), &selected.key, offset)
+            .remember_comments(&source, &self.comment_scope, &selected.key, offset)
             .await?;
+        let mut overlay = self.tracks.overlay.lock().await;
         self.check_comments()?;
         selected.selection.active()?;
         overlay

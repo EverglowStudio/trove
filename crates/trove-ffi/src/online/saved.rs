@@ -275,6 +275,10 @@ impl TroveMediaBrowser {
             Ok(Arc::new(TroveOnlinePlayback {
                 authority: self.authority.clone(),
                 entry: entry.clone(),
+                comment_scope: super::Installations::comment_scope(
+                    &progress.clip_id,
+                    &local.media().inner.snapshot().source.identity,
+                ),
                 library: origin.clone(),
                 media: local.media(),
                 work: None,

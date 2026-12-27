@@ -92,6 +92,25 @@ pub(super) fn scope_key(
 }
 
 impl Approval {
+    pub(super) fn receipt(
+        &self,
+        info: &Preview,
+        credential: &Option<Credential>,
+    ) -> Result<Receipt> {
+        Ok(Receipt {
+            key: self.account_key(&info.id, credential.as_ref())?,
+            id: info.id.clone(),
+            version: info.version.clone(),
+            digest: self.digest.clone(),
+            instance: self.instance.clone(),
+            base: self.base.clone(),
+            allow_local: self.allow_local,
+            allow_post: self.allow_post,
+            scraper_id: self.scraper_id.clone(),
+            authentication: Authentication::of(credential),
+        })
+    }
+
     pub fn account_key(&self, id: &str, credential: Option<&Credential>) -> Result<String> {
         let url = url::Url::parse(&self.base).map_err(|_| Error::Invalid)?;
         Ok(scope_key(id, url.as_str(), &self.instance, credential))
@@ -488,20 +507,8 @@ impl Installations {
     ) -> Result<Installed> {
         let info = package.preview();
         let bytes = archive(&package)?;
-        let authentication = Authentication::of(&credential);
-        let key = grant.account_key(&info.id, credential.as_ref())?;
-        let receipt = Receipt {
-            key: key.clone(),
-            id: info.id.clone(),
-            version: info.version.clone(),
-            digest: grant.digest,
-            instance: grant.instance,
-            base: grant.base,
-            allow_local: grant.allow_local,
-            allow_post: grant.allow_post,
-            scraper_id: grant.scraper_id,
-            authentication,
-        };
+        let receipt = grant.receipt(info, &credential)?;
+        let key = receipt.key.clone();
         receipt.validate()?;
         let installed = receipt.bind(package, credential)?;
         let source = installed.source.clone();

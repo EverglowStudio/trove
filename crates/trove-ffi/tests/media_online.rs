@@ -200,7 +200,6 @@ async fn online_listing_selection_and_checkpoint() {
     assert_eq!(second.clip_id(), first.clip_id());
     assert_eq!(second.position_ms(), 4200);
     browser.disable(key).await.unwrap();
-    browser.disable(comment_key).await.unwrap();
     assert!(browser.snapshot().entries.is_empty());
     assert!(matches!(
         browser.play(listing.revision, 0, "tv".into()).await,
@@ -220,6 +219,15 @@ async fn online_listing_selection_and_checkpoint() {
     assert_eq!(saved.comment_count().await.unwrap(), 1);
     saved.filter_comments(vec![], false).await.unwrap();
     assert_eq!(saved.comment_count().await.unwrap(), 4);
+    let changed = browser
+        .comment_matches(comment_key.clone(), "Both".into(), saved.clone())
+        .await
+        .unwrap();
+    saved
+        .merge_comments(changed.items()[1].clone(), -1200)
+        .await
+        .unwrap();
+    assert_eq!(saved.comment_count().await.unwrap(), 3);
     assert!(saved.save(8, 11_990, true).await.unwrap());
     assert!(saved.media().close().await.unwrap().first_error.is_none());
     drop(saved);
@@ -227,6 +235,16 @@ async fn online_listing_selection_and_checkpoint() {
     assert!(browser.snapshot().entries.is_empty());
     browser.downloads().await.unwrap();
     assert_eq!(browser.snapshot().entries.len(), 1);
+    let again = browser
+        .play(browser.snapshot().revision, 0, "tablet".into())
+        .await
+        .unwrap();
+    assert_eq!(browser.restore_comments(again.clone()).await.unwrap(), 1);
+    again.filter_comments(vec![], false).await.unwrap();
+    assert_eq!(again.comment_count().await.unwrap(), 3);
+    assert_eq!(browser.restore_comments(again.clone()).await.unwrap(), 0);
+    assert!(again.media().close().await.unwrap().first_error.is_none());
+    browser.disable(comment_key).await.unwrap();
     let local = library.open_media_target(offline).await.unwrap();
     let session = local.media();
     let snapshot = session.snapshot();
@@ -556,5 +574,5 @@ async fn open_chapters_without_leaking_previous_selection() {
 #[path = "media_online/trials.rs"]
 mod trials;
 
-#[path = "media_online/comment_binding.rs"]
-mod comment_binding;
+#[path = "media_online/comment_race.rs"]
+mod comment_race;

@@ -727,13 +727,26 @@ impl TroveMediaBrowser {
     }
 
     pub async fn disable(&self, id: String) -> Result<(), LibraryError> {
+        // Revocation owns the entire transition, including live overlays
+        // and the browser snapshot, even if the observer goes away.
+        let owner = self.clone();
+        tokio::spawn(async move { owner.disable_source(id).await })
+            .await
+            .map_err(|_| LibraryError::Worker)?
+    }
+}
+
+impl TroveMediaBrowser {
+    async fn disable_source(&self, id: String) -> Result<(), LibraryError> {
+        let _admission = self.authority.enter().await?;
         if let Some(stop) = self.lock().trials.get(&id) {
             stop.cancel();
         }
         let guard = self.store().await?;
         let store = guard.as_ref().ok_or(LibraryError::Closed)?;
-        store.disable(&id).await?;
+        let result = store.disable(&id).await;
         self.prune_comments().await;
+        result?;
         let mut b = self.lock();
         b.begin()?;
         b.installed.remove(&id);
@@ -744,7 +757,10 @@ impl TroveMediaBrowser {
         b.publish(&self.tx);
         Ok(())
     }
+}
 
+#[cfg_attr(feature = "apple-bindings", uniffi::export)]
+impl TroveMediaBrowser {
     pub async fn browse(&self, id: String, title: String) -> Result<(), LibraryError> {
         self.list(id, title, String::new(), None).await
     }
@@ -897,6 +913,7 @@ impl TroveMediaBrowser {
                 Ok(Arc::new(TroveOnlinePlayback {
                     authority: owner.authority.clone(),
                     library: owner.library.clone(),
+                    comment_scope: opened.comment_scope(&binding.clip_id),
                     media: Arc::new(TroveMediaSession {
                         inner: opened.session,
                     }),
@@ -994,6 +1011,7 @@ impl TroveMediaBrowser {
 #[derive(Clone)]
 #[cfg_attr(feature = "apple-bindings", derive(uniffi::Object))]
 pub struct TroveOnlinePlayback {
+    comment_scope: String,
     authority: Arc<MediaAuthority>,
     entry: Arc<Entry>,
     library: Arc<TroveLibrary>,

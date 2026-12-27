@@ -158,6 +158,15 @@ impl Replay {
     }
 
     async fn install(&self, browser: &TroveMediaBrowser, instance: &str) -> String {
+        self.install_catalog(browser, instance, CATALOG).await
+    }
+
+    async fn install_catalog(
+        &self,
+        browser: &TroveMediaBrowser,
+        instance: &str,
+        catalog: &str,
+    ) -> String {
         let (preview, trial) = if instance == "dav" {
             let spec = json!({"id":"dav","version":"1","type":"webdav","base":self.base});
             (
@@ -166,7 +175,7 @@ impl Replay {
             )
         } else {
             let (id, script, caps, title) = if instance == "video" {
-                ("video", CATALOG, json!(["catalog"]), "")
+                ("video", catalog, json!(["catalog"]), "")
             } else {
                 (
                     "comments",
@@ -361,6 +370,23 @@ async fn verify(replay: &Replay, source: &str) {
     assert_eq!(replay.requests(), (searches, 5));
     close(original).await;
 
+    if source == "video" {
+        let recut = CATALOG.replace(
+            "key:\"e1\"",
+            "key:\"e1\",timelineKey:\"series:1:alternate\"",
+        );
+        assert_ne!(recut, CATALOG);
+        assert_eq!(
+            replay.install_catalog(&browser, source, &recut).await,
+            video
+        );
+        let edited = replay.open(&browser, &video, 1).await;
+        assert_eq!(browser.restore_comments(edited.clone()).await.unwrap(), 0);
+        assert_eq!(edited.comment_count().await.unwrap(), 1);
+        assert_eq!(replay.requests(), (searches, 5));
+        close(edited).await;
+        assert_eq!(replay.install(&browser, source).await, video);
+    }
     let current = replay.open(&browser, &video, 1).await;
     assert_eq!(browser.restore_comments(current.clone()).await.unwrap(), 1);
     assert_eq!(current.comment_count().await.unwrap(), 2);
@@ -369,7 +395,20 @@ async fn verify(replay: &Replay, source: &str) {
         .await
         .unwrap();
     let selected = stale.next_page().await.unwrap().items()[0].clone();
-    browser.disable(comments.clone()).await.unwrap();
+    // Drop only the outside observer after submitting the revocation.
+    {
+        let mut disabling = Box::pin(browser.disable(comments.clone()));
+        if let std::task::Poll::Ready(done) = futures::poll!(&mut disabling) {
+            done.unwrap();
+        }
+    }
+    timeout(Duration::from_secs(3), async {
+        while browser.snapshot().plugins.iter().any(|p| p.key == comments) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("revocation must outlive its observer");
     assert_eq!(current.comment_count().await.unwrap(), 1);
     assert_eq!(browser.restore_comments(current.clone()).await.unwrap(), 0);
     assert_eq!(replay.requests(), (searches + 2, 6));

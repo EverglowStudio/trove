@@ -141,11 +141,23 @@ pub struct Page {
 }
 
 pub struct Opened {
+    comment_revision: blake3::Hash,
     pub session: Arc<MediaSession>,
     pub source: trove_core::library::media::MediaSource,
 }
 
 impl Opened {
+    /// A strong ETag is scoped to its resource. Keep the address and the
+    /// playback grant out of item state, receipts and third-party calls.
+    pub fn comment_scope(&self, clip: &str) -> String {
+        let identity = &self.session.snapshot().source.identity;
+        let scope = installation::Installations::comment_scope(clip, identity);
+        let mut digest = blake3::Hasher::new();
+        digest.update(scope.as_bytes());
+        digest.update(self.comment_revision.as_bytes());
+        digest.finalize().to_hex().to_string()
+    }
+
     /// Call only on an explicit library action. Merely browsing never writes Items.
     pub async fn register(
         &self,
@@ -269,6 +281,16 @@ impl Episode {
             }
         };
         let source_id = format!("{}:{}", plugin.instance, self.key);
+        let mut evidence = blake3::Hasher::new();
+        for field in [
+            plugin.approval.as_str(),
+            self.timeline_key.as_deref().unwrap_or_default(),
+            url.as_str(),
+        ] {
+            evidence.update(&(field.len() as u64).to_le_bytes());
+            evidence.update(field.as_bytes());
+        }
+        let comment_revision = evidence.finalize();
         let session = plugin.http.media(url, &source_id, download).await?;
         let SourceIdentity::Versioned { version, .. } = session.snapshot().source.identity else {
             return Err(Error::Unversioned);
@@ -289,12 +311,17 @@ impl Episode {
         let mut live = plugin.sessions.lock().await;
         live.retain(|s| s.strong_count() > 0);
         live.push(Arc::downgrade(&session));
-        Ok(Opened { session, source })
+        Ok(Opened {
+            session,
+            source,
+            comment_revision,
+        })
     }
 }
 
 pub struct Source {
     instance: String,
+    approval: String,
     scraper_id: Option<String>,
     package: Package,
     http: Arc<Transport>,
