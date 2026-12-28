@@ -1236,7 +1236,7 @@ fn json_error_response(
 }
 
 #[cfg(test)]
-mod tests {
+nas_unit_tests! {
     use super::*;
     use http_body_util::BodyExt as _;
 

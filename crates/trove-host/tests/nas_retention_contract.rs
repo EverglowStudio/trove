@@ -1,30 +1,14 @@
 #![cfg(all(unix, feature = "nas"))]
 //! The actual NAS modules, original Management joins and an explicit fresh PG fixture.
-#[path = "../src/bin/trove-nas/config.rs"]
-mod config;
-#[path = "../src/bin/host_support/mod.rs"]
-mod host_support;
-#[path = "../src/bin/trove-nas/layout.rs"]
-mod layout;
+include!("nas/host.rs");
+
 #[path = "host_support/mod.rs"]
 #[allow(dead_code)]
 mod nas_fixture;
-#[path = "../src/bin/trove-nas-mount/pair.rs"]
-mod pair;
 #[allow(dead_code)]
 mod placement_support;
-#[path = "../src/bin/trove-nas/retention.rs"]
-mod retention;
 #[allow(dead_code)]
 mod retention_support;
-#[path = "../src/bin/trove-nas/runtime.rs"]
-mod runtime;
-#[path = "../src/bin/trove-nas/schema.rs"]
-mod schema;
-#[path = "../src/bin/trove-nas/transport.rs"]
-mod transport;
-#[path = "../src/bin/writeback/mod.rs"]
-pub mod writeback;
 
 use connectrpc::{RequestContext, client::CallOptions};
 use placement_support::{Harness, WAIT};

@@ -1,4 +1,19 @@
 #![forbid(unsafe_code)]
+
+// The integration crates reuse these modules but run their own contracts.
+#[cfg(all(unix, test))]
+macro_rules! nas_unit_tests {
+    ($name:ident, $file:literal) => {
+        #[path = $file]
+        mod $name;
+    };
+    ($($item:item)*) => {
+        mod tests {
+            $($item)*
+        }
+    };
+}
+
 #[cfg(unix)]
 mod config;
 #[cfg(unix)]

@@ -1,43 +1,27 @@
 #![cfg(all(unix, feature = "nas"))]
 //! Real PG/CAS, local-import provider process, Management UDS, TLS/metadata synchronization, SQLite and fixed-version read cache contract.
 //! Explicitly scheduled by the central runner; never silently skip missing inputs.
+include!("nas/host.rs");
+
 #[path = "host_support/catalog_search.rs"]
 mod catalog_search;
-#[path = "../src/bin/trove-nas/config.rs"]
-mod config;
 #[cfg(target_os = "macos")]
 #[path = "host_support/date_history.rs"]
 mod date_history;
-#[path = "../src/bin/host_support/mod.rs"]
-mod host_support;
-#[path = "../src/bin/trove-nas/layout.rs"]
-mod layout;
 #[cfg(target_os = "macos")]
 #[path = "host_support/mount_sync.rs"]
 mod mount_sync;
 #[cfg(target_os = "macos")]
 #[path = "host_support/mount_trash.rs"]
 mod mount_trash;
-#[path = "../src/bin/trove-nas-mount/pair.rs"]
-mod pair;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
 #[path = "../src/cli/remote_read.rs"]
 mod remote_read;
-#[path = "../src/bin/trove-nas/retention.rs"]
-mod retention;
 #[path = "nas/rollout.rs"]
 mod rollout;
-#[path = "../src/bin/trove-nas/runtime.rs"]
-mod runtime;
-#[path = "../src/bin/trove-nas/schema.rs"]
-mod schema;
 #[path = "host_support/mod.rs"]
 mod support;
-#[path = "../src/bin/trove-nas/transport.rs"]
-mod transport;
-#[path = "../src/bin/writeback/mod.rs"]
-pub mod writeback;
 
 pub use runtime::NasHost;
 

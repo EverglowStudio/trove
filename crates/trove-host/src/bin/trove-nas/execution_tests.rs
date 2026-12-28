@@ -851,6 +851,16 @@ async fn media_requires_trusted_tools_and_drains_before_the_owner() {
         // Dropping the first close observer must leave the real join running.
         assert!(host.close().now_or_never().is_none());
         host.wait_stopped().await.unwrap();
+        let platform = host.services.platform.as_ref().unwrap();
+        assert!(!std::ptr::eq(
+            platform.connection(),
+            platform.read_connection()
+        ));
+        for connection in [platform.read_connection(), platform.connection()] {
+            let pool = connection.get_sqlite_connection_pool();
+            assert!(pool.is_closed());
+            assert_eq!(pool.size(), 0);
+        }
         assert!(owner.lifetime().is_cancelled());
         assert!(consumer.get().unwrap().is_cancelled());
         assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);

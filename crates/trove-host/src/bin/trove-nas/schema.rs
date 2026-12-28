@@ -56,7 +56,7 @@ fn tables() -> weft_storage::sea_orm::sea_query::SelectStatement {
 }
 
 #[cfg(test)]
-mod tests {
+nas_unit_tests! {
     use super::*;
     use weft_storage::Store;
 

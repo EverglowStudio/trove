@@ -7,33 +7,7 @@
 //! real `weft-plugin-sdk` providers, real `trove-media-analysis`, dual-layer PG+CAS
 //! fencing, 65 consecutive rotations, and cross-process `SharedCapacityLedger` limits.
 
-#[allow(dead_code)]
-#[path = "../src/bin/trove-nas/config.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/bin/host_support/mod.rs"]
-mod host_support;
-#[allow(dead_code)]
-#[path = "../src/bin/trove-nas/layout.rs"]
-mod layout;
-#[allow(dead_code)]
-#[path = "../src/bin/trove-nas-mount/pair.rs"]
-mod pair;
-#[allow(dead_code)]
-#[path = "../src/bin/trove-nas/retention.rs"]
-mod retention;
-#[allow(dead_code)]
-#[path = "../src/bin/trove-nas/runtime.rs"]
-mod runtime;
-#[allow(dead_code)]
-#[path = "../src/bin/trove-nas/schema.rs"]
-mod schema;
-#[allow(dead_code)]
-#[path = "../src/bin/trove-nas/transport.rs"]
-mod transport;
-#[allow(dead_code)]
-#[path = "../src/bin/writeback/mod.rs"]
-pub mod writeback;
+include!("nas/host.rs");
 
 mod nas_rolling_upgrade;
 

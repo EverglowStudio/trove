@@ -1,29 +1,13 @@
 #![cfg(all(target_os = "macos", feature = "nas"))]
 //! Real FileHost/writeback and Pair/TLS/CAS observation contracts. No synthetic ACKs.
-#[path = "../src/bin/trove-nas/config.rs"]
-mod config;
+include!("nas/host.rs");
+
 #[path = "writeback_support/mod.rs"]
 mod fixture;
-#[path = "../src/bin/host_support/mod.rs"]
-mod host_support;
-#[path = "../src/bin/trove-nas/layout.rs"]
-mod layout;
 #[path = "writeback_observation_support/mod.rs"]
 mod observation_support;
-#[path = "../src/bin/trove-nas-mount/pair.rs"]
-mod pair;
-#[path = "../src/bin/trove-nas/retention.rs"]
-mod retention;
-#[path = "../src/bin/trove-nas/runtime.rs"]
-pub mod runtime;
-#[path = "../src/bin/trove-nas/schema.rs"]
-mod schema;
 #[path = "host_support/mod.rs"]
 pub mod support;
-#[path = "../src/bin/trove-nas/transport.rs"]
-mod transport;
-#[path = "../src/bin/writeback/mod.rs"]
-pub mod writeback;
 
 use fixture::Fixture;
 use observation_support::*;

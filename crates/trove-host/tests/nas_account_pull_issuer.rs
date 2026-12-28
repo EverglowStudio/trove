@@ -1,25 +1,9 @@
 #![cfg(all(unix, feature = "nas"))]
 //! A product NAS source, real account grants and a fresh local PostgreSQL fixture.
-#[path = "../src/bin/trove-nas/config.rs"]
-mod config;
-#[path = "../src/bin/host_support/mod.rs"]
-mod host_support;
-#[path = "../src/bin/trove-nas/layout.rs"]
-mod layout;
-#[path = "../src/bin/trove-nas-mount/pair.rs"]
-mod pair;
-#[path = "../src/bin/trove-nas/retention.rs"]
-mod retention;
-#[path = "../src/bin/trove-nas/runtime.rs"]
-pub mod runtime;
-#[path = "../src/bin/trove-nas/schema.rs"]
-mod schema;
+include!("nas/host.rs");
+
 #[path = "nas_management_auth_support/mod.rs"]
 mod support;
-#[path = "../src/bin/trove-nas/transport.rs"]
-mod transport;
-#[path = "../src/bin/writeback/mod.rs"]
-pub mod writeback;
 
 use std::{fs, net::SocketAddr, os::unix::fs::PermissionsExt};
 use support::{Input, LIBRARY_TOKEN, MANAGEMENT_TOKEN, WAIT, WORKSPACE, close, rpc, space, write};

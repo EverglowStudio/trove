@@ -1,29 +1,13 @@
 #![cfg(all(unix, feature = "nas"))]
 //! Source-only direct TLS/isolated PG contract, scheduled centrally.
+include!("nas/host.rs");
+
 #[path = "nas_management_auth_support/mod.rs"]
 #[allow(dead_code)]
 mod auth_support;
 mod browser_capture_remote_support;
 #[allow(dead_code)]
 mod browser_capture_support;
-#[path = "../src/bin/trove-nas/config.rs"]
-mod config;
-#[path = "../src/bin/host_support/mod.rs"]
-mod host_support;
-#[path = "../src/bin/trove-nas/layout.rs"]
-mod layout;
-#[path = "../src/bin/trove-nas-mount/pair.rs"]
-mod pair;
-#[path = "../src/bin/trove-nas/retention.rs"]
-mod retention;
-#[path = "../src/bin/trove-nas/runtime.rs"]
-pub mod runtime;
-#[path = "../src/bin/trove-nas/schema.rs"]
-mod schema;
-#[path = "../src/bin/trove-nas/transport.rs"]
-mod transport;
-#[path = "../src/bin/writeback/mod.rs"]
-pub mod writeback;
 
 use auth_support::{Input, LIBRARY_TOKEN, MANAGEMENT_TOKEN, WRONG_TOKEN};
 use browser_capture_remote_support::*;

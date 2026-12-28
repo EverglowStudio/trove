@@ -326,8 +326,7 @@ impl TrackedTransfer {
 }
 
 #[cfg(test)]
-#[path = "rolling_media_tests.rs"]
-mod rolling_media_tests;
+nas_unit_tests!(rolling_media_tests, "rolling_media_tests.rs");
 
 struct RollingMedia {
     probe: PathBuf,
@@ -4597,7 +4596,7 @@ fn encode_base64(input: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+nas_unit_tests! {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
 

@@ -161,7 +161,7 @@ impl Layout {
 }
 
 #[cfg(test)]
-mod tests {
+nas_unit_tests! {
     use super::*;
     use crate::config::volume::Volume;
     use std::io;

@@ -1,31 +1,15 @@
 #![cfg(all(target_os = "macos", feature = "nas"))]
 //! Direct real writeback/FileHost and PostgreSQL/metadata synchronization/TLS/CAS contracts, not FSKit evidence.
+include!("nas/host.rs");
+
 #[allow(dead_code)]
 mod browser_capture_support;
 #[path = "writeback_support/capture.rs"]
 mod capture;
-#[path = "../src/bin/trove-nas/config.rs"]
-mod config;
 #[path = "writeback_support/mod.rs"]
 mod fixture;
-#[path = "../src/bin/host_support/mod.rs"]
-mod host_support;
-#[path = "../src/bin/trove-nas/layout.rs"]
-mod layout;
-#[path = "../src/bin/trove-nas-mount/pair.rs"]
-mod pair;
-#[path = "../src/bin/trove-nas/retention.rs"]
-mod retention;
-#[path = "../src/bin/trove-nas/runtime.rs"]
-pub mod runtime;
-#[path = "../src/bin/trove-nas/schema.rs"]
-mod schema;
 #[path = "host_support/mod.rs"]
 pub mod support;
-#[path = "../src/bin/trove-nas/transport.rs"]
-mod transport;
-#[path = "../src/bin/writeback/mod.rs"]
-pub mod writeback;
 
 use fixture::Fixture;
 use futures::future::BoxFuture;

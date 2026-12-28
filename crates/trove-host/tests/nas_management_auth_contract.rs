@@ -1,31 +1,15 @@
 #![cfg(all(unix, feature = "nas"))]
 //! Direct NAS source contracts. Real PG/TLS execution is owned by the central queue.
-#[path = "../src/bin/trove-nas/config.rs"]
-mod config;
-#[path = "../src/bin/host_support/mod.rs"]
-mod host_support;
-#[path = "../src/bin/trove-nas/layout.rs"]
-mod layout;
+include!("nas/host.rs");
+
 #[path = "nas_management_auth_support/maintenance.rs"]
 mod maintenance;
 #[path = "nas_management_auth_support/operations.rs"]
 mod operations;
-#[path = "../src/bin/trove-nas-mount/pair.rs"]
-mod pair;
 #[path = "nas_management_auth_support/private_pull.rs"]
 mod private_pull;
-#[path = "../src/bin/trove-nas/retention.rs"]
-mod retention;
-#[path = "../src/bin/trove-nas/runtime.rs"]
-pub mod runtime;
-#[path = "../src/bin/trove-nas/schema.rs"]
-mod schema;
 #[path = "nas_management_auth_support/mod.rs"]
 mod support;
-#[path = "../src/bin/trove-nas/transport.rs"]
-mod transport;
-#[path = "../src/bin/writeback/mod.rs"]
-pub mod writeback;
 
 use connectrpc::RequestContext;
 use std::{fs, os::unix::fs::PermissionsExt};

@@ -26,8 +26,7 @@ use weft_plugin_host::Host;
 use weft_storage::Store;
 
 #[cfg(test)]
-#[path = "execution_tests.rs"]
-mod execution_tests;
+nas_unit_tests!(execution_tests, "execution_tests.rs");
 
 pub type Completion = weft_core::task::Owned<Result<()>>;
 
@@ -954,14 +953,7 @@ impl Services {
             result = Error::combine(result, files.close().await.map_err(Error::from));
         }
         if let Some(platform) = &self.platform {
-            result = Error::combine(
-                result,
-                platform
-                    .connection()
-                    .close_by_ref()
-                    .await
-                    .map_err(Error::from),
-            );
+            result = Error::combine(result, platform.close_pools().await.map_err(Error::from));
         }
         if let Some(logging) = &self.logging {
             tracing::dispatcher::with_default(
