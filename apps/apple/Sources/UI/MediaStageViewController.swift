@@ -106,11 +106,22 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private(set) var acknowledgedClosePhases: [String] = []
     private(set) var isMaximized: Bool = false
     private(set) var isPinned: Bool = false
+    private(set) var currentControlsSpec: MediaStageControlsSpec?
+    private(set) var isHudVisible: Bool = true
+    private(set) var stillZoomFactor: Double = 1.0
+    private(set) var comicReadingDirection: ComicDirection = .leftToRight
+    private(set) var comicSpreadEnabled: Bool = false
+    private(set) var displayedRating100: Int64?
+    /// Optional delay override (ms) for fast deterministic auto-hide HUD contract tests.
+    var hudAutoHideOverrideDelayMsForTesting: UInt64?
 
     private var stageToken: UUID?
     private var workToken: UUID?
     private var cancelToken: UUID?
     private var workspaceToken: UUID?
+    private var actionCenterToken: UUID?
+    private var targetStatusToken: UUID?
+    private var hudAutoHideTask: Task<Void, Never>?
 
     private var mediaStateStream: UniFfiStream<MediaState>?
     private var mediaStateTask: Task<Void, Never>?
@@ -150,6 +161,9 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     // Floating chrome (media starts flush at pane top edge!)
     private let topOverlayBar = GradientScrimView(topAlpha: 0.65, bottomAlpha: 0.0)
     private let titleLabel = UILabel()
+    private let topRatingContainer = UIStackView()
+    private var topStarButtons: [UIButton] = []
+    private let topClearRatingButton = UIButton(type: .system)
     private let pinButton = UIButton(type: .system)
     private let maximizeButton = UIButton(type: .system)
 
@@ -166,6 +180,23 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private let seekSlider = MediaSeekSlider()
     private let muteButton = UIButton(type: .system)
     private let volumeSlider = UISlider()
+
+    // Dedicated still-image zoom controls (shown when `controlsSpec.showStillZoomControls == true`)
+    private let stillZoomControlsContainer = UIStackView()
+    private let zoomFitButton = UIButton(type: .system)
+    private let zoomActualButton = UIButton(type: .system)
+    private let zoomOutButton = UIButton(type: .system)
+    private let zoomPercentLabel = UILabel()
+    private let zoomInButton = UIButton(type: .system)
+    private let zoomResetButton = UIButton(type: .system)
+
+    // Dedicated comic page controls (shown when `controlsSpec.showComicPageControls == true`)
+    private let comicControlsContainer = UIStackView()
+    private let comicPrevPageButton = UIButton(type: .system)
+    private let comicPageIndicatorLabel = UILabel()
+    private let comicNextPageButton = UIButton(type: .system)
+    private let comicDirectionButton = UIButton(type: .system)
+    private let comicSpreadButton = UIButton(type: .system)
 
     private let boundaryPill = UILabel()
     private let errorOverlay = UIView()
@@ -185,6 +216,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     }
 
     deinit {
+        hudAutoHideTask?.cancel()
         attachTask?.cancel()
         mediaStateTask?.cancel()
         activeTasksById.values.forEach { $0.cancel() }
@@ -194,13 +226,16 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         let wTok = workToken
         let cTok = cancelToken
         let wsTok = workspaceToken
+        let aTok = actionCenterToken
+        let tsTok = targetStatusToken
         Task { @MainActor in
-            host.unbindMediaStageFromWorkspace(paneId: paneId)
             host.unregisterMediaParticipant(paneId: paneId)
             if let sTok { host.removeMediaStageObserver(paneId: paneId, token: sTok) }
             if let wTok { host.removeMediaWorkObserver(paneId: paneId, token: wTok) }
             if let cTok { host.removeMediaTaskCancelledObserver(paneId: paneId, token: cTok) }
             if let wsTok { host.removeWorkspaceObserver(wsTok) }
+            if let aTok { host.removeActionCenterObserver(aTok) }
+            if let tsTok { host.removeTargetStatusObserver(tsTok) }
         }
     }
 
@@ -213,18 +248,22 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
         buildHierarchy()
 
-        // Tap anywhere on the stage to focus this media pane and claim audio ownership via Rust.
+        // Tap anywhere on the stage to focus this media pane, wake HUD, and claim audio ownership via Rust.
         let focusTap = UITapGestureRecognizer(target: self, action: #selector(handleStageTapped))
         focusTap.cancelsTouchesInView = false
         stageCanvas.addGestureRecognizer(focusTap)
 
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleStageDoubleTapped))
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.cancelsTouchesInView = false
+        stageCanvas.addGestureRecognizer(doubleTap)
+
+        // Pointer hover wakes the auto-hiding HUD immediately and resets the idle timer.
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleStageHover(_:)))
+        view.addGestureRecognizer(hover)
+
         host.registerMediaParticipant(self)
         _ = try? host.ensureMediaStageSession(paneId: paneId)
-        host.bindMediaStageToWorkspace(
-            paneId: paneId,
-            tabId: resolvedTabId,
-            activateAudioOnTransition: true
-        )
 
         stageToken = host.observeMediaStage(paneId: paneId) { [weak self] snapshot in
             self?.applyStageSnapshot(snapshot)
@@ -238,6 +277,12 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         }
         workspaceToken = host.observeWorkspace { [weak self] ws in
             self?.syncPaneWorkspaceFlags(ws)
+        }
+        actionCenterToken = host.observeActionCenter { [weak self] _ in
+            self?.refreshTopRatingStars()
+        }
+        targetStatusToken = host.observeTargetStatus { [weak self] _ in
+            self?.refreshTopRatingStars()
         }
     }
 
@@ -278,6 +323,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
         switch route {
         case .video:
+            // Commit pending main-thread UIKit/Catalyst layer layout before the native
+            // Metal presenter opens a CoreAnimation transaction on a worker thread.
+            view.window?.layoutIfNeeded()
+            CATransaction.flush()
             let backend = try await NativeVideoBackend.open(session: opened, surface: videoSurfaceView) { [weak self] error in
                 guard let self, self.expectedAttachGeneration == gen else { return }
                 self.reportRuntimeError(error, mediaGeneration: gen)
@@ -335,8 +384,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
         case .image:
             videoSurfaceView.isHidden = true
-            let driver = libraryMedia == nil ? nil : host.imageStage(for: paneId)
-            let presentation = try ImagePresentation(media: opened, stage: driver) { [weak self] error in
+            let adjacentSource = libraryMedia == nil ? nil : host.adjacentImageSource(for: paneId)
+            let presentation = try ImagePresentation(media: opened, adjacentSource: adjacentSource) { [weak self] error in
                 self?.reportRuntimeError(error)
             }
             guard expectedAttachGeneration == gen, !Task.isCancelled else {
@@ -464,7 +513,6 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     /// Keep processing stage directives while the driver owns that deadline.
     func beginMediaClose() {
         retiring = true
-        host.unbindMediaStageFromWorkspace(paneId: paneId)
         attachTask?.cancel()
         expectedAttachGeneration &+= 1
         for item in host.pendingMediaStageWork(paneId: paneId) {
@@ -494,6 +542,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     // MARK: - Keyboard Action Hooks (Dispatched by WorkspaceRootViewController)
 
     func performTogglePlayPause() {
+        registerHudInteraction()
         guard let snapshot = currentSnapshot, snapshot.currentTarget?.mediaKind.supportsAudio == true else { return }
         let action = snapshot.playPauseAction
         let currentTab = resolvedTabId
@@ -508,28 +557,180 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         }
     }
 
+    func performToggleMute() {
+        registerHudInteraction()
+        handleMuteTapped()
+    }
+
+    func performToggleMaximize() {
+        registerHudInteraction()
+        handleMaximizeTapped()
+    }
+
     func performNavigatePrevWork() {
+        registerHudInteraction()
         Task { @MainActor in
             _ = await host.dispatchMediaStage(paneId: paneId, .navigatePrevWork)
         }
     }
 
     func performNavigateNextWork() {
+        registerHudInteraction()
         Task { @MainActor in
             _ = await host.dispatchMediaStage(paneId: paneId, .navigateNextWork)
         }
     }
 
     func performNavigatePrevItem() {
+        registerHudInteraction()
         Task { @MainActor in
             _ = await host.dispatchMediaStage(paneId: paneId, .navigatePrevItem)
         }
     }
 
     func performNavigateNextItem() {
+        registerHudInteraction()
         Task { @MainActor in
             _ = await host.dispatchMediaStage(paneId: paneId, .navigateNextItem)
         }
+    }
+
+    /// Executes a still-image zoom action from `MediaStageControlsSpec.stillZoomActions`.
+    func performStillZoomAction(_ action: StillZoomAction) {
+        registerHudInteraction()
+        let nextZoom: Double
+        switch action {
+        case .fitToWindow, .resetZoom:
+            nextZoom = 1.0
+        case .actualSize100:
+            if let meta = imagePresentation?.state.metadata,
+               let stageBounds = imageStageView?.bounds,
+               stageBounds.width > 1, stageBounds.height > 1
+            {
+                let scale = Double(view.window?.screen.scale ?? traitCollection.displayScale)
+                let fitW = Double(stageBounds.width) * scale
+                let fitH = Double(stageBounds.height) * scale
+                let ratio = max(Double(meta.width) / max(1, fitW), Double(meta.height) / max(1, fitH))
+                nextZoom = max(1.0, min(8.0, ratio > 1.05 ? ratio : 2.0))
+            } else {
+                nextZoom = 2.0
+            }
+        case .zoomIn:
+            nextZoom = min(8.0, stillZoomFactor * 1.25)
+        case .zoomOut:
+            nextZoom = max(1.0, stillZoomFactor / 1.25)
+        }
+        stillZoomFactor = nextZoom
+        imagePresentation?.zoom(nextZoom, centerX: nextZoom <= 1.01 ? 0.5 : nil, centerY: nextZoom <= 1.01 ? 0.5 : nil)
+        updateZoomIndicatorLabel()
+    }
+
+    /// Executes a comic page or reading-direction action from `MediaStageControlsSpec.comicActions`.
+    func performComicAction(_ action: ComicControlAction) {
+        registerHudInteraction()
+        switch action {
+        case .previousPage:
+            comicPresentation?.turn(.backward)
+        case .nextPage:
+            comicPresentation?.turn(.forward)
+        case .toggleSpreadMode:
+            comicSpreadEnabled.toggle()
+            let mode: ComicMode = comicSpreadEnabled ? .doublePage : .paged
+            comicPresentation?.layout(mode, direction: comicReadingDirection)
+        case .toggleReadingDirection:
+            comicReadingDirection = (comicReadingDirection == .leftToRight) ? .rightToLeft : .leftToRight
+            let mode: ComicMode = comicSpreadEnabled ? .doublePage : .paged
+            comicPresentation?.layout(mode, direction: comicReadingDirection)
+        }
+        updateComicControlsAppearance()
+    }
+
+    /// Reveals the floating top and bottom gradient HUD immediately and reschedules auto-hide if eligible.
+    func registerHudInteraction() {
+        setHudVisible(true, animated: false)
+        scheduleHudAutoHideIfEligible()
+    }
+
+    /// Forces the auto-hide transition immediately when eligible (also used in deterministic XCTests).
+    func evaluateHudAutoHideEligibilityNow() {
+        if shouldAutoHideHudNow() {
+            setHudVisible(false, animated: false)
+        } else {
+            setHudVisible(true, animated: false)
+        }
+    }
+
+    private func shouldAutoHideHudNow() -> Bool {
+        guard let spec = currentControlsSpec, spec.hudAutoHideMs != nil else { return false }
+        guard errorOverlay.isHidden else { return false }
+        guard !seekSlider.isTracking && !volumeSlider.isTracking else { return false }
+        if spec.showPlaybackTransport {
+            let playing = currentSnapshot?.playbackIntent == .playing || currentSnapshot?.playbackState == .playing
+            return playing
+        }
+        return true
+    }
+
+    private func scheduleHudAutoHideIfEligible() {
+        hudAutoHideTask?.cancel()
+        hudAutoHideTask = nil
+        guard let spec = currentControlsSpec, let rustDelayMs = spec.hudAutoHideMs else {
+            setHudVisible(true, animated: false)
+            return
+        }
+        guard shouldAutoHideHudNow() else {
+            setHudVisible(true, animated: false)
+            return
+        }
+        let delayMs = hudAutoHideOverrideDelayMsForTesting ?? UInt64(rustDelayMs)
+        hudAutoHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            guard let self, !Task.isCancelled else { return }
+            if self.shouldAutoHideHudNow() {
+                self.setHudVisible(false, animated: true)
+            }
+        }
+    }
+
+    private func setHudVisible(_ visible: Bool, animated: Bool) {
+        isHudVisible = visible
+        let targetAlpha: CGFloat = visible ? 1.0 : 0.0
+        topOverlayBar.isUserInteractionEnabled = visible
+        bottomOverlayBar.isUserInteractionEnabled = visible
+        if animated && view.window != nil {
+            UIView.animate(withDuration: 0.22) {
+                self.topOverlayBar.alpha = targetAlpha
+                self.bottomOverlayBar.alpha = targetAlpha
+            }
+        } else {
+            topOverlayBar.alpha = targetAlpha
+            bottomOverlayBar.alpha = targetAlpha
+        }
+    }
+
+    @discardableResult
+    func triggerTopBarRating(stars: UInt8) -> Bool {
+        registerHudInteraction()
+        guard !host.isReadOnlyEnforced,
+              let target = currentSnapshot?.currentTarget,
+              let workId = target.workId, !workId.isEmpty
+        else { return false }
+        let targetStars: UInt8? = (stars == 0) ? nil : stars
+        let previous = displayedRating100
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let ok = await self.host.rateFrozenMediaStageTarget(
+                paneId: self.paneId,
+                target: target,
+                stars: targetStars,
+                previousRating100: previous,
+                toggleClearOnSameStar: true
+            )
+            if ok {
+                self.refreshTopRatingStars()
+            }
+        }
+        return true
     }
 
     // MARK: - UI Construction
@@ -559,6 +760,48 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.accessibilityIdentifier = "trove.media.title"
 
+        // Top bar warm gold 5-star rating + clear controls (frozen to displayed work, respects read-only).
+        topRatingContainer.axis = .horizontal
+        topRatingContainer.alignment = .center
+        topRatingContainer.spacing = 2
+        topRatingContainer.backgroundColor = UIColor.black.withAlphaComponent(0.32)
+        topRatingContainer.layer.cornerRadius = 14
+        topRatingContainer.layer.borderWidth = 0.5
+        topRatingContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
+        topRatingContainer.layoutMargins = UIEdgeInsets(top: 0, left: 6, bottom: 0, right: 6)
+        topRatingContainer.isLayoutMarginsRelativeArrangement = true
+        topRatingContainer.translatesAutoresizingMaskIntoConstraints = false
+        topRatingContainer.accessibilityIdentifier = "trove.media.top-rating"
+        topRatingContainer.isHidden = true
+
+        let starCfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        for star in 1...5 {
+            let btn = UIButton(type: .system)
+            btn.tag = star
+            btn.setImage(UIImage(systemName: "star", withConfiguration: starCfg), for: .normal)
+            btn.tintColor = UIColor.white.withAlphaComponent(0.55)
+            btn.accessibilityIdentifier = "trove.media.star.\(star)"
+            btn.accessibilityLabel = "Rate \(star) stars"
+            btn.addTarget(self, action: #selector(handleTopStarTapped(_:)), for: .touchUpInside)
+            btn.widthAnchor.constraint(equalToConstant: 22).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            topStarButtons.append(btn)
+            topRatingContainer.addArrangedSubview(btn)
+        }
+        topClearRatingButton.setImage(
+            UIImage(systemName: "star.slash", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .medium)),
+            for: .normal
+        )
+        topClearRatingButton.tintColor = UIColor.white.withAlphaComponent(0.75)
+        topClearRatingButton.accessibilityIdentifier = "trove.media.rating-clear"
+        topClearRatingButton.accessibilityLabel = "Clear Rating"
+        topClearRatingButton.toolTip = "Clear Rating"
+        topClearRatingButton.addTarget(self, action: #selector(handleTopClearRatingTapped), for: .touchUpInside)
+        topClearRatingButton.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        topClearRatingButton.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        topClearRatingButton.isHidden = true
+        topRatingContainer.addArrangedSubview(topClearRatingButton)
+
         configureTopHudButton(pinButton, symbol: "pin", id: "trove.media.pin", label: "Pin Player", action: #selector(handlePinTapped))
         configureTopHudButton(
             maximizeButton,
@@ -569,6 +812,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         )
 
         topOverlayBar.addSubview(titleLabel)
+        topOverlayBar.addSubview(topRatingContainer)
         topOverlayBar.addSubview(pinButton)
         topOverlayBar.addSubview(maximizeButton)
 
@@ -623,6 +867,47 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         volumeWidth.priority = .defaultHigh
         volumeWidth.isActive = true
         volumeSlider.addTarget(self, action: #selector(handleVolumeChanged), for: .valueChanged)
+        seekSlider.addTarget(self, action: #selector(handleScrubberTouchBegan), for: .touchDown)
+        seekSlider.addTarget(self, action: #selector(handleScrubberTouchEnded), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+
+        // Still-image zoom controls (driven by Rust `presentationMediaStageControlsJson`)
+        stillZoomControlsContainer.axis = .horizontal
+        stillZoomControlsContainer.alignment = .center
+        stillZoomControlsContainer.spacing = 4
+        stillZoomControlsContainer.isHidden = true
+        stillZoomControlsContainer.accessibilityIdentifier = "trove.media.still-zoom-controls"
+
+        configureHudPillButton(zoomFitButton, title: "Fit", symbol: nil, id: "trove.media.zoom.fit", action: #selector(handleZoomFit))
+        configureHudPillButton(zoomActualButton, title: "100%", symbol: nil, id: "trove.media.zoom.actual", action: #selector(handleZoomActual))
+        configureTransportButton(zoomOutButton, symbol: "minus.magnifyingglass", id: "trove.media.zoom.out", action: #selector(handleZoomOut))
+        zoomPercentLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        zoomPercentLabel.textColor = .white
+        zoomPercentLabel.text = "Fit"
+        zoomPercentLabel.accessibilityIdentifier = "trove.media.zoom.label"
+        configureTransportButton(zoomInButton, symbol: "plus.magnifyingglass", id: "trove.media.zoom.in", action: #selector(handleZoomIn))
+        configureTransportButton(zoomResetButton, symbol: "arrow.counterclockwise", id: "trove.media.zoom.reset", action: #selector(handleZoomReset))
+        for view in [zoomFitButton, zoomActualButton, zoomOutButton, zoomPercentLabel, zoomInButton, zoomResetButton] as [UIView] {
+            stillZoomControlsContainer.addArrangedSubview(view)
+        }
+
+        // Comic page navigation controls (driven by Rust `presentationMediaStageControlsJson`)
+        comicControlsContainer.axis = .horizontal
+        comicControlsContainer.alignment = .center
+        comicControlsContainer.spacing = 4
+        comicControlsContainer.isHidden = true
+        comicControlsContainer.accessibilityIdentifier = "trove.media.comic-controls"
+
+        configureTransportButton(comicPrevPageButton, symbol: "chevron.left.circle", id: "trove.media.comic.prev-page", action: #selector(handleComicPrevPage))
+        comicPageIndicatorLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        comicPageIndicatorLabel.textColor = .white
+        comicPageIndicatorLabel.text = "Page 1"
+        comicPageIndicatorLabel.accessibilityIdentifier = "trove.media.comic.page-indicator"
+        configureTransportButton(comicNextPageButton, symbol: "chevron.right.circle", id: "trove.media.comic.next-page", action: #selector(handleComicNextPage))
+        configureHudPillButton(comicDirectionButton, title: "LTR", symbol: nil, id: "trove.media.comic.direction", action: #selector(handleComicDirectionToggle))
+        configureHudPillButton(comicSpreadButton, title: "1P", symbol: nil, id: "trove.media.comic.spread", action: #selector(handleComicSpreadToggle))
+        for view in [comicPrevPageButton, comicPageIndicatorLabel, comicNextPageButton, comicDirectionButton, comicSpreadButton] as [UIView] {
+            comicControlsContainer.addArrangedSubview(view)
+        }
 
         let transportStack = UIStackView(arrangedSubviews: [
             prevWorkButton,
@@ -634,6 +919,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             seekSlider,
             muteButton,
             volumeSlider,
+            comicControlsContainer,
+            stillZoomControlsContainer,
         ])
         // Center the remaining navigation controls when a still image has no timeline.
         transportStack.insertArrangedSubview(leadingTransportSpace, at: 0)
@@ -708,7 +995,11 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
             titleLabel.leadingAnchor.constraint(equalTo: topOverlayBar.leadingAnchor, constant: 12),
             titleLabel.centerYAnchor.constraint(equalTo: topOverlayBar.centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: pinButton.leadingAnchor, constant: -8),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: topRatingContainer.leadingAnchor, constant: -8),
+
+            topRatingContainer.trailingAnchor.constraint(equalTo: pinButton.leadingAnchor, constant: -8),
+            topRatingContainer.centerYAnchor.constraint(equalTo: topOverlayBar.centerYAnchor),
+            topRatingContainer.heightAnchor.constraint(equalToConstant: 28),
 
             pinButton.trailingAnchor.constraint(equalTo: maximizeButton.leadingAnchor, constant: -6),
             pinButton.centerYAnchor.constraint(equalTo: topOverlayBar.centerYAnchor),
@@ -771,6 +1062,33 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         button.translatesAutoresizingMaskIntoConstraints = false
     }
 
+    private func configureHudPillButton(
+        _ button: UIButton,
+        title: String,
+        symbol: String?,
+        id: String,
+        action: Selector
+    ) {
+        var cfg = UIButton.Configuration.plain()
+        cfg.title = title
+        if let symbol {
+            cfg.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
+            cfg.imagePadding = 3
+        }
+        cfg.baseForegroundColor = .white
+        cfg.background.backgroundColor = UIColor.white.withAlphaComponent(0.14)
+        cfg.cornerStyle = .capsule
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 7, bottom: 3, trailing: 7)
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var attrs = incoming
+            attrs.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+            return attrs
+        }
+        button.configuration = cfg
+        button.accessibilityIdentifier = id
+        button.addTarget(self, action: action, for: .touchUpInside)
+    }
+
     private func configureTransportButton(_ button: UIButton, symbol: String, id: String, action: Selector) {
         let cfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
         button.setImage(UIImage(systemName: symbol, withConfiguration: cfg), for: .normal)
@@ -793,14 +1111,39 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             seekSlider.resetTarget()
         }
         currentSnapshot = snapshot
-        let timed = snapshot.currentTarget?.mediaKind.supportsAudio == true
-        for control in [playPauseButton, positionLabel, seekSlider, muteButton, volumeSlider] as [UIView] {
-            if control.isHidden == timed { control.isHidden = !timed }
+        let mediaKind = snapshot.currentTarget?.mediaKind ?? .other
+        let hasRateableWork = (snapshot.currentTarget?.workId?.isEmpty == false)
+        let controlsSpec = host.mediaStageControls(
+            for: mediaKind,
+            isFullscreen: isMaximized,
+            canRate: hasRateableWork
+        )
+        currentControlsSpec = controlsSpec
+
+        if snapshot.currentTarget?.fileId != previous?.currentTarget?.fileId {
+            stillZoomFactor = 1.0
+            updateZoomIndicatorLabel()
         }
-        if leadingTransportSpace.isHidden != timed {
-            leadingTransportSpace.isHidden = timed
-            trailingTransportSpace.isHidden = timed
+
+        let timed = controlsSpec.showPlaybackTransport
+        playPauseButton.isHidden = !controlsSpec.showPlaybackTransport
+        positionLabel.isHidden = !controlsSpec.showTimelineScrubber
+        seekSlider.isHidden = !controlsSpec.showTimelineScrubber
+        muteButton.isHidden = !controlsSpec.showAudioControls
+        volumeSlider.isHidden = !controlsSpec.showAudioControls
+        stillZoomControlsContainer.isHidden = !controlsSpec.showStillZoomControls
+        comicControlsContainer.isHidden = !controlsSpec.showComicPageControls
+        topRatingContainer.isHidden = !controlsSpec.showTopRatingStars
+
+        let hasCenterTimeline = controlsSpec.showTimelineScrubber
+        if leadingTransportSpace.isHidden != hasCenterTimeline {
+            leadingTransportSpace.isHidden = hasCenterTimeline
+            trailingTransportSpace.isHidden = hasCenterTimeline
         }
+
+        refreshTopRatingStars()
+        updateComicControlsAppearance()
+        scheduleHudAutoHideIfEligible()
         if previous?.playbackIntent != snapshot.playbackIntent, libraryMedia == nil {
             _ = try? mediaSession?.command(command: snapshot.playbackIntent == .playing ? .play : .pause)
         }
@@ -945,25 +1288,6 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         let key = target.map { "\($0.rowId)|\($0.workId ?? "")|\($0.bindingId ?? "")|\($0.fileId)" }
         guard key != lastSyncedInspectorTargetKey else { return }
         lastSyncedInspectorTargetKey = key
-        Task { @MainActor [weak self] in
-            guard let self, !self.host.isClosed, !self.host.isAuthorizationRevoked else { return }
-            if let target {
-                _ = try? self.host.ensureInspectorSession(paneId: self.paneId)
-                let inspTarget = InspectorTarget(
-                    rowId: target.rowId,
-                    itemId: target.workId ?? target.fileId,
-                    workId: target.workId,
-                    artifactId: target.artifactId,
-                    bindingId: target.bindingId,
-                    fileId: target.fileId,
-                    expectedHash: target.expectedHash,
-                    expectedSize: target.expectedSize
-                )
-                _ = await self.host.dispatchInspector(paneId: self.paneId, .select(target: inspTarget))
-            } else {
-                _ = await self.host.dispatchInspector(paneId: self.paneId, .clear)
-            }
-        }
     }
 
     /// Single task-ID-deduplicated serialized work executor fed by both `facts()` and `snapshot.pendingWork` (3A-P0-3, P0-4, P0-5).
@@ -1061,7 +1385,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             )
 
         case let .setPlayback(_, _, playing):
-            // 3A-P1-4: Rust `TroveUiMediaStage` already executes playback on `TroveLibraryMedia`.
+            // 3A-P1-4: Rust coordinator media stage already executes playback on `TroveLibraryMedia`.
             // Only forward directly to local `mediaSession` in standalone local-file mode (`libraryMedia == nil`).
             if libraryMedia == nil {
                 if playing {
@@ -1091,13 +1415,25 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         }
         if tabId != owningTab.tabId {
             tabId = owningTab.tabId
-            host.bindMediaStageToWorkspace(
-                paneId: paneId,
-                tabId: owningTab.tabId,
-                activateAudioOnTransition: true
-            )
         }
-        isMaximized = (owningTab.maximizedPaneId == paneId)
+        if let existingTab = owningTab.maximizedPaneId {
+            isMaximized = (existingTab == paneId)
+        } else {
+            isMaximized = false
+        }
+        if let snapshot = currentSnapshot {
+            let mediaKind = snapshot.currentTarget?.mediaKind ?? .other
+            let hasRateableWork = (snapshot.currentTarget?.workId?.isEmpty == false)
+            let updatedSpec = host.mediaStageControls(
+                for: mediaKind,
+                isFullscreen: isMaximized,
+                canRate: hasRateableWork
+            )
+            if updatedSpec != currentControlsSpec {
+                currentControlsSpec = updatedSpec
+                scheduleHudAutoHideIfEligible()
+            }
+        }
         maximizeButton.setImage(
             UIImage(systemName: isMaximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"),
             for: .normal
@@ -1114,9 +1450,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             // until the real player observes the restored position and calls `restorePositionSettled`!
             if !hasRestoredPersistedBinding,
                currentSnapshot?.currentTarget == nil,
-               let binding = mediaState.binding,
-               !host.hasPendingMediaOpen(for: binding),
-               !host.hasOpenedSequence(for: paneId)
+               let binding = mediaState.binding
             {
                 hasRestoredPersistedBinding = true
                 isRestoringPersistedBinding = true
@@ -1447,15 +1781,144 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         return (acknowledged: true, error: firstError)
     }
 
+    private func refreshTopRatingStars() {
+        guard let target = currentSnapshot?.currentTarget,
+              let workId = target.workId, !workId.isEmpty
+        else {
+            displayedRating100 = nil
+            topRatingContainer.isHidden = true
+            return
+        }
+        let rating: Int64? = {
+            if let ctx = host.resolveWorkRatingContext(workId: workId) {
+                return ctx.previousRating100
+            }
+            if let insp = host.inspectorSnapshot(for: paneId), insp.resolvedWorkId == workId {
+                return insp.detail?.rating100
+            }
+            if let tabs = host.workspaceSnapshot?.tabs.values {
+                for tab in tabs {
+                    for pane in tab.root.collectPanes() {
+                        if case let .view(vs) = pane.kind,
+                           let row = host.viewSnapshot(for: vs.sessionId)?.rows.first(where: { $0.workId == workId })
+                        {
+                            return row.effectiveRating100
+                        }
+                    }
+                }
+            }
+            return nil
+        }()
+        displayedRating100 = rating
+        let filledStars: Int
+        if let score = rating, score > 0 {
+            filledStars = min(5, max(0, Int((score + 10) / 20)))
+        } else {
+            filledStars = 0
+        }
+        let interactive = !host.isReadOnlyEnforced
+        let filledCfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        let emptyCfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+        for (idx, button) in topStarButtons.enumerated() {
+            let filled = (idx + 1) <= filledStars
+            button.setImage(
+                UIImage(systemName: filled ? "star.fill" : "star", withConfiguration: filled ? filledCfg : emptyCfg),
+                for: .normal
+            )
+            button.tintColor = filled ? InspectorViewController.warmGoldStarColor : UIColor.white.withAlphaComponent(0.55)
+            button.isEnabled = interactive
+            button.alpha = interactive ? 1.0 : 0.45
+        }
+        topClearRatingButton.isHidden = (rating == nil)
+        topClearRatingButton.isEnabled = interactive && rating != nil
+        topClearRatingButton.alpha = topClearRatingButton.isEnabled ? 1.0 : 0.45
+    }
+
+    private func updateZoomIndicatorLabel() {
+        if stillZoomFactor <= 1.01 {
+            zoomPercentLabel.text = "Fit"
+        } else {
+            zoomPercentLabel.text = "\(Int((stillZoomFactor * 100.0).rounded()))%"
+        }
+    }
+
+    private func updateComicControlsAppearance() {
+        if let state = comicPresentation?.state, !state.closed {
+            let pages = state.visible.map { String($0 + 1) }.joined(separator: "·")
+            comicPageIndicatorLabel.text = "\(pages) / \(state.pageCount)"
+            comicPrevPageButton.isEnabled = state.canTurnBackward
+            comicNextPageButton.isEnabled = state.canTurnForward
+            comicReadingDirection = state.direction
+            comicSpreadEnabled = (state.mode == .doublePage)
+        } else {
+            comicPageIndicatorLabel.text = "Page 1"
+            comicPrevPageButton.isEnabled = true
+            comicNextPageButton.isEnabled = true
+        }
+        comicDirectionButton.configuration?.title = (comicReadingDirection == .rightToLeft) ? "RTL" : "LTR"
+        comicSpreadButton.configuration?.title = comicSpreadEnabled ? "2P" : "1P"
+    }
+
     // MARK: - Button Actions
 
     @objc private func handleStageTapped() {
+        registerHudInteraction()
         let currentTab = resolvedTabId
         Task { @MainActor in
             _ = await host.dispatchWorkspace(.focusPane(tabId: currentTab, paneId: paneId))
             _ = await host.dispatchWorkspace(.activateAudioPane(tabId: currentTab, paneId: paneId))
         }
     }
+
+    @objc private func handleStageDoubleTapped() {
+        registerHudInteraction()
+        if currentControlsSpec?.showStillZoomControls == true && currentControlsSpec?.showComicPageControls != true {
+            performStillZoomAction(stillZoomFactor > 1.05 ? .fitToWindow : .actualSize100)
+            return
+        }
+        if currentControlsSpec?.supportsDoubleClickMaximize == true {
+            handleMaximizeTapped()
+        }
+    }
+
+    @objc private func handleStageHover(_ gesture: UIHoverGestureRecognizer) {
+        switch gesture.state {
+        case .began, .changed:
+            registerHudInteraction()
+        case .ended, .cancelled:
+            scheduleHudAutoHideIfEligible()
+        default:
+            break
+        }
+    }
+
+    @objc private func handleScrubberTouchBegan() {
+        hudAutoHideTask?.cancel()
+        setHudVisible(true, animated: false)
+    }
+
+    @objc private func handleScrubberTouchEnded() {
+        scheduleHudAutoHideIfEligible()
+    }
+
+    @objc private func handleTopStarTapped(_ sender: UIButton) {
+        _ = triggerTopBarRating(stars: UInt8(max(1, min(5, sender.tag))))
+    }
+
+    @objc private func handleTopClearRatingTapped() {
+        _ = triggerTopBarRating(stars: 0)
+    }
+
+    @objc private func handleZoomFit() { performStillZoomAction(.fitToWindow) }
+    @objc private func handleZoomActual() { performStillZoomAction(.actualSize100) }
+    @objc private func handleZoomOut() { performStillZoomAction(.zoomOut) }
+    @objc private func handleZoomIn() { performStillZoomAction(.zoomIn) }
+    @objc private func handleZoomReset() { performStillZoomAction(.resetZoom) }
+
+    @objc private func handleComicPrevPage() { performComicAction(.previousPage) }
+    @objc private func handleComicNextPage() { performComicAction(.nextPage) }
+    @objc private func handleComicDirectionToggle() { performComicAction(.toggleReadingDirection) }
+    @objc private func handleComicSpreadToggle() { performComicAction(.toggleSpreadMode) }
 
     @objc private func handlePinTapped() {
         let next = !isPinned

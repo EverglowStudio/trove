@@ -311,48 +311,49 @@ async fn repro1b_pure_pending_out_of_commit_update_must_publish_on_unified_strea
     drop(thumb_stream);
     assert!(coord.close().await.clean);
 
-    // Part 2: Redacted `PublishedSession` (`open_subscriptions`) publishes out-of-commit claim.
+    // Part 2: Redacted `TroveUiPortableManagement` publishes out-of-commit claim on unified stream.
     host.app
         .set_management_authorization(true, false, Some("node-repro".into()))
         .await
         .expect("authorize local management");
-    let subs = host
+    let mgmt = host
         .app
-        .open_subscriptions(Some("node-repro".into()), Some(true))
-        .expect("open_subscriptions");
-    let mut sub_states = subs.states();
+        .open_portable_management(Some("node-repro".into()))
+        .expect("open_portable_management");
+    let mut sub_states = mgmt.states_json();
     let _ = tokio::time::timeout(Duration::from_secs(5), sub_states.next())
         .await
-        .expect("initial subs timeout")
-        .expect("initial subs item")
-        .expect("initial subs ok");
-    let _ = subs
-        .dispatch_json(
+        .expect("initial mgmt timeout")
+        .expect("initial mgmt item")
+        .expect("initial mgmt ok");
+    let _ = mgmt
+        .dispatch_subscriptions_json(
             serde_json::to_string(&SubscriptionOpsIntent::LoadProviderGroups).unwrap(),
         )
         .await
         .expect("dispatch LoadProviderGroups");
-    let before_claim = tokio::time::timeout(Duration::from_secs(5), sub_states.next())
+    let before_claim_raw = tokio::time::timeout(Duration::from_secs(5), sub_states.next())
         .await
-        .expect("post-dispatch subs timeout")
-        .expect("post-dispatch subs item")
-        .expect("post-dispatch subs ok");
-    let claimed_raw = subs
-        .take_pending_work_json()
-        .await
-        .expect("take_pending_work_json");
+        .expect("post-dispatch mgmt timeout")
+        .expect("post-dispatch mgmt item")
+        .expect("post-dispatch mgmt ok");
+    let before_claim: UiSnapshotEnvelope = serde_json::from_str(&before_claim_raw).unwrap();
+    let claimed_raw = mgmt
+        .claim_ready_json("subscriptions".into())
+        .expect("claim_ready_json");
     let claimed: Value = serde_json::from_str(&claimed_raw).unwrap();
     assert!(!claimed.as_array().unwrap().is_empty());
-    let after_claim = tokio::time::timeout(Duration::from_secs(2), sub_states.next())
+    let after_claim_raw = tokio::time::timeout(Duration::from_secs(2), sub_states.next())
         .await
-        .expect("pure-pending claim must publish on unified states()")
-        .expect("subs stream open")
-        .expect("subs stream ok");
+        .expect("pure-pending claim must publish on unified states_json()")
+        .expect("mgmt stream open")
+        .expect("mgmt stream ok");
+    let after_claim: UiSnapshotEnvelope = serde_json::from_str(&after_claim_raw).unwrap();
     assert_eq!(after_claim.sequence, before_claim.sequence);
     assert!(after_claim.revision > before_claim.revision);
     assert!(after_claim.pending_revision > before_claim.pending_revision);
     drop(sub_states);
-    let _ = subs.close().await;
+    let _ = mgmt.close().await;
     host.close().await;
 }
 

@@ -274,35 +274,32 @@ function makeMediaHandle() {
   );
 }
 
-function makeSession(name, initialObj, extra = {}) {
-  let rev = 1n;
-  let current = initialObj;
-  const statesStream = makeStream();
-  const factsStream = makeStream();
-  return acquire(
-    {
-      snapshot: () => ({ revision: rev, generation: 1n, json: JSON.stringify(current) }),
-      states: () => statesStream,
-      facts: () => factsStream,
-      async dispatchJson(intentJson) {
-        const intent = JSON.parse(intentJson);
-        rev += 1n;
-        if (typeof extra.onDispatch === "function") {
-          current = extra.onDispatch(current, intent, { rev, statesStream, factsStream });
-        }
-        const env = { revision: rev, generation: 1n, json: JSON.stringify(current) };
-        statesStream.push(env);
-        return env;
-      },
-      async close() {
-        statesStream.close();
-        factsStream.close();
-        return { clean: true, errors: [] };
-      },
-      ...(extra.methods || {}),
-    },
-    name,
-  );
+function makeEnvelope(instanceId, rev, payload, generation = 1n) {
+  return {
+    instanceId,
+    decisionJson: null,
+    sequence: rev,
+    revision: rev,
+    viewRevision: rev,
+    pendingRevision: 0n,
+    eventCursor: rev,
+    generation,
+    json: JSON.stringify(payload),
+  };
+}
+
+function makeDecisionJson(instanceId, rev) {
+  const s = rev.toString(10);
+  return JSON.stringify({
+    admission: "applied",
+    instance_id: instanceId,
+    sequence: s,
+    revision: s,
+    view_revision: s,
+    pending_revision: "0",
+    event_cursor: s,
+    facts_json: [],
+  });
 }
 
 // Persisted workspace containing a media pane bound to our real decodable WAV at 5000ms (P1-5 + P1-9)!
@@ -374,8 +371,8 @@ const initialView = {
   view_id: "recent_imports",
   title: "Recent Imports",
   source_kind: "works",
-  generation: 1,
-  revision: 1,
+  generation: "1",
+  revision: "1",
   phase: { phase: "ready" },
   capabilities: {
     can_search: true,
@@ -470,7 +467,7 @@ export const trove_ffi = {
     },
   },
   TroveUiApp: {
-    fromLibrary(_lib, nodeId) {
+    fromLibrary(_lib, nodeId, _clientStateDbPath) {
       return acquire(
         {
           targetStatusJson() {
@@ -490,12 +487,184 @@ export const trove_ffi = {
               can_write_views: true,
             });
           },
-          exportPendingSaveAsLedgerJson() {
-            return JSON.stringify({ version: 1, library_identity: "smoke", workspace_id: "ws-smoke", entries: [] });
+          async loadListColumnPreferencesJson() {
+            return null;
           },
-          openWorkspaceWithStore() {
-            return makeSession("workspace", initialWorkspace, {
-              methods: {
+          async saveListColumnPreferencesJson() {},
+          async openCoordinator() {
+            const openStreams = [];
+            const makeTrackedStream = () => {
+              const s = makeStream();
+              openStreams.push(s);
+              return s;
+            };
+            const makeObserved = (instanceId, initialPayload) => {
+              const updates = makeTrackedStream();
+              const facts = makeTrackedStream();
+              const obs = acquire(
+                {
+                  initialEnvelope: () => makeEnvelope(instanceId, 1n, initialPayload),
+                  updates: () => updates,
+                  facts: () => facts,
+                },
+                "TroveUiObservedStream(" + instanceId + ")",
+              );
+              return { obs, updates, facts };
+            };
+
+            const wsInst = "smoke-ws-inst-1";
+            const connInst = "smoke-conn-inst-1";
+            const acInst = "smoke-ac-inst-1";
+            const thumbInst = "smoke-thumb-inst-1";
+            const viewInst = "smoke-view-inst-1";
+            const mediaInst = "smoke-media-inst-1";
+            const inspInst = "smoke-insp-inst-1";
+
+            let wsRev = 1n;
+            let wsCurrent = structuredClone(initialWorkspace);
+            let viewRev = 1n;
+            let viewCurrent = structuredClone(initialView);
+            let mediaRev = 1n;
+            let mediaOpen = false;
+            let mediaCurrent = {
+              pane_id: "pane-media-1",
+              media_generation: "0",
+              active_media_generation: null,
+              current_target: null,
+              group_index: null,
+              member_index: null,
+              playback_state: { state: "paused" },
+              playback_intent: "paused",
+              position_ms: 0,
+              restore_pending_position_ms: null,
+              restore_settled_count: 0,
+              duration_ms: null,
+              volume: 1,
+              user_muted: false,
+              effective_muted: false,
+              last_rendered_frame_generation: null,
+              close_phase: { phase: "idle" },
+            };
+            let inspRev = 1n;
+            let inspCurrent = {
+              generation: "1",
+              phase: { phase: "empty" },
+              target: null,
+              detail: null,
+              can_preview: true,
+              can_rate: true,
+              highlighted_member_ids: [],
+            };
+
+            let wsUpdates = null;
+            let viewRowUpdates = null;
+            let mediaUpdates = null;
+            let inspUpdates = null;
+
+            return acquire(
+              {
+                observeWorkspace() {
+                  const o = makeObserved(wsInst, wsCurrent);
+                  wsUpdates = o.updates;
+                  return o.obs;
+                },
+                observeConnection() {
+                  return makeObserved(connInst, {
+                    node_id: nodeId,
+                    workspace_id: "ws-smoke",
+                    route_generation: "1",
+                    phase: "connected",
+                    capabilities: {
+                      local_library: true,
+                      local_management: false,
+                      remote_media: false,
+                      remote_management: false,
+                      search_ready: true,
+                    },
+                    capability_ceiling: {
+                      local_library: true,
+                      local_management: false,
+                      remote_media: false,
+                      remote_management: false,
+                      search_ready: true,
+                    },
+                    sync_commits: {},
+                    reconciling_commands: [],
+                    closed: false,
+                  }).obs;
+                },
+                observeActionCenter() {
+                  return makeObserved(acInst, {
+                    commands: {},
+                    active_by_entity: {},
+                    unresolved_count: 0,
+                    latest_undo: null,
+                    last_persist_error: null,
+                    read_only_ceiling: false,
+                    closed: false,
+                  }).obs;
+                },
+                observeThumbnails() {
+                  return makeObserved(thumbInst, { cache_bytes: 0, closed: false }).obs;
+                },
+                observeViewRows() {
+                  viewRowUpdates = makeTrackedStream();
+                  return acquire(
+                    {
+                      initialFrame: () => ({
+                        sessionId: "vs-1",
+                        base: null,
+                        snapshot: makeEnvelope(viewInst, viewRev, viewCurrent),
+                        lists: [],
+                      }),
+                      updates: () => viewRowUpdates,
+                    },
+                    "TroveUiObservedRowStream(pane-view-1)",
+                  );
+                },
+                observeMediaStage() {
+                  const o = makeObserved(mediaInst, mediaCurrent);
+                  mediaUpdates = o.updates;
+                  return o.obs;
+                },
+                observeInspector() {
+                  const o = makeObserved(inspInst, inspCurrent);
+                  inspUpdates = o.updates;
+                  return o.obs;
+                },
+                workspacePendingUpdatesJson: () => makeTrackedStream(),
+                thumbnailsPendingUpdatesJson: () => makeTrackedStream(),
+                mediaStagePendingUpdatesJson: () => makeTrackedStream(),
+                workspacePendingWorkJson: () => "[]",
+                thumbnailsPendingWorkJson: () => "[]",
+                mediaStagePendingWorkJson: () => "[]",
+                workspaceSnapshotJson: () => JSON.stringify(wsCurrent),
+                snapshotJson: () =>
+                  JSON.stringify({
+                    active_view_pane_ids: ["pane-view-1"],
+                    active_media_pane_ids: ["pane-media-1"],
+                    active_inspector_pane_ids: ["pane-view-1"],
+                  }),
+                async reconcilePanesJson() {
+                  return JSON.stringify({
+                    spawned_view_panes: ["pane-view-1"],
+                    spawned_media_panes: ["pane-media-1"],
+                    spawned_inspector_panes: ["pane-view-1"],
+                    retired_view_panes: [],
+                    retired_media_panes: [],
+                    retired_inspector_panes: [],
+                    retirement_errors: [],
+                  });
+                },
+                viewPaneInstanceId: () => viewInst,
+                viewSnapshotJson: () => JSON.stringify(viewCurrent),
+                viewSnapshotEnvelope: () => makeEnvelope(viewInst, viewRev, viewCurrent),
+                mediaStageInstanceId: () => mediaInst,
+                inspectorPaneInstanceId: () => inspInst,
+                activeMediaForInstance(_paneId, expectedInstanceId) {
+                  if (expectedInstanceId !== mediaInst) return null;
+                  return mediaOpen ? makeMediaHandle() : null;
+                },
                 computeLayoutJson(width, height) {
                   const half = Math.max(1, width / 2);
                   return JSON.stringify({
@@ -533,94 +702,51 @@ export const trove_ffi = {
                     },
                   });
                 },
-              },
-            });
-          },
-          openInspector() {
-            return makeSession("inspector", {
-              generation: 1,
-              phase: { phase: "empty" },
-              target: null,
-              detail: null,
-              can_preview: true,
-              can_rate: true,
-              highlighted_member_ids: [],
-            });
-          },
-          openActionCenter() {
-            return makeSession("actionCenter", {
-              commands: {},
-              active_by_entity: {},
-              unresolved_count: 0,
-              latest_undo: null,
-              last_persist_error: null,
-              read_only_ceiling: false,
-              closed: false,
-            });
-          },
-          openConnection() {
-            return makeSession("connection", {
-              node_id: nodeId,
-              workspace_id: "ws-smoke",
-              route_generation: 1,
-              phase: "connected",
-              capabilities: {
-                local_library: true,
-                local_management: false,
-                remote_media: false,
-                remote_management: false,
-                search_ready: true,
-              },
-              capability_ceiling: {
-                local_library: true,
-                local_management: false,
-                remote_media: false,
-                remote_management: false,
-                search_ready: true,
-              },
-              sync_commits: {},
-              reconciling_commands: [],
-              closed: false,
-            });
-          },
-          openThumbnails() {
-            return makeSession("thumbnails", { cache_bytes: 0, closed: false });
-          },
-          async openView(paneId) {
-            return makeSession("view:" + paneId, { ...initialView, session_id: paneId });
-          },
-          async openViewWithContext(paneId) {
-            return makeSession("view:" + paneId, { ...initialView, session_id: paneId });
-          },
-          openMediaStage(paneId) {
-            let mediaOpen = false;
-            return makeSession(
-              "mediaStage:" + paneId,
-              {
-                pane_id: paneId,
-                media_generation: 0,
-                active_media_generation: null,
-                current_target: null,
-                group_index: null,
-                member_index: null,
-                playback_state: { state: "paused" },
-                playback_intent: "paused",
-                position_ms: 0,
-                restore_pending_position_ms: null,
-                restore_settled_count: 0,
-                duration_ms: null,
-                volume: 1,
-                user_muted: false,
-                last_rendered_frame_generation: null,
-                close_phase: { phase: "idle" },
-              },
-              {
-                onDispatch(cur, intent) {
+                async dispatchWorkspaceJson() {
+                  wsRev += 1n;
+                  wsUpdates?.push(makeEnvelope(wsInst, wsRev, wsCurrent));
+                  return makeDecisionJson(wsInst, wsRev);
+                },
+                async dispatchConnectionJson() {
+                  return makeDecisionJson(connInst, 2n);
+                },
+                async dispatchActionJson() {
+                  return makeDecisionJson(acInst, 2n);
+                },
+                async dispatchThumbnailsJson() {
+                  return makeDecisionJson(thumbInst, 2n);
+                },
+                async dispatchViewJson() {
+                  viewRev += 1n;
+                  viewRowUpdates?.push({
+                    sessionId: "vs-1",
+                    base: null,
+                    snapshot: makeEnvelope(viewInst, viewRev, viewCurrent),
+                    lists: [],
+                  });
+                  return makeDecisionJson(viewInst, viewRev);
+                },
+                async viewSetViewportAnchor() {
+                  viewRev += 1n;
+                  return makeDecisionJson(viewInst, viewRev);
+                },
+                async reportPaneThumbnailRange() {},
+                resolveWorkRatingContextJson() {
+                  return null;
+                },
+                async dispatchInspectorJson() {
+                  inspRev += 1n;
+                  inspUpdates?.push(makeEnvelope(inspInst, inspRev, inspCurrent));
+                  return makeDecisionJson(inspInst, inspRev);
+                },
+                async dispatchMediaStageJson(_paneId, intentJson) {
+                  const intent = JSON.parse(intentJson);
+                  mediaRev += 1n;
                   if (intent.kind === "restore_target") {
                     mediaOpen = true;
-                    const nextGen = (cur.media_generation || 0) + 1;
-                    return {
-                      ...cur,
+                    const nextGen = (BigInt(mediaCurrent.media_generation || "0") + 1n).toString(10);
+                    mediaCurrent = {
+                      ...mediaCurrent,
                       media_generation: nextGen,
                       active_media_generation: nextGen,
                       current_target: intent.target,
@@ -629,42 +755,43 @@ export const trove_ffi = {
                         intent.position_ms > 0 ? intent.position_ms : null,
                       position_is_explicit: false,
                     };
-                  }
-                  if (intent.kind === "restore_position_settled") {
+                  } else if (intent.kind === "restore_position_settled") {
                     if (
-                      intent.media_generation === cur.media_generation &&
-                      cur.restore_pending_position_ms !== null
+                      String(intent.media_generation) === String(mediaCurrent.media_generation) &&
+                      mediaCurrent.restore_pending_position_ms !== null
                     ) {
-                      return {
-                        ...cur,
+                      mediaCurrent = {
+                        ...mediaCurrent,
                         restore_pending_position_ms: null,
                         position_ms: intent.position_ms,
-                        restore_settled_count: (cur.restore_settled_count || 0) + 1,
+                        restore_settled_count: (mediaCurrent.restore_settled_count || 0) + 1,
                       };
                     }
-                    return cur;
+                  } else if (intent.kind === "observe_position") {
+                    if (mediaCurrent.restore_pending_position_ms === null) {
+                      mediaCurrent = {
+                        ...mediaCurrent,
+                        position_ms: intent.position_ms,
+                        duration_ms: intent.duration_ms ?? mediaCurrent.duration_ms,
+                      };
+                    }
                   }
-                  if (intent.kind === "observe_position") {
-                    if (cur.restore_pending_position_ms !== null) return cur;
-                    return {
-                      ...cur,
-                      position_ms: intent.position_ms,
-                      duration_ms: intent.duration_ms ?? cur.duration_ms,
-                    };
-                  }
-                  return cur;
+                  mediaUpdates?.push(
+                    makeEnvelope(
+                      mediaInst,
+                      mediaRev,
+                      mediaCurrent,
+                      BigInt(mediaCurrent.media_generation || "0"),
+                    ),
+                  );
+                  return makeDecisionJson(mediaInst, mediaRev);
                 },
-                methods: {
-                  bindWorkspace() {},
-                  activeMedia() {
-                    return mediaOpen ? makeMediaHandle() : null;
-                  },
-                  pendingWorkJson: () => "[]",
-                  async completeWorkJson() {
-                    return { revision: 1n, generation: 1n, json: "{}" };
-                  },
+                async close() {
+                  for (const s of openStreams) s.close();
+                  return { clean: true, errors: [] };
                 },
               },
+              "TroveUiCoordinatorHandle",
             );
           },
           async close() {
@@ -911,19 +1038,52 @@ async function main() {
           const layout = await window.troveDesktop.computeWorkspaceLayout({
             bounds: { x: 0, y: 0, width: 1000, height: 600 },
           });
+          const decision = await window.troveDesktop.dispatch({
+            domain: "workspace",
+            handleId: "default",
+            intent: {
+              kind: "add_view_tab",
+              tab_id: "tab-smoke-2",
+              view_id: "recent_imports",
+              title: "Smoke Tab",
+              layout: "list",
+              select: true,
+            },
+          });
           return {
             connected: caps.connected,
+            coordinatorAttached: caps.coordinatorAttached,
             workspaceId: caps.connection?.workspaceId ?? null,
             hasWorkspaceSnapshot: Boolean(wsCursor?.payloadJson),
+            wsInstanceId: wsCursor?.instanceId ?? null,
+            wsRevisionType: typeof wsCursor?.revision,
+            wsRevision: wsCursor?.revision ?? null,
             layoutWidth: layout?.content_bounds?.width ?? 0,
+            decisionAdmission: decision?.admission ?? null,
+            decisionHasPayload: "payloadJson" in (decision || {}),
+            decisionRevisionType: typeof decision?.revision,
           };
         })()
       `);
       assert.equal(realCheck.connected, true);
+      assert.equal(realCheck.coordinatorAttached, true);
       assert.equal(realCheck.workspaceId, "ws-real-e2e");
       assert.equal(realCheck.hasWorkspaceSnapshot, true);
+      assert.ok(
+        typeof realCheck.wsInstanceId === "string" && realCheck.wsInstanceId.length > 0,
+        "Workspace snapshot envelope must carry non-empty Rust instanceId",
+      );
+      assert.equal(realCheck.wsRevisionType, "string", "Envelope revision must be canonical U64String");
       assert.equal(realCheck.layoutWidth, 1000);
-      summaryExtra = { realFfiVerified: true, layoutWidth: realCheck.layoutWidth };
+      assert.equal(realCheck.decisionAdmission, "applied");
+      assert.equal(realCheck.decisionHasPayload, false, "dispatch must return pure UiDispatchDecision");
+      assert.equal(realCheck.decisionRevisionType, "string");
+      summaryExtra = {
+        realFfiVerified: true,
+        coordinatorAttached: realCheck.coordinatorAttached,
+        wsInstanceId: realCheck.wsInstanceId,
+        layoutWidth: realCheck.layoutWidth,
+      };
     } else {
       const expectedWav = buildRealWavBytes();
       const expectedPrefixHex = Array.from(expectedWav.subarray(0, 16))

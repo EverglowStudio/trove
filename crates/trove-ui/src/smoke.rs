@@ -491,40 +491,7 @@ pub fn validate(plan_json: &str, fixture_json: &str, report_json: &str) -> Resul
     Ok(())
 }
 
-/// Compare the recorded terminal action state with the separately captured live command.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn match_recording(
-    report: &str,
-    launch: u8,
-    workspace: &str,
-    standalone: bool,
-    actions: ActionCenterSnapshot,
-) -> Result<(), String> {
-    let report: Report = decode(report, "report")?;
-    // A clean second launch has no rating command to distinguish unrelated reports.
-    if report.workspace_id != workspace {
-        return Err("recording belongs to a different workspace".into());
-    }
-    if !matches!(
-        (report.platform.as_str(), standalone),
-        ("mac", true) | ("web" | "electron", false)
-    ) {
-        return Err("recording format does not match the host".into());
-    }
-    let step = match launch {
-        1 => &report.steps[3],
-        2 => &report.steps[5],
-        _ => return Err("unknown recording launch".into()),
-    };
-    let facts = step.rust.as_ref().ok_or("no live command evidence")?;
-    if commands(actions)? != facts.commands {
-        return Err("recorded commands differ from the live receipt".into());
-    }
-    Ok(())
-}
-
-/// Compare recorded terminal action state for an `RSB1` coordinator bundle on any platform
-/// (including Mac Catalyst after migration off standalone `RST4`).
+/// Compare recorded terminal action state for an `RSB1` coordinator bundle on any platform.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn match_bundle_recording(
     report: &str,
@@ -1317,9 +1284,6 @@ pub fn validate_scenario_report(
     Ok(())
 }
 
-// Note: inline unit tests replace external `smoke/tests.rs` (which still carries a pre-CCB
-// numeric `"generation": 1` literal outside this track's exclusive write domain) while keeping
-// strict canonical `U64String` enforcement on `InspectorSnapshot::generation`.
 #[cfg(test)]
 mod tests {
     use super::*;

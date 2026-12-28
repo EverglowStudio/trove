@@ -2,10 +2,14 @@
  * Typed Electron preload bridge contract (`window.troveDesktop`) matching
  * `apps/electron/electron/preload.cjs` and `apps/electron/electron/ipc-contract.mjs` 1:1.
  *
- * Security invariants:
+ * Security & correctness invariants:
  * - Zero Node, filesystem, process, or raw `ipcRenderer` APIs.
  * - Zero permission-ceiling or host-persistence-path fields on connect requests.
- * - Zero raw media bytes or write-only management execution claims.
+ * - Zero raw media bytes, JS file ledgers, standalone pane handles, or write-only
+ *   management host-claim APIs.
+ * - Lossless canonical `U64String` for every wire `u64` counter (`> 2^53` safe).
+ * - Pure `DesktopDispatchDecision` returns from all `dispatch_*` calls; snapshots
+ *   stream exclusively through ordered `onSnapshotBatch` envelopes.
  */
 
 import type {
@@ -20,6 +24,7 @@ import type {
   ThumbnailKey,
   ThumbnailPixelTier,
   ThumbnailRequest,
+  U64String,
   WorkRatingContext,
 } from "@trove/panels";
 
@@ -36,8 +41,6 @@ export type DesktopUiDomain =
   | "activity"
   | "subscriptions"
   | "routes";
-
-export type DesktopPaneSessionDomain = "view" | "mediaStage" | "inspector";
 
 export type DesktopConnectMode = "daemon" | "openExisting" | "initializeLocal";
 
@@ -94,21 +97,46 @@ export interface DesktopRowPatchList {
 }
 
 export interface DesktopRowPatch {
-  readonly baseRevision: number;
+  readonly baseRevision: U64String;
   readonly lists: readonly DesktopRowPatchList[];
 }
 
+/**
+ * Authoritative ordered `UiSnapshotEnvelope` cursor delivered exclusively over
+ * `onSnapshotBatch` (or explicit `getSnapshot` hydrate/gap-recovery) with lossless
+ * `U64String` counters.
+ */
 export interface DesktopSnapshotCursor {
   readonly domain: DesktopUiDomain;
   readonly handleId: string;
+  readonly instanceId: string;
   readonly sessionInstanceId?: number;
-  readonly generation: number;
-  readonly revision: number;
+  readonly sequence: U64String;
+  readonly generation: U64String;
+  readonly revision: U64String;
+  readonly viewRevision: U64String;
+  readonly pendingRevision: U64String;
+  readonly eventCursor: U64String;
   readonly payloadJson: string;
   readonly emittedAtMs: number;
   readonly mediaStream?: DesktopMediaStreamDescriptor | null;
   readonly thumbnailUrls?: Readonly<Record<string, string>>;
   readonly rowPatch?: DesktopRowPatch | null;
+}
+
+/**
+ * Pure admission + cursor decision returned by `dispatch*` calls (NEVER embeds
+ * a renderable snapshot payload).
+ */
+export interface DesktopDispatchDecision {
+  readonly admission: string;
+  readonly instanceId: string;
+  readonly sequence: U64String;
+  readonly revision: U64String;
+  readonly viewRevision: U64String;
+  readonly pendingRevision: U64String;
+  readonly eventCursor: U64String;
+  readonly factsJson: readonly string[];
 }
 
 export interface DesktopSnapshotBatch {
@@ -158,9 +186,8 @@ export interface DesktopCapabilitiesResponse {
   readonly lifecycleState: "idle" | "connecting" | "open" | "closing" | "closed";
   readonly connectionInstanceId?: number;
   readonly hostPolicy: DesktopHostPolicySummary;
-  readonly saveAsLedgerRestoreFailed: boolean;
   readonly portableManagementAttached: boolean;
-  readonly coordinatorAttached?: boolean;
+  readonly coordinatorAttached: boolean;
   readonly portableManagementUnbacked?: boolean;
   readonly connection: {
     readonly mode: DesktopConnectMode;
@@ -183,10 +210,10 @@ export interface DesktopConnectResult {
   readonly workspaceId: string;
   readonly nodeId: string;
   readonly primaryCacheDir: string;
+  readonly clientStateDbPath?: string;
   readonly readOnlyCeiling: boolean;
   readonly portableManagementAttached: boolean;
-  readonly coordinatorAttached?: boolean;
-  readonly saveAsLedgerRestoreFailed: boolean;
+  readonly coordinatorAttached: boolean;
   readonly capabilities: DesktopTargetStatusWire | null;
   readonly domains: readonly string[];
 }
@@ -205,30 +232,6 @@ export interface DesktopDispatchRequest {
   readonly intentJson?: string;
   readonly intent?: unknown;
   readonly flushImmediately?: boolean;
-}
-
-export type DesktopOpenPaneSessionRequest =
-  | {
-      readonly domain: "view";
-      readonly paneId: string;
-      readonly viewId: string;
-      readonly specJson?: string | null;
-      readonly contextJson?: string | null;
-    }
-  | {
-      readonly domain: "mediaStage";
-      readonly paneId: string;
-      readonly tabId?: string | null;
-      readonly activateAudioOnTransition?: boolean;
-    }
-  | {
-      readonly domain: "inspector";
-      readonly paneId: string;
-    };
-
-export interface DesktopClosePaneSessionRequest {
-  readonly domain: DesktopPaneSessionDomain;
-  readonly paneId: string;
 }
 
 export interface DesktopComputeWorkspaceLayoutRequest {
@@ -321,17 +324,9 @@ export type DesktopThumbnailRequestItem = ThumbnailRequest;
 
 export interface DesktopRequestThumbnailRequest {
   readonly viewportId: string;
-  readonly generation: number;
+  readonly generation: U64String;
   readonly visible: readonly DesktopThumbnailRequestItem[];
   readonly prefetch?: readonly DesktopThumbnailRequestItem[];
-}
-
-export interface DesktopPendingSaveAsEntry {
-  readonly token: string;
-  readonly commandId?: string | null;
-  readonly sourceViewId?: string | null;
-  readonly targetName?: string | null;
-  readonly payloadJson?: string | null;
 }
 
 export interface TroveDesktopBridge {
@@ -339,40 +334,31 @@ export interface TroveDesktopBridge {
   disconnect(): Promise<DesktopDisconnectReport>;
   getCapabilities(): Promise<DesktopCapabilitiesResponse>;
   getSnapshot(domain: DesktopUiDomain, handleId?: string): Promise<DesktopSnapshotCursor | null>;
-  dispatch(request: DesktopDispatchRequest): Promise<DesktopSnapshotCursor | null>;
-  openPaneSession(request: DesktopOpenPaneSessionRequest): Promise<DesktopSnapshotCursor | null>;
-  closePaneSession(
-    request: DesktopClosePaneSessionRequest,
-  ): Promise<{ readonly closed: boolean; readonly paneId: string; readonly domain: string }>;
+  dispatch(request: DesktopDispatchRequest): Promise<DesktopDispatchDecision>;
   computeWorkspaceLayout(request: DesktopComputeWorkspaceLayoutRequest): Promise<ComputedLayout>;
-  openBatchView(request: DesktopOpenBatchViewRequest): Promise<DesktopSnapshotCursor | null>;
-  setViewportAnchor(request: DesktopSetViewportAnchorRequest): Promise<DesktopSnapshotCursor | null>;
-  reloadViewDefinition(
-    request: DesktopReloadViewDefinitionRequest,
-  ): Promise<DesktopSnapshotCursor | null>;
+  openBatchView(request: DesktopOpenBatchViewRequest): Promise<DesktopDispatchDecision>;
+  setViewportAnchor(request: DesktopSetViewportAnchorRequest): Promise<DesktopDispatchDecision>;
+  reloadViewDefinition(request: DesktopReloadViewDefinitionRequest): Promise<DesktopDispatchDecision>;
   dispatchViewRowAction(
     request: DesktopDispatchViewRowActionRequest,
-  ): Promise<DesktopSnapshotCursor | null>;
-  openMediaFromView?(request: DesktopOpenMediaFromViewRequest): Promise<string | null>;
+  ): Promise<DesktopDispatchDecision>;
+  openMediaFromView(request: DesktopOpenMediaFromViewRequest): Promise<string | null>;
   openMediaSequenceFromView(
     request: DesktopOpenMediaSequenceFromViewRequest,
-  ): Promise<DesktopSnapshotCursor | null>;
+  ): Promise<DesktopDispatchDecision>;
   openViewEditor(request?: DesktopOpenViewEditorRequest): Promise<DesktopSnapshotCursor | null>;
   closeViewEditor(): Promise<{ readonly closed: boolean }>;
-  reconcilePendingSaveAs(): Promise<DesktopSnapshotCursor | null>;
+  reconcilePendingSaveAs(): Promise<DesktopDispatchDecision>;
   lookupWorkRatingContext(
     request: DesktopLookupWorkRatingContextRequest,
   ): Promise<WorkRatingContext | null>;
-  reconcilePanes?(): Promise<PaneReconcileSummary | null>;
-  reportPaneThumbnailRange?(request: DesktopReportPaneThumbnailRangeRequest): Promise<void>;
-  loadListColumnPreferences?(
+  reconcilePanes(): Promise<PaneReconcileSummary | null>;
+  reportPaneThumbnailRange(request: DesktopReportPaneThumbnailRangeRequest): Promise<void>;
+  loadListColumnPreferences(
     request: DesktopLoadListColumnPreferencesRequest,
   ): Promise<ListColumnPreferences | null>;
-  saveListColumnPreferences?(request: DesktopSaveListColumnPreferencesRequest): Promise<void>;
-  requestThumbnail(request: DesktopRequestThumbnailRequest): Promise<DesktopSnapshotCursor | null>;
-  listPendingSaveAs(): Promise<readonly unknown[]>;
-  recordPendingSaveAs(entry: DesktopPendingSaveAsEntry): Promise<readonly unknown[]>;
-  clearPendingSaveAs(token?: string | null): Promise<readonly unknown[]>;
+  saveListColumnPreferences(request: DesktopSaveListColumnPreferencesRequest): Promise<void>;
+  requestThumbnail(request: DesktopRequestThumbnailRequest): Promise<DesktopDispatchDecision>;
   onSnapshotBatch(listener: (batch: DesktopSnapshotBatch) => void): () => void;
   onHostError(listener: (error: DesktopHostError) => void): () => void;
   onPrepareClose(listener: () => void): () => void;
@@ -391,22 +377,22 @@ const REQUIRED_BRIDGE_METHODS: readonly (keyof TroveDesktopBridge)[] = [
   "getCapabilities",
   "getSnapshot",
   "dispatch",
-  "openPaneSession",
-  "closePaneSession",
   "computeWorkspaceLayout",
   "openBatchView",
   "setViewportAnchor",
   "reloadViewDefinition",
   "dispatchViewRowAction",
+  "openMediaFromView",
   "openMediaSequenceFromView",
   "openViewEditor",
   "closeViewEditor",
   "reconcilePendingSaveAs",
   "lookupWorkRatingContext",
+  "reconcilePanes",
+  "reportPaneThumbnailRange",
+  "loadListColumnPreferences",
+  "saveListColumnPreferences",
   "requestThumbnail",
-  "listPendingSaveAs",
-  "recordPendingSaveAs",
-  "clearPendingSaveAs",
   "onSnapshotBatch",
   "onHostError",
   "onPrepareClose",

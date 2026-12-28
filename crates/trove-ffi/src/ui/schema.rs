@@ -3,7 +3,7 @@
 //!
 //! Native UniFFI high-frequency and resource-boundary types (`UiRowFrame`, `UiRowBatch`,
 //! `UiRowRun`, `UiDiagnostics`, `UiTaskRef`, `UiWorkState`, `UiWorkResult`,
-//! `UiSaveAsCheckpoint`, `UiStoragePort`, `UiManagementTransportCallback`,
+//! `UiStoragePort`, `UiManagementTransportCallback`,
 //! `TroveUiCoordinatorHandle`, `TroveUiCommandJournal`, `TroveUiPortableManagement`,
 //! media byte streams) are intentionally kept as native UniFFI `Record` / `Object` /
 //! foreign-callback types and are NEVER routed through JSON.
@@ -25,7 +25,6 @@ pub const NATIVE_UNIFFI_BOUNDARY_TYPES: &[&str] = &[
     "UiWorkDisposition",
     "UiWorkState",
     "UiWorkResult",
-    "UiSaveAsCheckpoint",
     "UiStoragePort",
     "UiManagementTransportCallback",
     "TroveUiCoordinatorHandle",

@@ -1,25 +1,37 @@
 /**
  * Shared Stage 2 `UiRowFrame` immutable patch applicator and subscription reader
- * for Electron Main Process (`rust-host.mjs`) and Renderer (`host-client.ts`).
+ * for Electron Main Process (`rust-host.mjs`).
  *
- * Rust resolves keys and validates every edit plan. Both JS realms execute ONLY
- * ordered copies and inserts against the previous immutable array, never editing
- * in place and never publishing a partial prefix on gap or malformed input.
+ * Rust resolves keys and validates every edit plan. JS executes ONLY ordered copies
+ * and inserts against the previous immutable array, tracks full `UiSnapshotEnvelope`
+ * identity (`instanceId` + lossless `BigInt` counters), and never publishes a partial
+ * prefix on gap, instance mismatch, or malformed input.
  */
 
-function toBigInt(value) {
-  if (typeof value === "bigint") return value;
-  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
-    return BigInt(value);
-  }
-  if (typeof value === "string" && /^\d+$/.test(value)) {
-    return BigInt(value);
-  }
-  throw new RangeError(`Invalid u64 value: ${String(value)}`);
-}
+import { formatU64String, toU64BigInt } from "./ipc-contract.mjs";
 
 function validCount(n) {
   return Number.isSafeInteger(n) && n >= 0 && n <= 0xffff_ffff;
+}
+
+function normalizeEnvelope(raw) {
+  if (!raw || typeof raw !== "object" || typeof raw.json !== "string") {
+    throw new TypeError("Invalid UiSnapshotEnvelope");
+  }
+  const instanceId = raw.instanceId ?? raw.instance_id ?? "";
+  if (typeof instanceId !== "string" || instanceId.length === 0) {
+    throw new TypeError("UiSnapshotEnvelope missing instanceId");
+  }
+  return {
+    instanceId,
+    sequence: toU64BigInt(raw.sequence ?? 0n),
+    revision: toU64BigInt(raw.revision ?? 0n),
+    viewRevision: toU64BigInt(raw.viewRevision ?? raw.view_revision ?? 0n),
+    pendingRevision: toU64BigInt(raw.pendingRevision ?? raw.pending_revision ?? 0n),
+    eventCursor: toU64BigInt(raw.eventCursor ?? raw.event_cursor ?? 0n),
+    generation: toU64BigInt(raw.generation ?? 0n),
+    json: raw.json,
+  };
 }
 
 function getLists(domain, snapshot) {
@@ -196,19 +208,22 @@ export function stripRowLists(domain, snapshot) {
 }
 
 /**
- * One stateful cursor per Rust `rowUpdates()` subscription.
- * Applies valid contiguous `UiRowFrame` patches atomically and falls back to
- * `reset()` (`handle.snapshot()`) on any gap, scope switch, or malformed frame.
+ * One stateful cursor per Rust `observeViewRows(paneId)` subscription.
+ * Applies valid contiguous `UiRowFrame` patches atomically using lossless `BigInt`
+ * counters and `instanceId` verification, falling back to `reset(expectedInstanceId)`
+ * on any gap or malformed frame.
  */
 export class RowFrameReader {
   #domain;
   #reset;
+  #expectedInstanceId;
   #sessionId = null;
   #current = null;
 
-  constructor(domain, reset) {
+  constructor(domain, reset, expectedInstanceId = null) {
     this.#domain = domain;
     this.#reset = reset;
+    this.#expectedInstanceId = expectedInstanceId;
   }
 
   #decode(envelope) {
@@ -221,15 +236,21 @@ export class RowFrameReader {
 
   #isOutdated(envelope) {
     if (!this.#current) return false;
-    const prevGen = toBigInt(this.#current.envelope.generation ?? 0);
-    const prevRev = toBigInt(this.#current.envelope.revision ?? 0);
-    const nextGen = toBigInt(envelope.generation ?? 0);
-    const nextRev = toBigInt(envelope.revision ?? 0);
-    return nextGen < prevGen || (nextGen === prevGen && nextRev <= prevRev);
+    return envelope.revision <= this.#current.envelope.revision;
   }
 
-  seed(envelope) {
-    if (!envelope || typeof envelope.json !== "string") return null;
+  seed(rawEnvelope, sessionId = null) {
+    if (!rawEnvelope || typeof rawEnvelope.json !== "string") return null;
+    const envelope = normalizeEnvelope(rawEnvelope);
+    if (this.#expectedInstanceId && envelope.instanceId !== this.#expectedInstanceId) {
+      return null;
+    }
+    if (!this.#expectedInstanceId) {
+      this.#expectedInstanceId = envelope.instanceId;
+    }
+    if (this.#sessionId === null && sessionId) {
+      this.#sessionId = sessionId;
+    }
     if (this.#isOutdated(envelope)) return null;
     const value = this.#decode(envelope);
     this.#current = { value, envelope };
@@ -238,7 +259,13 @@ export class RowFrameReader {
 
   read(frame) {
     if (!frame || !frame.snapshot) return null;
-    const envelope = frame.snapshot;
+    const envelope = normalizeEnvelope(frame.snapshot);
+    if (this.#expectedInstanceId && envelope.instanceId !== this.#expectedInstanceId) {
+      return null;
+    }
+    if (!this.#expectedInstanceId) {
+      this.#expectedInstanceId = envelope.instanceId;
+    }
     const frameSessionId = frame.sessionId ?? frame.session_id ?? "";
     const prev = this.#current;
     const same = this.#sessionId !== null && frameSessionId === this.#sessionId;
@@ -254,24 +281,20 @@ export class RowFrameReader {
         const lists = Array.isArray(frame.lists) ? frame.lists : [];
         if (base === null && lists.length === 0) {
           const value = this.#decode(envelope);
-          const fullEnvelope = {
-            revision: envelope.revision,
-            generation: envelope.generation ?? 0,
-            json: envelope.json,
-          };
-          this.#current = { value, envelope: fullEnvelope };
-          return { value, envelope: fullEnvelope, headerJson: null, patch: null };
+          this.#current = { value, envelope };
+          return { value, envelope, headerJson: null, patch: null };
         }
         if (
           same &&
           prev &&
           base !== null &&
-          toBigInt(envelope.generation ?? 0) === toBigInt(prev.envelope.generation ?? 0) &&
-          toBigInt(prev.envelope.revision ?? 0) === toBigInt(base) &&
-          toBigInt(envelope.revision ?? 0) === toBigInt(base) + 1n
+          envelope.instanceId === prev.envelope.instanceId &&
+          envelope.generation === prev.envelope.generation &&
+          prev.envelope.revision === toU64BigInt(base) &&
+          envelope.revision === toU64BigInt(base) + 1n
         ) {
           const patch = {
-            baseRevision: Number(toBigInt(base)),
+            baseRevision: formatU64String(toU64BigInt(base)),
             lists: lists.map((list) => ({
               column: list.column ?? null,
               beforeCount: list.beforeCount ?? list.before_count,
@@ -287,8 +310,7 @@ export class RowFrameReader {
           const value = applyRowPatch(this.#domain, prev.value, header, patch);
           if (value) {
             const fullEnvelope = {
-              revision: envelope.revision,
-              generation: envelope.generation ?? 0,
+              ...envelope,
               json: JSON.stringify(value),
             };
             this.#current = { value, envelope: fullEnvelope };
@@ -300,15 +322,15 @@ export class RowFrameReader {
       }
     }
 
-    const fresh = this.#reset();
-    if (!fresh || this.#isOutdated(fresh)) return null;
+    const freshRaw = this.#reset(this.#expectedInstanceId);
+    if (!freshRaw) return null;
+    const fresh = normalizeEnvelope(freshRaw);
+    if (this.#expectedInstanceId && fresh.instanceId !== this.#expectedInstanceId) {
+      return null;
+    }
+    if (this.#isOutdated(fresh)) return null;
     const value = this.#decode(fresh);
-    const fullEnvelope = {
-      revision: fresh.revision,
-      generation: fresh.generation ?? 0,
-      json: fresh.json,
-    };
-    this.#current = { value, envelope: fullEnvelope };
-    return { value, envelope: fullEnvelope, headerJson: null, patch: null };
+    this.#current = { value, envelope: fresh };
+    return { value, envelope: fresh, headerJson: null, patch: null };
   }
 }

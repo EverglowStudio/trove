@@ -20,7 +20,7 @@ use crate::{
     u64_decimal_serde::parse_canonical_u64,
 };
 use rust_state::recording::{
-    Continuity, FlightReplayable, Integrity, Origin, ReplayEnvError, ReplayEnvironment,
+    Continuity, FlightReplayable, Integrity, ReplayEnvError, ReplayEnvironment,
     ReplayHostConfig, ReplayLimits, ReplayPlayer,
     bundle::{
         CausalDeliveryOutcome, CausalLink, ConsistencyMode, GlobalEventEntry, RsBundle,
@@ -713,88 +713,31 @@ pub fn correlate_strict(
     }
 }
 
-/// Verify the actual launch and rating command before crediting a recording.
+/// Verify the actual launch and rating command before crediting an `RSB1` coordinator bundle.
 pub fn correlate(report: &str, launch: u8, workspace: &str, bytes: &[u8]) -> Result<(), String> {
-    let standalone = bytes.starts_with(b"RST4");
-    let mut player = if standalone {
-        let player = checked_action_tape(bytes)?;
-        if action_workspace(&player)? != workspace {
-            return Err("recording belongs to a different workspace".into());
-        }
-        player
-    } else {
-        let bundle = checked_bundle(bytes)?;
-        if bundle_workspace_id(&bundle)? != workspace {
-            return Err("recording belongs to a different workspace".into());
-        }
-        let span = bundle
-            .manifest
-            .sessions
-            .iter()
-            .find(|s| s.kind == "action_center")
-            .ok_or("missing session")?;
-        let tape = bundle
-            .session_tapes
-            .get(&span.instance_id)
-            .ok_or("missing recording")?;
-        ReplayPlayer::<ActionCenter>::from_cloneable(tape, ReplayLimits::default())
-            .map_err(|e| e.to_string())?
-    };
+    if bytes.starts_with(b"RST4") {
+        return Err("standalone RST4 tapes are retired; expected an RSB1 coordinator bundle".into());
+    }
+    let bundle = checked_bundle(bytes)?;
+    if bundle_workspace_id(&bundle)? != workspace {
+        return Err("recording belongs to a different workspace".into());
+    }
+    let span = bundle
+        .manifest
+        .sessions
+        .iter()
+        .find(|s| s.kind == "action_center")
+        .ok_or("missing session")?;
+    let tape = bundle
+        .session_tapes
+        .get(&span.instance_id)
+        .ok_or("missing recording")?;
+    let mut player = ReplayPlayer::<ActionCenter>::from_cloneable(tape, ReplayLimits::default())
+        .map_err(|e| e.to_string())?;
     let frame = player
         .seek(player.summary().total_events)
         .map_err(|e| e.to_string())?;
-    crate::smoke::match_recording(report, launch, workspace, standalone, frame.view.clone())
-}
-
-fn action_workspace(player: &ReplayPlayer<ActionCenter>) -> Result<&str, String> {
-    player
-        .summary()
-        .meta
-        .app_version
-        .split_once("+workspace.")
-        .map(|(_, id)| id)
-        .filter(|id| id.starts_with("ui-smoke-") && *id != "ui-smoke-")
-        .ok_or_else(|| "missing smoke workspace in ActionCenter recording".into())
-}
-
-fn checked_action_tape(bytes: &[u8]) -> Result<ReplayPlayer<ActionCenter>, String> {
-    let player = ReplayPlayer::<ActionCenter>::from_cloneable(bytes, ReplayLimits::default())
-        .map_err(|e| e.to_string())?;
-    let summary = player.summary();
-    if summary.integrity != Integrity::Verified
-        || summary.continuity == Continuity::Truncated
-        || summary.evicted_prefix_events != 0
-    {
-        return Err("unverified or incomplete ActionCenter recording".into());
-    }
-    Ok(player)
-}
-
-/// Legacy single-session ActionCenter tape verification (retained strictly until B2 deletion).
-pub fn verify_action_tape(bytes: &[u8]) -> Result<String, String> {
-    let player = checked_action_tape(bytes)?;
-    let workspace = action_workspace(&player)?;
-    let summary = player.summary();
-    let users: Vec<_> = player
-        .events()
-        .iter()
-        .filter(|event| event.origin == Origin::User)
-        .map(|e| {
-            json!({
-                "action_name": e.action_name,
-                "event_index": e.event_index,
-                "correlation_id": e.correlation_id.as_ref().map(|c| c.as_str()),
-            })
-        })
-        .collect();
-    Ok(json!({
-        "consistency": "single_session",
-        "workspace_id": workspace,
-        "sessions": [{"kind": "action_center", "event_count": summary.total_events}],
-        "user_actions": users,
-        "unrecorded": ["workspace", "view", "inspector", "thumbnails", "connection"],
-    })
-    .to_string())
+    crate::smoke::match_bundle_recording(report, launch, workspace, frame.view.clone())
 }
 
 async fn scheduled_strict<S>(
@@ -835,65 +778,62 @@ where
     }
 }
 
-/// Strictly verify environment replay for every session in the recording.
-/// Any required role that fails or would be skipped (non-empty checkpoint, unsupported schedule,
-/// or divergence) is explicitly REJECTED with `Err`.
+/// Strictly verify environment replay for every session in the `RSB1` coordinator bundle.
+/// Standalone `RST4` tapes and any required role that fails or would be skipped (non-empty
+/// checkpoint, unsupported schedule, or divergence) are explicitly REJECTED with `Err`.
 pub async fn verify_environment(bytes: &[u8]) -> Result<String, String> {
-    let mut sessions = Vec::new();
     if bytes.starts_with(b"RST4") {
-        verify_action_tape(bytes)?;
-        let result = scheduled_strict::<ActionCenter>("action_center", bytes, None).await?;
-        sessions.push(json!({"kind": "action_center", "result": result}));
-    } else {
-        let bundle = checked_bundle(bytes)?;
-        for span in &bundle.manifest.sessions {
-            let id = span.instance_id;
-            let tape = &bundle.session_tapes[&id];
-            let status = match span.kind.as_str() {
-                "connection" => {
-                    Box::pin(scheduled_strict::<ConnectionSession>(
-                        "connection",
-                        tape,
-                        None,
-                    ))
-                    .await
-                }
-                "workspace" => {
-                    Box::pin(scheduled_strict::<WorkspaceSession>(
-                        "workspace",
-                        tape,
-                        Some(workspace_host_select),
-                    ))
-                    .await
-                }
-                "action_center" => {
-                    Box::pin(scheduled_strict::<ActionCenter>("action_center", tape, None)).await
-                }
-                "thumbnails" => {
-                    Box::pin(scheduled_strict::<ThumbnailWindowSession>(
-                        "thumbnails",
-                        tape,
-                        Some(thumbnail_host_select),
-                    ))
-                    .await
-                }
-                "view" => Box::pin(scheduled_strict::<ViewSession>("view", tape, None)).await,
-                "media_stage" => {
-                    Box::pin(scheduled_strict::<MediaStageSession>(
-                        "media_stage",
-                        tape,
-                        Some(media_host_select),
-                    ))
-                    .await
-                }
-                "inspector" => {
-                    Box::pin(scheduled_strict::<InspectorSession>("inspector", tape, None)).await
-                }
-                _ => Err("unknown smoke session kind".into()),
+        return Err("standalone RST4 tapes are retired; expected an RSB1 coordinator bundle".into());
+    }
+    let mut sessions = Vec::new();
+    let bundle = checked_bundle(bytes)?;
+    for span in &bundle.manifest.sessions {
+        let id = span.instance_id;
+        let tape = &bundle.session_tapes[&id];
+        let status = match span.kind.as_str() {
+            "connection" => {
+                Box::pin(scheduled_strict::<ConnectionSession>(
+                    "connection",
+                    tape,
+                    None,
+                ))
+                .await
             }
-            .map_err(|error| format!("{} session {id}: {error}", span.kind))?;
-            sessions.push(json!({"instance_id": id, "kind": span.kind, "result": status}));
+            "workspace" => {
+                Box::pin(scheduled_strict::<WorkspaceSession>(
+                    "workspace",
+                    tape,
+                    Some(workspace_host_select),
+                ))
+                .await
+            }
+            "action_center" => {
+                Box::pin(scheduled_strict::<ActionCenter>("action_center", tape, None)).await
+            }
+            "thumbnails" => {
+                Box::pin(scheduled_strict::<ThumbnailWindowSession>(
+                    "thumbnails",
+                    tape,
+                    Some(thumbnail_host_select),
+                ))
+                .await
+            }
+            "view" => Box::pin(scheduled_strict::<ViewSession>("view", tape, None)).await,
+            "media_stage" => {
+                Box::pin(scheduled_strict::<MediaStageSession>(
+                    "media_stage",
+                    tape,
+                    Some(media_host_select),
+                ))
+                .await
+            }
+            "inspector" => {
+                Box::pin(scheduled_strict::<InspectorSession>("inspector", tape, None)).await
+            }
+            _ => Err("unknown smoke session kind".into()),
         }
+        .map_err(|error| format!("{} session {id}: {error}", span.kind))?;
+        sessions.push(json!({"instance_id": id, "kind": span.kind, "result": status}));
     }
     Ok(json!({"sessions": sessions}).to_string())
 }
@@ -1079,16 +1019,15 @@ mod tests {
     fn rejects_an_unrelated_reopen_report_even_with_the_bundles_workspace_argument() {
         let bytes = example().to_bytes(1).unwrap();
         let id = "ui-smoke-test";
-        for platform in ["web", "electron"] {
+        for platform in ["web", "electron", "mac"] {
             correlate(&reopened_report(platform, id), 2, id, &bytes).unwrap();
             let other = reopened_report(platform, "ui-smoke-other");
             assert!(correlate(&other, 2, id, &bytes).is_err());
         }
-        assert!(correlate(&reopened_report("mac", id), 2, id, &bytes).is_err());
     }
 
     #[test]
-    fn rejects_swapped_second_launch_tapes_with_empty_commands() {
+    fn rejects_retired_standalone_rst4_tapes_on_all_platforms() {
         fn tape(version: &str) -> Vec<u8> {
             let store = Store::new(ActionCenter::new());
             let log = FlightLog::new_flight(&store, FlightConfig::default(), 1).unwrap();
@@ -1103,18 +1042,11 @@ mod tests {
                 .unwrap()
         }
         let a = "ui-smoke-aaaaaaaaaaaaaaaaaaaaaaaa";
-        let b = "ui-smoke-bbbbbbbbbbbbbbbbbbbbbbbb";
-        let report = reopened_report("mac", a);
         let own = tape(&format!("0.1.0+workspace.{a}"));
-        let other = tape(&format!("0.1.0+workspace.{b}"));
-        correlate(&report, 2, a, &own).unwrap();
-        for platform in ["web", "electron"] {
-            assert!(correlate(&reopened_report(platform, a), 2, a, &own).is_err());
+        for platform in ["mac", "web", "electron"] {
+            let err = correlate(&reopened_report(platform, a), 2, a, &own).unwrap_err();
+            assert!(err.contains("RSB1"), "unexpected error: {err}");
         }
-        verify_action_tape(&other).unwrap();
-        assert!(correlate(&report, 2, a, &other).is_err());
-        assert!(correlate(&report, 2, b, &other).is_err());
-        assert!(correlate(&report, 2, a, &tape("0.1.0")).is_err());
     }
 
     #[test]

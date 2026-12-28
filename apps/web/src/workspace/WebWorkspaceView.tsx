@@ -24,7 +24,7 @@ import type {
 import type { LibraryBootstrap } from "../library/bootstrap.ts";
 import { createWebTroveHostClient, formatThumbnailKey } from "../worker/client.ts";
 import type { TroveUiWorkerClient, WebTroveHostClient } from "../worker/client.ts";
-import type { ThumbnailRequestLike } from "../worker/protocol.ts";
+import type { HostTaskRef, ThumbnailRequestLike } from "../worker/protocol.ts";
 import { createWebMediaSurfaceRenderer } from "./WebMediaSurface.tsx";
 
 function derivationKindForMediaKind(
@@ -334,52 +334,94 @@ export function WebWorkspaceView({
     [handleOpenInStandaloneStage, loadWorkerMediaAsset, onSwitchToMediaStage, resolveMediaUrl],
   );
 
-  // P1-6: Wire Worker-side MediaStage host work facts (`stop_audio`, `retire_native_media`,
-  // `release_surfaces`, `await_backend_close`) to real DOM/audio/URL cleanup AND send
-  // genuine `settleMediaStageWork` acknowledgement back to the Worker!
+  // Wire Worker-side MediaStage and Workspace host directives carrying full 4-tuple
+  // `(instanceId, sessionId, generation, taskId)` to real DOM/audio/URL cleanup and
+  // send genuine `settleMediaStageWork` / `settleWorkspaceWork` acknowledgements back.
   useEffect(() => {
     return effectiveHostClient.onFact((fact) => {
-      if (fact.domain !== "mediaStage" || !fact.sessionKey) return;
-      const payload = (fact.payload ?? {}) as {
-        readonly paneId?: string;
-        readonly taskId?: string;
-        readonly generation?: number;
-      };
-      const paneId = payload.paneId ?? fact.sessionKey;
-      const taskId = payload.taskId;
+      if (fact.domain === "mediaStage" && fact.sessionKey) {
+        const payload = (fact.payload ?? {}) as {
+          readonly paneId?: string;
+          readonly task?: HostTaskRef;
+          readonly generation?: U64String;
+        };
+        const paneId = payload.paneId ?? fact.sessionKey;
+        const task = payload.task;
 
-      if (fact.kind === "stop_audio") {
-        audioRegistry.stopAudioForPane(paneId);
-        if (taskId) {
-          void effectiveHostClient
-            .settleMediaStageWork(paneId, taskId, { kind: "audio_stopped", error: null })
-            .catch(() => {});
+        if (fact.kind === "stop_audio") {
+          audioRegistry.stopAudioForPane(paneId);
+          if (task) {
+            void effectiveHostClient
+              .settleMediaStageWork(paneId, task, { kind: "audio_stopped", error: null })
+              .catch(() => {});
+          }
+        } else if (fact.kind === "retire_native_media") {
+          audioRegistry.retirePane(paneId);
+          if (task) {
+            void effectiveHostClient
+              .settleMediaStageWork(paneId, task, {
+                kind: "native_media_retired",
+                generation: payload.generation ?? "0",
+                error: null,
+              })
+              .catch(() => {});
+          }
+        } else if (fact.kind === "release_surfaces") {
+          audioRegistry.retirePane(paneId);
+          if (task) {
+            void effectiveHostClient
+              .settleMediaStageWork(paneId, task, { kind: "surfaces_released", error: null })
+              .catch(() => {});
+          }
+        } else if (fact.kind === "await_backend_close") {
+          audioRegistry.retirePane(paneId);
+          if (task) {
+            void effectiveHostClient
+              .settleMediaStageWork(paneId, task, {
+                kind: "backend_closed",
+                acknowledged: true,
+                error: null,
+              })
+              .catch(() => {});
+          }
         }
-      } else if (fact.kind === "retire_native_media") {
-        audioRegistry.retirePane(paneId);
-        if (taskId) {
-          void effectiveHostClient
-            .settleMediaStageWork(paneId, taskId, {
-              kind: "native_media_retired",
-              generation: typeof payload.generation === "number" ? payload.generation : 0,
-              error: null,
-            })
-            .catch(() => {});
+        return;
+      }
+
+      if (fact.domain === "workspace") {
+        const payload = (fact.payload ?? {}) as {
+          readonly paneId?: string;
+          readonly mediaPaneIds?: readonly string[];
+          readonly positionMs?: number;
+          readonly volume?: number;
+          readonly effectiveMuted?: boolean;
+          readonly task?: HostTaskRef;
+        };
+        const paneId = payload.paneId ?? fact.sessionKey ?? "";
+        const task = payload.task;
+        if (fact.kind === "drain_tab_resources" || fact.kind === "drain_all_sessions") {
+          for (const id of payload.mediaPaneIds ?? []) audioRegistry.retirePane(id);
+          return;
         }
-      } else if (fact.kind === "release_surfaces") {
-        audioRegistry.retirePane(paneId);
-        if (taskId) {
-          void effectiveHostClient
-            .settleMediaStageWork(paneId, taskId, { kind: "surfaces_released", error: null })
-            .catch(() => {});
+        if (fact.kind === "pause_media_pane" && paneId) {
+          audioRegistry.pausePane(paneId);
+        } else if (fact.kind === "resume_media_pane" && paneId) {
+          audioRegistry.resumePane(paneId, payload.positionMs);
+        } else if (fact.kind === "mute_audio_pane" && paneId) {
+          audioRegistry.mutePane(paneId);
+        } else if (fact.kind === "apply_audio_state" && paneId) {
+          audioRegistry.applyAudioState(paneId, payload.volume ?? 1, Boolean(payload.effectiveMuted));
+        } else if (fact.kind === "stop_audio_track" && paneId) {
+          audioRegistry.stopAudioForPane(paneId);
+        } else {
+          return;
         }
-      } else if (fact.kind === "await_backend_close") {
-        audioRegistry.retirePane(paneId);
-        if (taskId) {
+        if (task) {
           void effectiveHostClient
-            .settleMediaStageWork(paneId, taskId, {
-              kind: "backend_closed",
-              acknowledged: true,
+            .settleWorkspaceWork(task, {
+              kind: "directive_completed",
+              directive_kind: fact.kind,
+              target: paneId,
               error: null,
             })
             .catch(() => {});

@@ -71,10 +71,10 @@ final class Wave4D1AcceptanceContracts: XCTestCase {
         } else {
             lib = try await TroveLibrary.openExisting(root: root.path, workspaceId: workspaceId, location: .local)
         }
-        let cmdStore = storeDir.appendingPathComponent("commands.json").path
+        let cmdStore = storeDir.appendingPathComponent("commands.sqlite").path
         let app = try TroveUiApp.fromLibrary(library: lib, nodeId: "node-mac-w4d1", commandStorePath: cmdStore)
         let cfg = TroveLaunchConfiguration(workspaceId: workspaceId, storeDir: storeDir.path, nodeId: "node-mac-w4d1")
-        return try UiHostController(appDriver: app, library: lib, uiApp: app, launchConfiguration: cfg)
+        return try await UiHostController.open(appDriver: app, library: lib, uiApp: app, launchConfiguration: cfg)
     }
 
     private func allPanes(in node: PaneNode) -> [Pane] {

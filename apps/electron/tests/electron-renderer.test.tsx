@@ -33,6 +33,7 @@ import {
 import type {
   DesktopCapabilitiesResponse,
   DesktopConnectConfig,
+  DesktopDispatchDecision,
   DesktopHostError,
   DesktopSnapshotBatch,
   DesktopSnapshotCursor,
@@ -154,10 +155,78 @@ function patchMediaElementsInDom(doc: MockDocument): {
   return { mediaElements, audioLog };
 }
 
+function makeDecision(
+  instanceId: string,
+  revision = "1",
+  admission: DesktopDispatchDecision["admission"] = "applied",
+): DesktopDispatchDecision {
+  return {
+    admission,
+    instanceId,
+    sequence: revision,
+    revision,
+    viewRevision: revision,
+    pendingRevision: "0",
+    eventCursor: revision,
+    factsJson: [],
+  };
+}
+
+function makeCursor(
+  partial: {
+    readonly domain: DesktopSnapshotCursor["domain"];
+    readonly handleId: string;
+    readonly instanceId?: string;
+    readonly sessionInstanceId: number;
+    readonly sequence?: string | number | bigint;
+    readonly generation: string | number | bigint;
+    readonly revision: string | number | bigint;
+    readonly viewRevision?: string | number | bigint;
+    readonly pendingRevision?: string | number | bigint;
+    readonly eventCursor?: string | number | bigint;
+    readonly payloadJson: string;
+    readonly emittedAtMs: number;
+    readonly mediaStream?: DesktopSnapshotCursor["mediaStream"];
+    readonly thumbnailUrls?: DesktopSnapshotCursor["thumbnailUrls"];
+    readonly rowPatch?: {
+      readonly baseRevision: string | number | bigint;
+      readonly lists: NonNullable<DesktopSnapshotCursor["rowPatch"]>["lists"];
+    };
+  },
+): DesktopSnapshotCursor {
+  const revStr = String(partial.revision);
+  const seqStr = partial.sequence !== undefined ? String(partial.sequence) : revStr;
+  return {
+    domain: partial.domain,
+    handleId: partial.handleId,
+    instanceId:
+      partial.instanceId ?? `${partial.domain}:${partial.handleId}:inst-${partial.sessionInstanceId}`,
+    sessionInstanceId: partial.sessionInstanceId,
+    sequence: seqStr,
+    generation: String(partial.generation),
+    revision: revStr,
+    viewRevision: partial.viewRevision !== undefined ? String(partial.viewRevision) : revStr,
+    pendingRevision: partial.pendingRevision !== undefined ? String(partial.pendingRevision) : "0",
+    eventCursor: partial.eventCursor !== undefined ? String(partial.eventCursor) : seqStr,
+    payloadJson: partial.payloadJson,
+    emittedAtMs: partial.emittedAtMs,
+    ...(partial.mediaStream !== undefined ? { mediaStream: partial.mediaStream } : {}),
+    ...(partial.thumbnailUrls !== undefined ? { thumbnailUrls: partial.thumbnailUrls } : {}),
+    ...(partial.rowPatch !== undefined
+      ? {
+          rowPatch: {
+            baseRevision: String(partial.rowPatch.baseRevision),
+            lists: partial.rowPatch.lists,
+          },
+        }
+      : {}),
+  };
+}
+
 function makeSampleTarget(overrides: Partial<MediaOpenTarget> = {}): MediaOpenTarget {
   return {
     session_id: "vs-1",
-    query_generation: 1,
+    query_generation: "1",
     row_id: "row-1",
     title: "Alpine Sunset.mp4",
     work_id: "work-1",
@@ -174,7 +243,7 @@ function makeSampleTarget(overrides: Partial<MediaOpenTarget> = {}): MediaOpenTa
 function makeMediaStageSnap(overrides: Partial<MediaStageSnapshot> = {}): MediaStageSnapshot {
   return {
     pane_id: "pane-media-1",
-    media_generation: 3,
+    media_generation: "3",
     current_target: makeSampleTarget(),
     group_index: 0,
     member_index: 0,
@@ -288,8 +357,8 @@ function makeViewSnap(overrides: Partial<ViewSessionSnapshot> = {}): ViewSession
     view_id: "recent_imports",
     title: "Recent Imports",
     source_kind: "works",
-    generation: 1,
-    revision: 1,
+    generation: "1",
+    revision: "1",
     phase: { phase: "ready" },
     capabilities: {
       can_search: true,
@@ -399,9 +468,8 @@ function createMockDesktopBridge(options: {
       canManageRoutes: true,
       canPublishMounts: true,
     },
-    saveAsLedgerRestoreFailed: false,
     portableManagementAttached: connected,
-    coordinatorAttached: Boolean(options.coordinatorAttached),
+    coordinatorAttached: options.coordinatorAttached ?? true,
     portableManagementUnbacked: false,
     connection: connected
       ? {
@@ -446,8 +514,7 @@ function createMockDesktopBridge(options: {
         primaryCacheDir: "/tmp/cache",
         readOnlyCeiling: false,
         portableManagementAttached: true,
-        coordinatorAttached: Boolean(options.coordinatorAttached),
-        saveAsLedgerRestoreFailed: false,
+        coordinatorAttached: options.coordinatorAttached ?? true,
         capabilities: makeCapabilities().capabilities,
         domains: ["workspace", "connection", "actionCenter", "activity", "subscriptions", "routes"],
       };
@@ -467,15 +534,7 @@ function createMockDesktopBridge(options: {
     },
     async dispatch(request) {
       calls.push({ method: "dispatch", arg: request });
-      return null;
-    },
-    async openPaneSession(request) {
-      calls.push({ method: "openPaneSession", arg: request });
-      return snapshots.get(`${request.domain}:${request.paneId}`) ?? null;
-    },
-    async closePaneSession(request) {
-      calls.push({ method: "closePaneSession", arg: request });
-      return { closed: true, paneId: request.paneId, domain: request.domain };
+      return makeDecision(`${request.domain}:${request.handleId ?? "default"}:inst-1`, "2");
     },
     async computeWorkspaceLayout(request) {
       calls.push({ method: "computeWorkspaceLayout", arg: request });
@@ -522,30 +581,33 @@ function createMockDesktopBridge(options: {
     },
     async openBatchView(request) {
       calls.push({ method: "openBatchView", arg: request });
-      return {
-        domain: "view",
-        handleId: request.paneId,
-        sessionInstanceId: 5,
-        generation: 1,
-        revision: 1,
-        payloadJson: JSON.stringify(
-          makeViewSnap({
-            session_id: request.paneId,
-            view_id: `batch:${request.batchContext?.run_command_id ?? "run-1"}`,
-            title: "Batch Results",
-            batch_context: request.batchContext ?? null,
-          }),
-        ),
-        emittedAtMs: Date.now(),
-      };
+      emitBatch([
+        makeCursor({
+          domain: "view",
+          handleId: request.paneId,
+          sessionInstanceId: 5,
+          generation: "1",
+          revision: "1",
+          payloadJson: JSON.stringify(
+            makeViewSnap({
+              session_id: request.paneId,
+              view_id: `batch:${request.batchContext?.run_command_id ?? "run-1"}`,
+              title: "Batch Results",
+              batch_context: request.batchContext ?? null,
+            }),
+          ),
+          emittedAtMs: Date.now(),
+        }),
+      ]);
+      return makeDecision(`view:${request.paneId}:inst-5`, "1");
     },
     async setViewportAnchor(request) {
       calls.push({ method: "setViewportAnchor", arg: request });
-      return null;
+      return makeDecision(`view:${request.paneId}:inst-1`, "2");
     },
     async reloadViewDefinition(request) {
       calls.push({ method: "reloadViewDefinition", arg: request });
-      return null;
+      return makeDecision(`view:${request.paneId}:inst-1`, "2");
     },
     async dispatchViewRowAction(request) {
       calls.push({ method: "dispatchViewRowAction", arg: request });
@@ -570,34 +632,40 @@ function createMockDesktopBridge(options: {
         read_only_ceiling: false,
         closed: false,
       };
-      return {
-        domain: "actionCenter",
-        handleId: "default",
-        sessionInstanceId: 1,
-        generation: 0,
-        revision: 2,
-        payloadJson: JSON.stringify(snap),
-        emittedAtMs: Date.now(),
-      };
+      emitBatch([
+        makeCursor({
+          domain: "actionCenter",
+          handleId: "default",
+          sessionInstanceId: 1,
+          generation: "0",
+          revision: "2",
+          payloadJson: JSON.stringify(snap),
+          emittedAtMs: Date.now(),
+        }),
+      ]);
+      return makeDecision("actionCenter:default:inst-1", "2");
     },
     async openMediaSequenceFromView(request) {
       calls.push({ method: "openMediaSequenceFromView", arg: request });
-      return {
-        domain: "mediaStage",
-        handleId: request.paneId,
-        sessionInstanceId: 2,
-        generation: 1,
-        revision: 3,
-        payloadJson: JSON.stringify(makeMediaStageSnap({ pane_id: request.paneId })),
-        emittedAtMs: Date.now(),
-        mediaStream: {
-          url: "trove-media://media/tok-abc/handle-1",
-          handleId: "handle-1",
-          contentType: "video/mp4",
-          sizeBytes: 1_048_576,
-          etag: '"hash-file-1"',
-        },
-      };
+      emitBatch([
+        makeCursor({
+          domain: "mediaStage",
+          handleId: request.paneId,
+          sessionInstanceId: 2,
+          generation: "1",
+          revision: "3",
+          payloadJson: JSON.stringify(makeMediaStageSnap({ pane_id: request.paneId })),
+          emittedAtMs: Date.now(),
+          mediaStream: {
+            url: "trove-media://media/tok-abc/handle-1",
+            handleId: "handle-1",
+            contentType: "video/mp4",
+            sizeBytes: 1_048_576,
+            etag: '"hash-file-1"',
+          },
+        }),
+      ]);
+      return makeDecision(`mediaStage:${request.paneId}:inst-2`, "3");
     },
     async openViewEditor(request) {
       calls.push({ method: "openViewEditor", arg: request });
@@ -632,15 +700,15 @@ function createMockDesktopBridge(options: {
         mount_confirmation_required: false,
         mount_changes_confirmed: false,
       };
-      return {
+      return makeCursor({
         domain: "viewEditor",
         handleId: "default",
         sessionInstanceId: 1,
-        generation: 0,
-        revision: 1,
+        generation: "0",
+        revision: "1",
         payloadJson: JSON.stringify(editorSnap),
         emittedAtMs: Date.now(),
-      };
+      });
     },
     async closeViewEditor() {
       calls.push({ method: "closeViewEditor" });
@@ -648,7 +716,7 @@ function createMockDesktopBridge(options: {
     },
     async reconcilePendingSaveAs() {
       calls.push({ method: "reconcilePendingSaveAs" });
-      return null;
+      return makeDecision("viewEditor:default:inst-1", "2");
     },
     async openMediaFromView(request) {
       calls.push({ method: "openMediaFromView", arg: request });
@@ -712,16 +780,7 @@ function createMockDesktopBridge(options: {
     },
     async requestThumbnail(request) {
       calls.push({ method: "requestThumbnail", arg: request });
-      return null;
-    },
-    async listPendingSaveAs() {
-      return [];
-    },
-    async recordPendingSaveAs() {
-      return [];
-    },
-    async clearPendingSaveAs() {
-      return [];
+      return makeDecision("thumbnails:default:inst-1", "2");
     },
     onSnapshotBatch(listener) {
       batchListeners.add(listener);
@@ -768,17 +827,17 @@ describe("createElectronTroveHostClient", () => {
       viewNotifies += 1;
     });
 
-    const payloadA = JSON.stringify(makeViewSnap({ title: "Alpha", revision: 5 }));
+    const payloadA = JSON.stringify(makeViewSnap({ title: "Alpha", revision: "5" }));
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "view",
         handleId: "vs-1",
         sessionInstanceId: 1,
-        generation: 1,
-        revision: 5,
+        generation: "1",
+        revision: "5",
         payloadJson: payloadA,
         emittedAtMs: 100,
-      },
+      }),
     ]);
     expect(viewNotifies).toBe(1);
     const snapAfterFirst = viewStore.getSnapshot();
@@ -786,45 +845,45 @@ describe("createElectronTroveHostClient", () => {
 
     // 1. Older revision (3 < 5) on same sessionInstanceId MUST be dropped!
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "view",
         handleId: "vs-1",
         sessionInstanceId: 1,
-        generation: 1,
-        revision: 3,
-        payloadJson: JSON.stringify(makeViewSnap({ title: "Stale", revision: 3 })),
+        generation: "1",
+        revision: "3",
+        payloadJson: JSON.stringify(makeViewSnap({ title: "Stale", revision: "3" })),
         emittedAtMs: 101,
-      },
+      }),
     ]);
     expect(viewNotifies).toBe(1);
     expect(Object.is(viewStore.getSnapshot(), snapAfterFirst)).toBe(true);
 
     // 2. Identical payload at higher revision MUST preserve exact reference & NOT notify React!
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "view",
         handleId: "vs-1",
         sessionInstanceId: 1,
-        generation: 1,
-        revision: 6,
+        generation: "1",
+        revision: "6",
         payloadJson: payloadA,
         emittedAtMs: 102,
-      },
+      }),
     ]);
     expect(viewNotifies).toBe(1);
     expect(Object.is(viewStore.getSnapshot(), snapAfterFirst)).toBe(true);
 
     // 3. Reopened pane with higher sessionInstanceId=2 resets revision to 1 and MUST be accepted!
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "view",
         handleId: "vs-1",
         sessionInstanceId: 2,
-        generation: 1,
-        revision: 1,
-        payloadJson: JSON.stringify(makeViewSnap({ title: "Reopened", revision: 1 })),
+        generation: "1",
+        revision: "1",
+        payloadJson: JSON.stringify(makeViewSnap({ title: "Reopened", revision: "1" })),
         emittedAtMs: 103,
-      },
+      }),
     ]);
     expect(viewNotifies).toBe(2);
     expect(viewStore.getSnapshot().title).toBe("Reopened");
@@ -832,15 +891,15 @@ describe("createElectronTroveHostClient", () => {
 
     // 4. Late message from older sessionInstanceId=1 with high revision=99 MUST be dropped!
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "view",
         handleId: "vs-1",
         sessionInstanceId: 1,
-        generation: 1,
-        revision: 99,
-        payloadJson: JSON.stringify(makeViewSnap({ title: "Zombie", revision: 99 })),
+        generation: "1",
+        revision: "99",
+        payloadJson: JSON.stringify(makeViewSnap({ title: "Zombie", revision: "99" })),
         emittedAtMs: 104,
-      },
+      }),
     ]);
     expect(viewNotifies).toBe(2);
     expect(Object.is(viewStore.getSnapshot(), snapReopened)).toBe(true);
@@ -857,30 +916,30 @@ describe("createElectronTroveHostClient", () => {
       sizeBytes: 1024,
     };
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "mediaStage",
         handleId: "pane-m1",
         sessionInstanceId: 1,
-        generation: 1,
-        revision: 1,
+        generation: "1",
+        revision: "1",
         payloadJson: JSON.stringify(makeMediaStageSnap({ pane_id: "pane-m1" })),
         emittedAtMs: 105,
         mediaStream: desc,
-      },
+      }),
     ]);
     expect(mediaUrlNotifies).toBe(1);
     const urlsRef = client.mediaStreamUrlsStore.getSnapshot();
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "mediaStage",
         handleId: "pane-m1",
         sessionInstanceId: 1,
-        generation: 1,
-        revision: 2,
+        generation: "1",
+        revision: "2",
         payloadJson: JSON.stringify(makeMediaStageSnap({ pane_id: "pane-m1", position_ms: 500 })),
         emittedAtMs: 106,
         mediaStream: { ...desc },
-      },
+      }),
     ]);
     expect(mediaUrlNotifies).toBe(1);
     expect(Object.is(client.mediaStreamUrlsStore.getSnapshot(), urlsRef)).toBe(true);
@@ -957,32 +1016,6 @@ describe("createElectronTroveHostClient", () => {
     await client.reportPaneThumbnailRange!("pane-view-1", 0, 20, 6, "image_preview", "small");
     expect(mock.calls.some((c) => c.method === "reportPaneThumbnailRange")).toBe(true);
 
-    // Regression: when connected without coordinatorAttached (standalone fallback),
-    // reportPaneThumbnailRange MUST no-op instead of throwing an unhandled UNSUPPORTED error.
-    const standaloneMock = createMockDesktopBridge();
-    standaloneMock.bridge.connect = async () => ({
-      workspaceId: "ws-standalone",
-      nodeId: "node-standalone",
-      libraryIsRemote: false,
-      remoteSyncConfigured: false,
-      readOnlyCeiling: false,
-      canWriteViews: true,
-      coordinatorAttached: false,
-      capabilities: {
-        local_library: true,
-        local_management: false,
-        remote_media: false,
-        remote_management: false,
-        search_ready: true,
-      },
-    });
-    standaloneMock.bridge.reportPaneThumbnailRange = async () => {
-      throw new Error("TroveUiCoordinatorHandle does not expose report_pane_thumbnail_range");
-    };
-    const standaloneClient = createElectronTroveHostClient(standaloneMock.bridge);
-    await standaloneClient.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-standalone" });
-    await standaloneClient.reportPaneThumbnailRange!("pane-view-1", 0, 10, 4, "image_preview", "small");
-    standaloneClient.dispose();
     const loadedPrefs = await client.loadListColumnPreferences!("recent_imports");
     expect(loadedPrefs?.columns[0]?.field_key).toBe("work.title");
     expect(loadedPrefs?.columns[0]?.width).toBe(280);
@@ -1002,12 +1035,12 @@ describe("createElectronTroveHostClient", () => {
 
     // Seed presented view row so dispatchViewRowAction forwards the exact UI-presented target!
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "view",
         handleId: "vs-1",
         sessionInstanceId: 1,
-        generation: 3,
-        revision: 3,
+        generation: "3",
+        revision: "3",
         payloadJson: JSON.stringify(
           makeViewSnap({
             session_id: "vs-1",
@@ -1029,7 +1062,7 @@ describe("createElectronTroveHostClient", () => {
           }),
         ),
         emittedAtMs: 12,
-      },
+      }),
     ]);
 
     // dispatchViewRowAction generates RFC 9562 UUID v7, forwards UI-presented target, and updates actionCenterStore
@@ -1384,7 +1417,7 @@ describe("Electron <App /> + <WorkspaceShell /> + mountElectronApp prepare-close
     const connSnap: ConnectionSnapshot = {
       node_id: "electron-desktop",
       workspace_id: "ws-desktop",
-      route_generation: 1,
+      route_generation: "1",
       phase: "connected",
       capabilities: {
         local_library: true,
@@ -1457,39 +1490,39 @@ describe("Electron <App /> + <WorkspaceShell /> + mountElectronApp prepare-close
 
     const seedAllSnapshots = () => {
       mock.emitBatch([
-        {
+        makeCursor({
           domain: "connection",
           handleId: "default",
           sessionInstanceId: 1,
-          generation: 0,
-          revision: 1,
+          generation: "0",
+          revision: "1",
           payloadJson: JSON.stringify(connSnap),
           emittedAtMs: 1,
-        },
-        {
+        }),
+        makeCursor({
           domain: "workspace",
           handleId: "default",
           sessionInstanceId: 1,
-          generation: 0,
-          revision: 1,
+          generation: "0",
+          revision: "1",
           payloadJson: JSON.stringify(wsSnap),
           emittedAtMs: 1,
-        },
-        {
+        }),
+        makeCursor({
           domain: "view",
           handleId: "vs-1",
           sessionInstanceId: 1,
-          generation: 1,
-          revision: 1,
+          generation: "1",
+          revision: "1",
           payloadJson: JSON.stringify(viewSnap),
           emittedAtMs: 1,
-        },
-        {
+        }),
+        makeCursor({
           domain: "mediaStage",
           handleId: "pane-media-1",
           sessionInstanceId: 1,
-          generation: 3,
-          revision: 1,
+          generation: "3",
+          revision: "1",
           payloadJson: JSON.stringify(mediaSnap),
           emittedAtMs: 1,
           mediaStream: {
@@ -1498,46 +1531,46 @@ describe("Electron <App /> + <WorkspaceShell /> + mountElectronApp prepare-close
             contentType: "video/mp4",
             sizeBytes: 1_048_576,
           },
-        },
-        {
+        }),
+        makeCursor({
           domain: "thumbnails",
           handleId: "default",
           sessionInstanceId: 1,
-          generation: 1,
-          revision: 1,
+          generation: "1",
+          revision: "1",
           payloadJson: JSON.stringify({ cache_bytes: 2048, closed: false }),
           emittedAtMs: 1,
           thumbnailUrls: {
             "hash-file-1:video_poster:small": "trove-media://thumb/tok-split/hash-file-1",
           },
-        },
-        {
+        }),
+        makeCursor({
           domain: "subscriptions",
           handleId: "default",
           sessionInstanceId: 1,
-          generation: 0,
-          revision: 1,
+          generation: "0",
+          revision: "1",
           payloadJson: JSON.stringify(subsSnap),
           emittedAtMs: 1,
-        },
-        {
+        }),
+        makeCursor({
           domain: "routes",
           handleId: "default",
           sessionInstanceId: 1,
-          generation: 0,
-          revision: 1,
+          generation: "0",
+          revision: "1",
           payloadJson: JSON.stringify(routesSnap),
           emittedAtMs: 1,
-        },
-        {
+        }),
+        makeCursor({
           domain: "activity",
           handleId: "default",
           sessionInstanceId: 1,
-          generation: 0,
-          revision: 1,
+          generation: "0",
+          revision: "1",
           payloadJson: JSON.stringify(activitySnap),
           emittedAtMs: 1,
-        },
+        }),
       ]);
     };
 
@@ -1589,49 +1622,49 @@ describe("Electron <App /> + <WorkspaceShell /> + mountElectronApp prepare-close
     // 3. Switch fixed bottom entries -> verify Routes, Activity, and Subscriptions panels render!
     act(() => {
       mock.emitBatch([
-        {
+        makeCursor({
           domain: "workspace",
           handleId: "default",
           sessionInstanceId: 1,
-          generation: 0,
-          revision: 2,
+          generation: "0",
+          revision: "2",
           payloadJson: JSON.stringify({ ...wsSnap, active_fixed_entry: "routes" }),
           emittedAtMs: 2,
-        },
+        }),
       ]);
     });
     expect(container.textContent).toContain("Edge Relay");
 
     act(() => {
       mock.emitBatch([
-        {
+        makeCursor({
           domain: "workspace",
           handleId: "default",
           sessionInstanceId: 1,
-          generation: 0,
-          revision: 3,
+          generation: "0",
+          revision: "3",
           payloadJson: JSON.stringify({ ...wsSnap, active_fixed_entry: "jobs" }),
           emittedAtMs: 3,
-        },
+        }),
       ]);
     });
     expect(container.querySelector('[data-testid="jobs-activity-panel"]')).not.toBeNull();
 
     act(() => {
       mock.emitBatch([
-        {
+        makeCursor({
           domain: "workspace",
           handleId: "default",
           sessionInstanceId: 1,
-          generation: 0,
-          revision: 4,
+          generation: "0",
+          revision: "4",
           payloadJson: JSON.stringify({
             ...wsSnap,
             active_fixed_entry: null,
             active_tab_id: "tab-subs",
           }),
           emittedAtMs: 4,
-        },
+        }),
       ]);
     });
     expect(container.textContent).toContain("Alpha Feed");
@@ -1639,15 +1672,15 @@ describe("Electron <App /> + <WorkspaceShell /> + mountElectronApp prepare-close
     // Switch back to split tab so active <video> is mounted before prepare-close!
     act(() => {
       mock.emitBatch([
-        {
+        makeCursor({
           domain: "workspace",
           handleId: "default",
           sessionInstanceId: 1,
-          generation: 0,
-          revision: 5,
+          generation: "0",
+          revision: "5",
           payloadJson: JSON.stringify(wsSnap),
           emittedAtMs: 5,
-        },
+        }),
       ]);
     });
     const activeVideo = mediaElements[mediaElements.length - 1]!;
@@ -1772,7 +1805,6 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
 
   it("P1-1: switching libraries clears stale sessions & snapshots even when new library reuses vs-4", async () => {
     let activeLib = 0;
-    const openedCalls: Array<{ lib: number; paneId: string }> = [];
 
     const mock = createMockDesktopBridge();
     const bridge: TroveDesktopBridge = {
@@ -1787,69 +1819,77 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
           ...base,
           connected: activeLib > 0,
           connectionInstanceId: activeLib,
-          openPanes: { views: [], mediaStages: [], inspectors: [] },
+          openPanes: { views: ["vs-4"], mediaStages: [], inspectors: [] },
         };
       },
       async getSnapshot(domain, handleId = "default") {
         if (domain === "workspace") {
-          return {
+          return makeCursor({
             domain: "workspace",
             handleId: "default",
+            instanceId: `ws-lib-${activeLib}`,
             sessionInstanceId: activeLib * 10,
-            generation: 0,
-            revision: 1,
+            generation: "0",
+            revision: "1",
             payloadJson: JSON.stringify(makeSingleViewWorkspace(`ws-lib-${activeLib}`, "vs-4")),
             emittedAtMs: activeLib * 100,
-          };
+          });
+        }
+        if (domain === "view" && handleId === "vs-4") {
+          return makeCursor({
+            domain: "view",
+            handleId: "vs-4",
+            instanceId: `view-lib-${activeLib}`,
+            sessionInstanceId: activeLib * 10 + 1,
+            generation: "1",
+            revision: "1",
+            payloadJson: JSON.stringify(
+              makeViewSnap({
+                session_id: "vs-4",
+                title: activeLib === 1 ? "Library One View" : "Library Two View",
+              }),
+            ),
+            emittedAtMs: activeLib * 100 + 1,
+          });
         }
         return null;
-      },
-      async openPaneSession(request) {
-        openedCalls.push({ lib: activeLib, paneId: request.paneId });
-        return {
-          domain: "view",
-          handleId: request.paneId,
-          sessionInstanceId: activeLib * 10 + 1,
-          generation: 1,
-          revision: 1,
-          payloadJson: JSON.stringify(
-            makeViewSnap({
-              session_id: request.paneId,
-              title: activeLib === 1 ? "Library One View" : "Library Two View",
-            }),
-          ),
-          emittedAtMs: activeLib * 100 + 1,
-        };
       },
     };
 
     const client = createElectronTroveHostClient(bridge);
     const viewStore = client.getViewStore("vs-4");
 
-    // Connect Library 1 -> opens vs-4 -> displays "Library One View"
+    // Connect Library 1 -> hydrates coordinator-managed vs-4 -> displays "Library One View"
     await client.connect({ mode: "openExisting", root: "/tmp/lib-1", workspaceId: "ws-lib-1" });
     await Promise.resolve();
     await Promise.resolve();
-    expect(openedCalls).toEqual([{ lib: 1, paneId: "vs-4" }]);
     expect(viewStore.getSnapshot().title).toBe("Library One View");
 
-    // Switch to Library 2 (which ALSO uses vs-4!) -> MUST reset & re-open vs-4 and display "Library Two View"!
+    // Switch to Library 2 (which ALSO uses vs-4 with a fresh instanceId!) -> displays "Library Two View"!
     await client.connect({ mode: "openExisting", root: "/tmp/lib-2", workspaceId: "ws-lib-2" });
     await Promise.resolve();
     await Promise.resolve();
-    expect(openedCalls).toEqual([
-      { lib: 1, paneId: "vs-4" },
-      { lib: 2, paneId: "vs-4" },
-    ]);
     expect(viewStore.getSnapshot().title).toBe("Library Two View");
 
     client.dispose();
   });
 
-  it("P1-2: second window hydrate() never closes active main-process sessions already owned by another window", async () => {
-    const closeCalls: Array<{ domain: string; paneId: string }> = [];
-    const openCalls: Array<{ domain: string; paneId: string }> = [];
-    const mock = createMockDesktopBridge();
+  it("P1-2: second window hydrate() loads active coordinator panes cleanly without mutating host state", async () => {
+    const reconcileCalls: number[] = [];
+    const mock = createMockDesktopBridge({
+      reconcilePanesImpl: async () => {
+        reconcileCalls.push(Date.now());
+        return {
+          spawned_view_panes: [],
+          spawned_media_panes: [],
+          spawned_inspector_panes: [],
+          retired_view_panes: [],
+          retired_media_panes: [],
+          retired_inspector_panes: [],
+          retirement_errors: [],
+        };
+      },
+    });
 
     let resolveWorkspaceSnapshot!: (cursor: DesktopSnapshotCursor | null) => void;
     const workspaceDeferred = new Promise<DesktopSnapshotCursor | null>((resolve) => {
@@ -1868,7 +1908,7 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
           openPanes: {
             views: ["vs-4"],
             mediaStages: ["pane-m4"],
-            inspectors: [],
+            inspectors: ["pane-vs-4"],
           },
         };
       },
@@ -1877,159 +1917,125 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
           return workspaceDeferred;
         }
         if (domain === "view" && handleId === "vs-4") {
-          return {
+          return makeCursor({
             domain: "view",
             handleId: "vs-4",
             sessionInstanceId: 4,
-            generation: 1,
-            revision: 3,
-            payloadJson: JSON.stringify(makeViewSnap({ session_id: "vs-4", title: "Shared Active View" })),
+            generation: "1",
+            revision: "3",
+            payloadJson: JSON.stringify(
+              makeViewSnap({ session_id: "vs-4", title: "Shared Active View" }),
+            ),
             emittedAtMs: 50,
-          };
+          });
         }
         if (domain === "mediaStage" && handleId === "pane-m4") {
-          return {
+          return makeCursor({
             domain: "mediaStage",
             handleId: "pane-m4",
             sessionInstanceId: 5,
-            generation: 1,
-            revision: 2,
+            generation: "1",
+            revision: "2",
             payloadJson: JSON.stringify(makeMediaStageSnap({ pane_id: "pane-m4" })),
             emittedAtMs: 50,
-          };
+          });
         }
         return null;
-      },
-      async openPaneSession(request) {
-        openCalls.push({ domain: request.domain, paneId: request.paneId });
-        return null;
-      },
-      async closePaneSession(request) {
-        closeCalls.push({ domain: request.domain, paneId: request.paneId });
-        return { closed: true, domain: request.domain, paneId: request.paneId };
       },
     };
 
     const window2Client = createElectronTroveHostClient(bridge);
     const hydratePromise = window2Client.hydrate();
 
-    // Flush microtasks BEFORE workspace snapshot resolves (simulating the race where caps arrived first!)
+    // Flush microtasks BEFORE workspace snapshot resolves
     await Promise.resolve();
     await Promise.resolve();
-    expect(closeCalls).toEqual([]);
-    expect(openCalls).toEqual([]);
+    expect(reconcileCalls).toEqual([]);
 
-    // Now resolve workspace snapshot with vs-4 & pane-m4 still active
-    resolveWorkspaceSnapshot({
-      domain: "workspace",
-      handleId: "default",
-      sessionInstanceId: 2,
-      generation: 0,
-      revision: 1,
-      payloadJson: JSON.stringify(makeSingleViewWorkspace("ws-shared", "vs-4", "recent_imports", "pane-m4")),
-      emittedAtMs: 55,
-    });
+    // Resolve workspace snapshot with vs-4 & pane-m4 already active in openPanes
+    resolveWorkspaceSnapshot(
+      makeCursor({
+        domain: "workspace",
+        handleId: "default",
+        sessionInstanceId: 2,
+        generation: "0",
+        revision: "1",
+        payloadJson: JSON.stringify(
+          makeSingleViewWorkspace("ws-shared", "vs-4", "recent_imports", "pane-m4"),
+        ),
+        emittedAtMs: 55,
+      }),
+    );
     await hydratePromise;
     await Promise.resolve();
 
-    expect(closeCalls).toEqual([]);
-    expect(openCalls).toEqual([]);
+    // Existing coordinator panes match openPanes -> zero unnecessary reconcilePanes mutations!
+    expect(reconcileCalls).toEqual([]);
     expect(window2Client.getViewStore("vs-4").getSnapshot().title).toBe("Shared Active View");
 
     window2Client.dispose();
   });
 
-  it("P1-3: removing a pane during pending async open or calling dispose() immediately closes the late-resolved session", async () => {
-    const closeCalls: Array<{ domain: string; paneId: string }> = [];
-    const pendingResolvers = new Map<string, (cursor: DesktopSnapshotCursor | null) => void>();
+  it("P1-3: rapid pane churn serializes coordinator reconcilePanes and stops cleanly on dispose()", async () => {
+    let reconcileCount = 0;
+    const pendingResolvers: Array<() => void> = [];
 
-    const mock = createMockDesktopBridge();
-    const bridge: TroveDesktopBridge = {
-      ...mock.bridge,
-      async getCapabilities() {
-        const base = await mock.bridge.getCapabilities();
-        return {
-          ...base,
-          connected: true,
-          connectionInstanceId: 1,
-          openPanes: { views: [], mediaStages: [], inspectors: [] },
-        };
-      },
-      async openPaneSession(request) {
-        return new Promise<DesktopSnapshotCursor | null>((resolve) => {
-          pendingResolvers.set(request.paneId, resolve);
+    const mock = createMockDesktopBridge({
+      reconcilePanesImpl: () => {
+        reconcileCount += 1;
+        return new Promise((resolve) => {
+          pendingResolvers.push(() =>
+            resolve({
+              spawned_view_panes: [],
+              spawned_media_panes: [],
+              spawned_inspector_panes: [],
+              retired_view_panes: [],
+              retired_media_panes: [],
+              retired_inspector_panes: [],
+              retirement_errors: [],
+            }),
+          );
         });
       },
-      async closePaneSession(request) {
-        closeCalls.push({ domain: request.domain, paneId: request.paneId });
-        return { closed: true, domain: request.domain, paneId: request.paneId };
-      },
-    };
+    });
 
-    const client = createElectronTroveHostClient(bridge);
+    const client = createElectronTroveHostClient(mock.bridge);
     await client.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-race" });
 
-    // Case A: Workspace adds vs-pending -> openPaneSession starts -> workspace removes vs-pending BEFORE open resolves!
+    // Workspace adds vs-pending -> reconcilePanes starts
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "workspace",
         handleId: "default",
         sessionInstanceId: 1,
-        generation: 0,
-        revision: 1,
+        generation: "0",
+        revision: "1",
         payloadJson: JSON.stringify(makeSingleViewWorkspace("ws-race", "vs-pending")),
         emittedAtMs: 10,
-      },
+      }),
     ]);
-    expect(pendingResolvers.has("vs-pending")).toBe(true);
+    expect(reconcileCount).toBe(1);
 
-    // Replace workspace pane with vs-keep BEFORE vs-pending resolves!
+    // Workspace churns to vs-keep while first reconcilePanes is still in flight -> coalesces follow-up
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "workspace",
         handleId: "default",
         sessionInstanceId: 1,
-        generation: 0,
-        revision: 2,
+        generation: "0",
+        revision: "2",
         payloadJson: JSON.stringify(makeSingleViewWorkspace("ws-race", "vs-keep")),
         emittedAtMs: 11,
-      },
+      }),
     ]);
-    expect(pendingResolvers.has("vs-keep")).toBe(true);
+    expect(reconcileCount).toBe(1);
 
-    // Now vs-pending resolves late -> MUST immediately call closePaneSession("vs-pending")!
-    pendingResolvers.get("vs-pending")!({
-      domain: "view",
-      handleId: "vs-pending",
-      sessionInstanceId: 2,
-      generation: 1,
-      revision: 1,
-      payloadJson: JSON.stringify(makeViewSnap({ session_id: "vs-pending" })),
-      emittedAtMs: 12,
-    });
-    for (let i = 0; i < 16 && closeCalls.length < 1; i += 1) {
-      await Promise.resolve();
-    }
-    expect(closeCalls).toEqual([{ domain: "view", paneId: "vs-pending" }]);
-
-    // Case B: Call dispose() while vs-keep open is still pending -> resolve vs-keep -> MUST close vs-keep!
+    // Dispose before first reconcilePanes resolves -> queued follow-up MUST NOT fire after dispose!
     client.dispose();
-    pendingResolvers.get("vs-keep")!({
-      domain: "view",
-      handleId: "vs-keep",
-      sessionInstanceId: 3,
-      generation: 1,
-      revision: 1,
-      payloadJson: JSON.stringify(makeViewSnap({ session_id: "vs-keep" })),
-      emittedAtMs: 13,
-    });
-    for (let i = 0; i < 16 && closeCalls.length < 2; i += 1) {
-      await Promise.resolve();
-    }
-    expect(closeCalls).toEqual([
-      { domain: "view", paneId: "vs-pending" },
-      { domain: "view", paneId: "vs-keep" },
-    ]);
+    pendingResolvers.shift()!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(reconcileCount).toBe(1);
   });
 
   it("P1-4: active <video> stays unmuted across ordinary React re-renders (position_ms ticks)", () => {
@@ -2176,21 +2182,21 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
 
     const wsSnap = makeSingleViewWorkspace("ws-thumbs", "vs-1");
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "workspace",
         handleId: "default",
         sessionInstanceId: 1,
-        generation: 0,
-        revision: 1,
+        generation: "0",
+        revision: "1",
         payloadJson: JSON.stringify(wsSnap),
         emittedAtMs: 1,
-      },
-      {
+      }),
+      makeCursor({
         domain: "view",
         handleId: "vs-1",
         sessionInstanceId: 1,
-        generation: 1,
-        revision: 1,
+        generation: "1",
+        revision: "1",
         payloadJson: JSON.stringify(
           makeViewSnap({
             session_id: "vs-1",
@@ -2199,7 +2205,7 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
           }),
         ),
         emittedAtMs: 1,
-      },
+      }),
     ]);
 
     const container = dom.document.createElement("div");
@@ -2224,12 +2230,12 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
     // Update view so row-3 unmounts -> next coalesced SetViewport contains ONLY rows 1 & 2!
     await act(async () => {
       mock.emitBatch([
-        {
+        makeCursor({
           domain: "view",
           handleId: "vs-1",
           sessionInstanceId: 1,
-          generation: 1,
-          revision: 2,
+          generation: "1",
+          revision: "2",
           payloadJson: JSON.stringify(
             makeViewSnap({
               session_id: "vs-1",
@@ -2238,7 +2244,7 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
             }),
           ),
           emittedAtMs: 2,
-        },
+        }),
       ]);
       await Promise.resolve();
       await Promise.resolve();
@@ -2252,19 +2258,19 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
     // Both thumbnails load, then hash-2 is evicted from Rust cache while still visible -> MUST auto re-request!
     await act(async () => {
       mock.emitBatch([
-        {
+        makeCursor({
           domain: "thumbnails",
           handleId: "default",
           sessionInstanceId: 1,
-          generation: 1,
-          revision: 1,
+          generation: "1",
+          revision: "1",
           payloadJson: JSON.stringify({ cache_bytes: 2048 }),
           emittedAtMs: 3,
           thumbnailUrls: {
             "hash-1:image_preview:small": "trove-media://thumb/tok/hash-1",
             "hash-2:image_preview:small": "trove-media://thumb/tok/hash-2",
           },
-        },
+        }),
       ]);
       await Promise.resolve();
     });
@@ -2272,18 +2278,18 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
 
     await act(async () => {
       mock.emitBatch([
-        {
+        makeCursor({
           domain: "thumbnails",
           handleId: "default",
           sessionInstanceId: 1,
-          generation: 1,
-          revision: 2,
+          generation: "1",
+          revision: "2",
           payloadJson: JSON.stringify({ cache_bytes: 1024 }),
           emittedAtMs: 4,
           thumbnailUrls: {
             "hash-1:image_preview:small": "trove-media://thumb/tok/hash-1",
           },
-        },
+        }),
       ]);
       await Promise.resolve();
       await Promise.resolve();
@@ -2337,29 +2343,29 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
     };
 
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "viewEditor",
         handleId: "default",
         sessionInstanceId: 11,
-        generation: 0,
-        revision: 2,
+        generation: "0",
+        revision: "2",
         payloadJson: JSON.stringify(openSnap),
         emittedAtMs: 100,
-      },
+      }),
     ]);
     expect(client.viewEditorStore.getSnapshot()?.draft.name).toBe("Window 1 Editor");
 
     // Monotonic close cursor carrying same sessionInstanceId=11 and revision=3 clears store to null!
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "viewEditor",
         handleId: "default",
         sessionInstanceId: 11,
-        generation: 0,
-        revision: 3,
+        generation: "0",
+        revision: "3",
         payloadJson: "null",
         emittedAtMs: 101,
-      },
+      }),
     ]);
     expect(client.viewEditorStore.getSnapshot()).toBeNull();
 
@@ -2373,12 +2379,12 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
     const rowA = { row_id: "r-a", title: "One" };
     const rowB = { row_id: "r-b", title: "Two" };
     const rowC = { row_id: "r-c", title: "Three" };
-    const makeView = (rows: readonly unknown[], rev: number) => ({
+    const makeView = (rows: readonly unknown[], rev: string) => ({
       session_id: "vs-patch",
       view_id: "recent_imports",
       title: "Recent Imports",
       source_kind: "works",
-      generation: 1,
+      generation: "1",
       revision: rev,
       phase: { phase: "ready" },
       capabilities: {
@@ -2413,15 +2419,15 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
 
     // 1. Seed initial full snapshot at rev 1
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "view",
         handleId: "vs-patch",
         sessionInstanceId: 5,
-        generation: 1,
-        revision: 1,
-        payloadJson: JSON.stringify(makeView([rowA, rowB], 1)),
+        generation: "1",
+        revision: "1",
+        payloadJson: JSON.stringify(makeView([rowA, rowB], "1")),
         emittedAtMs: 10,
-      },
+      }),
     ]);
     const store = client.getViewStore("vs-patch");
     const prevRowsRef = store.getSnapshot().rows;
@@ -2429,15 +2435,15 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
 
     // 2. Apply contiguous delta rev 1 -> rev 2 (copy rowB, insert rowC)
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "view",
         handleId: "vs-patch",
         sessionInstanceId: 5,
-        generation: 1,
-        revision: 2,
-        payloadJson: JSON.stringify(makeView([], 2)),
+        generation: "1",
+        revision: "2",
+        payloadJson: JSON.stringify(makeView([], "2")),
         rowPatch: {
-          baseRevision: 1,
+          baseRevision: "1",
           lists: [
             {
               column: null,
@@ -2451,36 +2457,46 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
           ],
         },
         emittedAtMs: 11,
-      },
+      }),
     ]);
     expect(store.getSnapshot().rows.map((r) => r.row_id)).toEqual(["r-b", "r-c"]);
     // Previous array was NEVER mutated in place!
     expect(prevRowsRef.map((r) => r.row_id)).toEqual(["r-a", "r-b"]);
 
     // 3. Gap patch (rev 4 with baseRevision 3 while client is at rev 2) triggers full getSnapshot recovery!
-    mock.snapshots.set("view:vs-patch", {
-      domain: "view",
-      handleId: "vs-patch",
-      sessionInstanceId: 5,
-      generation: 1,
-      revision: 4,
-      payloadJson: JSON.stringify(makeView([rowC, rowA], 4)),
-      emittedAtMs: 13,
-    });
-    mock.emitBatch([
-      {
+    mock.snapshots.set(
+      "view:vs-patch",
+      makeCursor({
         domain: "view",
         handleId: "vs-patch",
         sessionInstanceId: 5,
-        generation: 1,
-        revision: 4,
-        payloadJson: JSON.stringify(makeView([], 4)),
+        generation: "1",
+        revision: "4",
+        payloadJson: JSON.stringify(makeView([rowC, rowA], "4")),
+        emittedAtMs: 13,
+      }),
+    );
+    mock.emitBatch([
+      makeCursor({
+        domain: "view",
+        handleId: "vs-patch",
+        sessionInstanceId: 5,
+        generation: "1",
+        revision: "4",
+        payloadJson: JSON.stringify(makeView([], "4")),
         rowPatch: {
-          baseRevision: 3,
-          lists: [{ column: null, beforeCount: 2, afterCount: 1, runs: [{ start: 0, count: 1, values: null }] }],
+          baseRevision: "3",
+          lists: [
+            {
+              column: null,
+              beforeCount: 2,
+              afterCount: 1,
+              runs: [{ start: 0, count: 1, values: null }],
+            },
+          ],
         },
         emittedAtMs: 12,
-      },
+      }),
     ]);
     await Promise.resolve();
     await Promise.resolve();
@@ -2561,15 +2577,15 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
     };
 
     mock.emitBatch([
-      {
+      makeCursor({
         domain: "workspace",
         handleId: "default",
         sessionInstanceId: 1,
-        generation: 1,
-        revision: 1,
+        generation: "1",
+        revision: "1",
         payloadJson: JSON.stringify(wsWithCoordPanes),
         emittedAtMs: 100,
-      },
+      }),
     ]);
     await reconcileStartedPromise;
 
@@ -2586,9 +2602,6 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
     resolveReconcile();
     await Promise.all([pView, pAnchor, pMedia]);
 
-    // ZERO calls to standalone `openPaneSession` or `closePaneSession`!
-    expect(mock.calls.filter((c) => c.method === "openPaneSession")).toEqual([]);
-    expect(mock.calls.filter((c) => c.method === "closePaneSession")).toEqual([]);
     expect(mock.calls.some((c) => c.method === "reconcilePanes")).toBe(true);
     expect(
       mock.calls.some(
@@ -2613,6 +2626,133 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
           (c.arg as { domain?: string; handleId?: string })?.handleId === "pane-media-coord",
       ),
     ).toBe(true);
+
+    client.dispose();
+  });
+
+  it("W2B: lossless > 2^53 U64String ordering, arrival-order rejection, rowPatch.baseRevision > 2^53, and pure dispatch decisions", async () => {
+    const mock = createMockDesktopBridge();
+    const client = createElectronTroveHostClient(mock.bridge);
+    const viewStore = client.getViewStore("vs-u64");
+
+    const R_SAFE = "9007199254740991"; // 2^53 - 1
+    const R_53 = "9007199254740992"; // 2^53
+    const R_53_PLUS_1 = "9007199254740993"; // 2^53 + 1 (Number() loses precision here!)
+    const R_MAX = "18446744073709551615"; // u64::MAX
+
+    const row1 = { row_id: "r1", title: "Row 1" };
+    const row2 = { row_id: "r2", title: "Row 2" };
+
+    // 1. Seed at 2^53 - 1, advance to 2^53, then advance to 2^53 + 1 via contiguous > 2^53 rowPatch!
+    mock.emitBatch([
+      makeCursor({
+        domain: "view",
+        handleId: "vs-u64",
+        instanceId: "inst-u64-a",
+        sessionInstanceId: 1,
+        generation: R_53,
+        revision: R_SAFE,
+        payloadJson: JSON.stringify(makeViewSnap({ session_id: "vs-u64", title: "Safe", revision: R_SAFE, rows: [row1] as any })),
+        emittedAtMs: 1,
+      }),
+    ]);
+    expect(viewStore.getSnapshot().title).toBe("Safe");
+
+    mock.emitBatch([
+      makeCursor({
+        domain: "view",
+        handleId: "vs-u64",
+        instanceId: "inst-u64-a",
+        sessionInstanceId: 1,
+        generation: R_53,
+        revision: R_53,
+        payloadJson: JSON.stringify(makeViewSnap({ session_id: "vs-u64", title: "At2Pow53", revision: R_53, rows: [row1] as any })),
+        emittedAtMs: 2,
+      }),
+    ]);
+    expect(viewStore.getSnapshot().title).toBe("At2Pow53");
+
+    mock.emitBatch([
+      makeCursor({
+        domain: "view",
+        handleId: "vs-u64",
+        instanceId: "inst-u64-a",
+        sessionInstanceId: 1,
+        generation: R_53,
+        revision: R_53_PLUS_1,
+        payloadJson: JSON.stringify(makeViewSnap({ session_id: "vs-u64", title: "Above2Pow53", revision: R_53_PLUS_1, rows: [] })),
+        rowPatch: {
+          baseRevision: R_53,
+          lists: [
+            {
+              column: null,
+              beforeCount: 1,
+              afterCount: 2,
+              runs: [
+                { start: 0, count: 1, values: null },
+                { start: null, count: 1, values: [row2] },
+              ],
+            },
+          ],
+        },
+        emittedAtMs: 3,
+      }),
+    ]);
+    expect(viewStore.getSnapshot().title).toBe("Above2Pow53");
+    expect(viewStore.getSnapshot().rows.map((r) => r.row_id)).toEqual(["r1", "r2"]);
+
+    // 2. Arrival-order rejection: late frame at 2^53 MUST be dropped after 2^53 + 1!
+    mock.emitBatch([
+      makeCursor({
+        domain: "view",
+        handleId: "vs-u64",
+        instanceId: "inst-u64-a",
+        sessionInstanceId: 1,
+        generation: R_53,
+        revision: R_53,
+        payloadJson: JSON.stringify(makeViewSnap({ session_id: "vs-u64", title: "Stale2Pow53", revision: R_53 })),
+        emittedAtMs: 4,
+      }),
+    ]);
+    expect(viewStore.getSnapshot().title).toBe("Above2Pow53");
+
+    // 3. Non-canonical / overflow U64String revision MUST be rejected cleanly without corrupting state!
+    for (const badRev of ["01", "-1", "18446744073709551616", "abc"]) {
+      mock.emitBatch([
+        makeCursor({
+          domain: "view",
+          handleId: "vs-u64",
+          instanceId: "inst-u64-a",
+          sessionInstanceId: 1,
+          generation: R_53,
+          revision: badRev,
+          payloadJson: JSON.stringify(makeViewSnap({ session_id: "vs-u64", title: "BadRev" })),
+          emittedAtMs: 5,
+        }),
+      ]);
+      expect(viewStore.getSnapshot().title).toBe("Above2Pow53");
+    }
+
+    // 4. u64::MAX revision accepted losslessly!
+    mock.emitBatch([
+      makeCursor({
+        domain: "view",
+        handleId: "vs-u64",
+        instanceId: "inst-u64-a",
+        sessionInstanceId: 1,
+        generation: R_MAX,
+        revision: R_MAX,
+        payloadJson: JSON.stringify(makeViewSnap({ session_id: "vs-u64", title: "AtU64Max", revision: R_MAX })),
+        emittedAtMs: 6,
+      }),
+    ]);
+    expect(viewStore.getSnapshot().title).toBe("AtU64Max");
+
+    // 5. Pure DesktopDispatchDecision: dispatchView NEVER mutates store until stream delivers envelope!
+    await client.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-u64" });
+    const beforeDispatchRef = viewStore.getSnapshot();
+    await client.dispatchView("vs-u64", { kind: "select", row_id: "r2" });
+    expect(Object.is(viewStore.getSnapshot(), beforeDispatchRef)).toBe(true);
 
     client.dispose();
   });

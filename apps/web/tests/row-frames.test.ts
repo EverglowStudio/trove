@@ -10,10 +10,12 @@ const d = { row_id: "d", title: "Four" };
 const changed = { ...b, title: "Two, changed" };
 const stream = crypto.randomUUID();
 
+const instanceId = crypto.randomUUID();
+
 function column(index: number, rows: readonly ViewRow[]): ColumnState {
   return {
     column_index: index, title: String(index), path: [String(index)], directory_key: { index },
-    generation: 2, rows, has_more: false, loading: false,
+    generation: "2", rows, has_more: false, loading: false,
   };
 }
 
@@ -27,9 +29,23 @@ function model(rows: readonly ViewRow[], columns: readonly ColumnState[] = []): 
 
 function frame(
   value: ViewSessionSnapshot, revision: bigint, base: bigint | null = null, lists: RowFrame["lists"] = [],
-  generation = 1n, sessionId = stream,
+  generation = 1n, sessionId = stream, envInstanceId = instanceId,
 ): RowFrame {
-  return { sessionId, base, snapshot: { revision, generation, json: JSON.stringify(value) }, lists };
+  return {
+    sessionId,
+    base,
+    snapshot: {
+      instanceId: envInstanceId,
+      sequence: revision,
+      revision,
+      viewRevision: revision,
+      pendingRevision: 0n,
+      eventCursor: revision,
+      generation,
+      json: JSON.stringify(value),
+    },
+    lists,
+  };
 }
 
 const copy = (start: number, count: number) => ({ start, count, json: null });
@@ -58,7 +74,8 @@ describe("Rust row frame subscription", () => {
     expect(first.rows).toEqual([a, b, c]);
     expect(reader.read(next)).toBeNull();
     expect(reader.read(frame(first, revision))).toBeNull();
-    expect(reader.read(frame(model([d]), 1n, null, [], 2n))?.value).toEqual(model([d]));
+    expect(reader.read(frame(model([d]), revision + 2n, null, [], 2n))?.value).toEqual(model([d]));
+    expect(reader.read(frame(model([a]), revision + 9n, null, [], 3n, stream, crypto.randomUUID()))).toBeNull();
     expect(reader.read(frame(first, revision + 5n))).toBeNull();
   });
 
@@ -79,7 +96,7 @@ describe("Rust row frame subscription", () => {
       frame(header, 2n, 1n, [{ ...root, runs: [{ ...insert(a), start: 0 }] }, empty]),
       frame(header, 2n, 1n, [{ ...root, runs: [{ ...insert(a), json: "[" }] }, empty]),
       frame(model([], [column(9, [])]), 2n, 1n, [root, empty]),
-      frame(model([], [{ ...column(8, []), generation: 3 }]), 2n, 1n, [root, empty]),
+      frame(model([], [{ ...column(8, []), generation: "3" }]), 2n, 1n, [root, empty]),
       frame(model([], [{ ...column(8, []), directory_key: "different" }]), 2n, 1n, [root, empty]),
       frame(model([], [{ ...column(8, []), path: ["other"] }]), 2n, 1n, [root, empty]),
       frame(model([]), 2n, 1n, [root]),

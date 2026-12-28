@@ -7,7 +7,8 @@
  * - Requires ONLY `electron` (`contextBridge`, `ipcRenderer`).
  * - Exposes ZERO Node, filesystem, process, or raw `ipcRenderer` primitives.
  * - Exposes ONLY narrow validated methods matching `electron/ipc-contract.mjs`.
- * - NEVER exposes host-only write-execution claim APIs or raw media bytes.
+ * - NEVER exposes host-only write-execution claim APIs, JS ledger persistence,
+ *   standalone pane open/close handles, or raw media bytes.
  */
 
 const { contextBridge, ipcRenderer } = require("electron");
@@ -18,8 +19,6 @@ const CHANNELS = Object.freeze({
   GET_CAPABILITIES: "trove:get-capabilities",
   GET_SNAPSHOT: "trove:get-snapshot",
   DISPATCH: "trove:dispatch",
-  OPEN_PANE_SESSION: "trove:open-pane-session",
-  CLOSE_PANE_SESSION: "trove:close-pane-session",
   COMPUTE_WORKSPACE_LAYOUT: "trove:compute-workspace-layout",
   OPEN_BATCH_VIEW: "trove:open-batch-view",
   SET_VIEWPORT_ANCHOR: "trove:set-viewport-anchor",
@@ -36,9 +35,6 @@ const CHANNELS = Object.freeze({
   LOAD_LIST_COLUMN_PREFERENCES: "trove:load-list-column-preferences",
   SAVE_LIST_COLUMN_PREFERENCES: "trove:save-list-column-preferences",
   REQUEST_THUMBNAIL: "trove:request-thumbnail",
-  LIST_PENDING_SAVE_AS: "trove:list-pending-save-as",
-  RECORD_PENDING_SAVE_AS: "trove:record-pending-save-as",
-  CLEAR_PENDING_SAVE_AS: "trove:clear-pending-save-as",
   SNAPSHOT_BATCH: "trove:snapshot-batch",
   HOST_ERROR: "trove:host-error",
   PREPARE_CLOSE: "trove:prepare-close",
@@ -77,12 +73,6 @@ const desktopApi = Object.freeze({
   },
   dispatch(request) {
     return ipcRenderer.invoke(CHANNELS.DISPATCH, request);
-  },
-  openPaneSession(request) {
-    return ipcRenderer.invoke(CHANNELS.OPEN_PANE_SESSION, request);
-  },
-  closePaneSession(request) {
-    return ipcRenderer.invoke(CHANNELS.CLOSE_PANE_SESSION, request);
   },
   computeWorkspaceLayout(request) {
     return ipcRenderer.invoke(CHANNELS.COMPUTE_WORKSPACE_LAYOUT, request);
@@ -131,15 +121,6 @@ const desktopApi = Object.freeze({
   },
   requestThumbnail(request) {
     return ipcRenderer.invoke(CHANNELS.REQUEST_THUMBNAIL, request);
-  },
-  listPendingSaveAs() {
-    return ipcRenderer.invoke(CHANNELS.LIST_PENDING_SAVE_AS);
-  },
-  recordPendingSaveAs(entry) {
-    return ipcRenderer.invoke(CHANNELS.RECORD_PENDING_SAVE_AS, entry);
-  },
-  clearPendingSaveAs(token) {
-    return ipcRenderer.invoke(CHANNELS.CLEAR_PENDING_SAVE_AS, token ?? null);
   },
   onSnapshotBatch(listener) {
     return subscribe(CHANNELS.SNAPSHOT_BATCH, listener);

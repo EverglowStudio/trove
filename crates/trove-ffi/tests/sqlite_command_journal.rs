@@ -272,11 +272,7 @@ async fn three_crash_interrupt_points_reconcile_strictly_by_original_command_id_
             Some(bad_path.to_string_lossy().into_owned()),
         )
         .expect("from_library lazy");
-        // Opening ActionCenter MUST fail closed on corrupt SQLite rather than degrading to memory.
-        assert!(
-            app.open_action_center().await.is_err(),
-            "corrupt SQLite journal must fail closed on ActionCenter open"
-        );
+        // Opening coordinator MUST fail closed on corrupt SQLite rather than degrading to memory.
         assert!(
             app.open_coordinator(None, None).await.is_err(),
             "corrupt SQLite journal must fail closed on coordinator open"
@@ -909,26 +905,28 @@ async fn journal_settlement_failure_is_explicitly_surfaced_not_silently_dropped(
     });
     app.attach_storage_port(port).unwrap();
 
-    let ac = app.open_action_center().await.expect("open_action_center");
-    let mut states = ac.states();
+    let coord = app.open_coordinator(None, None).await.expect("open_coordinator");
+    let mut states = coord.action_center_states_json();
     let cmd_id = uuid::Uuid::now_v7().to_string();
-    ac.dispatch_json(
-        serde_json::to_string(&ActionIntent::RateWork {
-            command_id: cmd_id.clone(),
-            work_id: work_id.clone(),
-            binding_id: None,
-            expected_version: None,
-            previous_rating100: None,
-            input: WorkRatingInput::Stars { stars: 5 },
-            active_filter_may_exclude: false,
-        })
-        .unwrap(),
-    )
-    .await
-    .expect("dispatch RateWork");
+    coord
+        .dispatch_action_json(
+            serde_json::to_string(&ActionIntent::RateWork {
+                command_id: cmd_id.clone(),
+                work_id: work_id.clone(),
+                binding_id: None,
+                expected_version: None,
+                previous_rating100: None,
+                input: WorkRatingInput::Stars { stars: 5 },
+                active_filter_may_exclude: false,
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("dispatch RateWork");
 
     let settled_snap = loop {
-        let env = states.next().await.unwrap().unwrap();
+        let env_raw = states.next().await.unwrap().unwrap();
+        let env: UiSnapshotEnvelope = serde_json::from_str(&env_raw).unwrap();
         let val: serde_json::Value = serde_json::from_str(&env.json).unwrap();
         if val["commands"][&cmd_id]["status"]["status"].as_str() == Some("succeeded") {
             break val;
@@ -952,15 +950,20 @@ async fn journal_settlement_failure_is_explicitly_surfaced_not_silently_dropped(
     );
     drop(states);
 
-    let ac_close = ac.close().await;
+    let coord_close = coord.close().await;
+    let app_close = app.close().await;
     assert!(
-        !ac_close.clean
-            && ac_close
+        (!coord_close.clean
+            && coord_close
                 .errors
                 .iter()
-                .any(|e| e.contains("simulated disk full on journal settle")),
-        "ActionCenter close report MUST surface settlement failure: {ac_close:?}"
+                .any(|e| e.contains("simulated disk full on journal settle")))
+            || (!app_close.clean
+                && app_close
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("simulated disk full on journal settle"))),
+        "coordinator or app close report MUST surface settlement failure: coord={coord_close:?} app={app_close:?}"
     );
-    let _ = app.close().await;
     assert_eq!(lib.close().await.first_error, None);
 }

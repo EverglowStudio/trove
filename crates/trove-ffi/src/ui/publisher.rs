@@ -274,6 +274,15 @@ impl<P: RevocablePublisher> PaneInstanceRegistry<P> {
         slots.get(pane_id).cloned()
     }
 
+    /// Snapshot all currently registered `(pane_id, publisher)` entries.
+    pub fn entries(&self) -> Vec<(String, P)>
+    where
+        P: Clone,
+    {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
     /// Revoke delivery FIRST and remove the live publisher for `pane_id` so the caller can drain it.
     pub fn revoke_and_remove(&self, pane_id: &str) -> Option<P> {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());

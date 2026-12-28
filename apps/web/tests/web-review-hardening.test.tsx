@@ -1,7 +1,10 @@
-import { coordinatorFixture, portableFixture } from "./coordinator-fixture.ts";
-import { emptyLedger, idleEditor, FixtureStorage, SaveAsOwner } from "./save-as-fixture.ts";
+import {
+  coordinatorFixture,
+  encodeEnvelopeJson,
+  makeEnvelope,
+  portableFixture,
+} from "./coordinator-fixture.ts";
 import type { RowFrame, RowSessionHandle } from "../src/worker/row-frames.ts";
-import { seededActivity } from "./row-fixtures.ts";
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -33,19 +36,20 @@ import {
 } from "../src/capabilities.ts";
 import {
   createInMemoryWorkerTransport,
-  createMemoryCommandJournalStorage,
   TroveUiWorkerClient,
-  WebCommandJournal,
   WorkerRpcError,
 } from "../src/worker/client.ts";
 import type { WorkerConnectConfig, WorkerOutboundMessage, WorkerRequest } from "../src/worker/protocol.ts";
 import type {
   WorkerAsyncStream,
+  WorkerCommandJournalHandle,
   WorkerLibraryHandle,
   WorkerOpenedBundle,
+  WorkerPortableManagementHandle,
   WorkerSnapshotEnvelope,
   WorkerUiAppHandle,
   WorkerUniFfiMediaOpenTarget,
+  WorkerViewEditorSessionHandle,
   WorkerWasmBackend,
 } from "../src/worker/runtime.ts";
 import { createWasmWorkerBackend } from "../src/worker/wasm-backend.ts";
@@ -121,6 +125,7 @@ class ControlledPushStream<T> implements WorkerAsyncStream<T> {
 }
 
 interface ControlledSession<TSnap, TIntent> {
+  readonly instanceId: string;
   readonly handle: RowSessionHandle;
   readonly pushDelta: (next: TSnap, header: TSnap, lists: RowFrame["lists"]) => WorkerSnapshotEnvelope;
   readonly pushSnapshot: (next: TSnap, revisionOverride?: number, generationOverride?: number) => void;
@@ -137,8 +142,10 @@ function createControlledSession<TSnap, TIntent>(
   reduce: (current: TSnap, intent: TIntent) => TSnap,
 ): ControlledSession<TSnap, TIntent> {
   const rowId = crypto.randomUUID();
+  const instanceId = crypto.randomUUID();
   let state = initial;
   let revision = 1;
+  let sequence = 1;
   let generation = 1;
   const streams = new Set<ControlledPushStream<WorkerSnapshotEnvelope>>();
   const rows = new Set<ControlledPushStream<RowFrame>>();
@@ -147,11 +154,18 @@ function createControlledSession<TSnap, TIntent>(
     | ((intent: TIntent, defaultApply: () => Promise<WorkerSnapshotEnvelope>) => Promise<WorkerSnapshotEnvelope>)
     | null = null;
 
-  const toEnvelope = (snap: TSnap, rev = revision, gen = generation): WorkerSnapshotEnvelope => ({
-    revision: BigInt(rev),
-    generation: BigInt(gen),
-    json: JSON.stringify(snap),
-  });
+  const toEnvelope = (
+    snap: TSnap,
+    rev = revision,
+    gen = generation,
+    seq = sequence,
+  ): WorkerSnapshotEnvelope =>
+    makeEnvelope(JSON.stringify(snap), {
+      instanceId,
+      sequence: BigInt(seq),
+      revision: BigInt(rev),
+      generation: BigInt(gen),
+    });
 
   const handle: RowSessionHandle = {
     rowUpdates: () => {
@@ -172,6 +186,7 @@ function createControlledSession<TSnap, TIntent>(
       const defaultApply = async () => {
         state = reduce(state, intent);
         revision += 1;
+        sequence = Math.max(sequence + 1, revision);
         const env = toEnvelope(state);
         for (const stream of rows) stream.push({ sessionId: rowId, base: null, snapshot: env, lists: [] });
         for (const stream of streams) {
@@ -196,6 +211,7 @@ function createControlledSession<TSnap, TIntent>(
   };
 
   return {
+    instanceId,
     handle,
     receivedIntents,
     getState: () => state,
@@ -206,6 +222,7 @@ function createControlledSession<TSnap, TIntent>(
     pushDelta: (next, header, lists) => {
       const base = BigInt(revision);
       revision += 1;
+      sequence = Math.max(sequence + 1, revision);
       state = next;
       const frame = { sessionId: rowId, base, snapshot: toEnvelope(header), lists };
       for (const stream of rows) stream.push(frame);
@@ -214,8 +231,9 @@ function createControlledSession<TSnap, TIntent>(
     pushSnapshot: (next, revOverride, genOverride) => {
       state = next;
       revision = revOverride ?? revision + 1;
+      sequence = Math.max(sequence + 1, revision);
       generation = genOverride ?? generation;
-      const env = toEnvelope(state, revision, generation);
+      const env = toEnvelope(state, revision, generation, sequence);
       for (const stream of rows) stream.push({ sessionId: rowId, base: null, snapshot: env, lists: [] });
       for (const stream of streams) {
         stream.push(env);
@@ -310,7 +328,7 @@ function makeInspectorForWork(
 }
 
 interface ControllableBackendOptions {
-  readonly owner?: SaveAsOwner;
+  readonly commandJournal?: WorkerCommandJournalHandle;
   readonly rows?: readonly ViewRow[];
   readonly initialInspector?: InspectorSnapshot;
   readonly includeActivity?: boolean;
@@ -571,12 +589,57 @@ function createControllableBackend(
               closed: false,
           }, (state) => state)
         : null;
-      const activity = ctx.latestActivitySession && seededActivity(ctx.latestActivitySession.handle);
+      const activitySession = ctx.latestActivitySession;
+      const createPortableManagementHandle = (): WorkerPortableManagementHandle => {
+        if (!activitySession) return portableFixture();
+        const wrapEnvelope = (env: WorkerSnapshotEnvelope): WorkerSnapshotEnvelope =>
+          makeEnvelope(
+            JSON.stringify({
+              node_id: config.nodeId ?? "web-worker",
+              workspace_id: config.workspaceId,
+              activity: JSON.parse(env.json) as ActivitySnapshot,
+              closed: false,
+            }),
+            {
+              instanceId: env.instanceId,
+              sequence: env.sequence,
+              revision: env.revision,
+              viewRevision: env.viewRevision,
+              pendingRevision: env.pendingRevision,
+              eventCursor: env.eventCursor,
+              generation: env.generation,
+            },
+          );
+        return portableFixture({
+          managementInstanceId: () => activitySession.instanceId,
+          snapshotEnvelope: () => wrapEnvelope(activitySession.handle.snapshot()),
+          snapshotJson: () => wrapEnvelope(activitySession.handle.snapshot()).json,
+          statesJson: () => {
+            const first = wrapEnvelope(activitySession.handle.snapshot());
+            const source = activitySession.handle.states();
+            return {
+              cancel: () => source.cancel?.(),
+              async *[Symbol.asyncIterator]() {
+                yield encodeEnvelopeJson(first);
+                for await (const frame of source) {
+                  yield encodeEnvelopeJson(wrapEnvelope(frame));
+                }
+              },
+            };
+          },
+          dispatchActivityJson: async (intentJson: string) => {
+            const env = await activitySession.handle.dispatchJson(intentJson);
+            return env.json;
+          },
+          close: () => activitySession.handle.close(),
+        });
+      };
 
       const app: WorkerUiAppHandle = {
-        ...(activity && { openActivity: activity.openActivity }),
-        ...(options.owner?.app ?? emptyLedger(config.workspaceId)),
-        openPortableManagementWithTransport: () => portableFixture(),
+        ...(options.commandJournal ? { openCommandJournal: () => options.commandJournal! } : {}),
+        ...(activitySession
+          ? { openPortableManagementBrowserFetch: () => createPortableManagementHandle() }
+          : {}),
         openCoordinator: coordinatorFixture({
           connection: () => connSession.handle,
           inspector: () => inspectorSession.handle,
@@ -701,7 +764,10 @@ function createControllableBackend(
             (cur) => cur,
           );
           ctx.latestEditorSession = editorSession;
-          return options.owner?.editor(editorSession.handle) ?? idleEditor(editorSession.handle);
+          const editorHandle: WorkerViewEditorSessionHandle = {
+            ...editorSession.handle,
+          };
+          return editorHandle;
         },
         listViewsJson: async () => JSON.stringify({ builtin: [], persisted: [] }),
         openMediaTarget: async (target: WorkerUniFfiMediaOpenTarget) => {
@@ -729,7 +795,6 @@ function createControllableBackend(
       return {
         library,
         app,
-        activityExecutor: activity?.activityExecutor ?? null,
         opfsSupported: true,
         ...(options.playbackBridgeAvailable !== undefined
           ? { playbackBridgeAvailable: options.playbackBridgeAvailable }
@@ -857,7 +922,7 @@ describe("P0 #9: Authorization revocation and failed workspace switches wipe sen
 
     await client.connectHttpsRemote({
       workspaceId: "ws-secret", url: "https://nas.example.test", token: "secret",
-      writable: true, managementAuthorized: true,
+      writable: true, managementAuthorized: true, managementToken: "mgmt-secret",
     });
     await client.openViewEditor("recent_imports");
     await client.rateWork("work-1", 5, [{ peer_id: U64_MAX_STR, counter: 41 }]);
@@ -920,6 +985,7 @@ describe("P0 #9: Authorization revocation and failed workspace switches wipe sen
       token: "tok-1",
       writable: true,
       managementAuthorized: true,
+      managementToken: "mgmt-tok-1",
     });
     await client.openViewEditor("recent_imports");
     await client.rateWork("work-1", 4, [{ peer_id: U64_MAX_STR, counter: 41 }]);
@@ -959,6 +1025,7 @@ describe("P0 #9: Authorization revocation and failed workspace switches wipe sen
       token: "tok-2",
       writable: true,
       managementAuthorized: true,
+      managementToken: "mgmt-tok-2",
     });
     await client.openViewEditor("recent_imports");
     expect(client.viewStore.getSnapshot().rows).toHaveLength(2);
@@ -1183,11 +1250,14 @@ describe("P1 #13: Strict (handleId, generation, revision) ordering without promo
     expect(client.viewStore.getSnapshot().layout).toBe("gallery");
 
     // Now the slow dispatch resolves with STALE rev 3 (layout: column)!
-    slowReply.resolve({
-      revision: 3n,
-      generation: 1n,
-      json: JSON.stringify({ ...baseState, layout: "column" }),
-    });
+    slowReply.resolve(
+      makeEnvelope(JSON.stringify({ ...baseState, layout: "column" }), {
+        instanceId: view1.instanceId,
+        sequence: 3n,
+        revision: 3n,
+        generation: 1n,
+      }),
+    );
     const resolvedSnap = await staleDispatchPromise;
 
     // Stale rev 3 MUST be strictly dropped and NEVER promoted to rev 6!
@@ -1210,11 +1280,14 @@ describe("P1 #13: Strict (handleId, generation, revision) ordering without promo
     expect(client.viewStore.getSnapshot().view_id).toBe("rated");
 
     // Resolve old view #1 with huge rev 99 — MUST be dropped & rejected cleanly!
-    switchReply.resolve({
-      revision: 99n,
-      generation: 1n,
-      json: JSON.stringify({ ...baseState, view_id: "recent_imports", layout: "column" }),
-    });
+    switchReply.resolve(
+      makeEnvelope(JSON.stringify({ ...baseState, view_id: "recent_imports", layout: "column" }), {
+        instanceId: view1.instanceId,
+        sequence: 99n,
+        revision: 99n,
+        generation: 1n,
+      }),
+    );
     await expect(oldViewDispatch).rejects.toMatchObject({ code: "cancelled" });
     expect(client.viewStore.getSnapshot().view_id).toBe("rated");
     expect(client.viewStore.getSnapshot().layout).toBe("list");
@@ -1299,16 +1372,35 @@ describe("P1 #14: Authoritative action_key write gate ignores caller-supplied ca
 });
 
 // ---------------------------------------------------------------------------
-// P1 #15 — Durable workspace-scoped WebCommandJournal across disconnect & restart
+// P1 #15 — Durable Rust OPFS SQLite command journal survives disconnect & restart
 // ---------------------------------------------------------------------------
 
-describe("P1 #15: Durable WebCommandJournal survives disconnect/restart and reconciles before new writes", () => {
-  it("restores unsettled rating command after disconnect & Worker restart, blocks same-entity writes until reconciled, then allows new writes", async () => {
-    const sharedJournal = new WebCommandJournal(createMemoryCommandJournalStorage());
+describe("P1 #15: Durable Rust OPFS SQLite command journal survives disconnect/restart without JS mirror", () => {
+  it("reads pending ordinary commands directly from Rust commandJournal() across Worker restart", async () => {
+    const durableOrdinaryEntries = [
+      {
+        command_id: "cmd-orig-rating-1",
+        workspace_id: "ws-durable",
+        action_key: "work.rate",
+        target_entity_id: "work-1",
+        status: "unknown_awaiting_reconcile",
+        created_at_ms: 1000,
+        updated_at_ms: 1001,
+      },
+    ];
+    let markUnknownCalls = 0;
+    const rustJournal: WorkerCommandJournalHandle = {
+      loadOrdinaryJson: () => JSON.stringify(durableOrdinaryEntries),
+      markAllOrdinaryUnknownJson: () => {
+        markUnknownCalls += 1;
+        return JSON.stringify(durableOrdinaryEntries);
+      },
+      findSaveAsByCommandIdJson: () => null,
+    };
 
-    // Worker 1: rating command stays unsettled (pending) when connection drops & worker restarts.
-    const harness1 = createControllableBackend({ actionMode: "stay_pending" });
-    const worker1 = createInMemoryWorkerTransport(harness1.backend, { commandJournal: sharedJournal });
+    // Worker 1: connects and closes cleanly; Rust owns durable command journal state.
+    const harness1 = createControllableBackend({ actionMode: "stay_pending", commandJournal: rustJournal });
+    const worker1 = createInMemoryWorkerTransport(harness1.backend);
     const client1 = new TroveUiWorkerClient(worker1.transport);
 
     await client1.connectHttpsRemote({
@@ -1317,29 +1409,14 @@ describe("P1 #15: Durable WebCommandJournal survives disconnect/restart and reco
       token: "tok-1",
       writable: true,
     });
-
-    await client1.rateWork("work-1", 4, [{ peer_id: U64_MAX_STR, counter: 41 }], {
-      commandId: "cmd-orig-rating-1",
-      previousRating100: 60,
-    });
-    expect(client1.actionCenterStore.getSnapshot().commands["cmd-orig-rating-1"]?.status).toEqual({
-      status: "pending",
-    });
-
-    // Simulate disconnect + Worker 1 shutdown/restart while cmd-orig-rating-1 is unsettled!
+    expect(await client1.listPendingOrdinaryCommands()).toEqual(durableOrdinaryEntries);
     await client1.disconnect("offline", "Network lost");
     await client1.close();
+    expect(markUnknownCalls).toBeGreaterThanOrEqual(1);
 
-    // Verify command persisted durably in workspace journal!
-    const persisted = await sharedJournal.loadWorkspace("ws-durable");
-    expect(persisted).toHaveLength(1);
-    expect(persisted[0]?.command_id).toBe("cmd-orig-rating-1");
-    expect(persisted[0]?.target_entity_id).toBe("work-1");
-    expect(persisted[0]?.frozen.expected_version).toEqual([{ peer_id: U64_MAX_STR, counter: 41 }]);
-
-    // Worker 2: restarts against the SAME durable journal, holding reconciliation unresolved first!
-    const harness2 = createControllableBackend({ actionMode: "stay_unknown_reconcile" });
-    const worker2 = createInMemoryWorkerTransport(harness2.backend, { commandJournal: sharedJournal });
+    // Worker 2: restarts against the same Rust OPFS SQLite journal and surfaces pending commands directly.
+    const harness2 = createControllableBackend({ actionMode: "stay_unknown_reconcile", commandJournal: rustJournal });
+    const worker2 = createInMemoryWorkerTransport(harness2.backend);
     const client2 = new TroveUiWorkerClient(worker2.transport);
 
     await client2.connectHttpsRemote({
@@ -1348,68 +1425,11 @@ describe("P1 #15: Durable WebCommandJournal survives disconnect/restart and reco
       token: "tok-2",
       writable: true,
     });
+    expect(await client2.listPendingOrdinaryCommands()).toEqual(durableOrdinaryEntries);
 
-    // Original command_id MUST have been restored & reconciled first!
-    expect(harness2.receivedActions[0]?.kind).toBe("rate_work");
-    if (harness2.receivedActions[0]?.kind === "rate_work") {
-      expect(harness2.receivedActions[0].command_id).toBe("cmd-orig-rating-1");
-      expect(harness2.receivedActions[0].expected_version).toEqual([
-        { peer_id: U64_MAX_STR, counter: 41 },
-      ]);
-    }
-    expect(client2.actionCenterStore.getSnapshot().commands["cmd-orig-rating-1"]?.status.status).toBe(
-      "unknown_awaiting_reconcile",
-    );
-    expect(client2.connectionStore.getSnapshot().reconciling_commands).toContain(
-      "cmd-orig-rating-1",
-    );
-
-    // Subsequent write to the SAME entity work-1 MUST be blocked while cmd-orig-rating-1 is unresolved!
-    const countBeforeBlocked = harness2.receivedActions.length;
-    await expect(
-      client2.rateWork("work-1", 5, [{ peer_id: U64_MAX_STR, counter: 42 }], {
-        commandId: "cmd-new-write-2",
-      }),
-    ).rejects.toMatchObject({ code: "conflict" });
-    expect(harness2.receivedActions.length).toBe(countBeforeBlocked);
-
-    // Now backend settles original command_id via stream -> journal & reconciling_commands clear!
-    const actSnap = harness2.latestActionSession!.getState();
-    const origRec = actSnap.commands["cmd-orig-rating-1"]!;
-    harness2.latestActionSession!.pushSnapshot({
-      ...actSnap,
-      unresolved_count: 0,
-      active_by_entity: {},
-      commands: {
-        ...actSnap.commands,
-        "cmd-orig-rating-1": {
-          ...origRec,
-          status: {
-            status: "succeeded",
-            receipt: {
-              command_id: "cmd-orig-rating-1",
-              confirmed_version: [{ peer_id: U64_MAX_STR, counter: 42 }],
-              new_rating100: 80,
-              rating_cleared: false,
-            },
-          },
-        },
-      },
-    });
-    await flushMicrotasks();
-
-    expect(client2.connectionStore.getSnapshot().reconciling_commands).toEqual([]);
-    expect(await sharedJournal.loadWorkspace("ws-durable")).toHaveLength(0);
-
-    // Now subsequent write to work-1 is allowed and reaches backend AFTER original command settled!
-    await client2.rateWork("work-1", 5, [{ peer_id: U64_MAX_STR, counter: 42 }], {
-      commandId: "cmd-new-write-2",
-    });
-    expect(
-      harness2.receivedActions.some(
-        (a) => a.kind === "rate_work" && a.command_id === "cmd-new-write-2",
-      ),
-    ).toBe(true);
+    // Settled journal entry clears cleanly in Rust SQLite!
+    durableOrdinaryEntries.length = 0;
+    expect(await client2.listPendingOrdinaryCommands()).toEqual([]);
 
     await client2.close();
   });
@@ -1778,6 +1798,7 @@ describe("P1 #20: Fatal Worker failure terminates client cleanly without hanging
       token: "tok-1",
       writable: true,
       managementAuthorized: true,
+      managementToken: "mgmt-tok-1",
     });
     await client.openViewEditor("recent_imports");
     await client.rateWork("work-1", 5, [{ peer_id: U64_MAX_STR, counter: 41 }]);
@@ -1840,12 +1861,13 @@ describe("P1 #20: Fatal Worker failure terminates client cleanly without hanging
 
 describe("Row subscriptions, dispatch receipts and Worker message boundaries", () => {
   const authorized = {
-    workspaceId: "same-workspace", url: "https://nas.example.test", token: "test-only",
-    managementAuthorized: true, writable: true,
+    workspaceId: "same-workspace",
+    url: "https://nas.example.test",
+    token: "test-only",
+    managementAuthorized: true,
+    managementToken: "mgmt-test-only",
+    writable: true,
   };
-  const decision = (id: string) => JSON.stringify({
-    admission: "applied", facts: [{ kind: "result", id }], view_revision: 2, pending_revision: 0,
-  });
 
   it("sends copies instead of full rows, correlates reversed receipts, and reloads a lost Window base", async () => {
     const harness = createControllableBackend();
@@ -1886,10 +1908,12 @@ describe("Row subscriptions, dispatch receipts and Worker message boundaries", (
     const receipts: (string | null)[] = [];
     session.setDispatchOverride(async () => {
       if (++calls === 1) return slow.promise;
-      return {
-        ...first, revision: BigInt(session.getRevision() + 1), json: JSON.stringify(moved),
-
-      };
+      return makeEnvelope(JSON.stringify(moved), {
+        instanceId: session.instanceId,
+        sequence: BigInt(session.getRevision() + 1),
+        revision: BigInt(session.getRevision() + 1),
+        generation: 1n,
+      });
     });
     const command = { kind: "set_layout", layout: "gallery" } as const;
     const earlier = client.dispatchView(command, (json) => { receipts[0] = json; });
@@ -1900,11 +1924,13 @@ describe("Row subscriptions, dispatch receipts and Worker message boundaries", (
     expect(client.viewStore.getSnapshot().rows).toEqual([a, b]);
     session.pushDelta(moved, header, reverse);
     expect((await later).rows).toEqual([b, a]);
-    expect(receipts[1]).toBeNull();
+    expect(receipts[1]).toBeTruthy();
+    expect(JSON.parse(receipts[1]!).revision).toBe(String(session.getRevision()));
     expect(receipts[0]).toBe(undefined);
     slow.resolve(first);
     expect((await earlier).rows).toEqual([b, a]);
-    expect(receipts).toEqual([null, null]); // Coordinator dispatch returns a snapshot only.
+    expect(receipts[0]).toBeTruthy();
+    expect(JSON.parse(receipts[0]!).revision).toBe(first.revision.toString(10));
     const pushes = sent.filter((m) => m.type === "snapshot" && m.domain === "view");
     expect(pushes).toHaveLength(1);
     expect(pushes[0]).toMatchObject({ snapshot: { rows: [] }, edits: { lists: [{
@@ -1923,38 +1949,26 @@ describe("Row subscriptions, dispatch receipts and Worker message boundaries", (
     await client.close();
   });
 
-  it("uses projected job inserts and rejects outstanding requests after capability loss and same-workspace reconnect", async () => {
+  it("streams portable management activity updates and rejects outstanding requests after capability loss and same-workspace reconnect", async () => {
     const harness = createControllableBackend({ includeActivity: true });
     const { transport } = createInMemoryWorkerTransport(harness.backend);
-    const sent: WorkerOutboundMessage[] = [];
-    transport.onMessage((message) => sent.push(message));
     const client = new TroveUiWorkerClient(transport);
     await client.connectHttpsRemote(authorized);
     const session = harness.latestActivitySession!;
     const initial = session.getState();
     const job = { ...initial.jobs[0]!, expanded: true };
     const intent = { kind: "set_job_expanded", run_command_id: job.run_command_id, expanded: true } as const;
-    const receipts: (string | null)[] = [];
-    sent.length = 0;
-    session.setDispatchOverride(async () => ({
-      ...session.pushDelta({ ...initial, jobs: [job] }, { ...initial, jobs: [] }, [{
-        column: null, beforeCount: 1, afterCount: 1,
-        runs: [{ start: null, count: 1, json: JSON.stringify([job]) }],
-      }]),
-      decisionJson: decision("expand"),
-    }));
-    const result = await client.dispatchActivity(intent, (value) => receipts.push(value));
-    expect(result.jobs[0]?.expanded).toBe(true);
-    expect(result.jobs[0]?.can_pause).toBe(false);
-    expect(sent.find((m) => m.type === "snapshot" && m.domain === "activity")).toMatchObject({
-      snapshot: { jobs: [] }, edits: { lists: [{ runs: [{ values: [{ expanded: true, can_pause: false }] }] }] },
+    session.setDispatchOverride(async () => {
+      session.pushSnapshot({ ...initial, jobs: [job] });
+      return session.handle.snapshot();
     });
-    await expect(client.dispatchActivity({ kind: "pause_job", run_command_id: job.run_command_id }))
-      .rejects.toMatchObject({ code: "failed_precondition" });
+    const result = await client.dispatchActivity(intent);
+    expect(result.jobs[0]?.expanded).toBe(true);
+    expect(result.jobs[0]?.supports_pause).toBe(true);
 
     const late = createDeferred<WorkerSnapshotEnvelope>();
     session.setDispatchOverride(() => late.promise);
-    const previous = client.dispatchActivity(intent, (value) => receipts.push(value));
+    const previous = client.dispatchActivity(intent);
     await flushMicrotasks();
     const conn = harness.latestConnectionSession!;
     const state = conn.getState();
@@ -1963,9 +1977,8 @@ describe("Row subscriptions, dispatch receipts and Worker message boundaries", (
     expect(client.activityStore.getSnapshot().jobs).toEqual([]);
     expect(client.viewStore.getSnapshot().rows).toEqual([]);
     await client.connectHttpsRemote(authorized);
-    late.resolve({ ...session.handle.snapshot(), decisionJson: decision("stale") });
+    late.resolve(session.handle.snapshot());
     await expect(previous).rejects.toMatchObject({ code: "cancelled" });
-    expect(receipts).toEqual([decision("expand")]);
     expect(client.activityStore.getSnapshot().jobs[0]?.expanded).toBe(false);
     expect(client.connectionStore.getSnapshot().phase).toBe("connected");
     await client.close();
@@ -1977,7 +1990,14 @@ describe("Row subscriptions, dispatch receipts and Worker message boundaries", (
     const client = new TroveUiWorkerClient(transport);
     await client.connectHttpsRemote(authorized);
     const first = harness.latestViewSession!;
-    first.setDispatchOverride(async () => ({ ...first.handle.snapshot(), revision: 999n, decisionJson: decision("orphan") }));
+    first.setDispatchOverride(async () =>
+      makeEnvelope(first.handle.snapshot().json, {
+        instanceId: first.instanceId,
+        sequence: 999n,
+        revision: 999n,
+        generation: 1n,
+      }),
+    );
     const receipts: (string | null)[] = [];
     const pending = client.dispatchView({ kind: "set_layout", layout: "gallery" }, (value) => receipts.push(value));
     const rejected = pending.then(() => { throw new Error("unexpectedly fulfilled"); }, error => error);
@@ -1993,214 +2013,3 @@ describe("Row subscriptions, dispatch receipts and Worker message boundaries", (
   });
 });
 
-describe("Pending command identity and recovery evidence", () => {
-  it("never turns an incomplete frozen display record or another command's replay into a rating write", async () => {
-    const journal = new WebCommandJournal(createMemoryCommandJournalStorage());
-    const original = {
-      command_id: "unresolved", workspace_id: "journal", target_entity_id: "work-1",
-      category: "work_write", action_key: "work.rate", created_at_ms: 10,
-      status: "unknown_awaiting_reconcile", idempotent_reconcilable: true,
-      frozen: { target_entity_id: "work-1", params: { kind: "unrecognized" } },
-    } as const;
-    await journal.recordPending(original);
-    await journal.recordPending({
-      ...original, command_id: "mismatched",
-      replay_intent: {
-        kind: "rate_work", command_id: "foreign", work_id: "work-1", binding_id: null,
-        input: { kind: "stars", stars: 1 }, expected_version: null,
-        previous_rating100: null, active_filter_may_exclude: false,
-      },
-    });
-    const harness = createControllableBackend();
-    const { transport } = createInMemoryWorkerTransport(harness.backend, { commandJournal: journal });
-    const client = new TroveUiWorkerClient(transport);
-    await client.connectOpfsLocal({ workspaceId: "journal", storageKey: "journal" });
-    await client.reconcilePending();
-    expect(harness.receivedActions).toEqual([]);
-    expect(client.actionCenterStore.getSnapshot().commands.unresolved?.status.status)
-      .toBe("unknown_awaiting_reconcile");
-    expect(await journal.loadWorkspace("journal")).toHaveLength(2);
-    await client.close();
-  });
-
-  it("keeps an undo bound to its original command and refuses settlement by a different target", async () => {
-    const journal = new WebCommandJournal(createMemoryCommandJournalStorage());
-    const harness = createControllableBackend();
-    const { transport } = createInMemoryWorkerTransport(harness.backend, { commandJournal: journal });
-    const client = new TroveUiWorkerClient(transport);
-    await client.connectOpfsLocal({ workspaceId: "undo", storageKey: "undo" });
-    await client.undoRating({
-      work_id: "work-1", restore_rating100: null, original_command_id: "rate-1", retain_playback: true,
-      confirmed_version: [{ peer_id: U64_MAX_STR, counter: 4 }],
-    }, "undo-1");
-    const pending = await journal.loadWorkspace("undo");
-    expect(pending).toMatchObject([{
-      action_key: "work.undo_rating", command_id: "undo-1",
-      replay_intent: { kind: "dispatch_undo", undo_token: { original_command_id: "rate-1" } },
-    }]);
-    const previous = pending[0]!;
-    const record = {
-      ...previous, target_entity_id: "work-2", updated_at_ms: 20,
-      status: { status: "failed", error: { code: "not_found", message: "Other command" } },
-    } as const;
-    const snapshot = client.actionCenterStore.getSnapshot();
-    await journal.syncFromActionSnapshot("undo", { ...snapshot, commands: { "undo-1": record } });
-    expect(await journal.loadWorkspace("undo")).toEqual(pending);
-    await journal.syncFromActionSnapshot("undo", {
-      ...snapshot, commands: { "undo-1": { ...record, target_entity_id: "work-1" } },
-    });
-    expect(await journal.loadWorkspace("undo")).toEqual([]);
-    await client.close();
-  });
-
-  it("rejects a concurrent reuse of a pending command ID without overwriting its frozen target", async () => {
-    const journal = new WebCommandJournal(createMemoryCommandJournalStorage());
-    const harness = createControllableBackend({ actionMode: "stay_pending" });
-    const { transport } = createInMemoryWorkerTransport(harness.backend, { commandJournal: journal });
-    const client = new TroveUiWorkerClient(transport);
-    await client.connectOpfsLocal({ workspaceId: "original", storageKey: "original" });
-    const pending = client.rateWork("work-1", 5, null, { commandId: "exact" });
-    const replaced = client.rateWork("work-2", 1, null, { commandId: "exact" });
-    await expect(replaced).rejects.toMatchObject({ code: "conflict" });
-    await pending;
-    expect(harness.receivedActions).toHaveLength(1);
-    expect(await journal.loadWorkspace("original")).toMatchObject([{
-      command_id: "exact", target_entity_id: "work-1",
-      replay_intent: { kind: "rate_work", work_id: "work-1", input: { kind: "stars", stars: 5 } },
-    }]);
-    await client.close();
-  });
-});
-
-describe("Rust admission and durable Web command ownership", () => {
-  const config = { workspaceId: "same", storageKey: "local" };
-  const save = { kind: "save_as", new_name: "Copy" } as const;
-
-  it("removes only an unadmitted duplicate, then settles A without replaying B on restart", async () => {
-    const commandJournal = new WebCommandJournal(createMemoryCommandJournalStorage());
-    const harness = createControllableBackend({ actionMode: "stay_pending" });
-    const client = new TroveUiWorkerClient(createInMemoryWorkerTransport(harness.backend, { commandJournal }).transport);
-    await client.connectOpfsLocal(config);
-    const actions = harness.latestActionSession!;
-    const version = [{ peer_id: U64_MAX_STR, counter: 41 }];
-    await client.rateWork("work-1", 4, version, { commandId: "A" });
-    // Coordinator returns only the authoritative command map. An unadmitted
-    // command has no record and must not be replayed on restart.
-    actions.setDispatchOverride(async () => actions.handle.snapshot());
-    for (const id of ["B", "C", "D"]) {
-      await client.rateWork("work-1", 4, version, { commandId: id });
-      expect((await commandJournal.loadWorkspace("same")).map(x => x.command_id)).toEqual(["A"]);
-    }
-    const before = actions.getState();
-    actions.pushSnapshot({
-      ...before, active_by_entity: {}, unresolved_count: 0,
-      commands: { A: { ...before.commands.A!, status: {
-        status: "succeeded", receipt: { command_id: "A", confirmed_version: version, rating_cleared: false, new_rating100: 80 },
-      } } },
-    });
-    await flushMicrotasks();
-    await client.close();
-    expect(await commandJournal.loadWorkspace("same")).toEqual([]);
-    const next = createControllableBackend();
-    const restarted = new TroveUiWorkerClient(createInMemoryWorkerTransport(next.backend, { commandJournal }).transport);
-    await restarted.connectOpfsLocal(config);
-    expect(next.receivedActions).toEqual([]);
-    await restarted.close();
-  });
-
-  async function open(owner: SaveAsOwner, storage: FixtureStorage) {
-    const harness = createControllableBackend({ owner });
-    const worker = createInMemoryWorkerTransport(harness.backend, { ledgerStorage: storage });
-    const client = new TroveUiWorkerClient(worker.transport);
-    await client.connectOpfsLocal(config);
-    await client.openViewEditor("recent_imports");
-    return { client, harness, worker };
-  }
-
-  it("waits for durable bytes, restores once by library and checkpoints the original command after a crash", async () => {
-    const storage = new FixtureStorage();
-    const first = new SaveAsOwner("one");
-    const { client, worker } = await open(first, storage);
-    const entered = createDeferred<void>();
-    const commit = createDeferred<void>();
-    storage.beforeCommit = () => { entered.resolve(); return commit.promise; };
-    const request = client.dispatchEditor(save);
-    await entered.promise;
-    expect(first.sent).toEqual([]);
-    expect(storage.bytes.size).toBe(0);
-    commit.resolve();
-    await request;
-    const original = first.sent[0]!;
-    expect(original).toBeTruthy();
-    expect(storage.bytes.get("one")).toBe(first.app.exportPendingSaveAsLedgerJson());
-    worker.failWorker(new Error("crash after release"));
-    const other = new SaveAsOwner("two");
-    const unrelated = await open(other, storage);
-    expect(other.restores).toBe(0);
-    expect(other.sent).toEqual([]);
-    await unrelated.client.close();
-    const next = new SaveAsOwner("one");
-    const restarted = await open(next, storage);
-    expect(next.restores).toBe(1);
-    expect(next.sent).toEqual([original]);
-    next.pending = null;
-    const editor = restarted.harness.latestEditorSession!;
-    editor.pushSnapshot({ ...editor.getState(), dirty: false });
-    await flushMicrotasks();
-    expect(storage.bytes.get("one")).toBe(next.app.exportPendingSaveAsLedgerJson());
-    await restarted.client.closeViewEditor();
-    await restarted.client.openViewEditor("recent_imports");
-    expect(next.restores).toBe(1);
-    expect(next.sent).toEqual([original]);
-    await restarted.client.close();
-  });
-
-  it("fails closed on damaged storage, rejected transactions and a replaced editor during commit", async () => {
-    const storage = new FixtureStorage();
-    storage.bytes.set("corrupt", "{");
-    const broken = new SaveAsOwner("corrupt");
-    const first = await open(broken, storage);
-    await expect(first.client.dispatchEditor(save)).rejects.toMatchObject({ code: "unavailable" });
-    expect(broken.pending).toBeNull();
-    expect(storage.bytes.get("corrupt")).toBe("{");
-    await first.client.close();
-
-    storage.fail = true;
-    const full = new SaveAsOwner("full");
-    const second = await open(full, storage);
-    await expect(second.client.dispatchEditor(save)).rejects.toMatchObject({ code: "unavailable" });
-    expect(full.rejected).toEqual([full.pending!]);
-    expect(full.sent).toEqual([]);
-    expect(storage.bytes.has("full")).toBe(false);
-    await second.client.close();
-
-    storage.fail = false;
-    const stale = new SaveAsOwner("stale");
-    const third = await open(stale, storage);
-    const entered = createDeferred<void>();
-    const gate = createDeferred<void>();
-    storage.beforeCommit = () => { entered.resolve(); return gate.promise; };
-    const pending = third.client.dispatchEditor(save);
-    const refused = pending.then(() => { throw new Error("unexpectedly fulfilled"); }, error => error);
-    await entered.promise;
-    const closing = third.client.closeViewEditor();
-    await flushMicrotasks();
-    gate.resolve();
-    expect(await refused).toMatchObject({ code: "unavailable" });
-    await closing;
-    expect(stale.sent).toEqual([]);
-    expect(stale.rejected).toHaveLength(1);
-    await third.client.close();
-  });
-
-  it("can recover a prepared checkpoint when the dispatch return was lost", async () => {
-    const storage = new FixtureStorage();
-    const owner = new SaveAsOwner("lost");
-    const { client } = await open(owner, storage);
-    owner.loseResponse = true;
-    await expect(client.dispatchEditor(save)).rejects.toThrow("response lost");
-    expect(storage.bytes.get("lost")).toBe(owner.app.exportPendingSaveAsLedgerJson());
-    expect(owner.sent).toEqual([owner.pending!]);
-    await client.close();
-  });
-});

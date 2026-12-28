@@ -3,13 +3,53 @@ import QuartzCore
 import TroveFfiApple
 import UIKit
 
+/// Abstracts coordinator-owned adjacent image prefetch access so image pipelines
+/// work identically under Mac Catalyst and tvOS without referencing standalone stage handles.
+protocol AdjacentImageSource: Sendable {
+    func takeAdjacentImage(image: TroveImageSession) async throws -> AdjacentImageInput
+    func discardAdjacentImage() throws
+    func adjacentImageReady() throws -> Bool
+}
+
+struct CoordinatorAdjacentImageSource: AdjacentImageSource {
+    let coordinator: TroveUiCoordinatorHandle
+    let paneId: String
+    let expectedInstanceId: String?
+
+    init(
+        coordinator: TroveUiCoordinatorHandle,
+        paneId: String,
+        expectedInstanceId: String? = nil
+    ) {
+        self.coordinator = coordinator
+        self.paneId = paneId
+        self.expectedInstanceId = expectedInstanceId
+    }
+
+    func takeAdjacentImage(image: TroveImageSession) async throws -> AdjacentImageInput {
+        try await coordinator.mediaStageTakeAdjacentImage(
+            paneId: paneId,
+            expectedInstanceId: expectedInstanceId,
+            image: image
+        )
+    }
+
+    func discardAdjacentImage() throws {
+        try coordinator.mediaStageDiscardAdjacentImage(paneId: paneId)
+    }
+
+    func adjacentImageReady() throws -> Bool {
+        try coordinator.mediaStageAdjacentImageReady(paneId: paneId)
+    }
+}
+
 /// Owned by the existing host, not a second product model or player. Rust owns
 /// view requests, frame timing, generation, source identity and resource budgets.
 @MainActor
 final class AppleImagePipeline {
     let image: TroveImageSession
     let imageView = UIImageView()
-    private let stage: TroveUiMediaStage?
+    private let adjacentSource: (any AdjacentImageSource)?
     private(set) var inputReceipt: ImageInputReceipt?
     private let media: TroveMediaSession
     private let decoder = ImageIODecoder()
@@ -28,8 +68,8 @@ final class AppleImagePipeline {
     private(set) var staleDrops = 0
     private(set) var maximumRead = 0
 
-    init(media: TroveMediaSession, stage: TroveUiMediaStage? = nil) throws {
-        self.stage = stage
+    init(media: TroveMediaSession, adjacentSource: (any AdjacentImageSource)? = nil) throws {
+        self.adjacentSource = adjacentSource
         self.media = media
         self.image = try TroveImageSession.open(media: media)
         imageView.contentMode = .scaleAspectFit
@@ -52,8 +92,8 @@ final class AppleImagePipeline {
             inputLease = lease
             guard let header = state.header else { throw MediaError.Integrity }
             var data = Data()
-            if let stage {
-                let adjacent = try await stage.takeAdjacentImage(image: image)
+            if let adjacentSource {
+                let adjacent = try await adjacentSource.takeAdjacentImage(image: image)
                 inputReceipt = adjacent.receipt
                 data = adjacent.bytes
             }

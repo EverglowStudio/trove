@@ -66,8 +66,6 @@ private final class ContractViewEditorDriver: UiViewEditorDriver, @unchecked Sen
         var simulatedPreviewRows: [ViewRow] = []
         var triggerConflictOnSave: ConflictResolution?
         var savedAsCounter: Int = 0
-        var prepared: (checkpoint: UiSaveAsCheckpoint, ledger: String, record: ViewRecord)?
-        var confirmed = 0
         var closed: Bool = false
     }
 
@@ -124,6 +122,7 @@ private final class ContractViewEditorDriver: UiViewEditorDriver, @unchecked Sen
             var mountConfirmed = snap.mountChangesConfirmed
             var preview = snap.preview
             var lastRerand = snap.lastRerandomizedScope
+            var savedAsReceipt: SavedAsReceipt?
 
             func recomputeOrderTargets(groups: [String], orders: [ScopedOrder]) -> [OrderTargetDescription] {
                 orders.enumerated().map { idx, order in
@@ -405,15 +404,12 @@ private final class ContractViewEditorDriver: UiViewEditorDriver, @unchecked Sen
                     query: draft.query, presentation: draft.presentation, actions: draft.actions, mount: nil
                 )
                 let newRecord = ViewRecord(itemId: "view-saveas-\(s.savedAsCounter)", spec: stripped, enabled: true)
-                phase = .saving
+                phase = .saved
                 let id = UUID().uuidString
-                let command = PendingSaveAsCommand(commandId: id, sourceItemId: snap.originalItemId,
-                                                   newName: newName, spec: stripped, awaitingReconcile: false)
-                let payload = try UiJson.encode(command)
-                let source = try UiJson.encode(snap.originalItemId)
-                let ledger = #"{"version":1,"library_identity":"mock","workspace_id":"default","entries":[{"key":{"workspace_id":"default","source_item_id":\#(source)},"command":\#(payload),"seq":1}]}"#
-                let checkpoint = UiSaveAsCheckpoint(token: UUID().uuidString, commandId: id, libraryIdentity: "mock")
-                s.prepared = (checkpoint, ledger, newRecord)
+                savedAsReceipt = SavedAsReceipt(commandId: id, record: newRecord)
+                let recordJson = try UiJson.encode(newRecord)
+                let factJson = #"{"kind":"saved_as_new_view","command_id":"\#(id)","item_id":"\#(newRecord.itemId)","record":\#(recordJson),"open_unpinned_tab":true}"#
+                emittedFacts.append(events.next(kind: "saved_as_new_view", json: factJson))
 
             case "cancel":
                 phase = .cancelled
@@ -440,7 +436,8 @@ private final class ContractViewEditorDriver: UiViewEditorDriver, @unchecked Sen
                 baseVersionDigest: snap.baseVersionDigest ?? "base-ver-1",
                 previewProposedMountDigest: preview?.mountDiff?.proposedDigest,
                 preview: preview,
-                lastRerandomizedScope: lastRerand
+                lastRerandomizedScope: lastRerand,
+                savedAsReceipt: savedAsReceipt ?? snap.savedAsReceipt
             )
             s.snapshot = snap
             s.revision += 1
@@ -452,33 +449,6 @@ private final class ContractViewEditorDriver: UiViewEditorDriver, @unchecked Sen
             factChannel.yield(fact)
         }
         return envelope
-    }
-
-    var pendingLedger: String? { box.withLock { $0.prepared?.ledger } }
-    var confirmed: Int { box.withLock { $0.confirmed } }
-
-    func saveAsCheckpoint() throws -> UiSaveAsCheckpoint? { box.withLock { $0.prepared?.checkpoint } }
-
-    func confirmSaveAsCheckpoint(token: String, committedLedgerJson: String?) throws -> Bool {
-        guard let prepared = box.withLock({ $0.prepared }), prepared.checkpoint.token == token else { return false }
-        guard let json = committedLedgerJson else {
-            box.withLock { $0.prepared = nil }
-            return true
-        }
-        guard json == prepared.ledger else { return false }
-        let result = SavedAsReceipt(commandId: prepared.checkpoint.commandId, record: prepared.record)
-        box.withLock {
-            $0.prepared = nil
-            $0.confirmed += 1
-            $0.revision += 1
-            $0.snapshot = ViewEditorSnapshot(originalItemId: $0.snapshot.originalItemId, phase: .saved,
-                                              draft: $0.snapshot.draft, savedAsReceipt: result)
-        }
-        stateChannel.yield(try snapshot())
-        let record = try UiJson.encode(result.record)
-        let fact = #"{"kind":"saved_as_new_view","command_id":"\#(result.commandId)","item_id":"\#(result.record.itemId)","record":\#(record),"open_unpinned_tab":true}"#
-        factChannel.yield(events.next(kind: "saved_as_new_view", json: fact))
-        return true
     }
 
     func close() async throws -> UiCloseReport {
@@ -1014,12 +984,13 @@ private final class ContractManagementDriver: UiManagementDriver, @unchecked Sen
 }
 
 /// Minimal deterministic workspace/app shell drivers for P3 & P4 host integration contracts.
-private final class P3P4WorkspaceDriver: UiWorkspaceDriver, NoHostRequests, @unchecked Sendable {
+private final class P3P4WorkspaceDriver: NoHostRequests, @unchecked Sendable {
     struct State {
         var revision: UInt64 = 1
         var snapshot: WorkspaceSnapshot
     }
 
+    let instanceId = UUID().uuidString
     private let box: P3P4LockedBox<State>
     private let stateChannel = P3P4StreamChannel<UiSnapshotEnvelope>()
     private let factChannel = P3P4StreamChannel<UiFactEvent>()
@@ -1028,14 +999,21 @@ private final class P3P4WorkspaceDriver: UiWorkspaceDriver, NoHostRequests, @unc
         self.box = P3P4LockedBox(State(snapshot: initial))
     }
 
+    var currentSnapshot: WorkspaceSnapshot { box.withLock { $0.snapshot } }
+
     func snapshot() throws -> UiSnapshotEnvelope {
         try box.withLock { s in
-            contractEnvelope(revision: s.revision, generation: 1, json: try workspaceContractJson(s.snapshot))
+            contractEnvelope(instanceId: instanceId, revision: s.revision, generation: 1, json: try workspaceContractJson(s.snapshot))
         }
     }
 
-    func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
-    func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
+    func observe() throws -> any UiObservedStreamDriver {
+        ContractObservedStream(
+            initial: try snapshot(),
+            updates: stateChannel.stream(),
+            facts: factChannel.stream()
+        )
+    }
 
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
         let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
@@ -1102,7 +1080,7 @@ private final class P3P4WorkspaceDriver: UiWorkspaceDriver, NoHostRequests, @unc
             )
             s.snapshot = ws
             s.revision += 1
-            return contractEnvelope(revision: s.revision, generation: 1, json: try workspaceContractJson(ws))
+            return contractEnvelope(instanceId: instanceId, revision: s.revision, generation: 1, json: try workspaceContractJson(ws))
         }
         stateChannel.yield(envelope)
         return envelope
@@ -1129,8 +1107,6 @@ private final class P3P4WorkspaceDriver: UiWorkspaceDriver, NoHostRequests, @unc
         return try UiJson.encode(ComputedLayout(contentBounds: bounds, panes: computed, dividers: [], degradation: .init()))
     }
 
-    func persistJson() throws -> String { "{}" }
-    func lastPersistError() -> String? { nil }
     func close() async throws -> UiCloseReport {
         stateChannel.finish()
         factChannel.finish()
@@ -1138,7 +1114,8 @@ private final class P3P4WorkspaceDriver: UiWorkspaceDriver, NoHostRequests, @unc
     }
 }
 
-private final class P3P4ConnectionDriver: UiConnectionDriver, @unchecked Sendable {
+private final class P3P4ConnectionDriver: @unchecked Sendable {
+    let instanceId = UUID().uuidString
     private let box: P3P4LockedBox<(UInt64, ConnectionSnapshot)>
     private let stateChannel = P3P4StreamChannel<UiSnapshotEnvelope>()
     private let factChannel = P3P4StreamChannel<UiFactEvent>()
@@ -1151,17 +1128,23 @@ private final class P3P4ConnectionDriver: UiConnectionDriver, @unchecked Sendabl
         let env: UiSnapshotEnvelope? = box.withLock { state in
             state.0 += 1
             state.1 = snapshot
-            return try? contractEnvelope(revision: state.0, generation: 1, json: UiJson.encode(snapshot))
+            return try? contractEnvelope(instanceId: instanceId, revision: state.0, generation: 1, json: UiJson.encode(snapshot))
         }
         if let env { stateChannel.yield(env) }
     }
 
     func snapshot() throws -> UiSnapshotEnvelope {
-        try box.withLock { contractEnvelope(revision: $0.0, generation: 1, json: try UiJson.encode($0.1)) }
+        try box.withLock { contractEnvelope(instanceId: instanceId, revision: $0.0, generation: 1, json: try UiJson.encode($0.1)) }
     }
 
-    func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
-    func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
+    func observe() throws -> any UiObservedStreamDriver {
+        ContractObservedStream(
+            initial: try snapshot(),
+            updates: stateChannel.stream(),
+            facts: factChannel.stream()
+        )
+    }
+
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
     func close() async throws -> UiCloseReport {
         stateChannel.finish()
@@ -1170,66 +1153,280 @@ private final class P3P4ConnectionDriver: UiConnectionDriver, @unchecked Sendabl
     }
 }
 
-private final class P3P4NoopActionDriver: UiActionCenterDriver, @unchecked Sendable {
-    func snapshot() throws -> UiSnapshotEnvelope {
-        contractEnvelope(revision: 1, generation: 1, json: try UiJson.encode(ActionCenterSnapshot()))
-    }
-    func states() -> UniFfiStream<UiSnapshotEnvelope> { P3P4StreamChannel<UiSnapshotEnvelope>().stream() }
-    func facts() -> UniFfiStream<UiFactEvent> { P3P4StreamChannel<UiFactEvent>().stream() }
-    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
-    func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
-}
+private final class P3P4PaneView: @unchecked Sendable {
+    let instanceId = UUID().uuidString
+    let sessionId: String
+    private let box: P3P4LockedBox<(UInt64, ViewSnapshot)>
+    private let rowChannel = P3P4StreamChannel<UiRowFrame>()
+    private let stateChannel = P3P4StreamChannel<UiSnapshotEnvelope>()
+    private let factChannel = P3P4StreamChannel<UiFactEvent>()
 
-private final class P3P4NoopThumbDriver: UiThumbnailsDriver, NoHostRequests, @unchecked Sendable {
-    func snapshot() throws -> UiSnapshotEnvelope {
-        let json = #"{"viewport_id":"v-0","generation":"1","budget":{"max_concurrent_decodes":4,"max_visible_output_leases":16,"max_cache_bytes":67108864,"cache_low_watermark_bytes":50331648,"max_decoded_pixel_bytes":67108864,"max_active_players":2},"active_players":0,"in_flight_decodes":0,"cache_bytes":0,"decoded_pixel_bytes":0,"ready_leases":[],"pending_work":[],"closed":false}"#
-        return contractEnvelope(revision: 1, generation: 1, json: json)
+    init(sessionId: String, viewId: String, customSnapshot: ViewSnapshot? = nil) {
+        self.sessionId = sessionId
+        let initial = customSnapshot ?? ViewSnapshot(
+            sessionId: sessionId,
+            viewId: viewId,
+            title: viewId,
+            sourceKind: .works,
+            generation: 1,
+            revision: 1,
+            phase: .ready,
+            capabilities: ViewCapabilities(canSearch: true, canRate: true, canEditView: true, canRerandomize: false, supportedLayouts: [.list, .gallery]),
+            layout: .list
+        )
+        self.box = P3P4LockedBox((1, initial))
     }
-    func states() -> UniFfiStream<UiSnapshotEnvelope> { P3P4StreamChannel<UiSnapshotEnvelope>().stream() }
-    func facts() -> UniFfiStream<UiFactEvent> { P3P4StreamChannel<UiFactEvent>().stream() }
-    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
-    func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
-}
 
-private final class P3P4NoopViewDriver: UiViewDriver, @unchecked Sendable {
-    let viewId: String
-    private let customSnapshot: ViewSnapshot?
-    init(viewId: String, customSnapshot: ViewSnapshot? = nil) {
-        self.viewId = viewId
-        self.customSnapshot = customSnapshot
-    }
     func snapshot() throws -> UiSnapshotEnvelope {
-        if let customSnapshot {
-            return contractEnvelope(revision: 1, generation: customSnapshot.generation, json: try UiJson.encode(customSnapshot))
+        try box.withLock { s in
+            contractEnvelope(instanceId: instanceId, revision: s.0, generation: s.1.generation, json: try UiJson.encode(s.1))
         }
-        let json = """
-        {"session_id":"s-\(viewId)","view_id":"\(viewId)","title":"\(viewId)","source_kind":"works","generation":"1","revision":"1","phase":{"phase":"ready"},"capabilities":{"can_search":true,"can_rate":true,"can_rerandomize":false,"can_edit":true,"can_open_media":true},"layout":"list","sections":[],"rows":[],"has_previous":false,"has_next":false,"pending_actions":[],"search":{"is_active":false,"input_expanded":false,"query":"","readiness":"ready"},"list_columns":{"is_wide":true,"columns":[],"sort_field":null,"sort_direction":null},"column_nav":{"columns":[],"breadcrumbs":[]},"closed":false}
-        """
-        return contractEnvelope(revision: 1, generation: 1, json: json)
     }
-    func rowUpdates() -> UniFfiStream<UiRowFrame> { P3P4StreamChannel<UiRowFrame>().stream() }
-    func facts() -> UniFfiStream<UiFactEvent> { P3P4StreamChannel<UiFactEvent>().stream() }
-    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
-    func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
+
+    func update(to next: ViewSnapshot) throws -> UiSnapshotEnvelope {
+        let env: UiSnapshotEnvelope = try box.withLock { s in
+            s.0 += 1
+            s.1 = next
+            return contractEnvelope(instanceId: instanceId, revision: s.0, generation: next.generation, json: try UiJson.encode(next))
+        }
+        stateChannel.yield(env)
+        rowChannel.yield(UiRowFrame(sessionId: sessionId, base: nil, snapshot: env, lists: []))
+        return env
+    }
+
+    func observePane() throws -> any UiObservedStreamDriver {
+        ContractObservedStream(initial: try snapshot(), updates: stateChannel.stream(), facts: factChannel.stream())
+    }
+
+    func observeRows() throws -> any UiObservedRowStreamDriver {
+        let env = try snapshot()
+        return ContractObservedRowStream(
+            initial: UiRowFrame(sessionId: sessionId, base: nil, snapshot: env, lists: []),
+            updates: rowChannel.stream()
+        )
+    }
+
+    func close() {
+        rowChannel.finish()
+        stateChannel.finish()
+        factChannel.finish()
+    }
 }
 
-private final class P3P4NoopInspectorDriver: UiInspectorDriver, @unchecked Sendable {
-    func snapshot() throws -> UiSnapshotEnvelope {
-        contractEnvelope(revision: 1, generation: 1, json: try UiJson.encode(InspectorSnapshot()))
+private final class P3P4CoordinatorDriver: ContractCoordinatorStub, @unchecked Sendable {
+    let workspace: P3P4WorkspaceDriver
+    let connection: P3P4ConnectionDriver
+    let customViews: P3P4LockedBox<[String: ViewSnapshot]>
+    let openedBatchViews: P3P4LockedBox<[(sessionId: String, runCommandId: String, workIds: [String])]>
+    let openedBatchContexts: P3P4LockedBox<[(sessionId: String, context: BatchViewOpenContext)]>
+    private let actionInstanceId = UUID().uuidString
+    private let thumbInstanceId = UUID().uuidString
+    private let viewsByPane = P3P4LockedBox<[String: P3P4PaneView]>([:])
+    private let inspectorInstanceByPane = P3P4LockedBox<[String: String]>([:])
+    private let mediaByPane = P3P4LockedBox<[String: ContractMediaStageDriver]>([:])
+
+    init(
+        workspace: P3P4WorkspaceDriver,
+        connection: P3P4ConnectionDriver,
+        customViews: P3P4LockedBox<[String: ViewSnapshot]>,
+        openedBatchViews: P3P4LockedBox<[(sessionId: String, runCommandId: String, workIds: [String])]>,
+        openedBatchContexts: P3P4LockedBox<[(sessionId: String, context: BatchViewOpenContext)]>
+    ) {
+        self.workspace = workspace
+        self.connection = connection
+        self.customViews = customViews
+        self.openedBatchViews = openedBatchViews
+        self.openedBatchContexts = openedBatchContexts
     }
-    func states() -> UniFfiStream<UiSnapshotEnvelope> { P3P4StreamChannel<UiSnapshotEnvelope>().stream() }
-    func facts() -> UniFfiStream<UiFactEvent> { P3P4StreamChannel<UiFactEvent>().stream() }
-    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
-    func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
+
+    private func ensureViewPane(_ paneId: String) -> P3P4PaneView {
+        if let existing = viewsByPane.withLock({ $0[paneId] }) { return existing }
+        let ws = workspace.currentSnapshot
+        let pane = ws.tabs.values.flatMap { $0.root.collectPanes() }.first { $0.paneId == paneId }
+        let sessionId = pane?.viewState?.sessionId ?? "session-\(paneId)"
+        let viewId = pane?.viewState?.context.viewId ?? "recent_imports"
+        let custom = viewId.hasPrefix("batch:") ? nil : customViews.withLock { $0[sessionId] ?? $0[viewId] }
+        let created = P3P4PaneView(sessionId: sessionId, viewId: viewId, customSnapshot: custom)
+        viewsByPane.withLock { $0[paneId] = created }
+        return created
+    }
+
+    private func ensureMediaPane(_ paneId: String) -> ContractMediaStageDriver {
+        mediaByPane.withLock { map in
+            if let existing = map[paneId] { return existing }
+            let created = makeContractMediaStageDriver(paneId: paneId)
+            map[paneId] = created
+            return created
+        }
+    }
+
+    func workspaceInstanceId() -> String { workspace.instanceId }
+    func connectionInstanceId() -> String { connection.instanceId }
+    func actionCenterInstanceId() -> String { actionInstanceId }
+    func thumbnailsInstanceId() -> String { thumbInstanceId }
+    func viewPaneInstanceId(paneId: String) throws -> String { ensureViewPane(paneId).instanceId }
+    func mediaStageInstanceId(paneId: String) throws -> String { ensureMediaPane(paneId).instanceId }
+    func inspectorPaneInstanceId(paneId: String) throws -> String {
+        inspectorInstanceByPane.withLock { map in
+            if let id = map[paneId] { return id }
+            let id = UUID().uuidString
+            map[paneId] = id
+            return id
+        }
+    }
+
+    func workspaceSnapshotEnvelope() throws -> UiSnapshotEnvelope { try workspace.snapshot() }
+    func connectionSnapshotEnvelope() throws -> UiSnapshotEnvelope { try connection.snapshot() }
+    func actionCenterSnapshotEnvelope() throws -> UiSnapshotEnvelope {
+        contractEnvelope(instanceId: actionInstanceId, revision: 1, generation: 1, json: try UiJson.encode(ActionCenterSnapshot()))
+    }
+    func thumbnailsSnapshotEnvelope() throws -> UiSnapshotEnvelope {
+        let json = #"{"viewport_id":"v-0","generation":"1","budget":{"max_concurrent_decodes":4,"max_visible_output_leases":16,"max_cache_bytes":67108864,"cache_low_watermark_bytes":50331648,"max_decoded_pixel_bytes":67108864,"max_active_players":2},"active_players":0,"in_flight_decodes":0,"cache_bytes":0,"decoded_pixel_bytes":0,"ready_leases":[],"pending_work":[],"closed":false}"#
+        return contractEnvelope(instanceId: thumbInstanceId, revision: 1, generation: 1, json: json)
+    }
+    func viewSnapshotEnvelope(paneId: String) throws -> UiSnapshotEnvelope { try ensureViewPane(paneId).snapshot() }
+    func mediaStageSnapshotEnvelope(paneId: String) throws -> UiSnapshotEnvelope { try ensureMediaPane(paneId).snapshot() }
+    func inspectorSnapshotEnvelope(paneId: String) throws -> UiSnapshotEnvelope {
+        contractEnvelope(instanceId: try inspectorPaneInstanceId(paneId: paneId), revision: 1, generation: 1, json: try UiJson.encode(InspectorSnapshot()))
+    }
+
+    func observeWorkspaceStream() throws -> any UiObservedStreamDriver { try workspace.observe() }
+    func observeConnectionStream() throws -> any UiObservedStreamDriver { try connection.observe() }
+    func observeActionCenterStream() throws -> any UiObservedStreamDriver {
+        ContractObservedStream(
+            initial: try actionCenterSnapshotEnvelope(),
+            updates: P3P4StreamChannel<UiSnapshotEnvelope>().stream(),
+            facts: P3P4StreamChannel<UiFactEvent>().stream()
+        )
+    }
+    func observeThumbnailsStream() throws -> any UiObservedStreamDriver {
+        ContractObservedStream(
+            initial: try thumbnailsSnapshotEnvelope(),
+            updates: P3P4StreamChannel<UiSnapshotEnvelope>().stream(),
+            facts: P3P4StreamChannel<UiFactEvent>().stream()
+        )
+    }
+    func observeViewPaneStream(paneId: String) throws -> any UiObservedStreamDriver { try ensureViewPane(paneId).observePane() }
+    func observeViewRowsStream(paneId: String) throws -> any UiObservedRowStreamDriver { try ensureViewPane(paneId).observeRows() }
+    func observeMediaStageStream(paneId: String) throws -> any UiObservedStreamDriver { try ensureMediaPane(paneId).observe() }
+
+    func reconcilePanesJson() async throws -> String {
+        let ws = workspace.currentSnapshot
+        var spawnedViews: [String] = []
+        var spawnedMedia: [String] = []
+        for tab in ws.tabs.values {
+            for pane in tab.root.collectPanes() {
+                if pane.viewState != nil {
+                    let already = viewsByPane.withLock { $0[pane.paneId] != nil }
+                    _ = ensureViewPane(pane.paneId)
+                    if !already { spawnedViews.append(pane.paneId) }
+                } else if pane.mediaState != nil {
+                    let already = mediaByPane.withLock { $0[pane.paneId] != nil }
+                    _ = ensureMediaPane(pane.paneId)
+                    if !already { spawnedMedia.append(pane.paneId) }
+                }
+            }
+        }
+        return try contractReconcileSummaryJson(
+            spawnedViewPanes: spawnedViews,
+            spawnedMediaPanes: spawnedMedia
+        )
+    }
+
+    func computeLayoutJson(width: Double, height: Double, chromeJson: String?) throws -> String {
+        try workspace.computeLayoutJson(width: width, height: height, chromeJson: chromeJson)
+    }
+
+    func dispatchWorkspaceJson(intentJson: String) async throws -> String {
+        try contractDecisionJson(from: try await workspace.dispatchJson(intentJson: intentJson))
+    }
+    func dispatchConnectionJson(intentJson: String) async throws -> String {
+        try contractDecisionJson(from: try await connection.dispatchJson(intentJson: intentJson))
+    }
+    func dispatchActionJson(intentJson: String) async throws -> String {
+        try contractDecisionJson(from: try actionCenterSnapshotEnvelope())
+    }
+    func dispatchMediaStageJson(paneId: String, intentJson: String) async throws -> String {
+        try contractDecisionJson(from: try await ensureMediaPane(paneId).dispatchJson(intentJson: intentJson))
+    }
+
+    func openBatchViewInPane(
+        paneId: String,
+        runCommandId: String,
+        workIds: [String],
+        batchMemberIds: [String],
+        pendingSyncFileIds: [String]
+    ) async throws -> String {
+        let paneView = ensureViewPane(paneId)
+        let sessionId = paneView.sessionId
+        let ctx = BatchViewOpenContext(
+            runCommandId: runCommandId,
+            workIds: workIds,
+            batchMemberIds: batchMemberIds,
+            pendingSyncFileIds: pendingSyncFileIds
+        )
+        openedBatchContexts.withLock { $0.append((sessionId, ctx)) }
+        openedBatchViews.withLock { $0.append((sessionId, runCommandId, workIds)) }
+        let custom = customViews.withLock { $0[sessionId] ?? $0["batch:\(runCommandId)"] }
+        let snap = custom ?? ViewSnapshot(
+            sessionId: sessionId,
+            viewId: "batch:\(runCommandId)",
+            title: "Imported Batch",
+            sourceKind: .works,
+            generation: 2,
+            revision: 2,
+            phase: .ready,
+            capabilities: ViewCapabilities(canSearch: true, canRate: true, canEditView: false, canRerandomize: false, supportedLayouts: [.list, .gallery]),
+            layout: .list
+        )
+        let env = try paneView.update(to: snap)
+        return try contractDecisionJson(from: env)
+    }
+
+    func mediaStagePendingWorkJson(paneId: String) throws -> String {
+        try ensureMediaPane(paneId).pendingWorkJson()
+    }
+    func completeMediaStageWorkTwoPhaseJson(paneId: String, task: UiTaskRef, replyJson: String) async throws -> String {
+        let res = try await ensureMediaPane(paneId).completeWorkJson(task: task, replyJson: replyJson)
+        let admission: String
+        switch res.disposition {
+        case .accepted, .duplicate: admission = "applied"
+        case .busy: admission = "busy"
+        case .invalidReply: admission = "invalid_reply"
+        default: admission = "stale"
+        }
+        return try contractDecisionJson(from: res.state.snapshot, admission: admission)
+    }
+    func acknowledgeMediaStageWork(paneId: String, task: UiTaskRef) throws -> Bool {
+        try ensureMediaPane(paneId).acknowledgeWork(task: task)
+    }
+    func mediaStageWorkDisposition(paneId: String, task: UiTaskRef) throws -> UiWorkDisposition {
+        try ensureMediaPane(paneId).workDisposition(task: task)
+    }
+    func reconcileMediaStageWork(paneId: String) async throws -> UiWorkState {
+        try await ensureMediaPane(paneId).reconcileWork()
+    }
+
+    func resolveWorkRatingContextJson(workId: String) throws -> String? { nil }
+    func revokeScopedSource(sourceLabel: String) throws -> UInt32 { 0 }
+
+    func close() async throws -> UiCloseReport {
+        var errors: [String] = []
+        let stages = mediaByPane.withLock { Array($0.values) }
+        for stage in stages {
+            let report = try await stage.close()
+            if !report.clean { errors.append(contentsOf: report.errors) }
+        }
+        for view in viewsByPane.withLock({ Array($0.values) }) { view.close() }
+        let wsReport = try await workspace.close()
+        if !wsReport.clean { errors.append(contentsOf: wsReport.errors) }
+        let connReport = try await connection.close()
+        if !connReport.clean { errors.append(contentsOf: connReport.errors) }
+        return UiCloseReport(clean: errors.isEmpty, errors: errors)
+    }
 }
 
 private final class P3P4AppDriver: UiAppDriver, @unchecked Sendable {
-    let ledgerEditor = P3P4LockedBox<ContractViewEditorDriver?>(nil)
-    func exportPendingSaveAsLedgerJson() throws -> String {
-        ledgerEditor.withLock { $0?.pendingLedger }
-            ?? #"{"version":1,"library_identity":"mock","workspace_id":"default","entries":[]}"#
-    }
-
     let workspace: P3P4WorkspaceDriver
     let connection: P3P4ConnectionDriver
     let catalogBox: P3P4LockedBox<ViewListEnvelope>
@@ -1237,6 +1434,7 @@ private final class P3P4AppDriver: UiAppDriver, @unchecked Sendable {
     let listViewsCallCount = P3P4LockedBox(0)
     let openedBatchViews = P3P4LockedBox<[(sessionId: String, runCommandId: String, workIds: [String])]>([])
     let openedBatchContexts = P3P4LockedBox<[(sessionId: String, context: BatchViewOpenContext)]>([])
+    let coordinator: P3P4CoordinatorDriver
 
     init(
         workspace: P3P4WorkspaceDriver,
@@ -1248,41 +1446,22 @@ private final class P3P4AppDriver: UiAppDriver, @unchecked Sendable {
         self.connection = connection
         self.catalogBox = P3P4LockedBox(catalog)
         self.customViews = P3P4LockedBox(customViews)
+        self.coordinator = P3P4CoordinatorDriver(
+            workspace: workspace,
+            connection: connection,
+            customViews: self.customViews,
+            openedBatchViews: self.openedBatchViews,
+            openedBatchContexts: self.openedBatchContexts
+        )
     }
 
-    func openWorkspaceDriver(persistedJson: String?, storePath: String?) throws -> any UiWorkspaceDriver { workspace }
-    func openActionCenterDriver() throws -> any UiActionCenterDriver { P3P4NoopActionDriver() }
-    func openConnectionDriver() throws -> any UiConnectionDriver { connection }
-    func openThumbnailsDriver() throws -> any UiThumbnailsDriver { P3P4NoopThumbDriver() }
-    func openViewDriver(sessionId: String, viewId: String, specJson: String?) async throws -> any UiViewDriver {
-        let custom = customViews.withLock { $0[sessionId] ?? $0[viewId] }
-        return P3P4NoopViewDriver(viewId: viewId, customSnapshot: custom)
+    func openCoordinatorDriver(
+        persistedWorkspaceJson: String?,
+        workspaceStorePath: String?
+    ) async throws -> any UiCoordinatorDriver {
+        coordinator
     }
-    func openBatchViewDriver(sessionId: String, runCommandId: String, workIds: [String]) async throws -> any UiViewDriver {
-        openedBatchViews.withLock { $0.append((sessionId, runCommandId, workIds)) }
-        let custom = customViews.withLock { $0[sessionId] ?? $0["batch:\(runCommandId)"] }
-        return P3P4NoopViewDriver(viewId: "batch:\(runCommandId)", customSnapshot: custom)
-    }
-    func openBatchViewWithContextDriver(
-        sessionId: String,
-        runCommandId: String,
-        workIds: [String],
-        batchMemberIds: [String],
-        pendingSyncFileIds: [String]
-    ) async throws -> any UiViewDriver {
-        let ctx = BatchViewOpenContext(
-            runCommandId: runCommandId,
-            workIds: workIds,
-            batchMemberIds: batchMemberIds,
-            pendingSyncFileIds: pendingSyncFileIds
-        )
-        openedBatchContexts.withLock { $0.append((sessionId, ctx)) }
-        openedBatchViews.withLock { $0.append((sessionId, runCommandId, workIds)) }
-        let custom = customViews.withLock { $0[sessionId] ?? $0["batch:\(runCommandId)"] }
-        return P3P4NoopViewDriver(viewId: "batch:\(runCommandId)", customSnapshot: custom)
-    }
-    func openInspectorDriver() throws -> any UiInspectorDriver { P3P4NoopInspectorDriver() }
-    func openMediaStageDriver(paneId: String) throws -> any UiMediaStageDriver { makeContractMediaStageDriver(paneId: paneId) }
+
     func targetStatusJson() throws -> String {
         try UiJson.encode(TargetStatusSnapshot(
             libraryNodeId: "apple-local",
@@ -1522,7 +1701,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         )
         let connDriver = P3P4ConnectionDriver(initial: ConnectionSnapshot(phase: .connected))
         let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()), connection: connDriver)
-        let host = try UiHostController(appDriver: appDriver)
+        let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
 
         let editorVC = ViewEditorViewController(host: host, driver: editorDriver)
@@ -1603,7 +1782,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         )
         let editorDriver = ContractViewEditorDriver(initial: editorSnap, mountDiff: expectedDiff)
         let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
-        let host = try UiHostController(appDriver: appDriver)
+        let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
 
         let editorVC = ViewEditorViewController(host: host, driver: editorDriver)
@@ -1662,10 +1841,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         )
         let editorDriver = ContractViewEditorDriver(initial: editorSnap, conflictOnSave: conflict)
         let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
-        appDriver.ledgerEditor.withLock { $0 = editorDriver }
-        let ledger = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: ledger) }
-        let host = try UiHostController(appDriver: appDriver, pendingSaveAsLedgerPath: ledger.path)
+        let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
         host.viewEditorDriverFactory = { _, _ in editorDriver }
 
@@ -1696,7 +1872,6 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         try await eventually {
             host.workspaceSnapshot?.unpinnedTabs.isEmpty == false && savedAsRecord != nil
         }
-        XCTAssertEqual(editorDriver.confirmed, 1)
         XCTAssertEqual(deliveries, 1)
         XCTAssertNil(savedAsRecord?.spec.mount, "Save As MUST strip mount/publish authority")
         XCTAssertEqual(savedAsRecord?.spec.name, "My Independent Copy")
@@ -1812,7 +1987,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         )
         let mgmtDriver = ContractManagementDriver(initial: mgmtSnap)
         let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
-        let host = try UiHostController(appDriver: appDriver)
+        let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
         host.attachManagementDriver(mgmtDriver)
 
@@ -2008,7 +2183,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         )
         let mgmtDriver = ContractManagementDriver(initial: mgmtSnap)
         let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
-        let host = try UiHostController(appDriver: appDriver)
+        let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
         host.attachManagementDriver(mgmtDriver)
 
@@ -2130,7 +2305,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         )
         let mgmtDriver = ContractManagementDriver(initial: mgmtSnap)
         let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
-        let host = try UiHostController(appDriver: appDriver)
+        let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
         host.attachManagementDriver(mgmtDriver)
 
@@ -2191,7 +2366,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
             activity: ActivitySnapshot(jobs: [JobRowState(runCommandId: "run-empty", name: "Zero Import Run")])
         ))
         let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
-        let host = try UiHostController(appDriver: appDriver)
+        let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
         host.attachManagementDriver(mgmtDriver)
 
@@ -2336,7 +2511,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
             closed: false
         )
         let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: ws))
-        let host = try UiHostController(appDriver: appDriver)
+        let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
 
         let treeVC = PaneTreeContainerViewController(host: host, layoutChrome: .zeroDividerNet)
@@ -2374,7 +2549,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
             expanded: false
         ))
         let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
-        let host = try UiHostController(appDriver: appDriver)
+        let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
         host.attachManagementDriver(mgmtDriver)
 
@@ -2407,7 +2582,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         )
         let editorDriver = ContractViewEditorDriver(initial: editorSnap)
         let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
-        let host = try UiHostController(appDriver: appDriver)
+        let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
         host.viewEditorDriverFactory = { _, _ in editorDriver }
 
@@ -2450,7 +2625,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
             workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()),
             connection: P3P4ConnectionDriver(initial: ConnectionSnapshot(phase: .connected))
         )
-        let host = try UiHostController(appDriver: app)
+        let host = try await UiHostController.open(appDriver: app)
         self.host = host
         host.attachManagementDriver(driver)
         var observations: [ManagementSnapshot] = []
@@ -2482,7 +2657,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         }
 
         let app = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
-        let host = try UiHostController(appDriver: app)
+        let host = try await UiHostController.open(appDriver: app)
         self.host = host
         await host.restoreFromBackgroundPaused()
         XCTAssertNil(host.managementDriver)
@@ -2534,7 +2709,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         ))
         let connDriver = P3P4ConnectionDriver(initial: ConnectionSnapshot(phase: .connected))
         let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()), connection: connDriver)
-        let host = try UiHostController(appDriver: appDriver)
+        let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
 
         var clearedCount = 0
@@ -2650,7 +2825,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
             subscriptions: SubscriptionOpsSnapshot(groups: [group])
         ))
         let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: ws), catalog: catalog)
-        let host = try UiHostController(appDriver: appDriver)
+        let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
         await host.reloadViewsCatalog()
         host.attachManagementDriver(mgmtDriver)
@@ -2716,7 +2891,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
 
         // 1. Cold-start Order A (Routes opens FIRST): hydrates BOTH routes AND provider groups!
         let routesFirstMgmt = ContractManagementDriver(initial: ManagementSnapshot())
-        let routesFirstHost = try UiHostController(appDriver: P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace())))
+        let routesFirstHost = try await UiHostController.open(appDriver: P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace())))
         defer { Task { @MainActor in _ = await routesFirstHost.closeAll() } }
         routesFirstHost.attachManagementDriver(routesFirstMgmt)
         let routesVC = RoutesViewController(host: routesFirstHost)
@@ -2731,7 +2906,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
             subscriptions: SubscriptionOpsSnapshot(groups: [group]),
             routes: RouteOpsSnapshot(catalog: RouteCatalogSnapshot(directEnabled: true, nodes: [], pools: []))
         ))
-        let host = try UiHostController(appDriver: P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace())))
+        let host = try await UiHostController.open(appDriver: P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace())))
         self.host = host
         host.attachManagementDriver(mgmtDriver)
 
@@ -2881,7 +3056,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
             workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()),
             customViews: ["batch:run-ctrl-1": batchViewSnap]
         )
-        let host = try UiHostController(appDriver: appDriver)
+        let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
         host.attachManagementDriver(mgmtDriver)
 
@@ -2965,7 +3140,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
             subscriptions: SubscriptionOpsSnapshot(groups: [initialGroup]),
             activity: ActivitySnapshot(jobs: [j1, j2, j3])
         ))
-        let host = try UiHostController(appDriver: P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace())))
+        let host = try await UiHostController.open(appDriver: P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace())))
         self.host = host
         host.attachManagementDriver(mgmtDriver)
 
@@ -3101,7 +3276,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
             subscriptions: SubscriptionOpsSnapshot(groups: [group])
         ))
         let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: ws), catalog: catalog)
-        let host = try UiHostController(appDriver: appDriver)
+        let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
         await host.reloadViewsCatalog()
         host.attachManagementDriver(mgmtDriver)
@@ -3162,6 +3337,188 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         try await Task.sleep(for: .milliseconds(30))
         XCTAssertFalse(mgmtDriver.subscriptionIntentKinds.contains("toggle_enabled"),
                        "P1-9: Disabled toggle switch must NEVER dispatch toggle_enabled mutation")
+    }
+
+    // MARK: - W3B: Natural-Language View Editor & ⌘K Command Palette Contracts
+
+    func testW3BDeEngineeredViewEditorNaturalLanguageLabelsAndOperators() async throws {
+        let initialSpec = ViewSpec(
+            name: "Curated Reels",
+            source: .works,
+            query: AppViewQuery(
+                predicate: AppPredicate.combining([
+                    .field(FieldPredicate(field: "work.rating100", op: .gte, value: .int(80))),
+                    .field(FieldPredicate(field: "work.hasVideo", op: .eq, value: .bool(true))),
+                    .field(FieldPredicate(field: "work.tags", op: .contains, value: .string("favorite"))),
+                ]),
+                groups: ["work.source"],
+                orders: [
+                    ScopedOrder(scope: [], kind: .field(field: "work.source", direction: .asc)),
+                    ScopedOrder(scope: ["work.source"], kind: .field(field: "work.latestImport", direction: .desc)),
+                ]
+            ),
+            presentation: ViewPresentation(
+                layout: .list,
+                fields: [
+                    ViewFieldDisplay(key: "work.title", format: .text),
+                    ViewFieldDisplay(key: "work.rating100", format: .rating),
+                    ViewFieldDisplay(key: "work.source", format: .text),
+                ],
+                inspector: ["work.title", "work.latestImport"]
+            ),
+            actions: [
+                ViewActionSpec(key: "work.rate", scope: .row),
+                ViewActionSpec(key: "work.clearRating", scope: .row),
+            ]
+        )
+        let editorSnap = ViewEditorSnapshot(
+            originalItemId: "view-curated-reels",
+            draft: initialSpec,
+            permissions: EditorPermissions(canWriteViews: true, canPublishMounts: false),
+            orderTargets: [
+                OrderTargetDescription(orderIndex: 0, scope: [], sortsGroupField: "work.source", scopeValid: true),
+                OrderTargetDescription(orderIndex: 1, scope: ["work.source"], sortsGroupField: nil, scopeValid: true),
+            ]
+        )
+        let editorDriver = ContractViewEditorDriver(initial: editorSnap)
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
+        let host = try await UiHostController.open(appDriver: appDriver)
+        self.host = host
+
+        let editorVC = ViewEditorViewController(host: host, driver: editorDriver)
+        _ = try mountInWindow(editorVC, size: CGSize(width: 980, height: 740))
+        try await eventually { editorVC.currentSnapshot?.draft.name == "Curated Reels" }
+        editorVC.view.layoutIfNeeded()
+        editorVC.ordersTableView.layoutIfNeeded()
+
+        // 1. Predicate operator control uses natural-language labels (NEVER raw `eq`/`gte`/`present`/`missing`)!
+        let opLabels = (0..<editorVC.customFilterOpControl.numberOfSegments).compactMap {
+            editorVC.customFilterOpControl.titleForSegment(at: $0)
+        }
+        XCTAssertEqual(opLabels, ["is", "is at least", "contains", "is set", "is empty"])
+
+        // 2. Rendered View Editor text uses clean humanized field & action labels and hides raw dotted keys!
+        let rendered = collectAllTextStrings(in: editorVC.view).joined(separator: "\n")
+        XCTAssertTrue(rendered.contains("Rating is at least 4★"), "Expected natural-language rating predicate, got:\n\(rendered)")
+        XCTAssertTrue(rendered.contains("Has Video is Yes"))
+        XCTAssertTrue(rendered.contains("Tags contains \"favorite\""))
+        XCTAssertTrue(rendered.contains("Imported"))
+        XCTAssertFalse(rendered.contains("work.rating100"), "Raw field key work.rating100 must not appear in View Editor UI")
+        XCTAssertFalse(rendered.contains("work.hasVideo"), "Raw field key work.hasVideo must not appear in View Editor UI")
+        XCTAssertFalse(rendered.contains("work.latestImport"), "Raw field key work.latestImport must not appear in View Editor UI")
+        XCTAssertFalse(rendered.contains("work.clearRating"), "Raw action key work.clearRating must not appear in View Editor UI")
+        XCTAssertFalse(rendered.contains("gte"), "Raw operator jargon `gte` must not appear in View Editor UI")
+    }
+
+    func testW3BCommandPaletteLiveFuzzyFilterNavigationAndCapabilityGating() async throws {
+        let catalog = ViewListEnvelope(
+            builtin: [
+                AppBuiltinViewPreset(
+                    id: "recent_imports",
+                    pinState: .iconOnly,
+                    spec: ViewSpec(name: "Recent Imports", source: .works, presentation: ViewPresentation(layout: .list))
+                ),
+            ],
+            persisted: [
+                ViewRecord(
+                    itemId: "view-fav-clips",
+                    spec: ViewSpec(name: "Favorite Clips", source: .works, presentation: ViewPresentation(layout: .gallery)),
+                    enabled: true
+                ),
+            ]
+        )
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()), catalog: catalog)
+        let host = try await UiHostController.open(appDriver: appDriver)
+        self.host = host
+        await host.reloadViewsCatalog()
+
+        let root = WorkspaceRootViewController(host: host)
+        _ = try mountInWindow(root, size: CGSize(width: 1100, height: 740))
+
+        // 1. Open ⌘K Command Palette from WorkspaceRootViewController -> live fuzzy filtering & shortcut badges!
+        let palette = root.openCommandPalette()
+        palette.view.layoutIfNeeded()
+        XCTAssertNotNil(findView(withAccessibilityId: "trove.command-palette", in: root.view))
+        XCTAssertNotNil(findView(withAccessibilityId: "trove.command-palette.input", in: palette.view))
+        XCTAssertNotNil(findView(withAccessibilityId: "trove.command-palette.list", in: palette.view))
+        XCTAssertFalse(palette.entries.isEmpty)
+
+        palette.updateQuery("favorite clips")
+        XCTAssertTrue(palette.entries.contains(where: { $0.id == "view:view-fav-clips" }))
+
+        palette.updateQuery("inspector")
+        let inspEntry = try XCTUnwrap(palette.entries.first(where: { $0.id == "layout:toggle_inspector" }))
+        XCTAssertEqual(inspEntry.shortcutHint, "⌘I")
+        XCTAssertTrue(inspEntry.enabled)
+
+        // Unmatched query displays empty state cleanly!
+        palette.updateQuery("zzz-no-such-command-999")
+        XCTAssertTrue(palette.entries.isEmpty)
+        let emptyLbl = try XCTUnwrap(findView(withAccessibilityId: "trove.command-palette.empty", in: palette.view))
+        XCTAssertFalse(emptyLbl.isHidden)
+
+        // Arrow navigation wraps and Enter executes enabled entry & dismisses palette!
+        palette.updateQuery("")
+        let firstIdx = palette.selectedIndex
+        palette.moveSelection(delta: 1)
+        XCTAssertNotEqual(palette.selectedIndex, firstIdx)
+        palette.moveSelection(delta: -1)
+        XCTAssertEqual(palette.selectedIndex, firstIdx)
+
+        palette.updateQuery("favorite clips")
+        let executed = palette.executeSelectedEntry()
+        XCTAssertTrue(executed)
+        XCTAssertNil(root.activeCommandPaletteController, "Executing a palette command must dismiss the modal")
+        try await eventually {
+            host.workspaceSnapshot?.tabs.values.contains(where: { tab in
+                if case let .independent(vid) = tab.kind { return vid == "view-fav-clips" }
+                return false
+            }) == true
+        }
+
+        // 2. Capability & read-only ceiling gating: disabled commands MUST show reason and refuse execution!
+        var executedRestrictedCount = 0
+        let gatedPalette = CommandPaletteViewController(host: host) {
+            CommandPaletteContext(
+                capabilities: Capabilities(
+                    localLibrary: true,
+                    localManagement: false,
+                    remoteMedia: false,
+                    remoteManagement: false,
+                    searchReady: true
+                ),
+                readOnlyCeiling: true,
+                views: [CommandPaletteViewItem(viewId: "recent_imports", title: "Recent Imports")],
+                tabs: [],
+                activeQuickFilterIds: ["rated_4_plus"],
+                activeViewSource: .works,
+                inspectorOpen: true,
+                canSplitPane: true,
+                canClosePane: false,
+                canCloseActiveTab: false,
+                hasUndoAvailable: true,
+                hasSelectedRateableWork: true,
+                selectedWorkTitle: "Protected Clip",
+                canEditActiveView: true
+            )
+        }
+        gatedPalette.onExecuteAction = { _ in executedRestrictedCount += 1 }
+        gatedPalette.loadViewIfNeeded()
+
+        let rate4Idx = try XCTUnwrap(gatedPalette.entries.firstIndex(where: { $0.id == "rating:stars_4" }))
+        XCTAssertFalse(gatedPalette.entries[rate4Idx].enabled, "Read-only ceiling must disable rating command")
+        XCTAssertNotNil(gatedPalette.entries[rate4Idx].disabledReason)
+        XCTAssertFalse(gatedPalette.executeEntry(at: rate4Idx), "Disabled rating entry must refuse execution")
+
+        let undoIdx = try XCTUnwrap(gatedPalette.entries.firstIndex(where: { $0.id == "rating:undo" }))
+        XCTAssertFalse(gatedPalette.entries[undoIdx].enabled, "Read-only ceiling must disable undo command")
+        XCTAssertFalse(gatedPalette.executeEntry(at: undoIdx))
+
+        if let subsIdx = gatedPalette.entries.firstIndex(where: { $0.id == "mgmt:subscriptions" }) {
+            XCTAssertFalse(gatedPalette.entries[subsIdx].enabled, "Missing management capability must disable subscriptions command")
+            XCTAssertFalse(gatedPalette.executeEntry(at: subsIdx))
+        }
+        XCTAssertEqual(executedRestrictedCount, 0)
     }
 
     private func assertCanonicalUUIDv7(_ value: String, file: StaticString = #filePath, line: UInt = #line) {
@@ -3295,5 +3652,28 @@ final class UiRowCursorTests: XCTestCase {
         let next = try frame(view(1, []), session: UUID().uuidString)
         XCTAssertNotNil(try reader.receive(next, reload: unexpectedReload))
         XCTAssertNil(try reader.receive(frame(view(100, []), generation: 3), reload: unexpectedReload))
+    }
+
+    func testCoordinatorPaneInstanceIdEnforcesGenerationMonotonicityAndRetirement() throws {
+        var reader = UiRowCursor<ViewSnapshot>()
+        let firstInstance = UUID().uuidString
+        let secondInstance = UUID().uuidString
+
+        let env1 = contractEnvelope(instanceId: firstInstance, revision: 6, generation: 1, json: try UiJson.encode(view(6, [row("a")])))
+        let frame1 = UiRowFrame(sessionId: "pane-1", base: nil, snapshot: env1, lists: [])
+        XCTAssertEqual(try reader.receive(frame1, reload: unexpectedReload)?.model.rows, [row("a")])
+
+        let env2 = contractEnvelope(instanceId: firstInstance, revision: 1, generation: 2, json: try UiJson.encode(view(1, [row("b")])))
+        let frame2 = UiRowFrame(sessionId: "pane-1", base: nil, snapshot: env2, lists: [])
+        XCTAssertEqual(try reader.receive(frame2, reload: unexpectedReload)?.model.rows, [row("b")])
+
+        let staleGen = contractEnvelope(instanceId: firstInstance, revision: 99, generation: 1, json: try UiJson.encode(view(99, [])))
+        XCTAssertNil(try reader.receive(UiRowFrame(sessionId: "pane-1", base: nil, snapshot: staleGen, lists: []), reload: unexpectedReload))
+
+        let reopenedEnv = contractEnvelope(instanceId: secondInstance, revision: 1, generation: 1, json: try UiJson.encode(view(1, [row("c")])))
+        XCTAssertEqual(try reader.receive(UiRowFrame(sessionId: "pane-1", base: nil, snapshot: reopenedEnv, lists: []), reload: unexpectedReload)?.model.rows, [row("c")])
+
+        let retiredEnv = contractEnvelope(instanceId: firstInstance, revision: 100, generation: 3, json: try UiJson.encode(view(100, [])))
+        XCTAssertNil(try reader.receive(UiRowFrame(sessionId: "pane-1", base: nil, snapshot: retiredEnv, lists: []), reload: unexpectedReload))
     }
 }

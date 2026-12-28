@@ -693,7 +693,6 @@ async fn main() -> Result<(), BoxErr> {
             .to_string()
         }
         [cmd, file] if cmd == "replay" => smoke_replay::verify_bundle(&fs::read(file)?)?,
-        [cmd, file] if cmd == "action" => smoke_replay::verify_action_tape(&fs::read(file)?)?,
         [cmd, file] if cmd == "environment" => {
             smoke_replay::verify_environment(&fs::read(file)?).await?
         }
@@ -711,7 +710,7 @@ async fn main() -> Result<(), BoxErr> {
                 "expected: plan [SCENARIO] RUN PLATFORM WORKSPACE | seed [SCENARIO] ROOT WORKSPACE | \
                  validate DIR | correlate DIR LAUNCH WORKSPACE RECORDING | \
                  correlate-strict CORR REPORT BUNDLE|--no-bundle [PROOF] | \
-                 verify-scenario SCENARIO LAUNCH BUNDLE [PROOF] | replay BUNDLE | action TAPE | \
+                 verify-scenario SCENARIO LAUNCH BUNDLE [PROOF] | replay BUNDLE | \
                  environment RECORDING | negative-check | management-fixture WORKSPACE [--port PORT]"
                     .into(),
             );

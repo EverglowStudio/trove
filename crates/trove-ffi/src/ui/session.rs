@@ -11,8 +11,6 @@ use super::{
     rows::{Frame, FrameMeta, Layout, Views},
 };
 use rust_runtime::{BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SyncOutsideWasm};
-#[cfg(feature = "ui-smoke")]
-use rust_state::Engine;
 use rust_state::{
     ActorError, Admission, ClaimAuthority, ClaimError, ClaimToken, ClaimedTask, CloseHandle,
     Command, Decision, Disposition, Event, EventLog, HostWorkStatus, MonotonicClock,
@@ -21,9 +19,6 @@ use rust_state::{
 };
 use serde::Serialize;
 use std::future::Future;
-#[cfg(feature = "ui-smoke")]
-use std::sync::{Arc, OnceLock};
-#[cfg(not(feature = "ui-smoke"))]
 use std::sync::Arc;
 
 pub(crate) trait ClosableSession: SendOutsideWasm + SyncOutsideWasm {
@@ -219,16 +214,12 @@ pub(super) enum Delivery<S: RuntimeFeature> {
 }
 
 pub(super) struct UiSession<S: RuntimeFeature> {
-    #[cfg(feature = "ui-smoke")]
-    pub(super) smoke: Arc<OnceLock<super::smoke_action::Recorder<S::Intent>>>,
     published: PublishedSession<S>,
 }
 
 impl<S: RuntimeFeature> Clone for UiSession<S> {
     fn clone(&self) -> Self {
         Self {
-            #[cfg(feature = "ui-smoke")]
-            smoke: self.smoke.clone(),
             published: self.published.clone(),
         }
     }
@@ -372,11 +363,7 @@ where
             on_notify,
             driver,
         )?;
-        Ok(Self {
-            published,
-            #[cfg(feature = "ui-smoke")]
-            smoke: Arc::default(),
-        })
+        Ok(Self { published })
     }
 
     /// Start a session whose row frames are projected directly from typed views
@@ -441,11 +428,7 @@ where
             delivery,
             driver,
         )?;
-        Ok(Self {
-            published,
-            #[cfg(feature = "ui-smoke")]
-            smoke: Arc::default(),
-        })
+        Ok(Self { published })
     }
 
     /// Start an R3-converged sensitive host session backed directly by `rust-state`'s
@@ -480,11 +463,7 @@ where
             layout,
             on_redacted_commit,
         )?;
-        Ok(Self {
-            published,
-            #[cfg(feature = "ui-smoke")]
-            smoke: Arc::default(),
-        })
+        Ok(Self { published })
     }
 
     #[allow(dead_code)]
@@ -695,39 +674,10 @@ where
         result?
     }
 
-    #[cfg(feature = "ui-smoke")]
-    pub(super) fn smoke_engine(&self) -> Result<&Arc<Engine<S>>, UiFfiError> {
-        if self.published.is_closing_started() {
-            return Err(UiFfiError::Closed);
-        }
-        Ok(self.published.engine())
-    }
-
     pub(super) async fn dispatch(
         &self,
         intent: S::Intent,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        // Engine::request has no metadata parameter. Only the internal action
-        // driver uses this path, so there are no host receipts to collect.
-        #[cfg(feature = "ui-smoke")]
-        if let Some(recorder) = self.smoke.get()
-            && let Some(meta) = recorder.user_action(&intent)
-            && let Some(_recording) = recorder.active().await
-        {
-            let decision = self
-                .published
-                .engine()
-                .dispatch_with_meta(intent, meta)
-                .await?;
-            if decision.admission != Admission::Applied {
-                return Err(rejected_intent(decision.admission));
-            }
-            let mut snapshot = self.snapshot()?;
-            let sequence = snapshot.sequence;
-            snapshot.respond(&decision)?;
-            snapshot.sequence = sequence.max(decision.sequence);
-            return Ok(snapshot);
-        }
         Ok(self.request(Command::Send(intent)).await?.0.snapshot)
     }
 
@@ -855,22 +805,7 @@ where
     }
 
     pub(super) async fn shutdown(&self) -> UiCloseReport {
-        #[cfg(feature = "ui-smoke")]
-        let smoke_failed = if let Some(recorder) = self.smoke.get() {
-            recorder.drain(self.published.engine()).await.is_err()
-        } else {
-            false
-        };
-        #[allow(unused_mut)]
-        let mut report = self.published.shutdown().await;
-        #[cfg(feature = "ui-smoke")]
-        if smoke_failed {
-            report.clean = false;
-            report
-                .errors
-                .push("smoke recording revocation failed".into());
-        }
-        report
+        self.published.shutdown().await
     }
 }
 

@@ -1,7 +1,11 @@
-import { coordinatorFixture, portableFixture } from "./coordinator-fixture.ts";
-import { emptyLedger, idleEditor } from "./save-as-fixture.ts";
+import {
+  coordinatorFixture,
+  encodeEnvelopeJson,
+  makeEnvelope,
+  portableFixture,
+} from "./coordinator-fixture.ts";
 import type { RowSessionHandle } from "../src/worker/row-frames.ts";
-import { resetStream, seededActivity } from "./row-fixtures.ts";
+import { resetStream } from "./row-fixtures.ts";
 import { afterEach, describe, expect, it } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -61,12 +65,7 @@ import {
   type GeneratedWasmApiLike,
   type WorkerBindingsBridge,
 } from "../src/worker/wasm-backend.ts";
-import { encodeConnectJsonFrame } from "../src/worker/activity-bridge.ts";
 import { WebWorkspaceView } from "../src/workspace/WebWorkspaceView.tsx";
-import {
-  createRustConnectionController,
-  createTestRustActivitySession,
-} from "./rust-activity-test-harness.ts";
 
 const TEST_DIR = fileURLToPath(new URL(".", import.meta.url));
 const U64_MAX_PEER_ID = "18446744073709551615";
@@ -150,17 +149,19 @@ function createFakeSession<TSnap, TIntent>(
   readonly receivedIntents: TIntent[];
 } {
   const rowId = crypto.randomUUID();
+  const instanceId = crypto.randomUUID();
   let state = initial;
   let revision = 1;
   let generation = 1;
   const streams = new Set<FakePushStream<WorkerSnapshotEnvelope>>();
   const receivedIntents: TIntent[] = [];
 
-  const toEnvelope = (snap: TSnap, rev = revision, gen = generation): WorkerSnapshotEnvelope => ({
-    revision: BigInt(rev),
-    generation: BigInt(gen),
-    json: JSON.stringify(snap),
-  });
+  const toEnvelope = (snap: TSnap, rev = revision, gen = generation): WorkerSnapshotEnvelope =>
+    makeEnvelope(JSON.stringify(snap), {
+      instanceId,
+      revision: BigInt(rev),
+      generation: BigInt(gen),
+    });
 
   const handle: RowSessionHandle = {
     rowUpdates: () => resetStream(rowId, handle.states(), handle.snapshot()),
@@ -222,7 +223,7 @@ function createFakeWorkerBackend(options: {
   readonly initialRating100?: number | null;
   readonly searchReady?: boolean;
   readonly remoteManagementCap?: boolean;
-  readonly connection?: ReturnType<typeof createRustConnectionController>["handle"];
+  readonly connection?: RowSessionHandle;
 } = {}): FakeBackendHarness {
   const closedSessions: string[] = [];
   const releasedHandles: unknown[] = [];
@@ -558,7 +559,7 @@ function createFakeWorkerBackend(options: {
         closed: false,
       };
 
-      const activity = seededActivity(createFakeSession<ActivitySnapshot, ActivityIntent>(
+      const activitySession = createFakeSession<ActivitySnapshot, ActivityIntent>(
         initialActivity,
         (activityState, intent) => {
           dispatchedActivityIntents.push(intent);
@@ -585,16 +586,72 @@ function createFakeWorkerBackend(options: {
                   : job,
               ),
             };
+          } else if (intent.kind === "resume_job") {
+            activityState = {
+              ...activityState,
+              jobs: activityState.jobs.map((job) =>
+                job.run_command_id === intent.run_command_id
+                  ? {
+                      ...job,
+                      supports_pause: true,
+                      supports_resume: false,
+                      progress: { ...job.progress, state: "pending", waiting_reason: "none", eta_seconds: null },
+                    }
+                  : job,
+              ),
+            };
           }
           return activityState;
         },
         () => closedSessions.push("activity"),
-      ).handle);
+      );
 
       const app = {
-        openActivity: activity.openActivity,
-        ...emptyLedger(config.workspaceId),
-        openPortableManagementWithTransport: () => portableFixture(),
+        openPortableManagementBrowserFetch: (
+          _endpoint: string,
+          mgmtNodeId: string,
+          wsId: string,
+        ) => {
+          const mgmtInstanceId = crypto.randomUUID();
+          const wrapPortable = (env: WorkerSnapshotEnvelope): WorkerSnapshotEnvelope =>
+            makeEnvelope(
+              JSON.stringify({
+                node_id: mgmtNodeId,
+                workspace_id: wsId,
+                transport_kind: "https_connect",
+                route_generation: "1",
+                capabilities: {
+                  local_library: false,
+                  local_management: false,
+                  remote_media: true,
+                  remote_management: true,
+                  search_ready: true,
+                },
+                activity: JSON.parse(env.json),
+                closed: false,
+              }),
+              { instanceId: mgmtInstanceId, revision: env.revision, generation: env.generation },
+            );
+          return portableFixture({
+            managementInstanceId: () => mgmtInstanceId,
+            snapshotEnvelope: () => wrapPortable(activitySession.handle.snapshot()),
+            snapshotJson: () => wrapPortable(activitySession.handle.snapshot()).json,
+            statesJson: () => {
+              const first = wrapPortable(activitySession.handle.snapshot());
+              const src = activitySession.handle.states();
+              return {
+                cancel: () => src.cancel?.(),
+                async *[Symbol.asyncIterator]() {
+                  yield encodeEnvelopeJson(first);
+                  for await (const env of src) yield encodeEnvelopeJson(wrapPortable(env));
+                },
+              };
+            },
+            dispatchActivityJson: async (intentJson: string) =>
+              wrapPortable(await activitySession.handle.dispatchJson(intentJson)).json,
+            close: () => activitySession.handle.close(),
+          });
+        },
         openCoordinator: coordinatorFixture({
           connection: () => options.connection ?? connSession.handle,
           inspector: () => inspectorSession.handle,
@@ -724,7 +781,7 @@ function createFakeWorkerBackend(options: {
             },
             () => closedSessions.push("view_editor"),
           );
-          return idleEditor(editorSession.handle);
+          return editorSession.handle;
         },
         listViewsJson: async () =>
           JSON.stringify({
@@ -757,9 +814,9 @@ function createFakeWorkerBackend(options: {
       };
 
       return {
-        library, app, opfsSupported: true,
-        activityExecutor: config.mode === "https_remote" && config.managementAuthorized
-          ? activity.activityExecutor : null,
+        library,
+        app,
+        opfsSupported: true,
       };
     },
     releaseReference: (handle) => {
@@ -926,8 +983,8 @@ describe("Dedicated Web Worker RPC client, StoreAdapter<T> streaming, and clean 
     listenerRef.current?.({
       type: "snapshot",
       domain: "view",
-      revision: 0,
-      generation: 1,
+      rustRevision: "0",
+      rustGeneration: "1",
       snapshot: { ...snapA, layout: "column" },
     });
     expect(client.viewStore.getSnapshot()).toBe(snapAfterGallery);
@@ -1325,8 +1382,12 @@ describe("WebWorkspaceView integration with @trove/panels", () => {
       // The same panel exposes expandable targets after management authorization.
       await act(async () => {
         await client.connectHttpsRemote({
-          workspaceId: "ws-jobs", url: "https://nas.example.test", token: "jobs-token",
-          writable: true, managementAuthorized: true,
+          workspaceId: "ws-jobs",
+          url: "https://nas.example.test",
+          token: "jobs-token",
+          managementToken: "jobs-mgmt-token",
+          writable: true,
+          managementAuthorized: true,
         });
         await flushMicrotasks();
       });
@@ -1382,188 +1443,48 @@ describe("WebWorkspaceView integration with @trove/panels", () => {
 // 5. Real createWasmWorkerBackend Live Activity Wiring & Honest Capability Modes
 // ---------------------------------------------------------------------------
 
-describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS honesty", () => {
-  it("establishes management authorization from initial remote_management=false via Rust TroveUiActivity and surfaces explicit unavailable states in OPFS & read-only modes", async () => {
-    const requests: Array<{
-      readonly url: string;
-      readonly headers: Record<string, string>;
-      readonly method: string;
+describe("Real createWasmWorkerBackend live management plumbing & OPFS vs HTTPS honesty", () => {
+  it("opens Rust openPortableManagementBrowserFetch directly after setManagementAuthorization and surfaces explicit unavailable states in OPFS & read-only modes", async () => {
+    const browserFetchCalls: Array<{
+      readonly endpoint: string;
+      readonly nodeId: string;
+      readonly workspaceId: string;
+      readonly bearerToken: string;
+      readonly managementToken: string;
     }> = [];
     const authCalls: Array<{
       readonly localManagement: boolean;
       readonly remoteManagement: boolean;
       readonly managementNodeId: string | null;
     }> = [];
-    let currentJobState = "running";
-    const watch: { controller: ReadableStreamDefaultController<Uint8Array> | null } = { controller: null };
-
-    const fetchImpl: typeof fetch = async (input, init) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      const headersRecord: Record<string, string> = {};
-      if (init?.headers && typeof init.headers === "object" && !Array.isArray(init.headers)) {
-        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
-          headersRecord[k.toLowerCase()] = v;
-        }
-      }
-      const rpcMethod = url.split("/").pop() ?? "";
-      requests.push({ url, headers: headersRecord, method: rpcMethod });
-
-      if (rpcMethod === "ListJobs") {
-        // Real `management.proto` `Job` fields including server-authoritative `canPause`/`canResume`
-        return new Response(
-          JSON.stringify({
-            jobs: [
-              {
-                commandId: "job-real-1",
-                sourceId: "feed:1",
-                workspaceId: "ws-remote",
-                providerId: "media-sync",
-                state: currentJobState,
-                attempt: 1,
-                revision: 4,
-                knownBytes: "419430400",
-                bytesDoneTotal: "104857600",
-                targets: 2,
-                publishedFiles: 0,
-                canPause: currentJobState === "running" || currentJobState === "pending",
-                canResume: currentJobState === "paused",
-              },
-            ],
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-
-      if (rpcMethod === "WatchJobProgress") {
-        const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            watch.controller = controller;
-            if (currentJobState !== "running") return;
-            controller.enqueue(
-              encodeConnectJsonFrame({
-                observationStatus: "PROGRESS_OBSERVATION_STATUS_LIVE",
-                state: "TASK_STATE_RUNNING",
-                phase: "TASK_PHASE_SOURCE_DOWNLOAD",
-                attempt: 1,
-                generation: 2,
-                sequence: 1,
-                observationId: "obs-real-1",
-                bytesDoneTotal: "104857600",
-                bytesTotal: "419430400",
-                totalKind: "TASK_TOTAL_KIND_EXACT",
-                exactPercent: 25,
-                percent: 25,
-                ratePerSec: 12 * 1024 * 1024,
-                etaSeconds: 25,
-                waitingReason: "PROGRESS_WAITING_REASON_NONE",
-                targetsKnown: 2,
-                targetsDone: 0,
-                targetsFinal: true,
-                sampledAtMs: 1700000001000,
-                stageMeters: [
-                  {
-                    phase: "TASK_PHASE_SOURCE_DOWNLOAD",
-                    unit: "TASK_UNIT_BYTES",
-                    completed: "104857600",
-                    total: "419430400",
-                    totalKind: "TASK_TOTAL_KIND_EXACT",
-                    ratePerSec: 12 * 1024 * 1024,
-                    etaSeconds: 25,
-                    waitingReason: "PROGRESS_WAITING_REASON_NONE",
-                  },
-                ],
-                activeTargets: [
-                  {
-                    targetKey: "t-a",
-                    attempt: 1,
-                    generation: 2,
-                    sequence: 1,
-                    observationId: "obs-real-1",
-                    stage: {
-                      phase: "TASK_PHASE_SOURCE_DOWNLOAD",
-                      unit: "TASK_UNIT_BYTES",
-                      completed: "52428800",
-                      total: "209715200",
-                      totalKind: "TASK_TOTAL_KIND_EXACT",
-                      percent: 25,
-                    },
-                    totalKind: "TASK_TOTAL_KIND_EXACT",
-                    ratePerSec: 12 * 1024 * 1024,
-                    etaSeconds: 13,
-                    waitingReason: "PROGRESS_WAITING_REASON_NONE",
-                  },
-                ],
-              }),
-            );
-          },
-          cancel() {
-            watch.controller = null;
-          },
-        });
-        return new Response(stream, {
-          status: 200,
-          headers: { "Content-Type": "application/connect+json" },
-        });
-      }
-
-      if (rpcMethod === "PauseJob") {
-        currentJobState = "paused";
-        return new Response(
-          JSON.stringify({
-            commandId: "job-real-1",
-            sourceId: "feed:1",
-            workspaceId: "ws-remote",
-            providerId: "media-sync",
-            state: "paused",
-            pausedByUser: true,
-            attempt: 1,
-            revision: 5,
-            knownBytes: "419430400",
-            bytesDoneTotal: "104857600",
-            targets: 2,
-            canPause: false,
-            canResume: true,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-
-      if (rpcMethod === "ResumeJob") {
-        currentJobState = "pending";
-        return new Response(
-          JSON.stringify({
-            commandId: "job-real-1",
-            sourceId: "feed:1",
-            workspaceId: "ws-remote",
-            providerId: "media-sync",
-            state: "pending",
-            pausedByUser: false,
-            attempt: 1,
-            revision: 6,
-            knownBytes: "419430400",
-            bytesDoneTotal: "104857600",
-            targets: 2,
-            canPause: true,
-            canResume: false,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-
-      return new Response(JSON.stringify({ targets: [] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    };
 
     const buildRealishApp = async (mode: "opfs_local" | "https_remote", workspaceId: string) => {
-      // Real Rust ConnectionSession starts with `remote_management: false`!
-      const connCtrl = createRustConnectionController({
-        mode,
-        workspaceId,
-        initialRemoteManagement: false,
-      });
-      const fakeHarness = createFakeWorkerBackend({ connection: connCtrl.handle });
+      const connSnap: ConnectionSnapshot = {
+        node_id: "web-worker",
+        workspace_id: workspaceId,
+        route_generation: "1",
+        phase: "connecting",
+        capabilities: {
+          local_library: mode === "opfs_local",
+          local_management: false,
+          remote_media: mode === "https_remote",
+          remote_management: false,
+          search_ready: true,
+        },
+        remote_confirmed_watermark: null,
+        sync_commits: {},
+        reconciling_commands: [],
+        last_error: null,
+        closed: false,
+      };
+      const connSession = createFakeSession<ConnectionSnapshot, ConnectionIntent>(
+        connSnap,
+        (cur, intent) =>
+          intent.kind === "connect"
+            ? { ...cur, phase: "connected", route_generation: String(BigInt(cur.route_generation) + 1n) }
+            : cur,
+      );
+      const fakeHarness = createFakeWorkerBackend({ connection: connSession.handle });
       const bundle = await fakeHarness.backend.openLibrary(
         mode === "opfs_local"
           ? { mode: "opfs_local", workspaceId, storageKey: "opfs-key" }
@@ -1573,14 +1494,17 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
         ...bundle.app,
         setManagementAuthorization: async (localMgmt, remoteMgmt, mgmtNodeId) => {
           authCalls.push({ localManagement: localMgmt, remoteManagement: remoteMgmt, managementNodeId: mgmtNodeId });
-          return connCtrl.setManagementAuthorization(localMgmt, remoteMgmt, mgmtNodeId);
+          const cur = JSON.parse(connSession.handle.snapshot().json) as ConnectionSnapshot;
+          connSession.pushSnapshot({
+            ...cur,
+            capabilities: { ...cur.capabilities, local_management: localMgmt, remote_management: remoteMgmt },
+          });
+          return "{}";
         },
-        openActivity: (mgmtNodeId, canControlJobs) =>
-          createTestRustActivitySession({
-            nodeId: mgmtNodeId ?? "web-worker",
-            workspaceId,
-            canControlJobs: Boolean(canControlJobs),
-          }).handle,
+        openPortableManagementBrowserFetch: (endpoint, nodeId, wsId, bearerToken, managementToken) => {
+          browserFetchCalls.push({ endpoint, nodeId, workspaceId: wsId, bearerToken, managementToken });
+          return bundle.app.openPortableManagementBrowserFetch!(endpoint, nodeId, wsId, bearerToken, managementToken);
+        },
       };
       return {
         ...bundle.library,
@@ -1610,15 +1534,12 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
 
     const realBackend = createWasmWorkerBackend(bindingsBridge, {
       detectOpfs: async () => true,
-      fetchImpl,
-      activityStalenessCheckIntervalMs: 0,
     });
     const { transport } = createInMemoryWorkerTransport(realBackend);
     const client = new TroveUiWorkerClient(transport);
 
     const render = mountReact(<WebWorkspaceView client={client} />);
     try {
-      // 1. Connect via management-authorized HTTPS remote (initial remote_management=false -> verified -> setManagementAuthorization -> Rust TroveUiActivity!)
       await act(async () => {
         await client.connectHttpsRemote({
           workspaceId: "ws-remote",
@@ -1634,14 +1555,17 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
       expect(authCalls).toEqual([
         { localManagement: false, remoteManagement: true, managementNodeId: "web-worker" },
       ]);
+      expect(browserFetchCalls).toEqual([
+        {
+          endpoint: "https://nas.example.test",
+          nodeId: "web-worker",
+          workspaceId: "ws-remote",
+          bearerToken: "lib-bearer-secret",
+          managementToken: "mgmt-header-secret",
+        },
+      ]);
       expect(client.connectionStore.getSnapshot().capabilities.remote_management).toBe(true);
-      expect(requests.some((r) => r.method === "ListJobs")).toBe(true);
-      expect(requests.some((r) => r.method === "WatchJobProgress")).toBe(true);
-      const listReq = requests.find((r) => r.method === "ListJobs")!;
-      expect(listReq.headers.authorization).toBe("Bearer lib-bearer-secret");
-      expect(listReq.headers["x-trove-management"]).toBe("mgmt-header-secret");
 
-      // Open Activity fixed sidebar view to inspect live JobsActivityPanel
       const openActivityTab = async () => {
         const jobsNav = render.container.querySelector('[data-testid="sidebar-fixed-jobs"]');
         expect(jobsNav).not.toBeNull();
@@ -1652,24 +1576,17 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
       };
       await openActivityTab();
 
-      // Live progress + stage meter flowed from Rust TroveUiActivity directly into JobsActivityPanel
       expect(render.container.querySelector('[data-testid="jobs-activity-unavailable"]')).toBeNull();
-      expect(render.container.textContent).toContain("media-sync (job-real-1)");
+      expect(render.container.textContent).toContain("Sync Media Batch");
       expect(render.container.textContent).toContain("25%");
-      expect(render.container.textContent).toContain("12.0 MiB/s");
-      expect(render.container.textContent).toContain("25s");
-      expect(render.container.querySelectorAll('[data-testid="progress-stage-meter"]')).toHaveLength(1);
 
-      // Pause & Resume via UI buttons hit real PauseJob / ResumeJob RPCs through Rust pending_work
       const pauseBtn = render.container.querySelector('[data-testid="progress-action-pause"]');
       expect(pauseBtn).not.toBeNull();
       await act(async () => {
         fireEvent(pauseBtn!, "click");
         await flushMicrotasks(24);
       });
-      expect(requests.some((r) => r.method === "PauseJob")).toBe(true);
       expect(client.activityStore.getSnapshot().jobs[0]?.progress.state).toBe("paused");
-      expect(render.container.querySelector('[data-testid="progress-action-pause"]')).toBeNull();
 
       const resumeBtn = render.container.querySelector('[data-testid="progress-action-resume"]');
       expect(resumeBtn).not.toBeNull();
@@ -1677,11 +1594,10 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
         fireEvent(resumeBtn!, "click");
         await flushMicrotasks(24);
       });
-      expect(requests.some((r) => r.method === "ResumeJob")).toBe(true);
       expect(client.activityStore.getSnapshot().jobs[0]?.progress.state).toBe("pending");
 
-      // 2. Switch to OPFS-local -> real backend sets activityExecutor=null -> explicit OPFS unavailable state!
-      const reqCountBeforeOpfs = requests.length;
+      // Switch to OPFS-local -> explicit OPFS unavailable state, zero management calls!
+      const callsBeforeOpfs = browserFetchCalls.length;
       await act(async () => {
         await client.connectOpfsLocal({
           workspaceId: "ws-opfs",
@@ -1690,7 +1606,7 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
         });
         await flushMicrotasks(12);
       });
-      expect(requests.length).toBe(reqCountBeforeOpfs);
+      expect(browserFetchCalls.length).toBe(callsBeforeOpfs);
       await openActivityTab();
       const opfsUnavail = render.container.querySelector('[data-testid="jobs-activity-unavailable"]');
       expect(opfsUnavail).not.toBeNull();
@@ -1699,9 +1615,8 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
         WEB_CAPABILITY_REASONS.OPFS_ACTIVITY_UNAVAILABLE,
       );
       expect(render.container.querySelector('[data-testid="activity-refresh-button"]')?.disabled).toBe(true);
-      expect(render.container.textContent).not.toContain("No jobs yet");
 
-      // 3. Switch to read-only HTTPS remote without management -> explicit read-only unavailable state, ZERO RPCs!
+      // Switch to read-only HTTPS remote without management -> explicit read-only unavailable state!
       await act(async () => {
         await client.connectHttpsRemote({
           workspaceId: "ws-remote",
@@ -1712,7 +1627,7 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
         });
         await flushMicrotasks(12);
       });
-      expect(requests.length).toBe(reqCountBeforeOpfs);
+      expect(browserFetchCalls.length).toBe(callsBeforeOpfs);
       await openActivityTab();
       const roUnavail = render.container.querySelector('[data-testid="jobs-activity-unavailable"]');
       expect(roUnavail).not.toBeNull();
@@ -1722,11 +1637,6 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
       );
       expect(render.container.querySelector('[data-testid="activity-refresh-button"]')?.disabled).toBe(true);
     } finally {
-      try {
-        watch.controller?.close();
-      } catch {
-        // Ignore already-closed test stream
-      }
       render.cleanup();
       await client.close();
     }

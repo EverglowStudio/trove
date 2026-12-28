@@ -24,12 +24,16 @@ final class InspectorViewController: UIViewController {
     private var writeRejectedToken: UUID?
     private var actionToken: UUID?
     private var conflictToken: UUID?
+    private var targetStatusToken: UUID?
+    private var thumbnailImageToken: UUID?
 
     private(set) var currentSnapshot: InspectorSnapshot = .init()
     private(set) var currentActionCenter: ActionCenterSnapshot = .init()
     private(set) var activeConflict: ConflictRequiresReloadFact?
     private(set) var inFlightUndoOriginalCommandId: String?
     private(set) var inFlightUndoNewCommandId: String?
+    private(set) var currentCoverThumbnailKey: ThumbnailKey?
+    private var coverViewportPaneId: String { "\(paneId)-inspector-cover" }
     /// Cached human-readable titles by work ID so Undo/Conflict banners never expose raw UUIDs.
     private var workTitlesById: [String: String] = [:]
     /// Exact newly added/updated member/file IDs highlighted when inspecting a D06 batch view row.
@@ -49,7 +53,12 @@ final class InspectorViewController: UIViewController {
     private let bannerContainer = UIView()
     private let bannerLabel = UILabel()
 
-    // Header
+    // Top 4:3 Cover Preview Header Card
+    private let coverPreviewCard = UIView()
+    private let coverImageContainer = UIView()
+    let coverImageView = UIImageView()
+    private let coverPlaceholderIcon = UIImageView()
+    private let coverKindBadgeLabel = UILabel()
     private let titleLabel = UILabel()
     private let metaLabel = UILabel()
     private let lockedBadgeLabel = UILabel()
@@ -104,7 +113,6 @@ final class InspectorViewController: UIViewController {
     private let feedbackBar = UIStackView()
     private let undoRow = UIView()
     private let undoCardSurface = UIView()
-    private let undoBlurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterial))
     private let undoLabel = UILabel()
     private let undoButton = UIButton(type: .system)
     private let conflictRow = UIView()
@@ -125,15 +133,21 @@ final class InspectorViewController: UIViewController {
     deinit {
         let host = self.host
         let paneId = self.paneId
+        let coverPaneId = "\(paneId)-inspector-cover"
         let iTok = inspectorToken
         let wrTok = writeRejectedToken
         let aTok = actionToken
         let cTok = conflictToken
+        let tsTok = targetStatusToken
+        let thumbTok = thumbnailImageToken
         Task { @MainActor in
             if let iTok { host.removeInspectorObserver(paneId: paneId, token: iTok) }
             if let wrTok { host.removeInspectorWriteRejectedObserver(paneId: paneId, token: wrTok) }
             if let aTok { host.removeActionCenterObserver(aTok) }
             if let cTok { host.removeConflictObserver(cTok) }
+            if let tsTok { host.removeTargetStatusObserver(tsTok) }
+            if let thumbTok { host.removeThumbnailImageObserver(thumbTok) }
+            await host.clearGalleryThumbnailViewport(paneId: coverPaneId)
         }
     }
 
@@ -151,7 +165,7 @@ final class InspectorViewController: UIViewController {
         writeRejectedToken = host.observeInspectorWriteRejected(paneId: paneId) { [weak self] _, reason in
             guard let self else { return }
             self.ratingBlockedLabel.isHidden = false
-            self.ratingBlockedLabel.text = reason
+            self.ratingBlockedLabel.text = self.host.humanizeRatingDisabledReason(reason)
         }
         actionToken = host.observeActionCenter { [weak self] snapshot in
             self?.applyActionCenterSnapshot(snapshot)
@@ -159,10 +173,19 @@ final class InspectorViewController: UIViewController {
         conflictToken = host.observeConflict { [weak self] fact in
             self?.applyConflict(fact)
         }
+        targetStatusToken = host.observeTargetStatus { [weak self] _ in
+            guard let self, let detail = self.currentSnapshot.detail else { return }
+            self.renderRating(detail: detail, snapshot: self.currentSnapshot)
+        }
+        thumbnailImageToken = host.observeThumbnailImage { [weak self] key, image in
+            guard let self, self.currentCoverThumbnailKey == key else { return }
+            self.applyCoverThumbnailImage(image)
+        }
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
+        coverPreviewCard.layer.borderColor = UIColor.separator.withAlphaComponent(0.45).cgColor
         undoCardSurface.layer.borderColor = UIColor.separator.withAlphaComponent(0.75).cgColor
         conflictRow.layer.borderColor = UIColor.systemRed.withAlphaComponent(0.5).cgColor
         disambiguationCard.layer.borderColor = Self.warmGoldStarColor.withAlphaComponent(0.4).cgColor
@@ -171,7 +194,11 @@ final class InspectorViewController: UIViewController {
     // MARK: - Public Inspection / Programmatic Controls (Also Used by Keyboard & Tests)
 
     var isRatingInteractive: Bool {
-        currentSnapshot.canRate && resolvedWorkIdForWrite != nil
+        !host.isReadOnlyEnforced && currentSnapshot.canRate && resolvedWorkIdForWrite != nil
+    }
+
+    var isCoverPreviewVisible: Bool {
+        !coverPreviewCard.isHidden && !coverImageContainer.isHidden
     }
 
     /// Reads the authoritative Rust-resolved Work ID from `InspectorSnapshot` (3A-P0-7 & 3A-P1-10).
@@ -224,13 +251,23 @@ final class InspectorViewController: UIViewController {
 
     /// Triggers rating `1..=5` stars or `0` (clear) strictly through Rust `InspectorIntent.prepareWriteAction` (3A-P0-7).
     @discardableResult
-    func dispatchRating(stars: UInt8) -> Bool {
+    func dispatchRating(stars: UInt8, toggleClearIfActive: Bool = false) -> Bool {
         guard isRatingInteractive else {
             return false
         }
-        let targetStars: UInt8? = (stars == 0) ? nil : stars
+        let effectiveStars: UInt8?
+        if stars == 0 {
+            effectiveStars = nil
+        } else if toggleClearIfActive,
+                  let currentRating = currentSnapshot.detail?.rating100,
+                  currentRating == Int64(stars) * 20
+        {
+            effectiveStars = nil
+        } else {
+            effectiveStars = stars
+        }
         Task { @MainActor in
-            await host.requestInspectorRating(paneId: paneId, stars: targetStars)
+            await host.requestInspectorRating(paneId: paneId, stars: effectiveStars)
         }
         return true
     }
@@ -357,6 +394,70 @@ final class InspectorViewController: UIViewController {
             bannerLabel.trailingAnchor.constraint(equalTo: bannerContainer.trailingAnchor, constant: -10),
         ])
 
+        // Top 4:3 Cover Preview Header Card
+        coverPreviewCard.layer.cornerRadius = 10
+        coverPreviewCard.layer.cornerCurve = .continuous
+        coverPreviewCard.backgroundColor = .tertiarySystemBackground
+        coverPreviewCard.layer.borderWidth = 0.5
+        coverPreviewCard.layer.borderColor = UIColor.separator.withAlphaComponent(0.45).cgColor
+        coverPreviewCard.clipsToBounds = true
+        coverPreviewCard.accessibilityIdentifier = "trove.inspector.cover-card"
+
+        coverImageContainer.backgroundColor = .tertiarySystemFill
+        coverImageContainer.layer.cornerRadius = 8
+        coverImageContainer.layer.cornerCurve = .continuous
+        coverImageContainer.clipsToBounds = true
+        coverImageContainer.translatesAutoresizingMaskIntoConstraints = false
+        coverImageContainer.accessibilityIdentifier = "trove.inspector.cover-preview"
+        let coverTap = UITapGestureRecognizer(target: self, action: #selector(handleCoverTapped))
+        coverImageContainer.addGestureRecognizer(coverTap)
+
+        coverImageView.contentMode = .scaleAspectFill
+        coverImageView.clipsToBounds = true
+        coverImageView.translatesAutoresizingMaskIntoConstraints = false
+        coverImageView.accessibilityIdentifier = "trove.inspector.cover-image"
+        coverImageContainer.addSubview(coverImageView)
+
+        let placeholderCfg = UIImage.SymbolConfiguration(pointSize: 28, weight: .light)
+        coverPlaceholderIcon.image = UIImage(systemName: "photo.on.rectangle", withConfiguration: placeholderCfg)
+        coverPlaceholderIcon.tintColor = .tertiaryLabel
+        coverPlaceholderIcon.contentMode = .scaleAspectFit
+        coverPlaceholderIcon.translatesAutoresizingMaskIntoConstraints = false
+        coverPlaceholderIcon.accessibilityIdentifier = "trove.inspector.cover-placeholder"
+        coverImageContainer.addSubview(coverPlaceholderIcon)
+
+        coverKindBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        coverKindBadgeLabel.textColor = .white
+        coverKindBadgeLabel.backgroundColor = UIColor(white: 0.06, alpha: 0.74)
+        coverKindBadgeLabel.layer.cornerRadius = 6
+        coverKindBadgeLabel.layer.cornerCurve = .continuous
+        coverKindBadgeLabel.clipsToBounds = true
+        coverKindBadgeLabel.isHidden = true
+        coverKindBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        coverKindBadgeLabel.accessibilityIdentifier = "trove.inspector.cover-badge"
+        coverImageContainer.addSubview(coverKindBadgeLabel)
+
+        let aspectConstraint = coverImageContainer.heightAnchor.constraint(
+            equalTo: coverImageContainer.widthAnchor,
+            multiplier: 0.75
+        )
+        aspectConstraint.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            aspectConstraint,
+            coverImageView.topAnchor.constraint(equalTo: coverImageContainer.topAnchor),
+            coverImageView.leadingAnchor.constraint(equalTo: coverImageContainer.leadingAnchor),
+            coverImageView.trailingAnchor.constraint(equalTo: coverImageContainer.trailingAnchor),
+            coverImageView.bottomAnchor.constraint(equalTo: coverImageContainer.bottomAnchor),
+
+            coverPlaceholderIcon.centerXAnchor.constraint(equalTo: coverImageContainer.centerXAnchor),
+            coverPlaceholderIcon.centerYAnchor.constraint(equalTo: coverImageContainer.centerYAnchor),
+
+            coverKindBadgeLabel.trailingAnchor.constraint(equalTo: coverImageContainer.trailingAnchor, constant: -6),
+            coverKindBadgeLabel.bottomAnchor.constraint(equalTo: coverImageContainer.bottomAnchor, constant: -6),
+            coverKindBadgeLabel.heightAnchor.constraint(equalToConstant: 20),
+        ])
+
         titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
         titleLabel.textColor = .label
         titleLabel.numberOfLines = 3
@@ -372,6 +473,18 @@ final class InspectorViewController: UIViewController {
         lockedBadgeLabel.numberOfLines = 2
         lockedBadgeLabel.isHidden = true
         lockedBadgeLabel.accessibilityIdentifier = "trove.inspector.locked-fields"
+
+        let coverCardInner = UIStackView(arrangedSubviews: [coverImageContainer, titleLabel, metaLabel, lockedBadgeLabel])
+        coverCardInner.axis = .vertical
+        coverCardInner.spacing = 6
+        coverCardInner.translatesAutoresizingMaskIntoConstraints = false
+        coverPreviewCard.addSubview(coverCardInner)
+        NSLayoutConstraint.activate([
+            coverCardInner.topAnchor.constraint(equalTo: coverPreviewCard.topAnchor, constant: 8),
+            coverCardInner.leadingAnchor.constraint(equalTo: coverPreviewCard.leadingAnchor, constant: 8),
+            coverCardInner.trailingAnchor.constraint(equalTo: coverPreviewCard.trailingAnchor, constant: -8),
+            coverCardInner.bottomAnchor.constraint(equalTo: coverPreviewCard.bottomAnchor, constant: -10),
+        ])
 
         // Multi-Work Disambiguation Picker Card
         disambiguationCard.layer.cornerRadius = 8
@@ -437,8 +550,21 @@ final class InspectorViewController: UIViewController {
             starsStack.addArrangedSubview(button)
         }
 
-        clearRatingButton.setTitle("Clear", for: .normal)
-        clearRatingButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+        var clearConfig = UIButton.Configuration.plain()
+        clearConfig.title = "Clear Rating"
+        clearConfig.image = UIImage(
+            systemName: "star.slash",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+        )
+        clearConfig.imagePadding = 4
+        clearConfig.baseForegroundColor = .secondaryLabel
+        clearConfig.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 6, bottom: 3, trailing: 6)
+        clearConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var attrs = incoming
+            attrs.font = .systemFont(ofSize: 11.5, weight: .medium)
+            return attrs
+        }
+        clearRatingButton.configuration = clearConfig
         clearRatingButton.tintColor = .secondaryLabel
         clearRatingButton.accessibilityIdentifier = "trove.inspector.rating-clear"
         clearRatingButton.addTarget(self, action: #selector(handleClearRatingTapped), for: .touchUpInside)
@@ -478,9 +604,7 @@ final class InspectorViewController: UIViewController {
         for subview in [
             emptyLabel,
             bannerContainer,
-            titleLabel,
-            metaLabel,
-            lockedBadgeLabel,
+            coverPreviewCard,
             disambiguationCard,
             ratingSection,
             fieldsStack,
@@ -538,9 +662,6 @@ final class InspectorViewController: UIViewController {
         undoCardSurface.translatesAutoresizingMaskIntoConstraints = false
         undoRow.addSubview(undoCardSurface)
 
-        undoBlurView.translatesAutoresizingMaskIntoConstraints = false
-        undoCardSurface.addSubview(undoBlurView)
-
         undoLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
         undoLabel.textColor = .label
         undoLabel.numberOfLines = 2
@@ -575,11 +696,6 @@ final class InspectorViewController: UIViewController {
             undoCardSurface.leadingAnchor.constraint(equalTo: undoRow.leadingAnchor),
             undoCardSurface.trailingAnchor.constraint(equalTo: undoRow.trailingAnchor),
             undoCardSurface.bottomAnchor.constraint(equalTo: undoRow.bottomAnchor),
-
-            undoBlurView.topAnchor.constraint(equalTo: undoCardSurface.topAnchor),
-            undoBlurView.leadingAnchor.constraint(equalTo: undoCardSurface.leadingAnchor),
-            undoBlurView.trailingAnchor.constraint(equalTo: undoCardSurface.trailingAnchor),
-            undoBlurView.bottomAnchor.constraint(equalTo: undoCardSurface.bottomAnchor),
 
             undoLabel.leadingAnchor.constraint(equalTo: undoCardSurface.leadingAnchor, constant: 12),
             undoLabel.topAnchor.constraint(equalTo: undoCardSurface.topAnchor, constant: 10),
@@ -675,17 +791,23 @@ final class InspectorViewController: UIViewController {
 
         titleLabel.text = detail.title
         var metaParts: [String] = []
+        if let primaryKind = detail.members.first?.mediaKind {
+            metaParts.append(primaryKind.displayLabel)
+        }
         if let provider = detail.sourceProvider, !provider.isEmpty {
             metaParts.append("Source: \(provider)")
         }
-        metaParts.append("\(detail.mediaCount) media")
+        let itemWord = detail.mediaCount == 1 ? "item" : "items"
+        metaParts.append("\(detail.mediaCount) \(itemWord)")
         metaLabel.text = metaParts.joined(separator: " • ")
+
+        updateCoverPreview(detail: detail, snapshot: snapshot)
 
         if detail.lockedFields.isEmpty {
             lockedBadgeLabel.isHidden = true
         } else {
             lockedBadgeLabel.isHidden = false
-            let readableLocked = detail.lockedFields.map { Self.humanLabel(forFieldKey: $0) }
+            let readableLocked = detail.lockedFields.map { host.humanizeFieldLabel($0).label }
             lockedBadgeLabel.text = "Locked fields: \(readableLocked.joined(separator: ", "))"
         }
 
@@ -697,6 +819,7 @@ final class InspectorViewController: UIViewController {
     }
 
     private func showDetailViews(_ visible: Bool) {
+        coverPreviewCard.isHidden = !visible
         titleLabel.isHidden = !visible
         metaLabel.isHidden = !visible
         ratingSection.isHidden = !visible
@@ -706,7 +829,94 @@ final class InspectorViewController: UIViewController {
         if !visible {
             lockedBadgeLabel.isHidden = true
             disambiguationCard.isHidden = true
+            clearCoverPreviewThumbnail()
         }
+    }
+
+    private func updateCoverPreview(detail: InspectorDetail, snapshot: InspectorSnapshot) {
+        let primaryMember = detail.members.first
+        let mediaKind = primaryMember?.mediaKind
+        let symbolName = mediaKind?.sfSymbolName ?? "photo.on.rectangle"
+        let placeholderCfg = UIImage.SymbolConfiguration(pointSize: 28, weight: .light)
+        coverPlaceholderIcon.image = UIImage(systemName: symbolName, withConfiguration: placeholderCfg)
+
+        if let kind = mediaKind {
+            let countSuffix = detail.mediaCount > 1 ? " · \(detail.mediaCount)" : ""
+            coverKindBadgeLabel.text = "  \(kind.displayLabel)\(countSuffix)  "
+            coverKindBadgeLabel.isHidden = false
+        } else if detail.mediaCount > 0 {
+            coverKindBadgeLabel.text = "  \(detail.mediaCount) media  "
+            coverKindBadgeLabel.isHidden = false
+        } else {
+            coverKindBadgeLabel.isHidden = true
+        }
+
+        let request: ThumbnailRequest?
+        if let member = primaryMember, !member.expectedHash.isEmpty {
+            let deriv: ThumbnailDerivationKind
+            switch member.mediaKind {
+            case .video: deriv = .videoPoster
+            case .comic: deriv = .comicCover
+            default: deriv = .imagePreview
+            }
+            request = ThumbnailRequest(
+                key: ThumbnailKey(fileHash: member.expectedHash, derivationKind: deriv, pixelTier: .medium),
+                fileId: member.fileId,
+                expectedSize: member.expectedSize
+            )
+        } else if let target = snapshot.target,
+                  let fileId = target.fileId,
+                  let hash = target.expectedHash, !hash.isEmpty
+        {
+            request = ThumbnailRequest(
+                key: ThumbnailKey(fileHash: hash, derivationKind: .imagePreview, pixelTier: .medium),
+                fileId: fileId,
+                expectedSize: target.expectedSize ?? 0
+            )
+        } else {
+            request = nil
+        }
+
+        guard let request else {
+            clearCoverPreviewThumbnail()
+            return
+        }
+        let changed = currentCoverThumbnailKey != request.key
+        currentCoverThumbnailKey = request.key
+        applyCoverThumbnailImage(host.decodedThumbnail(for: request.key))
+        if changed {
+            let coverPane = coverViewportPaneId
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.host.updateGalleryThumbnailViewport(
+                    paneId: coverPane,
+                    visible: [request],
+                    prefetch: []
+                )
+            }
+        }
+    }
+
+    private func clearCoverPreviewThumbnail() {
+        let hadKey = currentCoverThumbnailKey != nil
+        currentCoverThumbnailKey = nil
+        applyCoverThumbnailImage(nil)
+        if hadKey {
+            let coverPane = coverViewportPaneId
+            Task { @MainActor [weak self] in
+                await self?.host.clearGalleryThumbnailViewport(paneId: coverPane)
+            }
+        }
+    }
+
+    func applyCoverThumbnailImage(_ image: UIImage?) {
+        coverImageView.image = image
+        coverPlaceholderIcon.isHidden = (image != nil)
+    }
+
+    @objc private func handleCoverTapped() {
+        guard !isDisambiguationPending, let firstMember = currentSnapshot.detail?.members.first else { return }
+        onOpenMember?(firstMember)
     }
 
     private func renderDisambiguationAndBanner(detail: InspectorDetail, snapshot: InspectorSnapshot) {
@@ -779,10 +989,18 @@ final class InspectorViewController: UIViewController {
 
         if !interactive {
             ratingBlockedLabel.isHidden = false
-            ratingBlockedLabel.text = Self.humanReason(snapshot.ratingDisabledReason, disambiguation: detail.disambiguation)
-        } else if detail.lockedFields.contains("rating") {
+            if host.isReadOnlyEnforced {
+                ratingBlockedLabel.text = host.humanizeRatingDisabledReason("read_only_ceiling")
+            } else {
+                ratingBlockedLabel.text = Self.humanReason(
+                    snapshot.ratingDisabledReason,
+                    disambiguation: detail.disambiguation,
+                    host: host
+                )
+            }
+        } else if detail.lockedFields.contains("rating") || detail.lockedFields.contains("rating100") {
             ratingBlockedLabel.isHidden = false
-            ratingBlockedLabel.text = "Rating field is locked by metadata rules."
+            ratingBlockedLabel.text = host.humanizeRatingDisabledReason("rating100_locked")
         } else {
             ratingBlockedLabel.isHidden = true
         }
@@ -791,9 +1009,13 @@ final class InspectorViewController: UIViewController {
     private func renderFields(_ fields: [RowFieldValue]) {
         fieldsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let duplicateRatingKeys: Set<String> = ["work.rating100", "dir.rating100", "search.rating100"]
-        for field in fields where !duplicateRatingKeys.contains(field.key) {
+        for field in fields {
+            let presentation = host.humanizeFieldLabel(field.key)
+            if duplicateRatingKeys.contains(field.key) || presentation.hiddenWhenRedundant {
+                continue
+            }
             let keyLabel = UILabel()
-            keyLabel.text = Self.humanLabel(forFieldKey: field.key)
+            keyLabel.text = presentation.label
             keyLabel.font = .systemFont(ofSize: 11, weight: .semibold)
             keyLabel.textColor = .secondaryLabel
 
@@ -919,8 +1141,9 @@ final class InspectorViewController: UIViewController {
         if let undo = activeUndoToken {
             undoRow.isHidden = false
             let title = resolvedWorkTitle(for: undo.workId)
+            let command = currentActionCenter.commands[undo.originalCommandId]
             let isClear: Bool = {
-                if let command = currentActionCenter.commands[undo.originalCommandId] {
+                if let command {
                     return command.actionKey == "work.clearRating" || command.actionKey == "work.clear_rating"
                 }
                 if resolvedWorkIdForWrite == undo.workId {
@@ -928,7 +1151,15 @@ final class InspectorViewController: UIViewController {
                 }
                 return false
             }()
-            if let title {
+            let actionKey = command?.actionKey ?? (isClear ? "work.clearRating" : "work.rate")
+            let newRating100: Int64? = isClear ? nil : (resolvedWorkIdForWrite == undo.workId ? currentSnapshot.detail?.rating100 : nil)
+            if let summary = host.formatUndoSummary(
+                actionKey: actionKey,
+                workTitle: title,
+                newRating100: newRating100
+            ) {
+                undoLabel.text = summary.message
+            } else if let title {
                 undoLabel.text = isClear ? "Cleared rating for \"\(title)\"" : "Rated \"\(title)\""
             } else {
                 undoLabel.text = isClear ? "Rating cleared" : "Rating saved"
@@ -950,15 +1181,20 @@ final class InspectorViewController: UIViewController {
         }
         activeConflict = fact
         conflictRow.isHidden = false
-        let reason = fact.reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let title = resolvedWorkTitle(for: fact.targetEntityId) {
-            conflictLabel.text = reason.isEmpty
-                ? "Conflict on \"\(title)\" — reload to update."
-                : "Conflict on \"\(title)\": \(reason)"
+        let title = resolvedWorkTitle(for: fact.targetEntityId)
+        if let summary = host.formatConflictSummary(entityTitle: title, reason: fact.reason) {
+            conflictLabel.text = summary.message
         } else {
-            conflictLabel.text = reason.isEmpty
-                ? "Item changed elsewhere — reload to update."
-                : "Conflict detected: \(reason)"
+            let reason = fact.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let title {
+                conflictLabel.text = reason.isEmpty
+                    ? "Conflict on \"\(title)\" — reload to update."
+                    : "Conflict on \"\(title)\": \(reason)"
+            } else {
+                conflictLabel.text = reason.isEmpty
+                    ? "Item changed elsewhere — reload to update."
+                    : "Conflict detected: \(reason)"
+            }
         }
     }
 
@@ -1084,7 +1320,7 @@ final class InspectorViewController: UIViewController {
     // MARK: - Actions
 
     @objc private func handleStarTapped(_ sender: UIButton) {
-        _ = dispatchRating(stars: UInt8(max(1, min(5, sender.tag))))
+        _ = dispatchRating(stars: UInt8(max(1, min(5, sender.tag))), toggleClearIfActive: true)
     }
 
     @objc private func handleClearRatingTapped() {
@@ -1117,22 +1353,37 @@ final class InspectorViewController: UIViewController {
         return "\(score)/100"
     }
 
-    private static func humanReason(_ code: String?, disambiguation: DisambiguationState) -> String {
+    private static func humanReason(
+        _ code: String?,
+        disambiguation: DisambiguationState,
+        host: UiHostController? = nil
+    ) -> String {
         if case let .ambiguousMultiWork(_, _, chosen, _, _) = disambiguation, chosen == nil {
-            return "Select a target Work above to enable rating."
+            return host?.humanizeRatingDisabledReason("select_work_to_disambiguate")
+                ?? "Select a target Work above to enable rating."
         }
         if case .orphanFile = disambiguation {
-            return "Orphan files are preview-only and cannot be rated."
+            return host?.humanizeRatingDisabledReason("orphan_file_no_work")
+                ?? "Orphan files are preview-only and cannot be rated."
         }
-        switch code {
-        case "disambiguation_required":
-            return "Select a target Work above to enable rating."
-        case "orphan_preview_only":
-            return "Orphan files are preview-only and cannot be rated."
-        case "locked":
-            return "Rating is locked."
-        default:
-            return code ?? "Rating unavailable for this selection."
+        if let code, !code.isEmpty {
+            if let host {
+                let humanized = host.humanizeRatingDisabledReason(code)
+                if humanized != code {
+                    return humanized
+                }
+            }
+            switch code {
+            case "disambiguation_required":
+                return "Select a target Work above to enable rating."
+            case "orphan_preview_only":
+                return "Orphan files are preview-only and cannot be rated."
+            case "locked":
+                return "Rating is locked."
+            default:
+                return code
+            }
         }
+        return "Rating unavailable for this selection."
     }
 }

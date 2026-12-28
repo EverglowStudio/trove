@@ -62,7 +62,7 @@ use std::{
 use tokio::sync::watch;
 use trove_core::{
     library::{
-        Library,
+        ItemVersion, Library,
         views::{
             ViewSourceKind, ViewSpec,
             presets::{AppBuiltinMountRefs, app_builtin_views_with_refs},
@@ -71,7 +71,8 @@ use trove_core::{
     scoped_calls::scoped_source_id,
 };
 use trove_ui::{
-    ActionCategory, ActionCenter, ActionIntent, BatchViewOpenContext, Capabilities,
+    ActionCategory, ActionCenter, ActionIntent, BatchViewOpenContext, BuiltinViewAlias,
+    Capabilities,
     CommandPersistenceStore, ConnectionIntent, ConnectionReply, ConnectionSession,
     ConnectionSnapshot, InspectorIntent, InspectorSession, LayoutChrome, ListColumnPreferences,
     MediaItemKind, MediaOpenTarget, MediaSequenceSource, MediaStageClosePhase, MediaStageError,
@@ -503,6 +504,7 @@ struct CoordViewPane {
     published: PublishedSession<ViewSession>,
     effective_spec: Arc<Mutex<ViewSpec>>,
     viewport_anchor: Arc<Mutex<Option<ViewViewportAnchor>>>,
+    canonical_alias: Option<BuiltinViewAlias>,
 }
 
 impl RevocablePublisher for CoordViewPane {
@@ -897,6 +899,49 @@ impl TroveUiCoordinatorHandle {
         }
     }
 
+    pub(super) async fn dispatch_connection_intent(&self, intent: ConnectionIntent) {
+        let _ = self.inner.connection().dispatch(intent).await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn notify_view_rerandomized(
+        &self,
+        source_session_id: &str,
+        original_view_id: &str,
+        source_alias: Option<BuiltinViewAlias>,
+        effective_view_id: &str,
+        updated_spec: &ViewSpec,
+        rerandomized_scope: Vec<String>,
+        new_version: ItemVersion,
+    ) {
+        for (_, pane) in self.view_panes.entries() {
+            let Ok(snap) = pane.published.current_view() else {
+                continue;
+            };
+            if snap.session_id == source_session_id {
+                continue;
+            }
+            let same_view = snap.view_id == effective_view_id
+                || snap.view_id == original_view_id
+                || (source_alias.is_some() && pane.canonical_alias == source_alias);
+            if same_view {
+                *pane
+                    .effective_spec
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = updated_spec.clone();
+                let _ = pane
+                    .published
+                    .dispatch_decision(ViewIntent::DefinitionVersionedRefreshed {
+                        view_id: effective_view_id.to_owned(),
+                        spec: Box::new(updated_spec.clone()),
+                        rerandomized_scope: Some(rerandomized_scope.clone()),
+                        definition_version: Some(new_version.clone()),
+                    })
+                    .await;
+            }
+        }
+    }
+
     fn default_fallback_view_spec() -> ViewSpec {
         app_builtin_views_with_refs(
             &AppBuiltinMountRefs::default(),
@@ -1027,6 +1072,7 @@ impl TroveUiCoordinatorHandle {
                             pane_id,
                             initial,
                             Self::default_fallback_view_spec(),
+                            None,
                         );
                     }
                     let (_, result) = resolved_specs
@@ -1034,11 +1080,13 @@ impl TroveUiCoordinatorHandle {
                         .filter(|(requested, _)| requested == &context.view_id)
                         .ok_or_else(|| UiError::conflict("view changed during resolution"))?;
                     let (view_id, spec, version) = result?;
+                    let canonical_alias = BuiltinViewAlias::from_alias(&context.view_id);
                     self.spawn_view_engine(
                         pane_id,
                         ViewSession::new(session_id, view_id, spec.clone())
                             .with_definition_version(version),
                         spec,
+                        canonical_alias,
                     )
                 },
                 |pane_id| self.spawn_media_engine(pane_id),
@@ -1094,6 +1142,7 @@ impl TroveUiCoordinatorHandle {
         pane_id: &str,
         initial: ViewSession,
         spec: ViewSpec,
+        canonical_alias: Option<BuiltinViewAlias>,
     ) -> Result<Arc<Engine<ViewSession>>, trove_ui::UiError> {
         let clock = MonotonicClock::default();
         let drv_clock = clock.clone();
@@ -1103,6 +1152,11 @@ impl TroveUiCoordinatorHandle {
         let initial = initial
             .with_read_only_ceiling(read_only)
             .with_write_views(self.app_coordinator.can_write_views() && !read_only);
+        let initial_view = rust_state::Feature::view(&initial);
+        let src_session_id = initial_view.session_id;
+        let src_view_id = initial_view.view_id;
+        let effective_spec = Arc::new(Mutex::new(spec));
+        let spec_slot = Arc::clone(&effective_spec);
         let published = PublishedSession::start_typed(
             Some(pane_id.to_owned()),
             Store::new(initial),
@@ -1116,6 +1170,9 @@ impl TroveUiCoordinatorHandle {
                 let lib = lib.clone();
                 let clock = drv_clock.clone();
                 let coord = app_coord.clone();
+                let spec_slot = Arc::clone(&spec_slot);
+                let src_session_id = src_session_id.clone();
+                let src_view_id = src_view_id.clone();
                 async move {
                     if let ViewWork::SearchDebounceTimer {
                         generation,
@@ -1196,7 +1253,32 @@ impl TroveUiCoordinatorHandle {
                             ViewWork::SearchDebounceTimer { .. } => unreachable!(),
                         });
                     }
-                    Ok(execute_view_work(&lib, work).await)
+                    let reply = execute_view_work(&lib, work).await;
+                    if let ViewReply::ReRandomized {
+                        command_id,
+                        persisted_view_id,
+                        updated_spec,
+                        rerandomized_scope,
+                        new_version,
+                        ..
+                    } = &reply
+                    {
+                        *spec_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            (**updated_spec).clone();
+                        coord
+                            .on_view_rerandomized(
+                                &src_session_id,
+                                &src_view_id,
+                                canonical_alias,
+                                persisted_view_id.as_deref(),
+                                updated_spec,
+                                rerandomized_scope.clone(),
+                                command_id.clone(),
+                                new_version.clone(),
+                            )
+                            .await;
+                    }
+                    Ok(reply)
                 }
             },
         )
@@ -1206,8 +1288,9 @@ impl TroveUiCoordinatorHandle {
         let instance_id = published.instance_id().to_owned();
         let pane = CoordViewPane {
             published,
-            effective_spec: Arc::new(Mutex::new(spec)),
+            effective_spec,
             viewport_anchor: Arc::new(Mutex::new(None)),
+            canonical_alias,
         };
         let _ = self
             .view_panes

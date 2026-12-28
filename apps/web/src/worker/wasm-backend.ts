@@ -2,20 +2,14 @@
  * Real WASM backend adapter executed inside the Dedicated Web Worker.
  *
  * Keeps all WASM initialization, OPFS SQLite access, HTTPS peer Range I/O,
- * and `TroveUiApp` session creation off the browser main UI thread.
+ * and `TroveUiApp` creation off the browser main UI thread. Management RPCs
+ * execute directly inside Rust WASM via `TroveUiApp.openPortableManagementBrowserFetch`
+ * (`RestrictedManagementFetchTransport`), and command/workspace persistence runs
+ * directly inside Rust OPFS SQLite.
  */
 
 import type { UiError } from "@trove/panels";
 import { WEB_CAPABILITY_REASONS } from "../capabilities.ts";
-import {
-  createWebManagementActivityExecutor,
-  type WebManagementActivityExecutor,
-} from "./activity-bridge.ts";
-import {
-  createWebManagementOpsExecutor,
-  validateRemoteManagementEndpoint,
-  type WebManagementOpsExecutor,
-} from "./management-bridge.ts";
 import type { WorkerConnectConfig } from "./protocol.ts";
 import type {
   WorkerLibraryHandle,
@@ -92,8 +86,6 @@ export interface GeneratedWasmApiLike {
 export interface WasmWorkerBackendOptions {
   readonly detectOpfs?: () => Promise<boolean>;
   readonly playbackBridgeAvailable?: boolean;
-  readonly fetchImpl?: typeof fetch;
-  readonly activityStalenessCheckIntervalMs?: number;
 }
 
 export interface WorkerBindingsBridge {
@@ -323,7 +315,7 @@ export function createWasmWorkerBackend(
           } satisfies UiError;
         }
         if (!hasProductionOpfs || !api.TroveLibrary.openOpfs) {
-          // NEVER fall back to `TroveLibrary.openExample` as a production OPFS backend.
+          // Never fall back to an example/memory backend for production OPFS.
           throw {
             code: "unsupported",
             message: WEB_CAPABILITY_REASONS.OPFS_BINDING_UNAVAILABLE,
@@ -402,58 +394,9 @@ export function createWasmWorkerBackend(
         throw error;
       }
 
-      // Supply ONLY thin stateless ConnectRPC HTTPS transport executors inside the
-      // Worker when connecting to a management-authorized remote endpoint that passes
-      // strict HTTPS/loopback validation. OPFS-only / read-only / unauthenticated modes
-      // receive ZERO management executors and perform ZERO network calls!
-      let activityExecutor: WebManagementActivityExecutor | null = null;
-      let managementOpsExecutor: WebManagementOpsExecutor | null = null;
-      try {
-        if (config.mode === "https_remote" && Boolean(config.managementAuthorized)) {
-          const rawEndpoint = config.remoteManagementEndpoint ?? config.url;
-          const validated = validateRemoteManagementEndpoint(rawEndpoint);
-          if (validated.ok) {
-            activityExecutor = createWebManagementActivityExecutor({
-              baseUrl: validated.baseUrl,
-              workspaceId: config.workspaceId,
-              nodeId,
-              token: config.managementBearerToken ?? config.token,
-              ...(config.managementToken !== undefined
-                ? { managementToken: config.managementToken }
-                : {}),
-              ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
-              ...(options.activityStalenessCheckIntervalMs !== undefined
-                ? { stalenessCheckIntervalMs: options.activityStalenessCheckIntervalMs }
-                : {}),
-            });
-
-            // Subscriptions & Routes ConnectRPC transport strictly requires a separate
-            // non-empty management token in addition to the validated HTTPS/loopback endpoint.
-            const trimmedMgmtToken = (config.managementToken ?? "").trim();
-            if (trimmedMgmtToken.length > 0) {
-              managementOpsExecutor = createWebManagementOpsExecutor({
-                endpoint: validated.baseUrl,
-                workspaceId: config.workspaceId,
-                nodeId,
-                managementToken: trimmedMgmtToken,
-                bearerToken: (config.managementBearerToken ?? config.token).trim(),
-                ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
-              });
-            }
-          }
-        }
-      } catch (error) {
-        await activityExecutor?.close().catch(() => {});
-        await managementOpsExecutor?.close().catch(() => {});
-        await rollbackLibrary(app);
-        throw error;
-      }
-
       return {
         library,
         app,
-        activityExecutor,
-        managementOpsExecutor,
         opfsSupported,
         opfsUnavailableReason,
         playbackBridgeAvailable: options.playbackBridgeAvailable ?? true,

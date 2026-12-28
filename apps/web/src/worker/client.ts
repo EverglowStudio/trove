@@ -80,6 +80,7 @@ import {
   normalizeLosslessU64,
 } from "./protocol.ts";
 import type {
+  HostTaskRef,
   HttpsRemoteConnectConfig,
   ListedViewsResult,
   MediaOpenTargetInput,
@@ -88,6 +89,7 @@ import type {
   MediaStageAssetResult,
   MediaStageChunkResult,
   OpfsLocalConnectConfig,
+  OrdinaryJournalEntry,
   SnapshotDomain,
   SnapshotPushMessage,
   ThumbnailAssetPushMessage,
@@ -106,23 +108,6 @@ import type {
 } from "./protocol.ts";
 import { TroveWorkerRuntime } from "./runtime.ts";
 import type { TroveWorkerRuntimeOptions, WorkerWasmBackend } from "./runtime.ts";
-
-export {
-  createBrowserCommandJournalStorage,
-  createBrowserOpaqueLedgerStorage,
-  createMemoryCommandJournalStorage,
-  createMemoryOpaqueLedgerStorage,
-  createMemoryUiStoragePort,
-  createStrictIndexedDbUiStoragePort,
-  WebCommandJournal,
-} from "./command-journal.ts";
-export type {
-  PersistedCommandEntry,
-  RustCommandJournalHandle,
-  WebCommandJournalStorage,
-  WebOpaqueLedgerStorage,
-  WebUiStoragePort,
-} from "./command-journal.ts";
 
 export interface WebWorkerClientStatus {
   readonly closed: boolean;
@@ -157,6 +142,8 @@ interface PendingRpc {
 
 interface ClientDomainCursor {
   handleId: number;
+  rustInstanceId: string | null;
+  rustSequence: bigint;
   generation: bigint;
   revision: bigint;
   overlaySeq: number;
@@ -177,7 +164,7 @@ function makeCursorKey(domain: SnapshotDomain, sessionKey?: string): string {
 }
 
 function createEmptyCursor(): ClientDomainCursor {
-  return { handleId: 0, generation: -1n, revision: -1n, overlaySeq: -1 };
+  return { handleId: 0, rustInstanceId: null, rustSequence: -1n, generation: -1n, revision: -1n, overlaySeq: -1 };
 }
 
 function createEmptyComputedLayout(bounds: LayoutRect): ComputedLayout {
@@ -239,7 +226,7 @@ export function createDedicatedWorkerTransport(
 /**
  * Create a deterministic in-memory `UiWorkerTransport` running `TroveWorkerRuntime`
  * asynchronously over microtasks — enables full end-to-end Worker RPC, snapshot,
- * command-journal restart, opaque ledger persistence, and fatal-worker-error tests in Bun.
+ * host-work settlement, and fatal-worker-error tests in Bun.
  */
 export function createInMemoryWorkerTransport(
   backend: WorkerWasmBackend,
@@ -264,19 +251,7 @@ export function createInMemoryWorkerTransport(
         }
       });
     },
-    {
-      ...(options.ledgerStorage === undefined && options.opaqueLedgerStorage === undefined
-        ? {
-            ledgerStorage: {
-              load: async () => null,
-              commit: async () => {
-                throw new Error("No test ledger configured");
-              },
-            },
-          }
-        : {}),
-      ...options,
-    },
+    options,
   );
 
   const failWorker = (error: Error) => {
@@ -565,7 +540,7 @@ export class TroveUiWorkerClient {
       void this.dispatchThumbnails({
         kind: "set_viewport",
         viewport_id: "web-main",
-        generation: this.thumbnailViewportGeneration,
+        generation: String(this.thumbnailViewportGeneration),
         visible,
         prefetch: [],
       }).catch(() => {});
@@ -882,6 +857,8 @@ export class TroveUiWorkerClient {
     for (const [key, cursor] of this.cursors.entries()) {
       if (key.startsWith(prefix) && resetHandleId > cursor.handleId) {
         cursor.handleId = resetHandleId;
+        cursor.rustInstanceId = null;
+        cursor.rustSequence = -1n;
         cursor.generation = -1n;
         cursor.revision = -1n;
         cursor.overlaySeq = -1;
@@ -894,28 +871,32 @@ export class TroveUiWorkerClient {
 
     const prev = this.getOrCreateCursor(message.domain, message.sessionKey);
     const effectiveHandleId = message.sessionInstanceId ?? message.handleId;
-    const msgGen =
-      message.rustGeneration !== undefined
-        ? BigInt(message.rustGeneration)
-        : BigInt(message.generation);
-    const msgRev =
-      message.rustRevision !== undefined
-        ? BigInt(message.rustRevision)
-        : BigInt(message.revision);
+    const msgGen = BigInt(message.rustGeneration);
+    const msgRev = BigInt(message.rustRevision);
+    const msgSeq = message.rustSequence !== undefined ? BigInt(message.rustSequence) : 0n;
+    const msgInstanceId = message.rustInstanceId ?? null;
     const msgOverlay = message.overlaySeq ?? 0;
 
-    // Strictly enforce monotonic `(sessionInstanceId/handleId, rustGeneration, rustRevision, overlaySeq)`.
+    // Strictly enforce monotonic `(sessionInstanceId/handleId, rustInstanceId, rustGeneration, rustSequence, rustRevision, overlaySeq)`.
     if (effectiveHandleId !== undefined) {
       if (effectiveHandleId < prev.handleId) return;
       if (effectiveHandleId === prev.handleId) {
+        if (prev.rustInstanceId !== null && msgInstanceId !== null && msgInstanceId !== prev.rustInstanceId) {
+          return;
+        }
         if (msgGen < prev.generation) return;
+        if (msgSeq < prev.rustSequence) return;
         if (msgGen === prev.generation && msgRev < prev.revision) return;
         if (msgGen === prev.generation && msgRev === prev.revision && msgOverlay <= prev.overlaySeq) {
           return;
         }
       }
     } else {
+      if (prev.rustInstanceId !== null && msgInstanceId !== null && msgInstanceId !== prev.rustInstanceId) {
+        return;
+      }
       if (msgGen < prev.generation) return;
+      if (msgSeq < prev.rustSequence) return;
       if (msgGen === prev.generation && msgRev < prev.revision) return;
       if (msgGen === prev.generation && msgRev === prev.revision && msgOverlay <= prev.overlaySeq) {
         return;
@@ -934,6 +915,7 @@ export class TroveUiWorkerClient {
           : this.activityAdapter.getSnapshot();
       const next =
         effectiveHandleId === prev.handleId &&
+        (prev.rustInstanceId === null || msgInstanceId === null || msgInstanceId === prev.rustInstanceId) &&
         msgGen === prev.generation &&
         edits.base === prev.revision &&
         msgRev === edits.base + 1n
@@ -946,7 +928,16 @@ export class TroveUiWorkerClient {
       snapshot = next;
     }
 
-    if (effectiveHandleId !== undefined) prev.handleId = effectiveHandleId;
+    if (effectiveHandleId !== undefined) {
+      if (effectiveHandleId > prev.handleId) {
+        prev.rustInstanceId = msgInstanceId;
+      }
+      prev.handleId = effectiveHandleId;
+    }
+    if (prev.rustInstanceId === null && msgInstanceId !== null) {
+      prev.rustInstanceId = msgInstanceId;
+    }
+    prev.rustSequence = msgSeq;
     prev.generation = msgGen;
     prev.revision = msgRev;
     prev.overlaySeq = msgOverlay;
@@ -963,6 +954,9 @@ export class TroveUiWorkerClient {
       }
       const primaryCursor = this.getOrCreateCursor(message.domain);
       if (effectiveHandleId !== undefined && effectiveHandleId >= primaryCursor.handleId) {
+        if (effectiveHandleId > primaryCursor.handleId) {
+          primaryCursor.rustInstanceId = msgInstanceId;
+        }
         primaryCursor.handleId = effectiveHandleId;
       }
       if (
@@ -972,6 +966,8 @@ export class TroveUiWorkerClient {
           msgRev === primaryCursor.revision &&
           msgOverlay > primaryCursor.overlaySeq)
       ) {
+        primaryCursor.rustInstanceId = msgInstanceId ?? primaryCursor.rustInstanceId;
+        primaryCursor.rustSequence = msgSeq;
         primaryCursor.generation = msgGen;
         primaryCursor.revision = msgRev;
         primaryCursor.overlaySeq = msgOverlay;
@@ -1342,11 +1338,21 @@ export class TroveUiWorkerClient {
 
   settleMediaStageWork(
     paneId: string,
-    taskId: string,
+    task: HostTaskRef,
     reply: Readonly<Record<string, unknown>>,
   ): Promise<MediaStageSnapshot | null> {
     return this.sendRequest<MediaStageSnapshot | null>(
-      (id) => ({ type: "request", id, method: "settle_media_stage_work", paneId, taskId, reply }),
+      (id) => ({ type: "request", id, method: "settle_media_stage_work", paneId, task, reply }),
+      !this.terminated,
+    );
+  }
+
+  settleWorkspaceWork(
+    task: HostTaskRef,
+    reply: Readonly<Record<string, unknown>>,
+  ): Promise<WorkspaceSnapshot | null> {
+    return this.sendRequest<WorkspaceSnapshot | null>(
+      (id) => ({ type: "request", id, method: "settle_workspace_work", task, reply }),
       !this.terminated,
     );
   }
@@ -1418,7 +1424,7 @@ export class TroveUiWorkerClient {
     return this.sendRequest<null>((id) => ({ type: "request", id, method: "save_list_column_preferences", viewKey, prefs }));
   }
 
-  listPendingOrdinaryCommands(): Promise<readonly import("./command-journal.ts").PersistedCommandEntry[]> {
+  listPendingOrdinaryCommands(): Promise<readonly OrdinaryJournalEntry[]> {
     return this.sendRequest((id) => ({ type: "request", id, method: "list_pending_ordinary_commands" }));
   }
 
@@ -1652,9 +1658,13 @@ export interface WebTroveHostClient extends TroveHostClient {
   registerVisibleThumbnail(request: ThumbnailRequestLike): () => void;
   settleMediaStageWork(
     paneId: string,
-    taskId: string,
+    task: HostTaskRef,
     reply: Readonly<Record<string, unknown>>,
   ): Promise<MediaStageSnapshot | null>;
+  settleWorkspaceWork(
+    task: HostTaskRef,
+    reply: Readonly<Record<string, unknown>>,
+  ): Promise<WorkspaceSnapshot | null>;
   readMediaStageChunk(
     paneId: string,
     mediaGeneration: U64String,
@@ -1726,8 +1736,10 @@ export function createWebTroveHostClient(
     thumbnailsStore: workerClient.thumbnailsStore,
     thumbnailUrlsStore: workerClient.thumbnailUrlsStore,
     registerVisibleThumbnail: (req) => workerClient.registerVisibleThumbnail(req),
-    settleMediaStageWork: (paneId, taskId, reply) =>
-      workerClient.settleMediaStageWork(paneId, taskId, reply),
+    settleMediaStageWork: (paneId, task, reply) =>
+      workerClient.settleMediaStageWork(paneId, task, reply),
+    settleWorkspaceWork: (task, reply) =>
+      workerClient.settleWorkspaceWork(task, reply),
     readMediaStageChunk: (paneId, mediaGeneration, offset, length) =>
       workerClient.readMediaStageChunk(paneId, mediaGeneration, offset, length),
     loadMediaStageAsset: (paneId, mediaGeneration, maxBytes) =>

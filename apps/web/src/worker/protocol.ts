@@ -21,6 +21,7 @@ import type {
   MediaOpenTarget,
   MediaStageIntent,
   MediaStageSnapshot,
+  OrdinaryJournalEntry,
   RouteOpsIntent,
   RouteOpsSnapshot,
   SubscriptionOpsIntent,
@@ -43,7 +44,19 @@ import type {
   WorkspaceIntent,
   WorkspaceSnapshot,
 } from "@trove/panels";
+import { formatU64String, parseU64String } from "@trove/panels";
 import type { WebRuntimeMode } from "../capabilities.ts";
+
+/**
+ * Full 4-tuple host task identity (`(instance_id, session_id, generation, task_id)`)
+ * carried losslessly across Worker <-> Main thread and back to Rust `UiTaskRef`.
+ */
+export interface HostTaskRef {
+  readonly instanceId: string;
+  readonly sessionId: string;
+  readonly generation: U64String;
+  readonly taskId: U64String;
+}
 
 export type SnapshotDomain =
   | "connection"
@@ -63,12 +76,12 @@ export type ThumbnailRequestLike = ThumbnailRequest;
 
 export interface ThumbnailWindowSnapshotLike {
   readonly viewport_id: string;
-  readonly generation: number;
+  readonly generation: U64String;
   readonly ready_leases?: ReadonlyArray<{
     readonly lease_id: string;
     readonly key: ThumbnailKeyLike;
     readonly decoded_bytes: number;
-    readonly generation: number;
+    readonly generation: U64String;
   }>;
   readonly closed?: boolean;
   readonly [key: string]: unknown;
@@ -139,15 +152,13 @@ export type WorkerConnectConfig = OpfsLocalConnectConfig | HttpsRemoteConnectCon
 /** Strict Rust `ViewIntent` union (no legacy `"refresh"` shim; use `"apply_refresh"`). */
 export type WebViewIntent = ViewIntent;
 
-export type LosslessU64String = string;
+export type LosslessU64String = U64String;
 export type LosslessU64Input = string | bigint | number;
-
-const MAX_U64_BIGINT = 18446744073709551615n;
 
 /**
  * Normalize a non-negative `u64` value (`string | bigint | safe integer`) into
- * a lossless decimal string so values above `Number.MAX_SAFE_INTEGER` never
- * lose precision across the Worker RPC boundary.
+ * a canonical lossless decimal string (`U64String`) so values above
+ * `Number.MAX_SAFE_INTEGER` never lose precision across the Worker RPC boundary.
  */
 export function normalizeLosslessU64(
   value: LosslessU64Input,
@@ -158,34 +169,19 @@ export function normalizeLosslessU64(
     if (!/^\d+$/.test(trimmed)) {
       throw new RangeError(`${fieldName} must be an unsigned decimal integer string`);
     }
-    const parsed = BigInt(trimmed);
-    if (parsed < 0n || parsed > MAX_U64_BIGINT) {
-      throw new RangeError(`${fieldName} out of u64 range: ${trimmed}`);
-    }
-    return parsed.toString(10);
+    return formatU64String(BigInt(trimmed));
   }
-  if (typeof value === "bigint") {
-    if (value < 0n || value > MAX_U64_BIGINT) {
-      throw new RangeError(`${fieldName} out of u64 range: ${value.toString()}`);
-    }
-    return value.toString(10);
-  }
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new RangeError(
-      `${fieldName} (${value}) is not a non-negative safe integer; pass a decimal string or bigint`,
-    );
-  }
-  return String(value);
+  return formatU64String(value);
 }
 
 /**
- * Parse a lossless decimal `u64` string into a JS `bigint` for UniFFI `u64` calls.
+ * Parse a lossless canonical decimal `u64` string into a JS `bigint` for UniFFI `u64` calls.
  */
 export function parseLosslessU64ToBigInt(
   value: LosslessU64String,
   fieldName = "expectedSize",
 ): bigint {
-  return BigInt(normalizeLosslessU64(value, fieldName));
+  return parseU64String(normalizeLosslessU64(value, fieldName));
 }
 
 export interface WebRuntimeSessionMeta {
@@ -380,7 +376,14 @@ export type WorkerRequest =
       readonly id: number;
       readonly method: "settle_media_stage_work";
       readonly paneId: string;
-      readonly taskId: string;
+      readonly task: HostTaskRef;
+      readonly reply: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
+      readonly method: "settle_workspace_work";
+      readonly task: HostTaskRef;
       readonly reply: Readonly<Record<string, unknown>>;
     }
   | {
@@ -533,12 +536,16 @@ export interface SnapshotPushMessage<K extends SnapshotDomain = SnapshotDomain> 
   readonly handleId?: number;
   /** Explicit monotonic session instance ID matching `handleId`. */
   readonly sessionInstanceId?: number;
-  readonly revision: number;
-  readonly generation: number;
-  /** Lossless decimal encoding of Rust `u64` generation & revision. */
-  readonly rustGeneration?: string;
-  readonly rustRevision?: string;
-  /** Monotonic local projection overlay sequence for the same `(handleId, rustGeneration, rustRevision)`. */
+  /** Authoritative Rust UUIDv7 `instance_id` from `UiSnapshotEnvelope`. */
+  readonly rustInstanceId?: string;
+  /** Lossless decimal encoding of Rust `u64` ordering counters (`U64String`). */
+  readonly rustSequence?: U64String;
+  readonly rustGeneration: U64String;
+  readonly rustRevision: U64String;
+  readonly rustViewRevision?: U64String;
+  readonly rustPendingRevision?: U64String;
+  readonly rustEventCursor?: U64String;
+  /** Monotonic local projection overlay sequence for the same `(handleId, rustInstanceId, rustGeneration, rustRevision)`. */
   readonly overlaySeq?: number;
   readonly snapshot: WorkerSnapshotMap[K];
   readonly edits?: import("./row-frames.ts").DisplayPatch;
@@ -592,7 +599,7 @@ export interface UiWorkerTransport {
 }
 
 // Re-export key response types for callers
-export type { ComputedLayout, WorkRatingContext };
+export type { ComputedLayout, OrdinaryJournalEntry, WorkRatingContext };
 
 // ---------------------------------------------------------------------------
 // Initial idle snapshots (immutable, matching `trove-ui` schemas)

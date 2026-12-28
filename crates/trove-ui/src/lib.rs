@@ -139,8 +139,6 @@ pub mod item_version_serde {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub use action_center::JsonFileCommandStore;
 pub use action_center::{
     ActionCategory, ActionCenter, ActionCenterSnapshot, ActionFact, ActionIntent, ActionMetric,
     ActionRecord, ActionReply, ActionWork, CommandPersistenceStore, CommandReceipt, CommandStatus,
@@ -148,8 +146,6 @@ pub use action_center::{
     WorkRatingInput, canonical_category_for_action_key, is_work_rated, matches_min_stars,
     parse_rating_patch_from_params,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use command_journal::JsonDirJournalStoragePort;
 pub use command_journal::{
     CommandJournalStoragePort, DualClassCommandJournal, InMemoryJournalStoragePort,
     JOURNAL_NS_COLUMN_PREFS, JOURNAL_NS_ORDINARY, JOURNAL_NS_SAVE_AS, JournalCommandStatus,

@@ -61,15 +61,24 @@ async fn foreground_catalog_work_stays_off_the_swift_polling_stack() {
                 let views = sidebar.list_views_json().await.unwrap();
                 let lists: serde_json::Value = serde_json::from_str(&views).unwrap();
                 assert!(!lists["builtin"].as_array().unwrap().is_empty());
-                let view = sidebar
-                    .open_view_with_context("first-pane".into(), "native".into(), None, None)
-                    .await
-                    .unwrap();
-                assert!(view.close().await.clean);
                 let coordinator = sidebar.open_coordinator(None, None).await.unwrap();
                 let panes = coordinator.reconcile_panes_json().await.unwrap();
                 let panes: serde_json::Value = serde_json::from_str(&panes).unwrap();
                 assert!(!panes["spawned_view_panes"].as_array().unwrap().is_empty());
+                let _ = coordinator
+                    .dispatch_workspace_json(
+                        serde_json::to_string(&trove_ui::WorkspaceIntent::AddViewTab {
+                            tab_id: "native-check".into(),
+                            view_id: "native".into(),
+                            title: "Native".into(),
+                            layout: None,
+                            select: true,
+                        })
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let _ = coordinator.reconcile_panes_json().await.unwrap();
                 assert!(coordinator.close().await.clean);
                 ui.downloads().await.unwrap();
                 ui.metadata_priority().await.unwrap();
@@ -129,17 +138,18 @@ async fn pending_batch_allows_pane_retirement_before_binding_its_works() {
     assert_eq!(initial["view_id"], "batch:run-1");
     assert!(initial["batch_context"].is_null());
     assert_eq!(initial["rows"], serde_json::json!([]));
-    let page = coordinator
+    let _ = coordinator
         .dispatch_view_json(
             pane.clone(),
             r#"{"kind":"request_page","direction":{"direction":"initial"}}"#.into(),
         )
         .await
         .unwrap();
-    assert_eq!(snapshot(&page)["generation"], initial["generation"]);
+    let after_page = snapshot(&coordinator.view_snapshot_json(pane.clone()).unwrap());
+    assert_eq!(after_page["generation"], initial["generation"]);
     let work = "00000000-0000-4000-8000-000000000001";
     for run in ["other", "run-1"] {
-        let state = coordinator
+        let _ = coordinator
             .dispatch_view_json(
                 pane.clone(),
                 serde_json::json!({
@@ -150,7 +160,7 @@ async fn pending_batch_allows_pane_retirement_before_binding_its_works() {
             )
             .await
             .unwrap();
-        let bound = snapshot(&state);
+        let bound = snapshot(&coordinator.view_snapshot_json(pane.clone()).unwrap());
         if run == "other" {
             assert!(bound["batch_context"].is_null());
             assert_eq!(bound["generation"], initial["generation"]);

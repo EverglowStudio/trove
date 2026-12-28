@@ -100,8 +100,14 @@ final class DualPlaybackSoak: XCTestCase {
         do {
             let app = try TroveUiApp.fromLibrary(library: library, nodeId: "apple-dual", commandStorePath: nil)
             do {
-                host = try UiHostController(appDriver: app, library: library, uiApp: app,
-                                            persistedWorkspaceJson: UiJson.encode(workspace(workspaceId)))
+                let wsStorePath = directory.appendingPathComponent("workspace-\(workspaceId).sqlite").path
+                host = try await UiHostController.open(
+                    appDriver: app,
+                    library: library,
+                    uiApp: app,
+                    persistedWorkspaceJson: try UiJson.encode(workspace(workspaceId)),
+                    workspaceStorePath: wsStorePath
+                )
             } catch {
                 _ = try await app.close()
                 throw error
@@ -216,7 +222,6 @@ final class DualPlaybackSoak: XCTestCase {
             workId: nil, artifactId: nil, bindingId: version, fileId: id, expectedHash: "",
             expectedSize: state.source.size, aliasOccurrence: nil, mediaKind: .video
         )
-        host.registerPendingMediaOpenSource(sessionId: target.sessionId, queryGeneration: target.queryGeneration, target: target)
         try record("attached", ["pane": stage.paneId, "backend": state.capabilities?.backend ?? "",
                                 "output": state.capabilities?.output ?? "", "size": state.source.size,
                                 "duration_us": state.capabilities?.durationUs ?? 0,
@@ -421,16 +426,8 @@ final class DualPlaybackSoak: XCTestCase {
             let json = try await app.listViewsJson()
             return try UiJson.decode(ViewListEnvelope.self, from: json).persisted.filter { $0.spec.name == name }
         }
-        func confirmCheckpoint(_ editor: TroveUiViewEditor) throws {
-            let checkpoint = try XCTUnwrap(editor.saveAsCheckpoint(), "Save-As waits for durable checkpoint")
-            try require(checkpoint.libraryIdentity == app.saveAsLibraryIdentity(), "Mismatched Save-As library identity")
-            let ledger = try app.exportPendingSaveAsLedgerJson()
-            let confirmed = try editor.confirmSaveAsCheckpoint(token: checkpoint.token, committedLedgerJson: ledger)
-            try require(confirmed, "Failed to confirm prepared Save-As checkpoint")
-        }
         let editor = try await app.openViewEditor(existingViewId: nil, canPublishMounts: false)
         let accepted = try await editor.dispatchJson(intentJson: UiJson.encode(ViewEditorIntent.saveAs(newName: name)))
-        try confirmCheckpoint(editor)
         let pending = try XCTUnwrap(UiJson.decode(ViewEditorSnapshot.self, from: accepted.json).pendingSaveAs)
         try require(!pending.commandId.isEmpty && pending.newName == name, "Missing accepted Save-As identity")
         // Keep only the submitted identity. Never consume the first SavedAs fact.
@@ -448,7 +445,6 @@ final class DualPlaybackSoak: XCTestCase {
         let facts = reopened.facts()
         let replay = try UiJson.encode(["kind": "save_as", "new_name": name, "command_id": pending.commandId])
         let retry = try await reopened.dispatchJson(intentJson: replay)
-        try confirmCheckpoint(reopened)
         let snapshot = try UiJson.decode(ViewEditorSnapshot.self, from: retry.json)
         try require(snapshot.pendingSaveAs?.commandId == pending.commandId
                     && snapshot.pendingSaveAs?.spec == pending.spec, "Retry changed the accepted command")

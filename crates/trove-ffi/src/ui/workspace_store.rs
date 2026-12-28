@@ -285,55 +285,6 @@ impl WorkspaceStore {
         }
     }
 
-    /// Synchronous helper strictly for the deprecated legacy `open_workspace_with_store` handle
-    /// (scheduled for atomic deletion in Barrier B2). Runs on an isolated helper thread so it
-    /// never panics when invoked inside a single-threaded Tokio runtime.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn load_snapshot_blocking_legacy(
-        path: &str,
-    ) -> Result<Option<WorkspaceSnapshot>, UiFfiError> {
-        let db_path = std::path::PathBuf::from(path);
-        if db_path.is_dir() {
-            return Err(UiFfiError::invalid_input(format!(
-                "workspace store path is a directory: {}",
-                db_path.display()
-            )));
-        }
-        if !db_path.exists() {
-            return Ok(None);
-        }
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|err| UiFfiError::Internal {
-                    message: format!("failed to initialize workspace loader runtime: {err}"),
-                })?;
-            rt.block_on(async move {
-                let port = SqliteJournalStoragePort::open_native(&db_path)
-                    .await
-                    .map_err(UiFfiError::from)?;
-                let loaded = port
-                    .load(JOURNAL_NS_WORKSPACE, DEFAULT_WORKSPACE_SLOT_KEY)
-                    .await
-                    .map_err(UiFfiError::from);
-                let _ = port.close().await;
-                match loaded? {
-                    Some(json) if !json.trim().is_empty() => {
-                        let snap: WorkspaceSnapshot =
-                            serde_json::from_str(&json).map_err(UiFfiError::invalid_json)?;
-                        Ok(Some(snap))
-                    }
-                    _ => Ok(None),
-                }
-            })
-        })
-        .join()
-        .map_err(|_| UiFfiError::Internal {
-            message: "workspace snapshot loader thread panicked".into(),
-        })?
-    }
-
     /// Persist `snapshot` for `revision` asynchronously into SQLite / OPFS-SQLite.
     ///
     /// Never holds a sync mutex across `.await`, skips superseded revisions so late writes

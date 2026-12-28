@@ -150,6 +150,57 @@ export class WebAudioHandoffRegistry {
     }
   }
 
+  /** Pause playback for a pane (e.g. Worker `pause_media_pane` workspace directive). */
+  pausePane(paneId: string): void {
+    const el = this.elements.get(paneId);
+    if (!el) return;
+    try {
+      el.pause();
+    } catch {
+      // Ignore synthetic DOM pause errors
+    }
+  }
+
+  /** Resume playback for a pane (e.g. Worker `resume_media_pane` workspace directive). */
+  resumePane(paneId: string, positionMs?: number): void {
+    const el = this.elements.get(paneId);
+    if (!el) return;
+    if (typeof positionMs === "number" && Number.isFinite(positionMs) && positionMs >= 0) {
+      try {
+        el.currentTime = positionMs / 1000;
+      } catch {
+        // Ignore early seek refusal
+      }
+    }
+    try {
+      const result = el.play();
+      if (result && typeof result.catch === "function") {
+        void result.catch(() => {});
+      }
+    } catch {
+      // Ignore synthetic DOM play errors
+    }
+  }
+
+  /** Mute a pane immediately (e.g. Worker `mute_audio_pane` workspace directive). */
+  mutePane(paneId: string): void {
+    const el = this.elements.get(paneId);
+    if (!el) return;
+    if (!el.muted) {
+      el.muted = true;
+      this.emit({ kind: "mute", paneId, reason: "host_mute_audio_pane" });
+    }
+  }
+
+  /** Apply volume & effective mute state (e.g. Worker `apply_audio_state` workspace directive). */
+  applyAudioState(paneId: string, volume: number, effectiveMuted: boolean): void {
+    this.syncAudio(paneId, {
+      isActiveAudio: !effectiveMuted,
+      userMuted: effectiveMuted,
+      volume,
+    });
+  }
+
   /** Immediately mute audio for a pane (e.g. Worker `stop_audio` host work). */
   stopAudioForPane(paneId: string): void {
     const el = this.elements.get(paneId);

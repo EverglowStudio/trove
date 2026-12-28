@@ -1,14 +1,17 @@
 /**
  * Single source of truth for Electron main <-> preload <-> renderer IPC contracts.
  *
- * Security boundary:
- * - Only narrow typed domain snapshot cursors, dispatch intents, pane session
- *   lifecycle commands, and lightweight `trove-media://` URL descriptors cross IPC.
- * - Permission ceilings, management authorization, and host persistence file paths
- *   are owned strictly by the trusted Main Process and rejected if supplied by renderer.
+ * Security & correctness invariants:
+ * - Only narrow typed `UiSnapshotEnvelope` cursors, pure `UiDispatchDecision` responses,
+ *   coordinator intents, and lightweight `trove-media://` URL descriptors cross IPC.
+ * - Every wire `u64` ordering counter (`sequence`, `revision`, `viewRevision`,
+ *   `pendingRevision`, `eventCursor`, `generation`, `baseRevision`) is encoded
+ *   losslessly as a canonical decimal `U64String` (`^(0|[1-9][0-9]*)$`, `0..=u64::MAX`)
+ *   so values above `2^53` never truncate across JS / Electron IPC.
+ * - Permission ceilings, management authorization, and the single SQLite client-state
+ *   path are owned strictly by the trusted Main Process and rejected if supplied by renderer.
  * - Host-only authorization-mutating intents are strictly rejected on renderer `dispatch()`.
- * - Raw media bytes and write-only management execution payloads (`takePendingWorkJson`)
- *   are strictly excluded from this contract and NEVER forwarded over IPC or `HOST_ERROR`.
+ * - Raw media bytes and sensitive management error details NEVER cross IPC.
  */
 
 export const IPC_CHANNELS = Object.freeze({
@@ -18,8 +21,6 @@ export const IPC_CHANNELS = Object.freeze({
   GET_CAPABILITIES: "trove:get-capabilities",
   GET_SNAPSHOT: "trove:get-snapshot",
   DISPATCH: "trove:dispatch",
-  OPEN_PANE_SESSION: "trove:open-pane-session",
-  CLOSE_PANE_SESSION: "trove:close-pane-session",
   COMPUTE_WORKSPACE_LAYOUT: "trove:compute-workspace-layout",
   OPEN_BATCH_VIEW: "trove:open-batch-view",
   SET_VIEWPORT_ANCHOR: "trove:set-viewport-anchor",
@@ -36,9 +37,6 @@ export const IPC_CHANNELS = Object.freeze({
   LOAD_LIST_COLUMN_PREFERENCES: "trove:load-list-column-preferences",
   SAVE_LIST_COLUMN_PREFERENCES: "trove:save-list-column-preferences",
   REQUEST_THUMBNAIL: "trove:request-thumbnail",
-  LIST_PENDING_SAVE_AS: "trove:list-pending-save-as",
-  RECORD_PENDING_SAVE_AS: "trove:record-pending-save-as",
-  CLEAR_PENDING_SAVE_AS: "trove:clear-pending-save-as",
 
   // Push notifications / close handshake (webContents.send <-> ipcRenderer.on / ipcMain.on)
   SNAPSHOT_BATCH: "trove:snapshot-batch",
@@ -75,7 +73,6 @@ export const SINGLETON_DOMAINS = Object.freeze([
 ]);
 
 export const PANE_DOMAINS = Object.freeze(["view", "mediaStage"]);
-export const PANE_SESSION_DOMAINS = Object.freeze(["view", "mediaStage", "inspector"]);
 
 export const CONNECT_MODES = Object.freeze([
   "daemon",
@@ -88,7 +85,7 @@ export const CONNECT_MODES = Object.freeze([
  * layout and MUST NEVER be accepted from an untrusted renderer `connect(config)` call.
  */
 export const FORBIDDEN_RENDERER_CONNECT_FIELDS = Object.freeze([
-  // Host-owned permission & capability ceilings (P0-1)
+  // Host-owned permission & capability ceilings
   "readOnlyCeiling",
   "read_only_ceiling",
   "canWriteViews",
@@ -107,7 +104,9 @@ export const FORBIDDEN_RENDERER_CONNECT_FIELDS = Object.freeze([
   "can_manage_routes",
   "canPublishMounts",
   "can_publish_mounts",
-  // Host-owned persistence paths & workspace snapshot bytes (P0-2)
+  // Host-owned persistence paths & workspace snapshot bytes
+  "clientStateDbPath",
+  "client_state_db_path",
   "workspaceStorePath",
   "workspace_store_path",
   "commandStorePath",
@@ -137,7 +136,6 @@ export const FORBIDDEN_RENDERER_INTENT_KINDS = Object.freeze([
 const FORBIDDEN_RENDERER_INTENT_SET = new Set(FORBIDDEN_RENDERER_INTENT_KINDS);
 const UI_DOMAIN_SET = new Set(UI_DOMAINS);
 const PANE_DOMAIN_SET = new Set(PANE_DOMAINS);
-const PANE_SESSION_DOMAIN_SET = new Set(PANE_SESSION_DOMAINS);
 const CONNECT_MODE_SET = new Set(CONNECT_MODES);
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const THUMBNAIL_DERIVATION_KINDS = new Set(["image_preview", "video_poster", "comic_cover"]);
@@ -179,7 +177,6 @@ export const SENSITIVE_ERROR_DOMAINS = Object.freeze(
 export const SENSITIVE_ERROR_PHASES = Object.freeze(
   new Set([
     "managementWork",
-    "drainPendingManagementWork",
     "attachPairedManagement",
     "attachManagement",
     "managementStream",
@@ -206,26 +203,55 @@ const STATIC_SENSITIVE_ERROR_MESSAGES = Object.freeze({
 export const DEFAULT_SINGLETON_HANDLE_ID = "default";
 export const MAX_HANDLE_ID_LENGTH = 256;
 
+// Lossless canonical U64String helpers (0..=u64::MAX, never clamps above 2^53).
+export const MAX_U64_BIGINT = 18446744073709551615n;
+const CANONICAL_U64_RE = /^(0|[1-9][0-9]{0,19})$/;
+
 function makeContractError(code, message) {
   const error = new Error(message);
   error.code = code;
   return error;
 }
 
-/**
- * Convert a Rust u64 (bigint or number) into a non-negative JSON-safe integer.
- */
-export function toSafeUint(value, fallback = 0) {
+export function isCanonicalU64String(value) {
+  return (
+    typeof value === "string" &&
+    CANONICAL_U64_RE.test(value) &&
+    BigInt(value) <= MAX_U64_BIGINT
+  );
+}
+
+export function parseU64String(value) {
+  if (!isCanonicalU64String(value)) {
+    throw new RangeError(`Expected canonical decimal u64 string, got ${JSON.stringify(value)}`);
+  }
+  return BigInt(value);
+}
+
+export function toU64BigInt(value) {
   if (typeof value === "bigint") {
-    if (value < 0n) return 0;
-    return value > BigInt(Number.MAX_SAFE_INTEGER)
-      ? Number.MAX_SAFE_INTEGER
-      : Number(value);
+    if (value < 0n || value > MAX_U64_BIGINT) {
+      throw new RangeError(`u64 bigint out of range: ${value.toString()}`);
+    }
+    return value;
   }
-  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-    return Math.min(Math.trunc(value), Number.MAX_SAFE_INTEGER);
+  if (typeof value === "string") {
+    return parseU64String(value);
   }
-  return fallback;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    return BigInt(value);
+  }
+  throw new RangeError(`Expected lossless u64 (bigint, safe integer, or canonical U64String), got ${String(value)}`);
+}
+
+export function formatU64String(value) {
+  return toU64BigInt(value).toString(10);
+}
+
+export function compareU64String(a, b) {
+  const lhs = parseU64String(a);
+  const rhs = parseU64String(b);
+  return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
 }
 
 export function isUiDomain(domain) {
@@ -246,13 +272,6 @@ export function assertUiDomain(domain) {
 export function assertPaneDomain(domain) {
   if (!isPaneDomain(domain)) {
     throw new TypeError(`Invalid Trove pane domain: ${String(domain)}`);
-  }
-  return domain;
-}
-
-export function assertPaneSessionDomain(domain) {
-  if (typeof domain !== "string" || !PANE_SESSION_DOMAIN_SET.has(domain)) {
-    throw new TypeError(`Invalid Trove pane session domain: ${String(domain)}`);
   }
   return domain;
 }
@@ -286,14 +305,20 @@ export function snapshotKey(domain, handleId = DEFAULT_SINGLETON_HANDLE_ID) {
 }
 
 /**
- * Construct a canonical snapshot cursor delivered over IPC.
+ * Construct a canonical ordered `UiSnapshotEnvelope` cursor delivered over IPC
+ * with lossless `U64String` counters.
  */
 export function createSnapshotCursor({
   domain,
   handleId = DEFAULT_SINGLETON_HANDLE_ID,
+  instanceId = "",
   sessionInstanceId,
-  generation = 0,
-  revision = 0,
+  sequence = "0",
+  generation = "0",
+  revision = "0",
+  viewRevision = "0",
+  pendingRevision = "0",
+  eventCursor = "0",
   payloadJson = "{}",
   emittedAtMs = Date.now(),
   mediaStream,
@@ -302,19 +327,33 @@ export function createSnapshotCursor({
 }) {
   const normalizedDomain = assertUiDomain(domain);
   const normalizedHandleId = normalizeHandleId(normalizedDomain, handleId);
+  if (typeof instanceId !== "string") {
+    throw new TypeError("Snapshot instanceId must be a string");
+  }
   if (typeof payloadJson !== "string") {
     throw new TypeError("Snapshot payloadJson must be a JSON string");
+  }
+  if (!Number.isSafeInteger(emittedAtMs) || emittedAtMs < 0) {
+    throw new RangeError("emittedAtMs must be a non-negative safe integer");
   }
   const cursor = {
     domain: normalizedDomain,
     handleId: normalizedHandleId,
-    generation: toSafeUint(generation, 0),
-    revision: toSafeUint(revision, 0),
+    instanceId,
+    sequence: formatU64String(sequence),
+    generation: formatU64String(generation),
+    revision: formatU64String(revision),
+    viewRevision: formatU64String(viewRevision),
+    pendingRevision: formatU64String(pendingRevision),
+    eventCursor: formatU64String(eventCursor),
     payloadJson,
-    emittedAtMs: toSafeUint(emittedAtMs, Date.now()),
+    emittedAtMs,
   };
   if (sessionInstanceId !== undefined) {
-    cursor.sessionInstanceId = toSafeUint(sessionInstanceId, 0);
+    if (!Number.isSafeInteger(sessionInstanceId) || sessionInstanceId < 0) {
+      throw new RangeError("sessionInstanceId must be a non-negative safe integer");
+    }
+    cursor.sessionInstanceId = sessionInstanceId;
   }
   if (mediaStream !== undefined) {
     cursor.mediaStream = mediaStream;
@@ -323,9 +362,47 @@ export function createSnapshotCursor({
     cursor.thumbnailUrls = thumbnailUrls;
   }
   if (rowPatch !== undefined && rowPatch !== null) {
-    cursor.rowPatch = rowPatch;
+    cursor.rowPatch = {
+      baseRevision: formatU64String(rowPatch.baseRevision),
+      lists: rowPatch.lists,
+    };
   }
   return cursor;
+}
+
+/**
+ * Construct a pure `UiDispatchDecision` returned over IPC from `dispatch_*`
+ * calls (NEVER embeds a renderable snapshot payload).
+ */
+export function createDispatchDecision({
+  admission = "applied",
+  instanceId = "",
+  sequence = "0",
+  revision = "0",
+  viewRevision = "0",
+  pendingRevision = "0",
+  eventCursor = "0",
+  factsJson = [],
+}) {
+  if (typeof admission !== "string" || admission.length === 0) {
+    throw new TypeError("UiDispatchDecision admission must be a non-empty string");
+  }
+  if (typeof instanceId !== "string") {
+    throw new TypeError("UiDispatchDecision instanceId must be a string");
+  }
+  if (!Array.isArray(factsJson)) {
+    throw new TypeError("UiDispatchDecision factsJson must be an array");
+  }
+  return {
+    admission,
+    instanceId,
+    sequence: formatU64String(sequence),
+    revision: formatU64String(revision),
+    viewRevision: formatU64String(viewRevision),
+    pendingRevision: formatU64String(pendingRevision),
+    eventCursor: formatU64String(eventCursor),
+    factsJson: factsJson.map((entry) => (typeof entry === "string" ? entry : JSON.stringify(entry))),
+  };
 }
 
 /**
@@ -519,59 +596,6 @@ export function validateDispatchRequest(request) {
   };
 }
 
-export function validateOpenPaneSessionRequest(request) {
-  if (!request || typeof request !== "object") {
-    throw new TypeError("openPaneSession request must be an object");
-  }
-  const domain = assertPaneSessionDomain(request.domain);
-  const rawPaneId = request.paneId ?? request.handleId;
-  const paneId =
-    domain === "inspector"
-      ? assertNonEmptyString(rawPaneId, "paneId")
-      : normalizeHandleId(domain, rawPaneId);
-  if (paneId.length > MAX_HANDLE_ID_LENGTH) {
-    throw new TypeError(
-      `handleId must be a non-empty string up to ${MAX_HANDLE_ID_LENGTH} characters without control characters`,
-    );
-  }
-  if (domain === "view") {
-    return {
-      domain,
-      paneId,
-      viewId: assertNonEmptyString(request.viewId, "viewId"),
-      specJson: assertOptionalString(request.specJson, "specJson"),
-      contextJson: assertOptionalString(request.contextJson, "contextJson"),
-    };
-  }
-  if (domain === "inspector") {
-    return { domain, paneId };
-  }
-  return {
-    domain,
-    paneId,
-    tabId: assertOptionalString(request.tabId, "tabId"),
-    activateAudioOnTransition: Boolean(request.activateAudioOnTransition),
-  };
-}
-
-export function validateClosePaneSessionRequest(request) {
-  if (!request || typeof request !== "object") {
-    throw new TypeError("closePaneSession request must be an object");
-  }
-  const domain = assertPaneSessionDomain(request.domain);
-  const rawPaneId = request.paneId ?? request.handleId;
-  const paneId =
-    domain === "inspector"
-      ? assertNonEmptyString(rawPaneId, "paneId")
-      : normalizeHandleId(domain, rawPaneId);
-  if (paneId.length > MAX_HANDLE_ID_LENGTH) {
-    throw new TypeError(
-      `handleId must be a non-empty string up to ${MAX_HANDLE_ID_LENGTH} characters without control characters`,
-    );
-  }
-  return { domain, paneId };
-}
-
 function assertFiniteNonNegative(value, fieldName) {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
     throw new TypeError(`${fieldName} must be a finite non-negative number`);
@@ -683,8 +707,8 @@ export function validateSetViewportAnchorRequest(request) {
   }
   const visibleRowIds = rawVisible.map((id, i) => assertNonEmptyString(id, `visibleRowIds[${i}]`));
   const pixelOffset = request.pixelOffset ?? request.pixel_offset ?? null;
-  if (pixelOffset !== null && !Number.isFinite(pixelOffset)) {
-    throw new TypeError("pixelOffset must be a finite number or null");
+  if (pixelOffset !== null && (!Number.isFinite(pixelOffset) || pixelOffset < 0)) {
+    throw new TypeError("pixelOffset must be a finite non-negative number or null");
   }
   return {
     paneId,
@@ -951,10 +975,7 @@ export function validateRequestThumbnailRequest(request) {
   if (viewportId.length > MAX_HANDLE_ID_LENGTH) {
     throw new TypeError(`viewportId exceeds max length ${MAX_HANDLE_ID_LENGTH}`);
   }
-  const generation = request.generation;
-  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) {
-    throw new TypeError("generation must be a non-negative safe integer");
-  }
+  const generation = formatU64String(request.generation);
   const rawVisible = request.visible ?? [];
   const rawPrefetch = request.prefetch ?? [];
   if (!Array.isArray(rawVisible) || rawVisible.length > 256) {
@@ -968,20 +989,6 @@ export function validateRequestThumbnailRequest(request) {
     generation,
     visible: rawVisible.map((item, i) => validateThumbnailRequestItem(item, `visible[${i}]`)),
     prefetch: rawPrefetch.map((item, i) => validateThumbnailRequestItem(item, `prefetch[${i}]`)),
-  };
-}
-
-export function validatePendingSaveAsEntry(entry) {
-  if (!entry || typeof entry !== "object") {
-    throw new TypeError("Pending Save-As entry must be an object");
-  }
-  const token = assertNonEmptyString(entry.token ?? entry.commandId, "token");
-  return {
-    token,
-    commandId: assertOptionalString(entry.commandId ?? token, "commandId"),
-    sourceViewId: assertOptionalString(entry.sourceViewId, "sourceViewId"),
-    targetName: assertOptionalString(entry.targetName, "targetName"),
-    payloadJson: assertOptionalString(entry.payloadJson, "payloadJson"),
   };
 }
 

@@ -1,5 +1,11 @@
-import { resetStream, seededActivity } from "./row-fixtures.ts";
-import { coordinatorFixture, portableFixture, claimFixture, type WorkSession } from "./coordinator-fixture.ts";
+import {
+  coordinatorFixture,
+  encodeEnvelopeJson,
+  makeDecisionJson,
+  makeEnvelope,
+  portableFixture,
+  type WorkSession,
+} from "./coordinator-fixture.ts";
 import { describe, expect, it } from "bun:test";
 import {
   act,
@@ -30,21 +36,12 @@ import { WebWorkspaceView } from "../src/workspace/WebWorkspaceView.tsx";
 import { WEB_CAPABILITY_REASONS } from "../src/capabilities.ts";
 import {
   createInMemoryWorkerTransport,
-  createMemoryCommandJournalStorage,
-  createMemoryOpaqueLedgerStorage,
   createWebTroveHostClient,
   TroveUiWorkerClient,
-  WebCommandJournal,
   WorkerRpcError,
 } from "../src/worker/client.ts";
-import { createWebManagementActivityExecutor } from "../src/worker/activity-bridge.ts";
-import {
-  createWebManagementOpsExecutor,
-  parseAndSanitizeRoutesSnapshot,
-  parseAndSanitizeSubscriptionsSnapshot,
-  validateRemoteManagementEndpoint,
-} from "../src/worker/management-bridge.ts";
 import type {
+  HostTaskRef,
   WorkerConnectConfig,
   WorkerFactPushMessage,
   WorkerOutboundMessage,
@@ -54,6 +51,7 @@ import type {
   WorkerLibraryCloseReport,
   WorkerSessionHandle,
   WorkerSnapshotEnvelope,
+  WorkerTaskRef,
   WorkerUiAppHandle,
   WorkerWasmBackend,
 } from "../src/worker/runtime.ts";
@@ -156,25 +154,27 @@ function makeMockSession<S>(
   onDispatch: (intent: unknown, current: S) => S | Promise<S>,
   onClose?: () => void,
 ): MockSessionBox<S> {
+  const instanceId = crypto.randomUUID();
   let state = initial;
   let generation = 1n;
   let revision = 1n;
   let closed = false;
   const statesQueue = new AsyncQueue<WorkerSnapshotEnvelope>();
 
-  const makeEnvelope = (): WorkerSnapshotEnvelope => ({
-    generation,
-    revision,
-    json: JSON.stringify(state),
-  });
+  const buildEnvelope = (): WorkerSnapshotEnvelope =>
+    makeEnvelope(JSON.stringify(state), {
+      instanceId,
+      generation,
+      revision,
+    });
 
   const handle: WorkerSessionHandle = {
-    snapshot: () => makeEnvelope(),
+    snapshot: () => buildEnvelope(),
     dispatchJson: async (intentJson: string) => {
       const intent = JSON.parse(intentJson) as unknown;
       state = await onDispatch(intent, state);
       revision += 1n;
-      const env = makeEnvelope();
+      const env = buildEnvelope();
       statesQueue.push(env);
       return env;
     },
@@ -194,7 +194,7 @@ function makeMockSession<S>(
     push: (next: S) => {
       state = next;
       revision += 1n;
-      const env = makeEnvelope();
+      const env = buildEnvelope();
       statesQueue.push(env);
       return env;
     },
@@ -304,40 +304,13 @@ function makeFullAppleParityBackend(options: {
       });
 
       const app: WorkerUiAppHandle = trackHandle({
-        libraryIdentity: () => `lib-identity:${wsId}`,
-        setReadOnlyCeiling: (ro: boolean) => {
+        saveAsLibraryIdentity: () => `lib-identity:${wsId}`,
+        setReadOnlyCeiling: async (ro: boolean) => {
           receivedReadOnlyCeilings.push(ro);
+          return "{}";
         },
-        setWriteAuthorization: () => {},
-        setManagementAuthorization: () => {},
-        openActivity: (nId: string, canControlJobs: boolean) => {
-          const initial: ActivitySnapshot = {
-            node_id: nId,
-            workspace_id: wsId,
-            available: true,
-            availability_reason: null,
-            can_control_jobs: canControlJobs,
-            jobs: [],
-            expanded_job_ids: [],
-            target_pages: {},
-            active_target_samples: {},
-            status_filter: null,
-            provider_filter: null,
-            loading: false,
-            last_error: null,
-            closed: false,
-          };
-          const box = makeMockSession(initial, (_i, s) => s);
-          return trackHandle(seededActivity({
-            ...box.handle,
-            rowUpdates: () => resetStream("activity", box.handle.states(), box.handle.snapshot()),
-          }).openActivity());
-        },
-        exportPendingSaveAsLedgerJson: () => opaqueLedger,
-        restorePendingSaveAsLedgerJson: (json: string) => {
-          restoredLedgers.push(json);
-          opaqueLedger = json;
-        },
+        setWriteAuthorization: async () => "{}",
+        setManagementAuthorization: async () => "{}",
         openCoordinator: coordinatorFixture({
           thumbnails: () => trackHandle(makeMockSession({ generation: "1", ready_leases: [] }, (_, cur) => cur).handle),
           connection: (nId: string, wId: string) => {
@@ -703,7 +676,13 @@ function makeFullAppleParityBackend(options: {
           },
           media: (paneId: string) => {
             const completedWork: Array<{ taskId: string; reply: unknown }> = [];
-            let pendingWork: Array<{ task_id: number; work: Record<string, unknown> }> = [];
+            let pendingWork: Array<{
+              instance_id: string;
+              session_id: string;
+              generation: string;
+              task_id: string;
+              work: Record<string, unknown>;
+            }> = [];
             let nextTaskId = 100;
 
             const initial: MediaStageSnapshot = {
@@ -731,14 +710,15 @@ function makeFullAppleParityBackend(options: {
             const box = makeMockSession(initial, (raw, cur) => {
               const intent = raw as MediaStageIntent;
               if (intent.kind === "open_target") {
-                // Switching targets emits host retirement directives that Worker MUST settle!
+                const nextGen = String(BigInt(cur.media_generation) + 1n);
+                const iid = box.handle.snapshot().instanceId;
                 pendingWork = [
-                  { task_id: ++nextTaskId, work: { kind: "stop_audio" } },
-                  { task_id: ++nextTaskId, work: { kind: "retire_native_media" } },
+                  { instance_id: iid, session_id: paneId, generation: nextGen, task_id: String(++nextTaskId), work: { kind: "stop_audio", pane_id: paneId } },
+                  { instance_id: iid, session_id: paneId, generation: nextGen, task_id: String(++nextTaskId), work: { kind: "retire_native_media", pane_id: paneId, generation: nextGen } },
                 ];
                 return {
                   ...cur,
-                  media_generation: String(BigInt(cur.media_generation) + 1n),
+                  media_generation: nextGen,
                   current_target: intent.target,
                   playback_state: { state: "loading" },
                   playback_intent: "playing",
@@ -777,10 +757,10 @@ function makeFullAppleParityBackend(options: {
             const stageHandle: WorkSession = trackHandle({
               ...box.handle,
               pendingWorkJson: () => JSON.stringify(pendingWork),
-              completeWorkJson: async (taskId: bigint, replyJson: string) => {
-                const idStr = taskId.toString(10);
+              completeWorkJson: async (task: WorkerTaskRef, replyJson: string) => {
+                const idStr = task.taskId.toString(10);
                 completedWork.push({ taskId: idStr, reply: JSON.parse(replyJson) });
-                pendingWork = pendingWork.filter((d) => String(d.task_id) !== idStr);
+                pendingWork = pendingWork.filter((d) => d.task_id !== idStr);
                 const finishedClose =
                   pendingWork.length === 0 && box.getState().close_phase.phase === "closing";
                 if (finishedClose && closeDrainDeferred) {
@@ -806,10 +786,12 @@ function makeFullAppleParityBackend(options: {
                 });
               },
               close: async () => {
+                const iid = box.handle.snapshot().instanceId;
+                const gen = String(box.getState().media_generation);
                 pendingWork = [
-                  { task_id: ++nextTaskId, work: { kind: "stop_audio" } },
-                  { task_id: ++nextTaskId, work: { kind: "release_surfaces" } },
-                  { task_id: ++nextTaskId, work: { kind: "await_backend_close" } },
+                  { instance_id: iid, session_id: paneId, generation: gen, task_id: String(++nextTaskId), work: { kind: "stop_audio", pane_id: paneId } },
+                  { instance_id: iid, session_id: paneId, generation: gen, task_id: String(++nextTaskId), work: { kind: "release_surfaces", pane_id: paneId } },
+                  { instance_id: iid, session_id: paneId, generation: gen, task_id: String(++nextTaskId), work: { kind: "await_backend_close", pane_id: paneId } },
                 ];
                 box.push({
                   ...box.getState(),
@@ -884,8 +866,7 @@ function makeFullAppleParityBackend(options: {
           return trackHandle(box.handle);
         },
         listViewsJson: async () => JSON.stringify({ builtin: [], persisted: [] }),
-        openPortableManagementWithTransport: (id) => {
-          const nId = id!;
+        openPortableManagementBrowserFetch: (_endpoint, nId, _wsId) => {
           portableCalls.push(nId);
           const subscriptions: SubscriptionOpsSnapshot = {
             node_id: nId,
@@ -942,53 +923,45 @@ function makeFullAppleParityBackend(options: {
             last_error: null,
             closed: false,
           };
-          const snapshotJson = () => JSON.stringify({ subscriptions, routes });
-          return portableFixture({
-            snapshotJson,
-            dispatchSubscriptionsJson: async () => snapshotJson(),
-            dispatchRoutesJson: async () => snapshotJson(),
-          });
+          const activity: ActivitySnapshot = {
+            node_id: nId,
+            workspace_id: wsId,
+            jobs: [],
+            next_cursor: null,
+            has_more: false,
+            badge: { active_count: 0, has_error: false },
+            active_observation_counts: {},
+            view_this_batch: null,
+            loading: false,
+            last_error: null,
+            availability: { available: true },
+            closed: false,
+          };
+          const mgmtId = crypto.randomUUID();
+          const payload = JSON.stringify({ subscriptions, routes, activity, closed: false });
+          const env = makeEnvelope(payload, { instanceId: mgmtId, revision: 1n, generation: 1n });
+          return trackHandle(
+            portableFixture({
+              managementInstanceId: () => mgmtId,
+              snapshotEnvelope: () => env,
+              snapshotJson: () => payload,
+              statesJson: () => ({
+                async *[Symbol.asyncIterator]() {
+                  yield encodeEnvelopeJson(env);
+                },
+              }),
+              dispatchSubscriptionsJson: async () => payload,
+              dispatchRoutesJson: async () => payload,
+              dispatchActivityJson: async () => payload,
+            }),
+          );
         },
         close: async () => ({ clean: true, errors: [] }),
       });
 
-      const mgmtEndpoint =
-        config.mode === "https_remote"
-          ? (config.remoteManagementEndpoint ?? config.url)
-          : null;
-      const mgmtToken =
-        config.mode === "https_remote" ? (config.managementToken ?? "") : "";
-      const hasMgmt =
-        config.mode === "https_remote" &&
-        Boolean(config.managementAuthorized) &&
-        Boolean(mgmtEndpoint) &&
-        mgmtToken.length > 0 &&
-        Boolean(options.managementFetchImpl);
-
       return {
         library,
         app,
-        ...(hasMgmt && mgmtEndpoint
-          ? {
-              activityExecutor: createWebManagementActivityExecutor({
-                baseUrl: mgmtEndpoint,
-                workspaceId: wsId,
-                nodeId,
-                token: config.mode === "https_remote" ? config.token : "",
-                managementToken: mgmtToken,
-                fetchImpl: options.managementFetchImpl,
-                stalenessCheckIntervalMs: 0,
-              }),
-              managementOpsExecutor: createWebManagementOpsExecutor({
-                endpoint: mgmtEndpoint,
-                workspaceId: wsId,
-                nodeId,
-                managementToken: mgmtToken,
-                bearerToken: config.mode === "https_remote" ? config.token : undefined,
-                fetchImpl: options.managementFetchImpl,
-              }),
-            }
-          : {}),
         opfsSupported: true,
         opfsUnavailableReason: null,
       };
@@ -1023,12 +996,9 @@ function makeFullAppleParityBackend(options: {
 // ---------------------------------------------------------------------------
 
 describe("createWebTroveHostClient full Apple-parity contract", () => {
-  it("drives Rust Workspace layout, multi-pane Views, MediaStage host work settlement, pane-local Inspector, Subscriptions/Routes, and opaque PendingSaveAsLedger persistence across restart", async () => {
-    const ledgerStorage = createMemoryOpaqueLedgerStorage();
+  it("drives Rust Workspace layout, multi-pane Views, 4-tuple MediaStage host work settlement, pane-local Inspector, and ViewEditor Save-As reconcile", async () => {
     const harness1 = makeFullAppleParityBackend();
-    const { transport: transport1 } = createInMemoryWorkerTransport(harness1.backend, {
-      opaqueLedgerStorage: ledgerStorage,
-    });
+    const { transport: transport1 } = createInMemoryWorkerTransport(harness1.backend);
     const hostClient1 = createWebTroveHostClient({ transport: transport1 });
 
     expect(hostClient1.hostKind).toBe("web");
@@ -1103,28 +1073,28 @@ describe("createWebTroveHostClient full Apple-parity contract", () => {
     const unsubFact = hostClient1.onFact((fact) => {
       observedFacts.push(fact);
       if (fact.domain !== "mediaStage" || !fact.sessionKey) return;
-      const p = (fact.payload ?? {}) as { paneId?: string; taskId?: string; generation?: number };
+      const p = (fact.payload ?? {}) as { paneId?: string; task?: HostTaskRef; generation?: string };
       const paneId = p.paneId ?? fact.sessionKey;
-      if (!p.taskId) return;
+      if (!p.task) return;
       if (fact.kind === "stop_audio") {
         void hostClient1
-          .settleMediaStageWork(paneId, p.taskId, { kind: "audio_stopped", error: null })
+          .settleMediaStageWork(paneId, p.task, { kind: "audio_stopped", error: null })
           .catch(() => {});
       } else if (fact.kind === "retire_native_media") {
         void hostClient1
-          .settleMediaStageWork(paneId, p.taskId, {
+          .settleMediaStageWork(paneId, p.task, {
             kind: "native_media_retired",
-            generation: p.generation ?? 0,
+            generation: p.generation ?? "0",
             error: null,
           })
           .catch(() => {});
       } else if (fact.kind === "release_surfaces") {
         void hostClient1
-          .settleMediaStageWork(paneId, p.taskId, { kind: "surfaces_released", error: null })
+          .settleMediaStageWork(paneId, p.task, { kind: "surfaces_released", error: null })
           .catch(() => {});
       } else if (fact.kind === "await_backend_close") {
         void hostClient1
-          .settleMediaStageWork(paneId, p.taskId, {
+          .settleMediaStageWork(paneId, p.task, {
             kind: "backend_closed",
             acknowledged: true,
             error: null,
@@ -1148,17 +1118,16 @@ describe("createWebTroveHostClient full Apple-parity contract", () => {
       expect.arrayContaining(["stop_audio", "retire_native_media"]),
     );
 
-    // 5. Opaque Rust `PendingSaveAsLedger` persisted verbatim under unique hashed library key!
+    // 5. Rust ViewEditor Save-As and reconcile_pending_save_as
     await hostClient1.openViewEditor("recent_imports");
     await hostClient1.dispatchViewEditor({
       kind: "save_as",
       command_id: "cmd-save-as-1",
       new_name: "Saved Filter",
     });
-    const expectedOpaque = JSON.stringify({
-      rust_opaque_v1: "ledger-blob-exact-42",
-      pending_name: "Saved Filter",
-    });
+    expect(hostClient1.viewEditorStore.getSnapshot()?.pending_save_as?.command_id).toBe("cmd-save-as-1");
+    await hostClient1.reconcilePendingSaveAs();
+    expect(hostClient1.viewEditorStore.getSnapshot()?.pending_save_as).toBeNull();
 
     // 6. Clean drain verifies `LibraryCloseReport` & zero leaked UniFFI handles + real MediaStage close settlement!
     const report1 = await hostClient1.dispose();
@@ -1170,30 +1139,6 @@ describe("createWebTroveHostClient full Apple-parity contract", () => {
       expect.arrayContaining(["surfaces_released", "backend_closed"]),
     );
     expect(harness1.getLeakedHandleCount()).toBe(0);
-
-    // 7. Restart new client on the SAME library identity -> exact opaque ledger restored verbatim!
-    const harness2 = makeFullAppleParityBackend();
-    const { transport: transport2 } = createInMemoryWorkerTransport(harness2.backend, {
-      opaqueLedgerStorage: ledgerStorage,
-    });
-    const hostClient2 = createWebTroveHostClient({ transport: transport2 });
-    await hostClient2.connectOpfsLocal({ workspaceId: "ws-unified", storageKey: "opfs-unified" });
-    expect(harness2.restoredLedgers).toEqual([expectedOpaque]);
-
-    await hostClient2.reconcilePendingSaveAs();
-    const report2 = await hostClient2.dispose();
-    expect(report2.clean).toBe(true);
-    expect(harness2.getLeakedHandleCount()).toBe(0);
-
-    // Restart a third client -> reconciled ledger is now empty (not restored again)!
-    const harness3 = makeFullAppleParityBackend();
-    const { transport: transport3 } = createInMemoryWorkerTransport(harness3.backend, {
-      opaqueLedgerStorage: ledgerStorage,
-    });
-    const hostClient3 = createWebTroveHostClient({ transport: transport3 });
-    await hostClient3.connectOpfsLocal({ workspaceId: "ws-unified", storageKey: "opfs-unified" });
-    expect(harness3.restoredLedgers).toEqual([]);
-    await hostClient3.dispose();
   });
 });
 
@@ -1202,33 +1147,22 @@ describe("createWebTroveHostClient full Apple-parity contract", () => {
 // ---------------------------------------------------------------------------
 
 describe("WorkspaceShell and WebMediaSurface playback invariants", () => {
-  it("queues the first width while restored commands delay initial pane reconciliation", async () => {
+  it("queues multiple pane widths cleanly while initial pane reconciliation is in flight", async () => {
     const workspaceId = "ws-restore-width";
-    const commandJournal = new WebCommandJournal(createMemoryCommandJournalStorage());
-    await commandJournal.recordPending({
-      command_id: "rate-1", workspace_id: workspaceId, target_entity_id: "work-1",
-      category: "work_write", action_key: "work.rate", created_at_ms: 10,
-      status: "unknown_awaiting_reconcile", idempotent_reconcilable: true,
-      frozen: { target_entity_id: "work-1", params: { kind: "stars", stars: 1 } },
-      replay_intent: {
-        kind: "rate_work", command_id: "rate-1", work_id: "work-1", binding_id: null,
-        input: { kind: "stars", stars: 1 }, expected_version: null,
-        previous_rating100: null, active_filter_may_exclude: false,
-      },
-    });
-    const restoring = createDeferred<void>();
-    const allowRestore = createDeferred<void>();
+    const opening = createDeferred<void>();
+    const allowOpen = createDeferred<void>();
     const harness = makeFullAppleParityBackend({
-      beforeRateWork: () => {
-        restoring.resolve();
-        return allowRestore.promise;
+      beforeOpenView: async (sid) => {
+        if (sid !== "vs-1") return;
+        opening.resolve();
+        await allowOpen.promise;
       },
     });
-    const { transport } = createInMemoryWorkerTransport(harness.backend, { commandJournal });
+    const { transport } = createInMemoryWorkerTransport(harness.backend);
     const host = createWebTroveHostClient({ transport });
     try {
       const connected = host.connectOpfsLocal({ workspaceId, storageKey: "opfs-restore-width" });
-      await restoring.promise;
+      await opening.promise;
       expect(host.workspaceStore.getSnapshot().tabs["tab-recent"]?.root).toMatchObject({
         node: "leaf", kind: { kind: "view", session_id: "vs-1" },
       });
@@ -1240,7 +1174,7 @@ describe("WorkspaceShell and WebMediaSurface playback invariants", () => {
       await flushMicrotasks();
       expect(harness.openedViews.size).toBe(0);
       expect(harness.widthCalls).toEqual([]);
-      allowRestore.resolve();
+      allowOpen.resolve();
       await Promise.all([connected, first, other, latest]);
       expect(harness.widthCalls).toEqual([
         { sessionId: "vs-1", width: 720 },
@@ -1251,7 +1185,7 @@ describe("WorkspaceShell and WebMediaSurface playback invariants", () => {
       expect(host.getViewStore("vs-1").getSnapshot().list_columns?.available_width).toBe(800);
       expect(host.statusStore.getSnapshot().lastError).toBeNull();
     } finally {
-      allowRestore.resolve();
+      allowOpen.resolve();
       await host.dispose();
     }
   });
@@ -1687,27 +1621,8 @@ describe("WorkspaceShell and WebMediaSurface playback invariants", () => {
 // 3. Fail-Closed Management Gating, Secret Isolation & Claim-vs-Close Safety
 // ---------------------------------------------------------------------------
 
-describe("Management bridge fail-closed gating, secret isolation, and claim-vs-close race safety", () => {
-  it("projects one frozen route map and requires an explicit empty map after release", () => {
-    const active = { "run-9": { kind: "node", node_id: "rn-1" } };
-    for (const routes of [active, {}]) {
-      const { snapshot } = parseAndSanitizeRoutesSnapshot(JSON.stringify({ frozen_active_routes: routes }));
-      expect(Object.keys(snapshot).filter((key) => key.startsWith("frozen_"))).toEqual(["frozen_active_routes"]);
-      expect(snapshot.frozen_active_routes).toEqual(routes);
-    }
-    expect(() => parseAndSanitizeRoutesSnapshot("{}")).toThrow(TypeError);
-  });
-
-  it("enforces fail-closed OPFS-only / read-only / insecure-endpoint gating and NEVER leaks write-only URLs or import payloads into snapshots or errors", async () => {
-    // 1. Endpoint validation rejects non-loopback HTTP & embedded credentials; allows HTTPS & loopback HTTP
-    expect(validateRemoteManagementEndpoint("https://nas.example.test").ok).toBe(true);
-    expect(validateRemoteManagementEndpoint("http://127.0.0.1:8443").ok).toBe(true);
-    expect(validateRemoteManagementEndpoint("http://localhost:8443").ok).toBe(true);
-    expect(validateRemoteManagementEndpoint("http://nas.example.test:8443").ok).toBe(false);
-    expect(validateRemoteManagementEndpoint("https://user:pass" + "@" + "nas.example.test").ok).toBe(false);
-
-    // 2. OPFS-local mode fails closed: disables capabilities and NEVER opens unbacked
-    //    Rust Subscriptions / Routes sessions that would stall in `loading: true` (P1-2).
+describe("Management fail-closed gating over Rust openPortableManagementBrowserFetch", () => {
+  it("enforces fail-closed OPFS-only and missing-token gating and keeps loading=false", async () => {
     const harness = makeFullAppleParityBackend();
     const { transport } = createInMemoryWorkerTransport(harness.backend);
     const hostClient = createWebTroveHostClient({ transport });
@@ -1720,7 +1635,6 @@ describe("Management bridge fail-closed gating, secret isolation, and claim-vs-c
     expect(hostClient.subscriptionsStore.getSnapshot().loading_groups).toBe(false);
     expect(hostClient.routesStore.getSnapshot().loading).toBe(false);
 
-    // Dispatching write-only Route SubscribeFeed in OPFS mode rejects BEFORE any network call!
     await expect(
       hostClient.dispatchRoutes({
         kind: "subscribe_route_feed",
@@ -1731,236 +1645,20 @@ describe("Management bridge fail-closed gating, secret isolation, and claim-vs-c
       }),
     ).rejects.toBeInstanceOf(WorkerRpcError);
 
+    // Authorized HTTPS remote with separate managementToken opens Rust browser-fetch portable management!
+    await hostClient.connectHttpsRemote({
+      workspaceId: "ws-remote-mgmt",
+      url: "https://nas.example.test",
+      token: "bearer-1",
+      managementToken: "mgmt-1",
+      writable: true,
+      managementAuthorized: true,
+    });
+    expect(harness.portableCalls).toHaveLength(1);
+    expect(hostClient.subscriptionsStore.getSnapshot().groups[0]?.provider_id).toBe("studio-provider");
+    expect(hostClient.routesStore.getSnapshot().catalog.subscriptions[0]?.subscription_id).toBe("sub-route-1");
+
     await hostClient.dispose();
-
-    // 3. Write-only SubscribeFeed URL & ImportFeed payload executed inside Worker ONLY:
-    //    server error echoing secret URL MUST be sanitized to static allowlisted text,
-    //    and `pending_work` / raw secrets NEVER leak into snapshots!
-    const secretUrl = "https://secret-feed.invalid/token=TOP_SECRET_FEED_TOKEN_999";
-    const secretPayload = "TOP_SECRET_IMPORT_PAYLOAD_888";
-    const completedRouteReplies: Array<{ taskId: string; reply: Record<string, unknown> }> = [];
-    const fetchLog: Array<{ url: string; body: Record<string, unknown>; mgmtHeader: string | null }> = [];
-
-    let pendingTasks: Array<{ task_id: number; work: Record<string, unknown> }> = [
-      {
-        task_id: 701,
-        work: {
-          kind: "subscribe_feed",
-          subscription_id: "sub-1",
-          url: secretUrl,
-          first_port: 0,
-          fetch_route: { kind: "direct" },
-        },
-      },
-      {
-        task_id: 702,
-        work: {
-          kind: "import_feed",
-          subscription_id: "sub-2",
-          url: secretUrl,
-          content: Array.from(new TextEncoder().encode(secretPayload)),
-          first_port: 0,
-        },
-      },
-    ];
-
-    const routeJson = JSON.stringify({
-      node_id: "node-1",
-      catalog: {
-        generation: 1,
-        direct_enabled: true,
-        active_leases: 0,
-        queued_leases: 0,
-        closed: false,
-        candidate_pending: false,
-        failure: `upstream error for ${secretUrl}`,
-        subscriptions: [
-          {
-            id: "sub-1",
-            masked_label: "https://secret-feed.invalid/***",
-            node_count: 0,
-            last_refresh_at: null,
-            last_error: `failed fetching ${secretUrl}`,
-          },
-        ],
-        nodes: [],
-        pools: [],
-      },
-      provider_overrides: {},
-      frozen_active_routes: {},
-      refreshing_subscriptions: [],
-      loading: false,
-      last_error: { code: "unavailable", message: `raw leak: ${secretUrl} ${secretPayload}` },
-      pending_work: pendingTasks,
-      closed: false,
-    });
-    const routeHandle = claimFixture("routes",
-      () => {
-        const batch = pendingTasks;
-        pendingTasks = [];
-        return JSON.stringify(batch);
-      },
-      async (taskId: bigint, replyJson: string) => {
-        completedRouteReplies.push({
-          taskId: taskId.toString(10),
-          reply: JSON.parse(replyJson) as Record<string, unknown>,
-        });
-      },
-    );
-
-    const exec = createWebManagementOpsExecutor({
-      endpoint: "https://nas.example.test",
-      bearerToken: "lib-tok",
-      managementToken: "mgmt-secret-tok",
-      fetchImpl: async (input, init) => {
-        const url = String(input);
-        const headers = init?.headers as Record<string, string>;
-        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        fetchLog.push({
-          url,
-          body,
-          mgmtHeader: headers["x-trove-management"] ?? null,
-        });
-        if (url.endsWith("/SubscribeRoutes")) {
-          // Server returns a 500 body echoing the secret URL!
-          return new Response(
-            JSON.stringify({ code: "unavailable", message: `upstream dial failed for ${secretUrl}` }),
-            { status: 500, headers: { "Content-Type": "application/json" } },
-          );
-        }
-        return new Response(JSON.stringify({ catalog: { generation: 2 } }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      },
-    });
-
-    exec.attachPortableManagement(routeHandle, { onSnapshotJson: () => {}, onAuthRevoked: () => {} });
-    await flushMicrotasks(20);
-
-    // ConnectRPC payloads used exact management.proto fields & separate x-trove-management header!
-    expect(fetchLog).toHaveLength(2);
-    expect(fetchLog[0]?.mgmtHeader).toBe("mgmt-secret-tok");
-    expect(fetchLog[0]?.body.subscriptionId).toBe("sub-1");
-    expect(fetchLog[1]?.body.subscriptionId).toBe("sub-2");
-    expect(typeof fetchLog[1]?.body.content).toBe("string");
-
-    // Failed SubscribeFeed reply MUST NOT contain the secret URL!
-    const subscribeReply = completedRouteReplies.find((r) => r.taskId === "701")!;
-    expect(JSON.stringify(subscribeReply.reply)).not.toContain("TOP_SECRET_FEED_TOKEN_999");
-    expect(JSON.stringify(subscribeReply.reply)).not.toContain("secret-feed.invalid");
-
-    // Sanitized snapshots crossing `postMessage` MUST strip `pending_work` & secret error strings!
-    const sanitizedRoute = parseAndSanitizeRoutesSnapshot(routeJson);
-    const serializedRoute = JSON.stringify(sanitizedRoute.snapshot);
-    expect(serializedRoute).not.toContain("TOP_SECRET_FEED_TOKEN_999");
-    expect(serializedRoute).not.toContain("TOP_SECRET_IMPORT_PAYLOAD_888");
-    expect(serializedRoute).not.toContain("pending_work");
-    expect(sanitizedRoute.snapshot.last_error?.message).toBe("Management service unavailable");
-
-    const sanitizedSub = parseAndSanitizeSubscriptionsSnapshot(
-      JSON.stringify({
-        node_id: "n1",
-        workspace_id: "w1",
-        groups: [],
-        paid_sync_preview: null,
-        last_paid_sync_receipt: null,
-        in_flight_paid_sync_applies: [],
-        loading_groups: false,
-        last_error: { code: "internal", message: `leaked ${secretUrl}` },
-        pending_work: [{ task_id: 1, work: { kind: "list_groups" } }],
-        closed: false,
-      }),
-    );
-    expect(JSON.stringify(sanitizedSub.snapshot)).not.toContain("TOP_SECRET_FEED_TOKEN_999");
-    expect(JSON.stringify(sanitizedSub.snapshot)).not.toContain("pending_work");
-
-    await exec.close();
-  });
-
-  it("seals the portable transport and waits for an aborted request to unwind", async () => {
-    const started = createDeferred<void>();
-    const release = createDeferred<void>();
-    let aborted = false;
-    let closed = false;
-    const exec = createWebManagementOpsExecutor({
-      endpoint: "https://nas.example.test",
-      workspaceId: "ws-transport",
-      nodeId: "node-1",
-      managementToken: "test-token",
-      fetchImpl: async (_, init) => {
-        init?.signal?.addEventListener("abort", () => { aborted = true; });
-        started.resolve();
-        await release.promise;
-        throw new DOMException("Cancelled", "AbortError");
-      },
-    });
-    const transport = exec.createTransportCallback();
-    const request = JSON.stringify({
-      domain: "subscription",
-      work: { kind: "list_provider_groups", node_id: "node-1", workspace_id: "ws-transport" },
-    });
-    const pending = transport.executeJson(request, null);
-    await started.promise;
-    const closing = exec.close().then(() => { closed = true; });
-    await flushMicrotasks(4);
-    expect(aborted).toBe(true);
-    expect(closed).toBe(false);
-    release.resolve();
-    await Promise.all([pending, closing]);
-    expect(closed).toBe(true);
-    await expect(transport.executeJson(request, null)).rejects.toThrow();
-  });
-
-  it("handles claim-vs-close race cleanly: spawns ZERO network calls after close() begins and awaits cancel acknowledgement", async () => {
-    const claimDeferred = createDeferred<string>();
-    const cancelAckDeferred = createDeferred<void>();
-    const acknowledgedCancels: string[] = [];
-    let fetchCount = 0;
-
-    const subHandle = claimFixture("subscriptions",
-      () => claimDeferred.promise,
-      async () => { throw new Error("No work should be completed after close"); },
-      async (id) => {
-        acknowledgedCancels.push(String(id));
-        await cancelAckDeferred.promise;
-      },
-    );
-
-    const exec = createWebManagementOpsExecutor({
-      endpoint: "https://nas.example.test",
-      bearerToken: "tok",
-      managementToken: "mgmt-tok",
-      fetchImpl: async () => {
-        fetchCount += 1;
-        return new Response("{}", { status: 200 });
-      },
-    });
-
-    exec.attachPortableManagement(subHandle, { onSnapshotJson: () => {}, onAuthRevoked: () => {} });
-
-    // Trigger close while the portable claim is still in flight.
-    let closeResolved = false;
-    const closePromise = exec.close().then(() => {
-      closeResolved = true;
-    });
-    await flushMicrotasks(4);
-    expect(closeResolved).toBe(false);
-
-    // Resolve claim AFTER close began -> ZERO fetches may spawn, task MUST be cancel-acknowledged!
-    claimDeferred.resolve(
-      JSON.stringify([{ task_id: 909, work: { kind: "list_groups" } }]),
-    );
-    await flushMicrotasks(8);
-    expect(fetchCount).toBe(0);
-    expect(acknowledgedCancels).toEqual(["909"]);
-    // `close()` MUST wait until `acknowledgeCancelledBatch` settles!
-    expect(closeResolved).toBe(false);
-
-    cancelAckDeferred.resolve();
-    await closePromise;
-    expect(closeResolved).toBe(true);
-    expect(fetchCount).toBe(0);
   });
 });
 
@@ -2069,8 +1767,6 @@ describe("Worker hardening: host-only intent rejection, 16ms batch coalescing, s
       domain: "workspace",
       handleId: 1,
       sessionInstanceId: 1,
-      generation: 1,
-      revision: 1,
       rustGeneration: "1",
       rustRevision: "1",
       snapshot: { ...baseWs, focused_pane_id: "stale-pane" },
@@ -2083,51 +1779,7 @@ describe("Worker hardening: host-only intent rejection, 16ms batch coalescing, s
     expect(harness.getLeakedHandleCount()).toBe(0);
   });
 
-  it("Review regressions (#14, #15, #16, #18): drains coordinator thumbnail work, rejects stale row targets and preserves management wakeups", async () => {
-    // 1. Finding #16: Management bridge wakeup arriving during an in-flight claimReadyJson() MUST NOT be dropped!
-    let claimCount = 0;
-    let releaseFirstClaim!: () => void;
-    const firstClaimBlocked = new Promise<void>((resolve) => {
-      releaseFirstClaim = resolve;
-    });
-    const fetchMock = async (): Promise<Response> =>
-      new Response(JSON.stringify({ groups: [] }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    const mgmtExec = createWebManagementOpsExecutor({
-      endpoint: "https://nas.example.test",
-      managementToken: "tok-wakeup",
-      fetchImpl: fetchMock as typeof fetch,
-    });
-    const completedTasks: number[] = [];
-    const claim = async () => {
-      claimCount += 1;
-      if (claimCount === 1) {
-        await firstClaimBlocked;
-        return JSON.stringify([
-          { task_id: 1, work: { kind: "list_provider_groups", node_id: "node-1", workspace_id: "ws-1" } },
-        ]);
-      }
-      if (claimCount === 2) {
-        return JSON.stringify([
-          { task_id: 2, work: { kind: "list_provider_groups", node_id: "node-1", workspace_id: "ws-1" } },
-        ]);
-      }
-      return "[]";
-    };
-    mgmtExec.attachPortableManagement(
-      claimFixture("subscriptions", claim, async (id) => { completedTasks.push(Number(id)); }),
-      { onSnapshotJson: () => {}, onAuthRevoked: () => {} },
-    );
-    // Second wakeup arrives WHILE first claim is still in flight -> MUST trigger second claim!
-    mgmtExec.pumpPortableWork("subscriptions");
-    releaseFirstClaim();
-    await flushMicrotasks(12);
-    await mgmtExec.close();
-    expect(claimCount).toBe(2);
-    expect(completedTasks).toEqual([1, 2]);
-
+  it("Review regressions (#14, #15, #18): drains coordinator thumbnail work and rejects stale row targets", async () => {
     const harness = makeFullAppleParityBackend();
     const thumbCloseReplies: string[] = [];
     const thumbCloseAcks: number[] = [];
@@ -2135,25 +1787,33 @@ describe("Worker hardening: host-only intent rejection, 16ms batch coalescing, s
     const openLibrary: WorkerWasmBackend["openLibrary"] = async (cfg) => {
       const bundle = await open(cfg);
       const factory = bundle.app.openCoordinator;
-      const openCoordinator: WorkerUiAppHandle["openCoordinator"] = (...args) => {
-        const coord = factory(...args);
+      const openCoordinator: WorkerUiAppHandle["openCoordinator"] = async (...args) => {
+        const coord = await factory(...args);
+        const thumbInstanceId = coord.thumbnailsInstanceId?.() ?? crypto.randomUUID();
         let pending = false;
         const drained = createDeferred<void>();
         return {
           ...coord,
+          thumbnailsInstanceId: () => thumbInstanceId,
           thumbnailsSnapshotJson: () => JSON.stringify({ generation: "1", ready_leases: [] }),
           thumbnailsPendingWorkJson: () => JSON.stringify(pending ? [{
-            session_id: "thumbs-1", generation: "1", task_id: "701",
-            work: { kind: "release_lease", lease_id: "lease-close-1",
-              key: { file_hash: "fh-1", derivation_kind: "image_preview", pixel_tier: "small" } },
+            instance_id: thumbInstanceId,
+            session_id: "thumbs-1",
+            generation: "1",
+            task_id: "701",
+            work: {
+              kind: "release_lease",
+              lease_id: "lease-close-1",
+              key: { file_hash: "fh-1", derivation_kind: "image_preview", pixel_tier: "small" },
+            },
           }] : []),
           completeThumbnailWorkJson: async (_, reply) => {
             thumbCloseReplies.push(reply);
             pending = false;
-            return "{}";
+            return makeDecisionJson(makeEnvelope("{}", { instanceId: thumbInstanceId, revision: 2n, generation: 1n }));
           },
           acknowledgeThumbnailBatch: (tasks) => {
-            thumbCloseAcks.push(...tasks.map(t => Number(t.taskId)));
+            thumbCloseAcks.push(...tasks.map((t) => Number(t.taskId)));
             drained.resolve();
             return tasks.length;
           },
@@ -2173,7 +1833,6 @@ describe("Worker hardening: host-only intent rejection, 16ms batch coalescing, s
     await expect(client.dispatchViewRowAction("vs-1", "row-1", "work.open", null,
       "cmd-row-stale", { row_id: "row-1", item_id: null, work_id: "stale-work", binding_json: null },
     )).rejects.toMatchObject({ code: "version_changed" });
-    // Closing drains pending thumbnail work through the coordinator.
     const closeReport = await client.close();
     expect(closeReport.clean).toBe(true);
     expect(thumbCloseReplies).toEqual([

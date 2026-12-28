@@ -281,17 +281,9 @@ final class PaneTreeContainerViewController: UIViewController {
         for (paneId, entry) in alivePanes {
             if let existingWrapper = paneWrappers[paneId] {
                 // 3A-P1-7: Update owning tabId across cross-tab reparenting on BOTH wrapper and child controller!
-                let tabChanged = existingWrapper.tabId != entry.tabId
                 existingWrapper.tabId = entry.tabId
                 if let mediaVC = paneControllers[paneId] as? MediaStageViewController {
                     mediaVC.tabId = entry.tabId
-                    if tabChanged {
-                        host.bindMediaStageToWorkspace(
-                            paneId: paneId,
-                            tabId: entry.tabId,
-                            activateAudioOnTransition: true
-                        )
-                    }
                 } else if let viewVC = paneControllers[paneId] as? ViewPaneViewController {
                     viewVC.tabId = entry.tabId
                 }

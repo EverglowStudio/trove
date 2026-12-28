@@ -3,9 +3,8 @@
 //! error surfacing (zero production dependency on `SaveAsLedgerStore` or `ui/save_as.rs`).
 
 use super::{
-    ClosableSession, Delivery, UiCloseReport, UiFactEvent, UiFfiError, UiSaveAsCheckpoint,
-    UiSession, UiSnapshotEnvelope, app_state::AppCoordinator, journal_store::AppJournalCommandStore,
-    rows,
+    ClosableSession, Delivery, UiCloseReport, UiFactEvent, UiFfiError, UiSession,
+    UiSnapshotEnvelope, app_state::AppCoordinator, journal_store::AppJournalCommandStore, rows,
 };
 use rust_runtime::{BoxFuture, BoxStream};
 use rust_state::{Input, Store};
@@ -511,24 +510,6 @@ impl TroveUiViewEditor {
             _ => {}
         }
         self.session.dispatch(intent).await
-    }
-
-    /// Deprecated transitional UniFFI shim — Save-As CAS checkpoints are now committed directly
-    /// inside Rust's SQLite / OPFS-SQLite `DualClassCommandJournal`. Scheduled for atomic
-    /// deletion in Barrier B2.
-    pub fn save_as_checkpoint(&self) -> Result<Option<UiSaveAsCheckpoint>, UiFfiError> {
-        Ok(None)
-    }
-
-    /// Deprecated transitional UniFFI shim — Save-As CAS checkpoints are now committed directly
-    /// inside Rust's SQLite / OPFS-SQLite `DualClassCommandJournal`. Scheduled for atomic
-    /// deletion in Barrier B2.
-    pub fn confirm_save_as_checkpoint(
-        &self,
-        _token: String,
-        _committed_ledger_json: Option<String>,
-    ) -> Result<bool, UiFfiError> {
-        Ok(false)
     }
 
     /// Reconcile any unresolved Save-As command retained across timeout, cancel, or editor reopen

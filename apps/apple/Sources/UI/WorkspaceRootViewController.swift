@@ -46,6 +46,7 @@ final class WorkspaceRootViewController: UIViewController {
 
     private(set) var activeViewEditorController: ViewEditorViewController?
     private(set) var activeTargetConfigController: TargetConfigurationViewController?
+    private(set) var activeCommandPaletteController: CommandPaletteViewController?
     private(set) var lastOpenedBatchWorkIds: [String] = []
     private(set) var lastOpenedBatchContext: BatchViewOpenContext?
 
@@ -420,27 +421,274 @@ final class WorkspaceRootViewController: UIViewController {
         }
     }
 
+    // MARK: - `⌘K` Command Palette Presentation & Action Dispatch
+
+    @discardableResult
+    func openCommandPalette() -> CommandPaletteViewController {
+        if let existing = activeCommandPaletteController {
+            existing.refreshContextAndReload()
+            existing.searchField.becomeFirstResponder()
+            return existing
+        }
+        let palette = CommandPaletteViewController(host: host) { [weak self] in
+            self?.buildCommandPaletteContext() ?? CommandPaletteContext()
+        }
+        palette.onExecuteAction = { [weak self] action in
+            self?.executeCommandPaletteAction(action)
+        }
+        palette.onDismiss = { [weak self] in
+            self?.dismissCommandPalette()
+        }
+        addChild(palette)
+        palette.view.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(palette.view)
+        NSLayoutConstraint.activate([
+            palette.view.topAnchor.constraint(equalTo: view.topAnchor),
+            palette.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            palette.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            palette.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+        palette.didMove(toParent: self)
+        activeCommandPaletteController = palette
+        palette.searchField.becomeFirstResponder()
+        return palette
+    }
+
+    func dismissCommandPalette() {
+        guard let palette = activeCommandPaletteController else { return }
+        activeCommandPaletteController = nil
+        palette.willMove(toParent: nil)
+        palette.view.removeFromSuperview()
+        palette.removeFromParent()
+        becomeFirstResponder()
+    }
+
+    func toggleCommandPalette() {
+        if activeCommandPaletteController != nil {
+            dismissCommandPalette()
+        } else {
+            _ = openCommandPalette()
+        }
+    }
+
+    func buildCommandPaletteContext() -> CommandPaletteContext {
+        let capabilities = host.connectionSnapshot?.capabilities
+            ?? host.targetStatus?.capabilities
+            ?? Capabilities(
+                localLibrary: true,
+                localManagement: false,
+                remoteMedia: false,
+                remoteManagement: false,
+                searchReady: true
+            )
+        let focusedView = focusedViewPane() ?? firstActiveViewPane()
+        let focusedMedia = focusedMediaStage()
+        let activeTab = currentWorkspace?.activeTab
+        let readOnly = host.isReadOnlyEnforced
+            || (focusedView?.currentSnapshot?.readOnlyCeiling == true)
+
+        var seenViewIds = Set<String>()
+        var viewItems: [CommandPaletteViewItem] = []
+        for preset in host.viewsCatalog.builtin {
+            if seenViewIds.insert(preset.id).inserted {
+                viewItems.append(CommandPaletteViewItem(
+                    viewId: preset.id,
+                    title: preset.spec.name,
+                    subtitle: "Built-in view"
+                ))
+            }
+        }
+        for persisted in host.viewsCatalog.persisted where persisted.enabled {
+            if seenViewIds.insert(persisted.itemId).inserted {
+                viewItems.append(CommandPaletteViewItem(
+                    viewId: persisted.itemId,
+                    title: persisted.spec.name,
+                    subtitle: "Custom view"
+                ))
+            }
+        }
+
+        var tabItems: [CommandPaletteTabItem] = []
+        if let ws = currentWorkspace {
+            let orderedIds = ws.iconOnlyTabs + ws.normalTabs + ws.unpinnedTabs
+            for tabId in orderedIds {
+                guard let tab = ws.tabs[tabId] else { continue }
+                tabItems.append(CommandPaletteTabItem(
+                    tabId: tabId,
+                    title: tab.title,
+                    isActive: ws.activeFixedEntry == nil && ws.activeTabId == tabId,
+                    isPinned: tab.pinState != .unpinned
+                ))
+            }
+        }
+
+        let paneCount = activeTab?.root.collectPanes().count ?? 0
+        let canCloseTab = activeTab.map { $0.pinState == .unpinned || $0.isSplitTab } ?? false
+        let undoAvailable = (focusedView?.inspectorController.isUndoButtonEnabled ?? false)
+            || (host.actionCenterSnapshot?.latestUndo != nil)
+        let selectedInspector = focusedView?.inspectorController
+        let hasRateable: Bool = {
+            if let insp = selectedInspector, insp.isRatingInteractive {
+                return true
+            }
+            if let mediaTarget = focusedMedia?.currentSnapshot?.currentTarget,
+               let workId = mediaTarget.workId, !workId.isEmpty, !readOnly
+            {
+                return true
+            }
+            return false
+        }()
+        let selectedTitle = selectedInspector?.currentSnapshot.detail?.title
+            ?? focusedMedia?.currentSnapshot?.currentTarget?.title
+        let mediaKind = focusedMedia?.currentSnapshot?.currentTarget?.mediaKind
+
+        return CommandPaletteContext(
+            capabilities: capabilities,
+            readOnlyCeiling: readOnly,
+            views: viewItems,
+            tabs: tabItems,
+            activeQuickFilterIds: focusedView?.activeQuickFilterIds ?? [],
+            activeViewSource: focusedView?.currentSnapshot?.sourceKind,
+            inspectorOpen: focusedView?.isInspectorVisible ?? false,
+            canSplitPane: activeTab != nil,
+            canClosePane: paneCount > 1,
+            canCloseActiveTab: canCloseTab,
+            hasUndoAvailable: undoAvailable,
+            undoTargetTitle: nil,
+            hasSelectedRateableWork: hasRateable,
+            selectedWorkTitle: selectedTitle,
+            ratingDisabledReason: selectedInspector?.currentSnapshot.ratingDisabledReason,
+            activeMediaKind: mediaKind,
+            mediaIsPlaying: focusedMedia?.currentSnapshot?.playbackIntent == .playing,
+            mediaIsMuted: focusedMedia?.effectiveMuted ?? false,
+            canEditActiveView: focusedView?.currentSnapshot?.capabilities.canEditView ?? false
+        )
+    }
+
+    func executeCommandPaletteAction(_ action: CommandPaletteActionKind) {
+        switch action {
+        case let .openView(viewId):
+            Task { @MainActor in
+                if let existingTab = currentWorkspace?.tabs.values.first(where: { tab in
+                    if case let .independent(vid) = tab.kind { return vid == viewId }
+                    return false
+                }) {
+                    _ = await host.dispatchWorkspace(.selectTab(tabId: existingTab.tabId))
+                } else {
+                    let title = host.viewsCatalog.persisted.first(where: { $0.itemId == viewId })?.spec.name
+                        ?? host.viewsCatalog.builtin.first(where: { $0.id == viewId })?.spec.name
+                        ?? viewId
+                    let tabId = "tab-cmd-\(viewId)-\(UUIDv7.generate().prefix(8))"
+                    _ = await host.dispatchWorkspace(.addViewTab(
+                        tabId: tabId,
+                        viewId: viewId,
+                        title: title,
+                        layout: nil,
+                        select: true
+                    ))
+                }
+            }
+        case let .switchTab(tabId):
+            Task { @MainActor in
+                _ = await host.dispatchWorkspace(.selectTab(tabId: tabId))
+            }
+        case let .toggleQuickFilter(chipId):
+            if let vp = focusedViewPane() ?? firstActiveViewPane() {
+                Task { @MainActor in
+                    _ = await vp.toggleQuickFilter(chipId: chipId)
+                }
+            }
+        case .clearQuickFilters:
+            if let vp = focusedViewPane() ?? firstActiveViewPane() {
+                Task { @MainActor in
+                    _ = await vp.clearQuickFilters()
+                }
+            }
+        case .toggleInspector:
+            handleKeyToggleInspector()
+        case .splitPane:
+            if let vp = focusedViewPane() ?? firstActiveViewPane() {
+                vp.openOrPreviewSelectedRow()
+            }
+        case .closePane, .closeTab:
+            handleKeyCloseTab()
+        case .undoLastRating:
+            handleKeyUndo()
+        case let .rateSelectedWork(stars):
+            handleBareRatingKey(stars)
+        case .clearSelectedWorkRating:
+            handleBareRatingKey(0)
+        case .mediaPlayPause:
+            focusedMediaStage()?.performTogglePlayPause()
+        case .mediaToggleMute:
+            focusedMediaStage()?.performToggleMute()
+        case .mediaNextItem:
+            focusedMediaStage()?.performNavigateNextItem()
+        case .mediaPreviousItem:
+            focusedMediaStage()?.performNavigatePrevItem()
+        case .mediaToggleFullscreen:
+            focusedMediaStage()?.performToggleMaximize()
+        case .openViewEditor:
+            if let vp = focusedViewPane() ?? firstActiveViewPane() {
+                let vid = vp.currentSnapshot?.viewId ?? vp.viewId
+                Task { @MainActor in
+                    _ = await openViewEditor(existingViewId: vid)
+                }
+            }
+        case .createNewView:
+            Task { @MainActor in
+                _ = await openViewEditor(existingViewId: nil)
+            }
+        case .saveFilteredViewAs:
+            if let vp = focusedViewPane() ?? firstActiveViewPane() {
+                Task { @MainActor in
+                    _ = await vp.triggerSaveFilteredViewAs()
+                }
+            }
+        case let .openManagementSurface(surface):
+            switch surface {
+            case .subscriptions:
+                showManagementSection(.subscriptions)
+            case .routes:
+                Task { @MainActor in
+                    _ = await host.dispatchWorkspace(.selectFixedBottom(entry: .routes))
+                    showManagementSection(.routes)
+                }
+            case .jobs:
+                Task { @MainActor in
+                    _ = await host.dispatchWorkspace(.selectFixedBottom(entry: .jobs))
+                    showManagementSection(.jobs)
+                }
+            case .connectionStatus:
+                showConnectionSettings()
+            }
+        }
+    }
+
     // MARK: - Keyboard Responder Chain (`UIKeyCommand`) with Text-Input Suppression
 
     override var keyCommands: [UIKeyCommand]? {
         var commands: [UIKeyCommand] = [
             makeCommand(input: ",", modifiers: .command, action: #selector(showConnectionSettings), title: "Connection Settings…"),
+            makeCommand(input: "k", modifiers: .command, action: #selector(handleKeyCommandPalette), title: "Command Palette"),
+            makeCommand(input: "i", modifiers: .command, action: #selector(handleKeyToggleInspector), title: "Toggle Inspector"),
             makeCommand(input: "f", modifiers: .command, action: #selector(handleKeySearch), title: "Find"),
             makeCommand(input: UIKeyCommand.inputEscape, modifiers: [], action: #selector(handleKeyEscape), title: "Cancel / Exit Search"),
-            makeCommand(input: "w", modifiers: .command, action: #selector(handleKeyCloseTab), title: "Close Tab"),
+            makeCommand(input: "w", modifiers: .command, action: #selector(handleKeyCloseTab), title: "Close Pane or Tab"),
             makeCommand(input: "=", modifiers: .command, action: #selector(handleKeyEqualizeSplits), title: "Equalize Splits"),
             makeCommand(input: "s", modifiers: [.command, .alternate], action: #selector(handleKeyToggleSidebar), title: "Toggle Sidebar"),
             makeCommand(input: "z", modifiers: .command, action: #selector(handleKeyUndo), title: "Undo Rating"),
         ]
 
-        // Suppress ALL bare single-key commands whenever any text field or text view is first responder!
+        // Suppress ALL bare single-key commands whenever any text input / UIKeyInput is first responder!
         if !isTextInputFirstResponder() {
             commands.append(contentsOf: [
                 makeCommand(input: UIKeyCommand.inputUpArrow, modifiers: [], action: #selector(handleKeyUp), title: "Previous Work"),
                 makeCommand(input: UIKeyCommand.inputDownArrow, modifiers: [], action: #selector(handleKeyDown), title: "Next Work"),
                 makeCommand(input: UIKeyCommand.inputLeftArrow, modifiers: [], action: #selector(handleKeyLeft), title: "Previous Item"),
                 makeCommand(input: UIKeyCommand.inputRightArrow, modifiers: [], action: #selector(handleKeyRight), title: "Next Item"),
-                makeCommand(input: " ", modifiers: [], action: #selector(handleKeySpace), title: "Play / Pause"),
+                makeCommand(input: " ", modifiers: [], action: #selector(handleKeySpace), title: "Play / Pause or Preview"),
+                makeCommand(input: "\r", modifiers: [], action: #selector(handleKeyEnter), title: "Open Selected Item"),
                 makeCommand(input: "1", modifiers: [], action: #selector(handleKeyRate1), title: "Rate 1 Star"),
                 makeCommand(input: "2", modifiers: [], action: #selector(handleKeyRate2), title: "Rate 2 Stars"),
                 makeCommand(input: "3", modifiers: [], action: #selector(handleKeyRate3), title: "Rate 3 Stars"),
@@ -464,10 +712,16 @@ final class WorkspaceRootViewController: UIViewController {
         return cmd
     }
 
-    /// Returns true whenever any `UITextField`, `UITextView`, or `UITextInput` descendant is first responder.
+    /// Returns true whenever any `UITextField`, `UITextView`, `UISearchTextField`, `UISearchBar`,
+    /// `UITextInput`, or `UIKeyInput` descendant is first responder.
     func isTextInputFirstResponder() -> Bool {
         Self.findFirstResponder(in: view.window ?? view).map { responder in
-            responder is UITextField || responder is UITextView || responder is UISearchBar || responder is UITextInput
+            responder is UITextField
+                || responder is UITextView
+                || responder is UISearchTextField
+                || responder is UISearchBar
+                || responder is UITextInput
+                || responder is UIKeyInput
         } ?? false
     }
 
@@ -552,6 +806,31 @@ final class WorkspaceRootViewController: UIViewController {
         }
     }
 
+    @objc func handleKeyEnter() {
+        guard !isTextInputFirstResponder() else { return }
+        executedKeyActions.append("enter")
+        if let viewPane = focusedViewPane() ?? firstActiveViewPane() {
+            viewPane.openOrPreviewSelectedRow()
+        }
+    }
+
+    @objc func handleKeyDelete() {
+        guard !isTextInputFirstResponder() else { return }
+        executedKeyActions.append("delete")
+    }
+
+    @objc func handleKeyToggleInspector() {
+        executedKeyActions.append("cmd_i")
+        if let viewPane = focusedViewPane() ?? firstActiveViewPane() {
+            viewPane.toggleInspectorVisibility()
+        }
+    }
+
+    @objc func handleKeyCommandPalette() {
+        executedKeyActions.append("cmd_k")
+        toggleCommandPalette()
+    }
+
     @objc func handleKeyRate1() { handleBareRatingKey(1) }
     @objc func handleKeyRate2() { handleBareRatingKey(2) }
     @objc func handleKeyRate3() { handleBareRatingKey(3) }
@@ -594,6 +873,11 @@ final class WorkspaceRootViewController: UIViewController {
     @objc func handleKeyEscape() {
         // 3A-P1-11: Defer Escape while IME marked composition text is active!
         guard !hasActiveMarkedText() else { return }
+        if activeCommandPaletteController != nil {
+            executedKeyActions.append("escape")
+            dismissCommandPalette()
+            return
+        }
         guard activeViewEditorController == nil else { return }
         executedKeyActions.append("escape")
         if let viewPane = focusedViewPane() ?? firstActiveViewPane(),
@@ -612,7 +896,18 @@ final class WorkspaceRootViewController: UIViewController {
     }
 
     @objc func handleKeyCloseTab() {
+        if activeCommandPaletteController != nil {
+            dismissCommandPalette()
+            return
+        }
         guard let tab = currentWorkspace?.activeTab else { return }
+        if tab.maximizedPaneId != nil {
+            executedKeyActions.append("cmd_w")
+            Task { @MainActor in
+                _ = await host.dispatchWorkspace(.restoreMaximizedPane(tabId: tab.tabId))
+            }
+            return
+        }
         guard tab.pinState == .unpinned || tab.isSplitTab else { return }
         executedKeyActions.append("cmd_w")
         Task { @MainActor in

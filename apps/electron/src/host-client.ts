@@ -4,9 +4,14 @@
  *
  * Invariants:
  * - Zero Redux/Zustand/React Query — strictly `StoreAdapter<T>` for `useSyncExternalStore`.
- * - Strict monotonic `(sessionInstanceId, revision)` cursor filtering per `(domain, handleId)`
- *   with strict referential stability (unchanged payloads NEVER reallocate or notify React).
- * - Out-of-order `computeWorkspaceLayout` race cancellation via monotonic sequence numbers.
+ * - Single-root `TroveUiCoordinatorHandle` pane lifecycle exclusively via `reconcilePanes()`.
+ * - Strict lossless `BigInt` (`parseU64String`) monotonic `(sessionInstanceId, instanceId, revision)`
+ *   cursor filtering per `(domain, handleId)` with strict referential stability.
+ * - All rendered snapshots arrive exclusively via `onSnapshotBatch` streams (or explicit
+ *   hydrate/gap-recovery `getSnapshot`); `dispatch_*` calls return pure `DesktopDispatchDecision`
+ *   and NEVER write back snapshots!
+ * - Out-of-order `computeWorkspaceLayout` race cancellation via monotonic sequence numbers,
+ *   always delegating connected layout calculations to Rust `coordinator.computeLayoutJson`.
  * - Zero media bytes ever cross IPC: exposes lightweight `trove-media://media/<token>/<handleId>`
  *   and `trove-media://thumb/<token>/<key>` descriptors delivered in host snapshots.
  * - Never fabricates blind OCC `expected_version: null` for Work rating writes.
@@ -14,7 +19,12 @@
 
 import { createMemoryStoreAdapter } from "@trove/components";
 import type { StoreAdapter, WritableStoreAdapter } from "@trove/components";
-import { DEFAULT_LAYOUT_CHROME, generateUuidV7, normalizeItemVersion } from "@trove/panels";
+import {
+  formatU64String,
+  generateUuidV7,
+  normalizeItemVersion,
+  parseU64String,
+} from "@trove/panels";
 import type {
   ActionCenterSnapshot,
   ActionIntent,
@@ -54,7 +64,6 @@ import type {
   WorkspaceIntent,
   WorkspacePaneNode,
   WorkspaceSnapshot,
-  WorkspaceTab,
 } from "@trove/panels";
 import type {
   DesktopCapabilitiesResponse,
@@ -63,7 +72,6 @@ import type {
   DesktopHostError,
   DesktopHostPolicySummary,
   DesktopMediaStreamDescriptor,
-  DesktopUiRowActionTarget,
   DesktopSnapshotBatch,
   DesktopSnapshotCursor,
   DesktopTargetStatusWire,
@@ -71,6 +79,7 @@ import type {
   DesktopThumbnailPixelTier,
   DesktopThumbnailRequestItem,
   DesktopUiDomain,
+  DesktopUiRowActionTarget,
   TroveDesktopBridge,
 } from "./desktop-bridge.ts";
 import { applyDesktopRowPatch } from "./row-frames.ts";
@@ -86,7 +95,6 @@ export interface ElectronHostStatus {
   readonly nodeId: string | null;
   readonly readOnlyCeiling: boolean;
   readonly portableManagementAttached: boolean;
-  readonly saveAsLedgerRestoreFailed: boolean;
   readonly lastError: DesktopHostError | null;
 }
 
@@ -116,16 +124,18 @@ export interface ElectronTroveHostClient extends TroveHostClient {
 }
 
 export interface CreateElectronTroveHostClientOptions {
-  /**
-   * Automatically hydrate capabilities and open snapshots from the Main Process
-   * when created. Defaults to `false` so callers/tests control connection timing.
-   */
   readonly autoHydrate?: boolean;
 }
 
 interface CursorState {
   sessionInstanceId: number;
-  revision: number;
+  instanceId: string;
+  sequence: bigint;
+  revision: bigint;
+  viewRevision: bigint;
+  pendingRevision: bigint;
+  eventCursor: bigint;
+  generation: bigint;
   payloadJson: string;
   mediaSig: string;
   thumbSig: string;
@@ -133,93 +143,237 @@ interface CursorState {
 
 function createInitialWorkspaceSnapshot(): WorkspaceSnapshot {
   return {
-    workspace_id: "", active_tab_id: "", active_fixed_entry: null, focused_pane_id: null,
-    active_audio_pane_id: null, icon_only_tabs: [], normal_tabs: [], unpinned_tabs: [],
-    fixed_bottom: [], tabs: {}, closed: false,
+    workspace_id: "",
+    active_tab_id: "",
+    active_fixed_entry: null,
+    focused_pane_id: null,
+    active_audio_pane_id: null,
+    icon_only_tabs: [],
+    normal_tabs: [],
+    unpinned_tabs: [],
+    fixed_bottom: [],
+    tabs: {},
+    closed: false,
   };
 }
 
 const EMPTY_CAPABILITIES = {
-  local_library: false, local_management: false, remote_media: false, remote_management: false, search_ready: false,
+  local_library: false,
+  local_management: false,
+  remote_media: false,
+  remote_management: false,
+  search_ready: false,
 } as const;
 
 function createInitialConnectionSnapshot(): ConnectionSnapshot {
   return {
-    node_id: "", workspace_id: "", route_generation: "0", phase: "offline",
-    capabilities: { ...EMPTY_CAPABILITIES }, capability_ceiling: { ...EMPTY_CAPABILITIES },
-    remote_confirmed_watermark: null, sync_commits: {}, reconciling_commands: [], last_error: null, closed: false,
+    node_id: "",
+    workspace_id: "",
+    route_generation: "0",
+    phase: "offline",
+    capabilities: { ...EMPTY_CAPABILITIES },
+    capability_ceiling: { ...EMPTY_CAPABILITIES },
+    remote_confirmed_watermark: null,
+    sync_commits: {},
+    reconciling_commands: [],
+    last_error: null,
+    closed: false,
   };
 }
 
 function createInitialActionCenterSnapshot(): ActionCenterSnapshot {
   return {
-    commands: {}, active_by_entity: {}, unresolved_count: 0, latest_undo: null,
-    last_persist_error: null, read_only_ceiling: false, closed: false,
+    commands: {},
+    active_by_entity: {},
+    unresolved_count: 0,
+    latest_undo: null,
+    last_persist_error: null,
+    read_only_ceiling: false,
+    closed: false,
   };
 }
 
 function createInitialActivitySnapshot(): ActivitySnapshot {
   return {
-    node_id: "", workspace_id: "", jobs: [], next_cursor: null, has_more: false,
-    badge: { active_count: 0, has_error: false }, active_observation_counts: {},
-    focused_run_command_id: null, view_this_batch: null, loading: false, last_error: null,
-    availability: { available: false, reason_code: "disconnected", message: "Connect to a Trove library to view job activity." },
+    node_id: "",
+    workspace_id: "",
+    jobs: [],
+    next_cursor: null,
+    has_more: false,
+    badge: { active_count: 0, has_error: false },
+    active_observation_counts: {},
+    focused_run_command_id: null,
+    view_this_batch: null,
+    loading: false,
+    last_error: null,
+    availability: {
+      available: false,
+      reason_code: "disconnected",
+      message: "Connect to a Trove library to view job activity.",
+    },
     closed: false,
   };
 }
 
 function createInitialSubscriptionsSnapshot(): SubscriptionOpsSnapshot {
   return {
-    node_id: "", workspace_id: "", groups: [], paid_sync_preview: null,
-    last_paid_sync_receipt: null, in_flight_paid_sync_applies: [], loading_groups: false, last_error: null, closed: false,
+    node_id: "",
+    workspace_id: "",
+    groups: [],
+    paid_sync_preview: null,
+    last_paid_sync_receipt: null,
+    in_flight_paid_sync_applies: [],
+    loading_groups: false,
+    last_error: null,
+    closed: false,
   };
 }
 
 function createInitialRoutesSnapshot(): RouteOpsSnapshot {
   return {
     node_id: "",
-    catalog: { generation: "0", direct_enabled: true, active_leases: 0, queued_leases: 0, closed: false, candidate_pending: false, failure: null, subscriptions: [], nodes: [], pools: [] },
-    provider_overrides: {}, frozen_active_routes: {}, refreshing_subscriptions: [], loading: false, last_error: null, closed: false,
+    catalog: {
+      generation: "0",
+      direct_enabled: true,
+      active_leases: 0,
+      queued_leases: 0,
+      closed: false,
+      candidate_pending: false,
+      failure: null,
+      subscriptions: [],
+      nodes: [],
+      pools: [],
+    },
+    provider_overrides: {},
+    frozen_active_routes: {},
+    refreshing_subscriptions: [],
+    loading: false,
+    last_error: null,
+    closed: false,
   };
 }
 
 function createInitialViewSnapshot(sessionId: string): ViewSessionSnapshot {
   return {
-    session_id: sessionId, view_id: "", title: "Loading…", source_kind: "works",
-    generation: "0", revision: "0", phase: { phase: "idle" },
-    capabilities: { can_search: false, can_rate: false, can_edit_view: false, can_rerandomize: false, supported_layouts: ["list", "gallery", "column"] },
-    layout: "list", sections: [], rows: [], selection: null, anchor: null, viewport_anchor: null,
-    has_previous: false, has_next: false, resident_page_count: 0, total_rows: 0, pending_actions: [], refresh_notice: null,
+    session_id: sessionId,
+    view_id: "",
+    title: "Loading…",
+    source_kind: "works",
+    generation: "0",
+    revision: "0",
+    phase: { phase: "idle" },
+    capabilities: {
+      can_search: false,
+      can_rate: false,
+      can_edit_view: false,
+      can_rerandomize: false,
+      supported_layouts: ["list", "gallery", "column"],
+    },
+    layout: "list",
+    sections: [],
+    rows: [],
+    selection: null,
+    anchor: null,
+    viewport_anchor: null,
+    has_previous: false,
+    has_next: false,
+    resident_page_count: 0,
+    total_rows: 0,
+    pending_actions: [],
+    refresh_notice: null,
     search: { is_active: false, input_expanded: false, query_text: "", readiness: "ready" },
     column_navigator: null,
-    list_columns: { is_compact: false, show_sticky_header: true, available_width: 800, min_wide_width: 520, visible_columns: [], overflow_to_inspector: [] },
+    list_columns: {
+      is_compact: false,
+      show_sticky_header: true,
+      available_width: 800,
+      min_wide_width: 520,
+      visible_columns: [],
+      overflow_to_inspector: [],
+    },
   };
 }
 
 function createInitialMediaStageSnapshot(paneId: string): MediaStageSnapshot {
   return {
-    pane_id: paneId, media_generation: "0", current_target: null, group_index: null, member_index: null,
-    playback_state: { state: "paused" }, playback_intent: "paused", position_ms: 0, restore_pending_position_ms: null,
-    position_is_explicit: false, duration_ms: null, volume: 1, user_muted: false,
-    last_rendered_frame_generation: null, boundary_notice: null, has_prev_page: false, has_next_page: false,
-    loading_boundary: false, close_phase: { phase: "idle" },
+    pane_id: paneId,
+    media_generation: "0",
+    current_target: null,
+    group_index: null,
+    member_index: null,
+    playback_state: { state: "paused" },
+    playback_intent: "paused",
+    position_ms: 0,
+    restore_pending_position_ms: null,
+    position_is_explicit: false,
+    duration_ms: null,
+    volume: 1,
+    user_muted: false,
+    last_rendered_frame_generation: null,
+    boundary_notice: null,
+    has_prev_page: false,
+    has_next_page: false,
+    loading_boundary: false,
+    close_phase: { phase: "idle" },
   };
 }
 
 function createInitialInspectorSnapshot(): InspectorSnapshot {
   return {
-    generation: "0", phase: { phase: "empty" }, target: null, detail: null, can_preview: false, can_rate: false,
-    rating_disabled_reason: null, resolved_work_id: null, resolved_artifact_id: null, resolved_binding_id: null, highlighted_member_ids: [],
+    generation: "0",
+    phase: { phase: "empty" },
+    target: null,
+    detail: null,
+    can_preview: false,
+    can_rate: false,
+    rating_disabled_reason: null,
+    resolved_work_id: null,
+    resolved_artifact_id: null,
+    resolved_binding_id: null,
+    highlighted_member_ids: [],
+  };
+}
+
+function createEmptyLayout(bounds: LayoutRect): ComputedLayout {
+  return {
+    content_bounds: bounds,
+    panes: {},
+    dividers: [],
+    degradation: {
+      any_search_collapsed: false,
+      any_list_columns_collapsed: false,
+      any_ancestor_columns_collapsed: false,
+      stacked_subtrees: [],
+    },
   };
 }
 
 function createDisconnectedCapabilities(): TroveHostCapabilities {
   const r = "Connect to a Trove library first.";
   return {
-    canReadLibrary: false, canWriteLibrary: false, canWriteViews: false, canPublishMounts: false,
-    canLocalManagement: false, canRemoteManagement: false, canManageSubscriptions: false,
-    canManageRoutes: false, canControlJobs: false, canViewActivity: false, canPlayMedia: false, readOnlyCeiling: false,
-    disabledReasons: { libraryWrite: r, viewWrite: r, mountPublish: r, management: r, subscriptions: r, routes: r, activity: r, jobControl: r, playback: r },
+    canReadLibrary: false,
+    canWriteLibrary: false,
+    canWriteViews: false,
+    canPublishMounts: false,
+    canLocalManagement: false,
+    canRemoteManagement: false,
+    canManageSubscriptions: false,
+    canManageRoutes: false,
+    canControlJobs: false,
+    canViewActivity: false,
+    canPlayMedia: false,
+    readOnlyCeiling: false,
+    disabledReasons: {
+      libraryWrite: r,
+      viewWrite: r,
+      mountPublish: r,
+      management: r,
+      subscriptions: r,
+      routes: r,
+      activity: r,
+      jobControl: r,
+      playback: r,
+    },
   };
 }
 
@@ -369,7 +523,6 @@ function hostStatusEqual(a: ElectronHostStatus, b: ElectronHostStatus): boolean 
     a.nodeId === b.nodeId &&
     a.readOnlyCeiling === b.readOnlyCeiling &&
     a.portableManagementAttached === b.portableManagementAttached &&
-    a.saveAsLedgerRestoreFailed === b.saveAsLedgerRestoreFailed &&
     a.lastError?.code === b.lastError?.code &&
     a.lastError?.message === b.lastError?.message &&
     a.lastError?.domain === b.lastError?.domain &&
@@ -440,51 +593,6 @@ function findRowInViewSnapshot(
   return null;
 }
 
-function buildFallbackComputedLayout(
-  workspace: WorkspaceSnapshot,
-  bounds: LayoutRect,
-  chrome?: Partial<LayoutChrome>,
-): ComputedLayout {
-  const merged = { ...DEFAULT_LAYOUT_CHROME, ...chrome };
-  const activeTab: WorkspaceTab | undefined =
-    workspace.tabs[workspace.active_tab_id] ?? Object.values(workspace.tabs)[0];
-  const panes = activeTab ? collectPanesFromTree(activeTab.root) : [];
-  const paneMap: Record<string, ComputedLayout["panes"][string]> = {};
-  const widthEach = Math.max(1, bounds.width / Math.max(1, panes.length));
-  panes.forEach((pane, idx) => {
-    const isMax = Boolean(activeTab?.maximized_pane_id);
-    const frame: LayoutRect = isMax
-      ? { ...bounds }
-      : { x: bounds.x + idx * widthEach, y: bounds.y, width: widthEach, height: bounds.height };
-    const contentFrame: LayoutRect =
-      pane.kind.kind === "view"
-        ? { x: frame.x, y: frame.y + merged.toolbar_height, width: frame.width, height: Math.max(0, frame.height - merged.toolbar_height) }
-        : frame;
-    paneMap[pane.pane_id] = {
-      pane_id: pane.pane_id,
-      frame,
-      content_frame: contentFrame,
-      degradation: {
-        collapsed_search_and_secondary_tools: frame.width < merged.search_collapse_width,
-        collapsed_secondary_list_columns: frame.width < 520,
-        collapsed_distant_ancestor_columns: frame.width < merged.column_ancestor_collapse_width,
-        stacked_hidden: isMax && activeTab?.maximized_pane_id !== pane.pane_id,
-      },
-    };
-  });
-  return {
-    content_bounds: bounds,
-    panes: paneMap,
-    dividers: [],
-    degradation: {
-      any_search_collapsed: false,
-      any_list_columns_collapsed: false,
-      any_ancestor_columns_collapsed: false,
-      stacked_subtrees: [],
-    },
-  };
-}
-
 function makeCursorKey(domain: DesktopUiDomain, handleId: string): string {
   return `${domain}:${handleId}`;
 }
@@ -500,7 +608,9 @@ function serializeThumbSig(thumbs: Readonly<Record<string, string>> | undefined)
   return keys.map((k) => `${k}=${thumbs[k] ?? ""}`).join("\0");
 }
 
-function parseJsonSafe<T>(raw: string): { readonly ok: true; readonly value: T } | { readonly ok: false } {
+function parseJsonSafe<T>(
+  raw: string,
+): { readonly ok: true; readonly value: T } | { readonly ok: false } {
   try {
     return { ok: true, value: JSON.parse(raw) as T };
   } catch {
@@ -510,9 +620,17 @@ function parseJsonSafe<T>(raw: string): { readonly ok: true; readonly value: T }
 
 function toHostError(error: unknown, fallbackCode = "IPC_ERROR"): DesktopHostError {
   if (error && typeof error === "object") {
-    const candidate = error as { code?: unknown; message?: unknown; domain?: unknown; phase?: unknown };
+    const candidate = error as {
+      code?: unknown;
+      message?: unknown;
+      domain?: unknown;
+      phase?: unknown;
+    };
     return {
-      code: typeof candidate.code === "string" && candidate.code.length > 0 ? candidate.code : fallbackCode,
+      code:
+        typeof candidate.code === "string" && candidate.code.length > 0
+          ? candidate.code
+          : fallbackCode,
       message:
         typeof candidate.message === "string" && candidate.message.length > 0
           ? candidate.message
@@ -536,20 +654,19 @@ export function createElectronTroveHostClient(
   let hostPolicy: DesktopHostPolicySummary | null = null;
   let targetStatus: DesktopTargetStatusWire | null = null;
   let portableManagementAttached = false;
-  let coordinatorAttached = false;
   let portableManagementUnbacked = false;
-  let thumbnailViewportGen = 0;
+  let thumbnailViewportGen = 0n;
 
   // Monotonic layout request guard so slow older ResizeObserver calls never overwrite newer ones.
   let layoutRequestSeq = 0;
   let lastAppliedLayoutSeq = 0;
   let lastResolvedLayout: ComputedLayout | null = null;
 
-  // Monotonic `(sessionInstanceId, revision)` tracking per `(domain, handleId)`.
+  // Lossless BigInt monotonic `(sessionInstanceId, instanceId, revision)` tracking per `(domain, handleId)`.
   const cursors = new Map<string, CursorState>();
   const recoveringRowKeys = new Set<string>();
 
-  // Full-viewport ref-counted thumbnail registry (P1-7: coalesced SetViewport + eviction recovery).
+  // Full-viewport ref-counted thumbnail registry.
   const visibleThumbnailRegistry = new Map<
     string,
     { item: DesktopThumbnailRequestItem; refCount: number }
@@ -589,7 +706,6 @@ export function createElectronTroveHostClient(
     nodeId: null,
     readOnlyCeiling: false,
     portableManagementAttached: false,
-    saveAsLedgerRestoreFailed: false,
     lastError: null,
   });
   const mediaStreamUrlsAdapter = createMemoryStoreAdapter<
@@ -602,21 +718,15 @@ export function createElectronTroveHostClient(
   const mediaStageAdapters = new Map<string, WritableStoreAdapter<MediaStageSnapshot>>();
   const inspectorAdapters = new Map<string, WritableStoreAdapter<InspectorSnapshot>>();
 
-  // Active pane session lifecycle coordination (prevents open/dispatch races, library-switch
-  // leaks, second-window close interruptions, and remove-during-open leaks: P1-1, P1-2, P1-3).
-  const openedViewSessions = new Set<string>();
-  const openedMediaStages = new Set<string>();
-  const openedInspectors = new Set<string>();
-  const desiredViews = new Set<string>();
-  const desiredMediaStages = new Set<string>();
-  const desiredInspectors = new Set<string>();
+  // Coordinator-owned active pane tracking.
+  const openCoordinatorViews = new Set<string>();
+  const openCoordinatorMediaStages = new Set<string>();
+  const openCoordinatorInspectors = new Set<string>();
   const previouslyObservedWorkspaceViews = new Set<string>();
   const previouslyObservedWorkspaceMediaStages = new Set<string>();
   const previouslyObservedWorkspaceInspectors = new Set<string>();
-  const pendingViewOpens = new Map<string, Promise<void>>();
-  const pendingMediaStageOpens = new Map<string, Promise<void>>();
-  const pendingInspectorOpens = new Map<string, Promise<void>>();
   let pendingCoordinatorReconcile: Promise<void> | null = null;
+  let coordinatorReconcileQueued = false;
 
   function getOrCreateViewAdapter(sessionId: string): WritableStoreAdapter<ViewSessionSnapshot> {
     let adapter = viewAdapters.get(sessionId);
@@ -784,344 +894,198 @@ export function createElectronTroveHostClient(
     return ws.active_tab_id || null;
   }
 
-  function findViewPaneSpecInWorkspace(
-    sessionId: string,
-  ): { readonly viewId: string; readonly contextJson: string | null } | null {
-    const ws = workspaceAdapter.getSnapshot();
-    for (const tab of Object.values(ws.tabs)) {
-      const panes = collectPanesFromTree(tab.root);
-      for (const pane of panes) {
-        if (pane.kind.kind === "view" && pane.kind.session_id === sessionId) {
-          const ctx = pane.kind.context;
-          const hasRestoreFields =
-            ctx.layout != null ||
-            (ctx.column_path && ctx.column_path.length > 0) ||
-            ctx.query_override_json != null ||
-            ctx.selection != null ||
-            ctx.anchor != null;
-          return {
-            viewId: ctx.view_id,
-            contextJson: hasRestoreFields ? JSON.stringify(ctx) : null,
-          };
-        }
-      }
-    }
-    return null;
-  }
-
-  function runTrackedViewOpen(
-    sessionId: string,
-    opener: () => Promise<DesktopSnapshotCursor | null>,
-    rethrow = false,
-  ): Promise<void> {
-    desiredViews.add(sessionId);
-    const openEpoch = connectionEpoch;
-    const op = opener()
-      .then((cursor) => {
-        // P1-3: Close orphaned session immediately if pane was removed, library switched, or disposed!
-        const stillWanted = !disposed && openEpoch === connectionEpoch && desiredViews.has(sessionId);
-        if (!stillWanted) {
-          openedViewSessions.delete(sessionId);
-          cursors.delete(makeCursorKey("view", sessionId));
-          if (!coordinatorAttached) {
-            void bridge.closePaneSession({ domain: "view", paneId: sessionId }).catch(() => {});
-          }
-          return;
-        }
-        openedViewSessions.add(sessionId);
-        if (cursor) applySnapshotCursor(cursor);
-      })
-      .catch((error: unknown) => {
-        if (!disposed && openEpoch === connectionEpoch) {
-          setHostStatusPatch({ lastError: toHostError(error, "OPEN_VIEW_ERROR") });
-        }
-        if (rethrow) throw error;
-      })
-      .finally(() => {
-        if (pendingViewOpens.get(sessionId) === op) pendingViewOpens.delete(sessionId);
-      });
-    pendingViewOpens.set(sessionId, op);
-    return op;
-  }
-
-  function ensureViewSessionOpen(
-    sessionId: string,
-    viewId: string,
-    contextJson: string | null,
-  ): Promise<void> {
-    desiredViews.add(sessionId);
-    if (openedViewSessions.has(sessionId)) return Promise.resolve();
-    const existing = pendingViewOpens.get(sessionId);
-    if (existing) return existing;
-    return runTrackedViewOpen(sessionId, () =>
-      bridge.openPaneSession({ domain: "view", paneId: sessionId, viewId, contextJson }),
-    );
-  }
-
-  function ensureMediaStageSessionOpen(
-    paneId: string,
-    tabId: string | null,
-    activateAudioOnTransition: boolean,
-  ): Promise<void> {
-    desiredMediaStages.add(paneId);
-    if (openedMediaStages.has(paneId)) {
-      return Promise.resolve();
-    }
-    const existing = pendingMediaStageOpens.get(paneId);
-    if (existing) {
-      return existing;
-    }
-    const openEpoch = connectionEpoch;
-    const op = bridge
-      .openPaneSession({
-        domain: "mediaStage",
-        paneId,
-        tabId,
-        activateAudioOnTransition,
-      })
-      .then((cursor) => {
-        // P1-3: Close orphaned session immediately if pane was removed, library switched, or disposed!
-        const stillWanted =
-          !disposed && openEpoch === connectionEpoch && desiredMediaStages.has(paneId);
-        if (!stillWanted) {
-          openedMediaStages.delete(paneId);
-          cursors.delete(makeCursorKey("mediaStage", paneId));
-          updateMediaStreamUrl(paneId, null);
-          void bridge.closePaneSession({ domain: "mediaStage", paneId }).catch(() => {});
-          return;
-        }
-        openedMediaStages.add(paneId);
-        if (cursor) applySnapshotCursor(cursor);
-      })
-      .catch((error: unknown) => {
-        if (!disposed && openEpoch === connectionEpoch) {
-          setHostStatusPatch({ lastError: toHostError(error, "OPEN_MEDIA_STAGE_ERROR") });
-        }
-      })
-      .finally(() => {
-        if (pendingMediaStageOpens.get(paneId) === op) {
-          pendingMediaStageOpens.delete(paneId);
-        }
-      });
-    pendingMediaStageOpens.set(paneId, op);
-    return op;
-  }
-
   function triggerCoordinatorReconcile(): Promise<void> {
-    if (!coordinatorAttached || !connected || disposed || typeof bridge.reconcilePanes !== "function") {
+    if (!connected || disposed) {
       return Promise.resolve();
     }
-    const prev = pendingCoordinatorReconcile ?? Promise.resolve();
+    if (pendingCoordinatorReconcile) {
+      coordinatorReconcileQueued = true;
+      return pendingCoordinatorReconcile;
+    }
     const reconcileEpoch = connectionEpoch;
-    const next = prev
-      .catch(() => {})
-      .then(async () => {
+    const run = (async () => {
+      do {
+        coordinatorReconcileQueued = false;
         if (disposed || !connected || reconcileEpoch !== connectionEpoch) return;
-        await bridge.reconcilePanes!();
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (pendingCoordinatorReconcile === next) {
-          pendingCoordinatorReconcile = null;
+        try {
+          const summary = await bridge.reconcilePanes();
+          if (disposed || !connected || reconcileEpoch !== connectionEpoch) return;
+          for (const pid of summary?.retired_view_panes ?? []) openCoordinatorViews.delete(pid);
+          for (const pid of summary?.retired_media_panes ?? []) openCoordinatorMediaStages.delete(pid);
+          for (const pid of summary?.retired_inspector_panes ?? []) openCoordinatorInspectors.delete(pid);
+          for (const pid of summary?.spawned_view_panes ?? []) openCoordinatorViews.add(pid);
+          for (const pid of summary?.spawned_media_panes ?? []) openCoordinatorMediaStages.add(pid);
+          for (const pid of summary?.spawned_inspector_panes ?? []) openCoordinatorInspectors.add(pid);
+        } catch {
+          return;
         }
-      });
-    pendingCoordinatorReconcile = next;
-    return next;
+      } while (coordinatorReconcileQueued && !disposed && connected && reconcileEpoch === connectionEpoch);
+    })().finally(() => {
+      if (pendingCoordinatorReconcile === run) {
+        pendingCoordinatorReconcile = null;
+      }
+      coordinatorReconcileQueued = false;
+    });
+    pendingCoordinatorReconcile = run;
+    return run;
   }
 
   function reconcileWorkspacePaneSessions(ws: WorkspaceSnapshot): void {
-    // P1-2: NEVER reconcile against an unloaded/initial workspace before real workspace hydrates!
     if (!connected || disposed || ws.closed || !workspaceHydrated) return;
 
-    const nextDesiredViews = new Map<
-      string,
-      { readonly viewId: string; readonly contextJson: string | null }
-    >();
-    const nextDesiredMediaStages = new Map<string, { readonly tabId: string }>();
-    const nextDesiredViewPaneIds = new Set<string>();
+    const nextDesiredViews = new Set<string>();
+    const nextDesiredMediaStages = new Set<string>();
+    const nextDesiredInspectors = new Set<string>();
+    let needsReconcile = false;
 
     for (const tab of Object.values(ws.tabs)) {
       const panes = collectPanesFromTree(tab.root);
       for (const pane of panes) {
         if (pane.kind.kind === "view") {
-          nextDesiredViewPaneIds.add(pane.pane_id);
-          const sessionId = pane.kind.session_id;
-          const viewId = pane.kind.context.view_id;
-          if (sessionId && viewId && !nextDesiredViews.has(sessionId)) {
-            const ctx = pane.kind.context;
-            const hasRestoreFields =
-              ctx.layout != null ||
-              (ctx.column_path && ctx.column_path.length > 0) ||
-              ctx.query_override_json != null ||
-              ctx.selection != null ||
-              ctx.anchor != null;
-            nextDesiredViews.set(sessionId, {
-              viewId,
-              contextJson: hasRestoreFields ? JSON.stringify(ctx) : null,
-            });
+          nextDesiredInspectors.add(pane.pane_id);
+          if (!openCoordinatorInspectors.has(pane.pane_id)) {
+            needsReconcile = true;
+          }
+          if (pane.kind.session_id) {
+            nextDesiredViews.add(pane.kind.session_id);
+            if (!openCoordinatorViews.has(pane.kind.session_id) && !openCoordinatorViews.has(pane.pane_id)) {
+              needsReconcile = true;
+            }
           }
         } else {
-          nextDesiredMediaStages.set(pane.pane_id, { tabId: tab.tab_id });
+          nextDesiredMediaStages.add(pane.pane_id);
+          if (!openCoordinatorMediaStages.has(pane.pane_id)) {
+            needsReconcile = true;
+          }
         }
       }
     }
 
-    // Update authoritative desired sets FIRST so any in-flight openPaneSession sees removals (P1-3)!
-    desiredViews.clear();
-    for (const sid of nextDesiredViews.keys()) desiredViews.add(sid);
-    desiredMediaStages.clear();
-    for (const pid of nextDesiredMediaStages.keys()) desiredMediaStages.add(pid);
-    desiredInspectors.clear();
-    for (const pid of nextDesiredViewPaneIds) desiredInspectors.add(pid);
-
-    // P0-1: When Rust TroveUiCoordinatorHandle owns pane reconciliation, mark present panes
-    // ready, prune removed pane cursors locally, and delegate spawn/retire solely to
-    // `bridge.reconcilePanes()` — NEVER calling standalone `openPaneSession` / `closePaneSession`!
-    if (coordinatorAttached && typeof bridge.reconcilePanes === "function") {
-      for (const sid of nextDesiredViews.keys()) openedViewSessions.add(sid);
-      for (const pid of nextDesiredMediaStages.keys()) openedMediaStages.add(pid);
-      for (const pid of nextDesiredViewPaneIds) openedInspectors.add(pid);
-
-      for (const sessionId of Array.from(previouslyObservedWorkspaceViews)) {
-        if (!nextDesiredViews.has(sessionId)) {
-          openedViewSessions.delete(sessionId);
-          cursors.delete(makeCursorKey("view", sessionId));
-        }
-      }
-      for (const paneId of Array.from(previouslyObservedWorkspaceMediaStages)) {
-        if (!nextDesiredMediaStages.has(paneId)) {
-          openedMediaStages.delete(paneId);
-          cursors.delete(makeCursorKey("mediaStage", paneId));
-          updateMediaStreamUrl(paneId, null);
-        }
-      }
-      for (const paneId of Array.from(previouslyObservedWorkspaceInspectors)) {
-        if (!nextDesiredViewPaneIds.has(paneId)) {
-          openedInspectors.delete(paneId);
-          cursors.delete(makeCursorKey("inspector", paneId));
-        }
-      }
-
-      previouslyObservedWorkspaceViews.clear();
-      for (const sid of nextDesiredViews.keys()) previouslyObservedWorkspaceViews.add(sid);
-      previouslyObservedWorkspaceMediaStages.clear();
-      for (const pid of nextDesiredMediaStages.keys()) previouslyObservedWorkspaceMediaStages.add(pid);
-      previouslyObservedWorkspaceInspectors.clear();
-      for (const pid of nextDesiredViewPaneIds) previouslyObservedWorkspaceInspectors.add(pid);
-
-      void triggerCoordinatorReconcile();
-      return;
-    }
-
-    // Open newly-present view panes idempotently.
-    for (const [sessionId, info] of nextDesiredViews.entries()) {
-      if (!openedViewSessions.has(sessionId) && !pendingViewOpens.has(sessionId)) {
-        void ensureViewSessionOpen(sessionId, info.viewId, info.contextJson);
-      }
-    }
-
-    // Open newly-present media stage panes idempotently.
-    for (const [paneId, info] of nextDesiredMediaStages.entries()) {
-      if (!openedMediaStages.has(paneId) && !pendingMediaStageOpens.has(paneId)) {
-        void ensureMediaStageSessionOpen(paneId, info.tabId, ws.active_audio_pane_id === paneId);
-      }
-    }
-
-    // P1-2: ONLY close panes that genuinely existed in a previously observed live workspace
-    // snapshot of THIS connection and were removed in this newer snapshot (never close another
-    // window's active sessions during initial hydrate!).
     for (const sessionId of Array.from(previouslyObservedWorkspaceViews)) {
-      if (!nextDesiredViews.has(sessionId) && !pendingViewOpens.has(sessionId)) {
-        openedViewSessions.delete(sessionId);
+      if (!nextDesiredViews.has(sessionId)) {
         cursors.delete(makeCursorKey("view", sessionId));
-        void bridge.closePaneSession({ domain: "view", paneId: sessionId }).catch(() => {});
+        openCoordinatorViews.delete(sessionId);
+        needsReconcile = true;
       }
     }
     for (const paneId of Array.from(previouslyObservedWorkspaceMediaStages)) {
-      if (!nextDesiredMediaStages.has(paneId) && !pendingMediaStageOpens.has(paneId)) {
-        openedMediaStages.delete(paneId);
+      if (!nextDesiredMediaStages.has(paneId)) {
         cursors.delete(makeCursorKey("mediaStage", paneId));
         updateMediaStreamUrl(paneId, null);
-        void bridge.closePaneSession({ domain: "mediaStage", paneId }).catch(() => {});
+        openCoordinatorMediaStages.delete(paneId);
+        needsReconcile = true;
       }
     }
     for (const paneId of Array.from(previouslyObservedWorkspaceInspectors)) {
-      if (
-        !nextDesiredViewPaneIds.has(paneId) &&
-        openedInspectors.has(paneId) &&
-        !pendingInspectorOpens.has(paneId)
-      ) {
-        openedInspectors.delete(paneId);
+      if (!nextDesiredInspectors.has(paneId)) {
         cursors.delete(makeCursorKey("inspector", paneId));
-        void bridge.closePaneSession({ domain: "inspector", paneId }).catch(() => {});
+        openCoordinatorInspectors.delete(paneId);
+        needsReconcile = true;
       }
     }
 
     previouslyObservedWorkspaceViews.clear();
-    for (const sid of nextDesiredViews.keys()) previouslyObservedWorkspaceViews.add(sid);
+    for (const sid of nextDesiredViews) previouslyObservedWorkspaceViews.add(sid);
     previouslyObservedWorkspaceMediaStages.clear();
-    for (const pid of nextDesiredMediaStages.keys()) previouslyObservedWorkspaceMediaStages.add(pid);
+    for (const pid of nextDesiredMediaStages) previouslyObservedWorkspaceMediaStages.add(pid);
     previouslyObservedWorkspaceInspectors.clear();
-    for (const pid of nextDesiredViewPaneIds) previouslyObservedWorkspaceInspectors.add(pid);
+    for (const pid of nextDesiredInspectors) previouslyObservedWorkspaceInspectors.add(pid);
+
+    if (needsReconcile) {
+      void triggerCoordinatorReconcile();
+    }
   }
 
   /**
-   * Apply a single snapshot cursor with strict monotonic `(sessionInstanceId, revision)`
-   * ordering and zero reallocation when payload + auxiliary descriptors are unchanged.
+   * Apply a single ordered `UiSnapshotEnvelope` cursor with strict lossless `BigInt`
+   * `(sessionInstanceId, instanceId, revision)` filtering and zero reallocation when unchanged.
    */
   function applySnapshotCursor(cursor: DesktopSnapshotCursor): void {
     if (disposed) return;
 
+    let nextSeq: bigint;
+    let nextRev: bigint;
+    let nextViewRev: bigint;
+    let nextPendingRev: bigint;
+    let nextEventCursor: bigint;
+    let nextGen: bigint;
+    try {
+      nextSeq = parseU64String(cursor.sequence);
+      nextRev = parseU64String(cursor.revision);
+      nextViewRev = parseU64String(cursor.viewRevision);
+      nextPendingRev = parseU64String(cursor.pendingRevision);
+      nextEventCursor = parseU64String(cursor.eventCursor);
+      nextGen = parseU64String(cursor.generation);
+    } catch {
+      return;
+    }
+
     const handleId = cursor.handleId || DEFAULT_HANDLE_ID;
     const key = makeCursorKey(cursor.domain, handleId);
-    const nextInst = cursor.sessionInstanceId ?? 0;
-    const nextRev = cursor.revision ?? 0;
+    const nextSessionInst = cursor.sessionInstanceId ?? 0;
+    const nextInstanceId = cursor.instanceId || "";
     const mediaSig = serializeMediaSig(cursor.mediaStream);
     const thumbSig = serializeThumbSig(cursor.thumbnailUrls);
 
     const prev = cursors.get(key);
     if (prev) {
-      if (nextInst < prev.sessionInstanceId) {
+      if (nextSessionInst < prev.sessionInstanceId) {
         return;
       }
-      if (nextInst === prev.sessionInstanceId && nextRev < prev.revision) {
-        return;
-      }
-      if (
-        nextInst === prev.sessionInstanceId &&
-        nextRev === prev.revision &&
-        cursor.payloadJson === prev.payloadJson &&
-        mediaSig === prev.mediaSig &&
-        thumbSig === prev.thumbSig
-      ) {
-        return;
+      if (nextSessionInst === prev.sessionInstanceId) {
+        if (nextInstanceId && prev.instanceId && nextInstanceId !== prev.instanceId) {
+          return;
+        }
+        if (nextRev < prev.revision) {
+          return;
+        }
+        if (
+          nextRev === prev.revision &&
+          nextSeq === prev.sequence &&
+          nextPendingRev === prev.pendingRevision &&
+          cursor.payloadJson === prev.payloadJson &&
+          mediaSig === prev.mediaSig &&
+          thumbSig === prev.thumbSig
+        ) {
+          return;
+        }
       }
     }
 
-    const payloadChanged = !prev || cursor.payloadJson !== prev.payloadJson || Boolean(cursor.rowPatch);
+    const payloadChanged =
+      !prev || cursor.payloadJson !== prev.payloadJson || Boolean(cursor.rowPatch);
 
     let patchedValue: ViewSessionSnapshot | ActivitySnapshot | null = null;
     if (cursor.rowPatch) {
       if (cursor.domain !== "view" && cursor.domain !== "activity") {
         return;
       }
-      const headerDecoded = parseJsonSafe<ViewSessionSnapshot | ActivitySnapshot>(cursor.payloadJson);
+      const headerDecoded = parseJsonSafe<ViewSessionSnapshot | ActivitySnapshot>(
+        cursor.payloadJson,
+      );
       const currentSnap =
         cursor.domain === "view"
           ? getOrCreateViewAdapter(handleId).getSnapshot()
           : activityAdapter.getSnapshot();
+      let baseRev: bigint | null = null;
+      try {
+        baseRev = parseU64String(cursor.rowPatch.baseRevision);
+      } catch {
+        baseRev = null;
+      }
       const contiguous =
         Boolean(prev) &&
         headerDecoded.ok &&
-        nextInst === prev!.sessionInstanceId &&
-        cursor.rowPatch.baseRevision === prev!.revision &&
-        nextRev === prev!.revision + 1;
+        baseRev !== null &&
+        nextSessionInst === prev!.sessionInstanceId &&
+        nextInstanceId === prev!.instanceId &&
+        baseRev === prev!.revision &&
+        nextRev === prev!.revision + 1n;
       const applied =
         contiguous && headerDecoded.ok
           ? applyDesktopRowPatch(cursor.domain, currentSnap, headerDecoded.value, cursor.rowPatch)
           : null;
       if (!applied) {
-        // Gap or mismatch on a delta patch: do NOT advance cursor; pull authoritative full snapshot!
         if (!recoveringRowKeys.has(key)) {
           recoveringRowKeys.add(key);
           const recoverEpoch = connectionEpoch;
@@ -1143,8 +1107,14 @@ export function createElectronTroveHostClient(
     }
 
     cursors.set(key, {
-      sessionInstanceId: nextInst,
+      sessionInstanceId: nextSessionInst,
+      instanceId: nextInstanceId,
+      sequence: nextSeq,
       revision: nextRev,
+      viewRevision: nextViewRev,
+      pendingRevision: nextPendingRev,
+      eventCursor: nextEventCursor,
+      generation: nextGen,
       payloadJson: patchedValue ? JSON.stringify(patchedValue) : cursor.payloadJson,
       mediaSig,
       thumbSig,
@@ -1172,17 +1142,15 @@ export function createElectronTroveHostClient(
     switch (cursor.domain) {
       case "app": {
         if (decoded.value && typeof decoded.value === "object") {
-          const nextInst = cursor.sessionInstanceId ?? 0;
           if (
-            nextInst > 0 &&
+            nextSessionInst > 0 &&
             lastKnownConnectionInstanceId !== null &&
-            nextInst > lastKnownConnectionInstanceId
+            nextSessionInst > lastKnownConnectionInstanceId
           ) {
-            // P1-1: Another window or reconnect switched libraries on the Main Process host!
             resetConnectionState({ keepConnected: true, preserveAppCursorKey: key });
           }
-          if (nextInst > 0) {
-            lastKnownConnectionInstanceId = nextInst;
+          if (nextSessionInst > 0) {
+            lastKnownConnectionInstanceId = nextSessionInst;
           }
           targetStatus = decoded.value as DesktopTargetStatusWire;
           if (!connected && targetStatus.workspace_id) {
@@ -1244,19 +1212,14 @@ export function createElectronTroveHostClient(
         break;
       }
       case "view": {
-        openedViewSessions.add(handleId);
         getOrCreateViewAdapter(handleId).setSnapshot(decoded.value as ViewSessionSnapshot);
         break;
       }
       case "mediaStage": {
-        openedMediaStages.add(handleId);
         getOrCreateMediaStageAdapter(handleId).setSnapshot(decoded.value as MediaStageSnapshot);
         break;
       }
       case "inspector": {
-        if (handleId !== DEFAULT_HANDLE_ID) {
-          openedInspectors.add(handleId);
-        }
         getOrCreateInspectorAdapter(handleId).setSnapshot(decoded.value as InspectorSnapshot);
         break;
       }
@@ -1267,19 +1230,14 @@ export function createElectronTroveHostClient(
   }
 
   function clearPaneTrackingSets(): void {
-    openedViewSessions.clear();
-    openedMediaStages.clear();
-    openedInspectors.clear();
-    desiredViews.clear();
-    desiredMediaStages.clear();
-    desiredInspectors.clear();
+    openCoordinatorViews.clear();
+    openCoordinatorMediaStages.clear();
+    openCoordinatorInspectors.clear();
     previouslyObservedWorkspaceViews.clear();
     previouslyObservedWorkspaceMediaStages.clear();
     previouslyObservedWorkspaceInspectors.clear();
-    pendingViewOpens.clear();
-    pendingMediaStageOpens.clear();
-    pendingInspectorOpens.clear();
     pendingCoordinatorReconcile = null;
+    coordinatorReconcileQueued = false;
   }
 
   function resetConnectionState(
@@ -1294,17 +1252,20 @@ export function createElectronTroveHostClient(
     thumbEvictionRetries.clear();
     previousLoadedThumbKeys.clear();
 
-    const preservedAppCursor = opts.preserveAppCursorKey ? cursors.get(opts.preserveAppCursorKey) : undefined;
+    const preservedAppCursor = opts.preserveAppCursorKey
+      ? cursors.get(opts.preserveAppCursorKey)
+      : undefined;
     cursors.clear();
     recoveringRowKeys.clear();
-    if (opts.preserveAppCursorKey && preservedAppCursor) cursors.set(opts.preserveAppCursorKey, preservedAppCursor);
+    if (opts.preserveAppCursorKey && preservedAppCursor) {
+      cursors.set(opts.preserveAppCursorKey, preservedAppCursor);
+    }
     clearPaneTrackingSets();
 
     if (!opts.keepConnected) {
       connected = false;
       targetStatus = null;
       portableManagementAttached = false;
-      coordinatorAttached = false;
       portableManagementUnbacked = false;
     }
 
@@ -1334,7 +1295,6 @@ export function createElectronTroveHostClient(
         workspaceId: null,
         nodeId: null,
         portableManagementAttached: false,
-        saveAsLedgerRestoreFailed: false,
       });
       recomputeCapabilities();
     }
@@ -1359,18 +1319,14 @@ export function createElectronTroveHostClient(
     hostPolicy = caps.hostPolicy;
     targetStatus = caps.capabilities;
     portableManagementAttached = Boolean(caps.portableManagementAttached);
-    coordinatorAttached = Boolean(caps.coordinatorAttached);
     portableManagementUnbacked = Boolean(caps.portableManagementUnbacked);
 
-    for (const sid of caps.openPanes?.views ?? []) {
-      openedViewSessions.add(sid);
-    }
-    for (const pid of caps.openPanes?.mediaStages ?? []) {
-      openedMediaStages.add(pid);
-    }
-    for (const pid of caps.openPanes?.inspectors ?? []) {
-      openedInspectors.add(pid);
-    }
+    openCoordinatorViews.clear();
+    openCoordinatorMediaStages.clear();
+    openCoordinatorInspectors.clear();
+    for (const sid of caps.openPanes?.views ?? []) openCoordinatorViews.add(sid);
+    for (const pid of caps.openPanes?.mediaStages ?? []) openCoordinatorMediaStages.add(pid);
+    for (const pid of caps.openPanes?.inspectors ?? []) openCoordinatorInspectors.add(pid);
 
     setHostStatusPatch({
       connected,
@@ -1379,10 +1335,8 @@ export function createElectronTroveHostClient(
       nodeId: caps.connection?.nodeId ?? null,
       readOnlyCeiling: Boolean(caps.hostPolicy?.readOnlyCeiling || caps.connection?.readOnlyCeiling),
       portableManagementAttached,
-      saveAsLedgerRestoreFailed: Boolean(caps.saveAsLedgerRestoreFailed),
     });
     recomputeCapabilities();
-    // P1-2: ONLY reconcile if a live workspace snapshot has ALREADY hydrated!
     if (connected && workspaceHydrated) {
       reconcileWorkspacePaneSessions(workspaceAdapter.getSnapshot());
     }
@@ -1463,8 +1417,6 @@ export function createElectronTroveHostClient(
     if (disposed) {
       throw new Error("ElectronTroveHostClient has been disposed");
     }
-    // P1-1: Completely reset previous library's sessions, cursors, and dynamic pane stores
-    // BEFORE connecting so a new library reusing `vs-N` IDs opens fresh and never shows stale data!
     resetConnectionState({ keepConnected: false });
     setHostStatusPatch({ busy: true, lastError: null });
     try {
@@ -1509,20 +1461,22 @@ export function createElectronTroveHostClient(
     }
   }
 
+  /**
+   * Pure dispatch: returns `void` after Rust returns `DesktopDispatchDecision`.
+   * NEVER writes back snapshots from dispatch; UI renders exclusively from
+   * ordered `onSnapshotBatch` streams!
+   */
   async function dispatchDomain(
     domain: DesktopUiDomain,
     intent: unknown,
     handleId?: string,
   ): Promise<void> {
     if (disposed) return;
-    const cursor = await bridge.dispatch({
+    await bridge.dispatch({
       domain,
       ...(handleId !== undefined ? { handleId } : {}),
       intent,
     });
-    if (cursor && !disposed) {
-      applySnapshotCursor(cursor);
-    }
   }
 
   async function computeWorkspaceLayout(
@@ -1531,25 +1485,21 @@ export function createElectronTroveHostClient(
   ): Promise<ComputedLayout> {
     const seq = ++layoutRequestSeq;
     if (disposed) {
-      return (
-        lastResolvedLayout ??
-        buildFallbackComputedLayout(workspaceAdapter.getSnapshot(), bounds, chrome)
-      );
+      return lastResolvedLayout ?? createEmptyLayout(bounds);
     }
     if (!connected) {
-      const fallback = buildFallbackComputedLayout(workspaceAdapter.getSnapshot(), bounds, chrome);
+      const empty = createEmptyLayout(bounds);
       if (seq >= lastAppliedLayoutSeq) {
         lastAppliedLayoutSeq = seq;
-        lastResolvedLayout = fallback;
+        lastResolvedLayout = empty;
       }
-      return fallback;
+      return empty;
     }
 
     const resolved = await bridge.computeWorkspaceLayout({
       bounds,
       ...(chrome !== undefined ? { chrome } : {}),
     });
-    // Race cancellation: ignore stale older layout resolutions if a newer request already settled!
     if (disposed || seq < lastAppliedLayoutSeq || seq < layoutRequestSeq) {
       return lastResolvedLayout ?? resolved;
     }
@@ -1560,107 +1510,60 @@ export function createElectronTroveHostClient(
 
   async function openView(
     sessionId: string,
-    viewId: string,
-    context?: ViewOpenContext,
+    _viewId: string,
+    _context?: ViewOpenContext,
   ): Promise<void> {
+    if (disposed || !connected) return;
+    await triggerCoordinatorReconcile();
     if (disposed) return;
-    if (coordinatorAttached) {
-      desiredViews.add(sessionId);
-      openedViewSessions.add(sessionId);
-      await triggerCoordinatorReconcile();
-      if (disposed) return;
-      const cursor = await bridge.getSnapshot("view", sessionId).catch(() => null);
-      if (cursor && !disposed) {
-        applySnapshotCursor(cursor);
-      }
-      return;
+    const cursor = await bridge.getSnapshot("view", sessionId).catch(() => null);
+    if (cursor && !disposed) {
+      applySnapshotCursor(cursor);
     }
-    await runTrackedViewOpen(
-      sessionId,
-      () =>
-        bridge.openPaneSession({
-          domain: "view",
-          paneId: sessionId,
-          viewId,
-          contextJson: context !== undefined ? JSON.stringify(context) : null,
-        }),
-      true,
-    );
   }
 
   async function openBatchView(
     sessionId: string,
     batchContext: BatchViewOpenContext,
   ): Promise<void> {
-    if (disposed) return;
-    await runTrackedViewOpen(
-      sessionId,
-      () => bridge.openBatchView({ paneId: sessionId, batchContext }),
-      true,
-    );
+    if (disposed || !connected) return;
+    if (pendingCoordinatorReconcile) {
+      await pendingCoordinatorReconcile;
+    }
+    if (disposed || !connected) return;
+    await bridge.openBatchView({ paneId: sessionId, batchContext });
   }
 
   async function dispatchView(sessionId: string, intent: ViewIntent): Promise<void> {
-    if (disposed) return;
-    if (coordinatorAttached) {
-      if (pendingCoordinatorReconcile) {
-        await pendingCoordinatorReconcile;
-      }
-      if (disposed || !connected) return;
-      openedViewSessions.add(sessionId);
-      await dispatchDomain("view", intent, sessionId);
-      return;
+    if (disposed || !connected) return;
+    if (pendingCoordinatorReconcile) {
+      await pendingCoordinatorReconcile;
     }
-    let inflight = pendingViewOpens.get(sessionId);
-    if (!inflight && !openedViewSessions.has(sessionId) && connected) {
-      const wsPane = findViewPaneSpecInWorkspace(sessionId);
-      if (wsPane) {
-        inflight = ensureViewSessionOpen(sessionId, wsPane.viewId, wsPane.contextJson);
-      }
-    }
-    if (inflight) {
-      await inflight;
-    }
-    if (disposed || !openedViewSessions.has(sessionId)) return;
+    if (disposed || !connected) return;
     await dispatchDomain("view", intent, sessionId);
   }
 
   async function setViewportAnchor(sessionId: string, anchor: ViewportAnchorState): Promise<void> {
-    if (disposed) return;
-    if (coordinatorAttached) {
-      if (pendingCoordinatorReconcile) {
-        await pendingCoordinatorReconcile;
-      }
-      if (disposed || !connected) return;
-      openedViewSessions.add(sessionId);
-    } else {
-      const inflight = pendingViewOpens.get(sessionId);
-      if (inflight) {
-        await inflight;
-      }
-      if (disposed || !openedViewSessions.has(sessionId)) return;
+    if (disposed || !connected) return;
+    if (pendingCoordinatorReconcile) {
+      await pendingCoordinatorReconcile;
     }
-    const cursor = await bridge.setViewportAnchor({
+    if (disposed || !connected) return;
+    await bridge.setViewportAnchor({
       paneId: sessionId,
       firstVisibleRowId: anchor.first_visible_row_id,
       visibleRowIds: anchor.visible_row_ids ?? [anchor.first_visible_row_id],
       pixelOffset: anchor.pixel_offset,
     });
-    if (cursor && !disposed) {
-      applySnapshotCursor(cursor);
-    }
   }
 
   async function reloadViewDefinition(sessionId: string, viewId: string): Promise<void> {
-    if (disposed) return;
-    const inflight = pendingViewOpens.get(sessionId);
-    if (inflight) {
-      await inflight;
+    if (disposed || !connected) return;
+    if (pendingCoordinatorReconcile) {
+      await pendingCoordinatorReconcile;
     }
-    const cursor = await bridge.reloadViewDefinition({ paneId: sessionId, viewId });
-    if (cursor && !disposed) {
-      applySnapshotCursor(cursor);
-    }
+    if (disposed || !connected) return;
+    await bridge.reloadViewDefinition({ paneId: sessionId, viewId });
   }
 
   async function dispatchViewRowAction(
@@ -1670,11 +1573,11 @@ export function createElectronTroveHostClient(
     payloadJson?: string,
     target?: RowActionTarget,
   ): Promise<void> {
-    if (disposed) return;
-    const inflight = pendingViewOpens.get(sessionId);
-    if (inflight) {
-      await inflight;
+    if (disposed || !connected) return;
+    if (pendingCoordinatorReconcile) {
+      await pendingCoordinatorReconcile;
     }
+    if (disposed || !connected) return;
     const presentedTarget: DesktopUiRowActionTarget | undefined = (() => {
       if (target) {
         return {
@@ -1696,7 +1599,7 @@ export function createElectronTroveHostClient(
         bindingJson: row.binding ? JSON.stringify(row.binding) : null,
       };
     })();
-    const cursor = await bridge.dispatchViewRowAction({
+    await bridge.dispatchViewRowAction({
       paneId: sessionId,
       rowId,
       actionKey,
@@ -1704,22 +1607,14 @@ export function createElectronTroveHostClient(
       ...(payloadJson !== undefined ? { payloadJson } : {}),
       ...(presentedTarget !== undefined ? { target: presentedTarget } : {}),
     });
-    if (cursor && !disposed) {
-      applySnapshotCursor(cursor);
-    }
   }
 
   async function dispatchInspector(paneId: string, intent: InspectorIntent): Promise<void> {
-    if (disposed) return;
-    if (coordinatorAttached && pendingCoordinatorReconcile) {
+    if (disposed || !connected) return;
+    if (pendingCoordinatorReconcile) {
       await pendingCoordinatorReconcile;
     }
-    const inflight = pendingInspectorOpens.get(paneId);
-    if (inflight) {
-      await inflight;
-    }
-    if (disposed) return;
-    openedInspectors.add(paneId);
+    if (disposed || !connected) return;
     await dispatchDomain("inspector", intent, paneId);
   }
 
@@ -1727,10 +1622,6 @@ export function createElectronTroveHostClient(
     await dispatchDomain("actionCenter", intent);
   }
 
-  /**
-   * Sink 3: Delegate authoritative Work rating OCC lookup directly to Rust
-   * `TroveUiCoordinatorHandle.resolve_work_rating_context_json` via Main Process IPC.
-   */
   async function lookupWorkRatingContext(workId: string): Promise<WorkRatingContext | null> {
     if (!connected || disposed) return null;
     const remote = await bridge.lookupWorkRatingContext({ workId });
@@ -1749,12 +1640,8 @@ export function createElectronTroveHostClient(
     viewPaneId: string,
     target: MediaOpenTarget,
   ): Promise<string | null> {
-    if (!connected || disposed || typeof bridge.openMediaFromView !== "function") return null;
-    const mediaPaneId = await bridge.openMediaFromView({ tabId, viewPaneId, target });
-    if (mediaPaneId && !disposed) {
-      openedMediaStages.add(mediaPaneId);
-    }
-    return mediaPaneId;
+    if (!connected || disposed) return null;
+    return bridge.openMediaFromView({ tabId, viewPaneId, target });
   }
 
   async function reportPaneThumbnailRange(
@@ -1765,14 +1652,7 @@ export function createElectronTroveHostClient(
     derivationKind: ThumbnailDerivationKind = "image_preview",
     pixelTier: ThumbnailPixelTier = "small",
   ): Promise<void> {
-    if (
-      !coordinatorAttached ||
-      !connected ||
-      disposed ||
-      typeof bridge.reportPaneThumbnailRange !== "function"
-    ) {
-      return;
-    }
+    if (!connected || disposed) return;
     await bridge.reportPaneThumbnailRange({
       paneId,
       visibleStart,
@@ -1786,9 +1666,7 @@ export function createElectronTroveHostClient(
   async function loadListColumnPreferences(
     viewKey: string,
   ): Promise<ListColumnPreferences | null> {
-    if (!connected || disposed || typeof bridge.loadListColumnPreferences !== "function") {
-      return null;
-    }
+    if (!connected || disposed) return null;
     return bridge.loadListColumnPreferences({ viewKey });
   }
 
@@ -1796,37 +1674,16 @@ export function createElectronTroveHostClient(
     viewKey: string,
     prefs: ListColumnPreferences,
   ): Promise<void> {
-    if (!connected || disposed || typeof bridge.saveListColumnPreferences !== "function") return;
+    if (!connected || disposed) return;
     await bridge.saveListColumnPreferences({ viewKey, prefs });
   }
 
   async function dispatchMediaStage(paneId: string, intent: MediaStageIntent): Promise<void> {
-    if (disposed) return;
-    if (coordinatorAttached) {
-      if (pendingCoordinatorReconcile) {
-        await pendingCoordinatorReconcile;
-      }
-      if (disposed || !connected) return;
-      openedMediaStages.add(paneId);
-      await dispatchDomain("mediaStage", intent, paneId);
-      return;
+    if (disposed || !connected) return;
+    if (pendingCoordinatorReconcile) {
+      await pendingCoordinatorReconcile;
     }
-    let inflight = pendingMediaStageOpens.get(paneId);
-    if (!inflight && !openedMediaStages.has(paneId) && connected) {
-      const tabId = findTabIdForPane(paneId);
-      if (tabId) {
-        const ws = workspaceAdapter.getSnapshot();
-        inflight = ensureMediaStageSessionOpen(
-          paneId,
-          tabId,
-          ws.active_audio_pane_id === paneId,
-        );
-      }
-    }
-    if (inflight) {
-      await inflight;
-    }
-    if (disposed) return;
+    if (disposed || !connected) return;
     await dispatchDomain("mediaStage", intent, paneId);
   }
 
@@ -1836,30 +1693,22 @@ export function createElectronTroveHostClient(
     rowId: string,
     memberIndex?: number | null,
   ): Promise<void> {
-    if (disposed) return;
-    const inflightView = pendingViewOpens.get(sessionId);
-    if (inflightView) {
-      await inflightView;
+    if (disposed || !connected) return;
+    if (pendingCoordinatorReconcile) {
+      await pendingCoordinatorReconcile;
     }
-    const inflightStage = pendingMediaStageOpens.get(paneId);
-    if (inflightStage) {
-      await inflightStage;
-    }
-    const cursor = await bridge.openMediaSequenceFromView({
+    if (disposed || !connected) return;
+    await bridge.openMediaSequenceFromView({
       paneId,
       viewPaneId: sessionId,
       anchorRowId: rowId,
       anchorMemberIndex: memberIndex ?? null,
       tabId: findTabIdForPane(paneId),
     });
-    if (cursor && !disposed) {
-      openedMediaStages.add(paneId);
-      applySnapshotCursor(cursor);
-    }
   }
 
   async function openViewEditor(existingViewId?: string | null): Promise<void> {
-    if (disposed) return;
+    if (disposed || !connected) return;
     const cursor = await bridge.openViewEditor({
       existingViewId: existingViewId ?? null,
     });
@@ -1873,11 +1722,8 @@ export function createElectronTroveHostClient(
   }
 
   async function reconcilePendingSaveAs(): Promise<void> {
-    if (disposed) return;
-    const cursor = await bridge.reconcilePendingSaveAs();
-    if (cursor && !disposed) {
-      applySnapshotCursor(cursor);
-    }
+    if (disposed || !connected) return;
+    await bridge.reconcilePendingSaveAs();
   }
 
   async function closeViewEditor(): Promise<void> {
@@ -1907,16 +1753,13 @@ export function createElectronTroveHostClient(
     prefetch: readonly DesktopThumbnailRequestItem[] = [],
   ): Promise<void> {
     if (disposed || !connected) return;
-    thumbnailViewportGen += 1;
-    const cursor = await bridge.requestThumbnail({
+    thumbnailViewportGen += 1n;
+    await bridge.requestThumbnail({
       viewportId,
-      generation: thumbnailViewportGen,
+      generation: formatU64String(thumbnailViewportGen),
       visible,
       prefetch,
     });
-    if (cursor && !disposed) {
-      applySnapshotCursor(cursor);
-    }
   }
 
   function getMediaStreamDescriptor(paneId: string): DesktopMediaStreamDescriptor | null {

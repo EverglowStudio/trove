@@ -39,6 +39,7 @@ struct RenderedViewSection: Equatable, Sendable {
 
 final class ViewPaneToolbar: UIView {
     var onSwitchLayout: ((ViewLayout) -> Void)?
+    var onOpenGalleryZoom: ((UIButton) -> Void)?
     var collapsed = false {
         didSet { if collapsed != oldValue { invalidateRows() } }
     }
@@ -46,6 +47,7 @@ final class ViewPaneToolbar: UIView {
     let titleLabel = UILabel()
     let layoutSegmented = UISegmentedControl(items: ["List", "Gallery", "Column"])
     let layoutCompactButton = UIButton(type: .system)
+    let galleryZoomButton = UIButton(type: .system)
     let searchToggleButton = UIButton(type: .system)
     let searchActivePillButton = UIButton(type: .system)
     let searchField = UITextField()
@@ -62,7 +64,7 @@ final class ViewPaneToolbar: UIView {
     private let searchCapsuleBackground = UIView()
     private let bottomHairline = UIView()
     private lazy var measuredHeight = heightAnchor.constraint(equalToConstant: Self.rowHeight)
-    static let rowHeight: CGFloat = 42
+    static let rowHeight: CGFloat = 40
 
     override var intrinsicContentSize: CGSize {
         CGSize(width: UIView.noIntrinsicMetric, height: measuredHeight.constant)
@@ -107,6 +109,13 @@ final class ViewPaneToolbar: UIView {
             UIAction(title: "Gallery", image: UIImage(systemName: "square.grid.2x2")) { [weak self] _ in self?.onSwitchLayout?(.gallery) },
             UIAction(title: "Column", image: UIImage(systemName: "rectangle.split.3x1")) { [weak self] _ in self?.onSwitchLayout?(.column) },
         ])
+
+        galleryZoomButton.setImage(UIImage(systemName: "plus.magnifyingglass", withConfiguration: toolbarSymbol), for: .normal)
+        galleryZoomButton.tintColor = .secondaryLabel
+        galleryZoomButton.accessibilityLabel = "Gallery Size"
+        galleryZoomButton.accessibilityIdentifier = "trove.view.gallery-zoom-button"
+        galleryZoomButton.isHidden = true
+        galleryZoomButton.addTarget(self, action: #selector(handleGalleryZoomButtonTapped), for: .touchUpInside)
 
         searchToggleButton.setImage(UIImage(systemName: "magnifyingglass", withConfiguration: toolbarSymbol), for: .normal)
         searchToggleButton.tintColor = .secondaryLabel
@@ -196,15 +205,19 @@ final class ViewPaneToolbar: UIView {
         inspectorToggleButton.accessibilityLabel = "Toggle Inspector"
         inspectorToggleButton.accessibilityIdentifier = "trove.view.inspector-toggle"
 
-        for button in [layoutCompactButton, searchToggleButton, searchExitButton, rerandomizeButton,
+        for button in [layoutCompactButton, galleryZoomButton, searchToggleButton, searchExitButton, rerandomizeButton,
                        editViewButton, saveAsButton, inspectorToggleButton] {
             button.toolTip = button.accessibilityLabel
         }
-        for control in [titleLabel, layoutSegmented, layoutCompactButton, searchToggleButton,
+        for control in [titleLabel, layoutSegmented, layoutCompactButton, galleryZoomButton, searchToggleButton,
                         searchActivePillButton, searchField, searchExitButton, rerandomizeButton,
                         refreshPillButton, editViewButton, saveAsButton, connectionBadgeButton, inspectorToggleButton] {
             addSubview(control)
         }
+    }
+
+    @objc private func handleGalleryZoomButtonTapped() {
+        onOpenGalleryZoom?(galleryZoomButton)
     }
 
     @objc private func handleSearchFieldFocusChanged() {
@@ -264,6 +277,7 @@ final class ViewPaneToolbar: UIView {
         titleTip.defaultToolTip = snapshot.title
         editViewButton.isHidden = !snapshot.capabilities.canEditView
         rerandomizeButton.isHidden = !snapshot.capabilities.canRerandomize
+        galleryZoomButton.isHidden = snapshot.layout != .gallery
         switch snapshot.layout {
         case .list: layoutSegmented.selectedSegmentIndex = 0
         case .gallery: layoutSegmented.selectedSegmentIndex = 1
@@ -366,7 +380,7 @@ final class ViewPaneToolbar: UIView {
         let verticalInset: CGFloat = (Self.rowHeight - controlHeight) / 2
         let titleMinimum = min(max(120, ceil(titleLabel.intrinsicContentSize.width)), available * 0.4)
         let badgeWidth = min(available, max(44, ceil(connectionBadgeButton.intrinsicContentSize.width) + 8))
-        let actions = [rerandomizeButton, refreshPillButton, editViewButton, saveAsButton, inspectorToggleButton]
+        let actions = [galleryZoomButton, rerandomizeButton, refreshPillButton, editViewButton, saveAsButton, inspectorToggleButton]
             .filter { !$0.isHidden }
         let actionWidths = actions.map { $0 === refreshPillButton ? max(button, ceil($0.intrinsicContentSize.width) + 8) : button }
         let actionsWidth = actionWidths.reduce(0, +) + CGFloat(actions.count) * gap
@@ -449,11 +463,12 @@ final class ViewPaneToolbar: UIView {
 
 /// Pure UIKit View Pane supporting Compact List, Gallery, and Column layouts, IME-safe inline `⌘F` search,
 /// sticky wide list column headers (sort / drag-resize / drag-reorder), narrow auto-collapse, bounded
-/// `TroveUiThumbnails` viewport sync, and an embedded pane-local `InspectorViewController`.
+/// coordinator thumbnail viewport sync, and an embedded pane-local `InspectorViewController`.
 @MainActor
 final class ViewPaneViewController: UIViewController {
-    static let compactListRowHeight: CGFloat = 34.0
-    static let stickyHeaderHeight: CGFloat = 28.0
+    static let compactListRowHeight: CGFloat = 36.0
+    static let stickyHeaderHeight: CGFloat = 24.0
+    static let quickFilterBarHeight: CGFloat = 26.0
     static let searchDebounceNanoseconds: UInt64 = 250_000_000
 
     let host: UiHostController
@@ -492,6 +507,13 @@ final class ViewPaneViewController: UIViewController {
     private(set) var lastGalleryAnchorRowId: String?
     private var lastThumbnailIndices: [Int]?
     private(set) var thumbnailViewportGeneration: UInt64 = 0
+
+    // Quick filter chips (populated & applied via Rust `presentation_*` projections)
+    private(set) var availableQuickFilterChips: [QuickFilterChip] = []
+    private(set) var activeQuickFilterIds: [String] = []
+    private(set) var lastAppliedQuickFilterSpec: ViewSpec?
+    private var quickFilterSourceKind: ViewSourceKind?
+    private var baseQuickFilterSpec: ViewSpec?
 
     let inspectorController: InspectorViewController
 
@@ -538,6 +560,15 @@ final class ViewPaneViewController: UIViewController {
 
     private let toolbarView = ViewPaneToolbar()
 
+    // Sleek horizontal Quick Filter chip strip (Rust `presentationQuickFilterChipsJson` + Save-As)
+    private let quickFilterBar = UIView()
+    private let quickFilterScrollView = UIScrollView()
+    private let quickFilterStack = UIStackView()
+    private let quickFilterClearButton = UIButton(type: .system)
+    private let quickFilterSaveAsButton = UIButton(type: .system)
+    private var quickFilterBarHeightConstraint: NSLayoutConstraint!
+    private var quickFilterChipButtons: [String: UIButton] = [:]
+
     // Banners stack (collapses to 0pt when both phase banner & conflict banner are hidden)
     private let bannersStackView = UIStackView()
     // Phase banner (IndexPreparing / IndexCatchingUp / Empty / Error / Disconnected / PermissionDenied)
@@ -573,6 +604,7 @@ final class ViewPaneViewController: UIViewController {
     private var listActionWidth: Double = 0
     private var fittedListWidth: Double = 0
     private var listColumnWidths: [Double] = []
+    private var fittedTitleFieldKeys: Set<String> = []
     private var listTapStart: (rowId: String, count: Int)?
     private var lastListClickRowId: String?
     private var rowMenuGeneration: UInt64 = 0
@@ -581,10 +613,11 @@ final class ViewPaneViewController: UIViewController {
     private var stickyHeaderHeightConstraint: NSLayoutConstraint!
     private var listCollectionView: UICollectionView!
 
-    // 2) Gallery Mode
+    // 2) Gallery Mode (top galleryZoomBar collapsed into toolbar popover to reclaim viewport height)
     private let galleryContainer = UIView()
     private let galleryZoomBar = UIView()
     private let galleryZoomSlider = UISlider()
+    private(set) var activeGalleryZoomPopover: GalleryZoomPopoverViewController?
     private var galleryCollectionView: UICollectionView!
 
     // 3) Column Mode
@@ -658,6 +691,7 @@ final class ViewPaneViewController: UIViewController {
         }
 
         buildToolbar()
+        buildQuickFilterBar()
         buildPhaseBanner()
         buildBodyAndInspector()
         buildListMode()
@@ -687,7 +721,7 @@ final class ViewPaneViewController: UIViewController {
         openSession()
     }
 
-    private func openContextJson() throws -> String? {
+    private func openContextJson() async throws -> String? {
         guard let ctx = initialContext else { return nil }
         return try UiJson.encode(ViewOpenContextPayload(
             layout: ctx.layout,
@@ -696,7 +730,7 @@ final class ViewPaneViewController: UIViewController {
             selection: ctx.selection,
             anchor: ctx.anchor,
             searchQuery: ctx.searchQuery,
-            listColumnPrefs: host.loadListColumnPreferences(forViewId: viewId)
+            listColumnPrefs: await host.loadListColumnPreferences(forViewId: viewId)
         ))
     }
 
@@ -707,14 +741,12 @@ final class ViewPaneViewController: UIViewController {
             guard let self else { return }
             defer { self.firstPageTask = nil }
             do {
-                if self.currentSnapshot == nil {
-                    if let batch = self.initialContext?.batchContext {
-                        try await self.host.openBatchViewSession(sessionId: self.sessionId, context: batch)
-                    } else {
-                        try await self.host.ensureViewSession(
-                            sessionId: self.sessionId, viewId: self.viewId, contextJson: self.openContextJson()
-                        )
-                    }
+                if let batch = self.initialContext?.batchContext, self.currentSnapshot?.batchContext == nil {
+                    try await self.host.openBatchViewSession(sessionId: self.sessionId, context: batch)
+                } else if self.currentSnapshot == nil || self.currentSnapshot?.phase == .idle {
+                    try await self.host.ensureViewSession(
+                        sessionId: self.sessionId, viewId: self.viewId, contextJson: try await self.openContextJson()
+                    )
                 }
             } catch {
                 if self.currentSnapshot == nil {
@@ -811,8 +843,11 @@ final class ViewPaneViewController: UIViewController {
         checkLaunchViewport()
         updateInspectorVisibility()
 
-        if !isApplyingSnapshot, currentSnapshot?.layout == .gallery {
-            syncGalleryThumbnailViewport()
+        if !isApplyingSnapshot,
+           let layout = currentSnapshot?.layout,
+           layout == .gallery || layout == .list
+        {
+            syncThumbnailViewport()
         }
     }
 
@@ -966,7 +1001,138 @@ final class ViewPaneViewController: UIViewController {
     var activeSearchPillButton: UIButton { toolbarView.searchActivePillButton }
     var toolbarRerandomizeButton: UIButton { toolbarView.rerandomizeButton }
     var toolbarSaveAsButton: UIButton { toolbarView.saveAsButton }
+    var toolbarGalleryZoomButton: UIButton { toolbarView.galleryZoomButton }
+    var galleryZoomControlSlider: UISlider { galleryZoomSlider }
+    var isGalleryTopZoomBarCollapsed: Bool { galleryZoomBar.isHidden && galleryZoomBar.superview == nil }
+    var isInspectorVisible: Bool { !inspectorContainer.isHidden }
+    var isQuickFilterBarVisible: Bool { !quickFilterBar.isHidden }
+    var quickFilterSaveButton: UIButton { quickFilterSaveAsButton }
     var connectionStatusBadgeLabel: LibraryConnectionButton { toolbarView.connectionBadgeButton }
+
+    func toggleInspectorVisibility() {
+        inspectorVisibilityOverride = inspectorContainer.isHidden
+        updateInspectorVisibility()
+    }
+
+    /// Presents the compact Gallery size popover (S/M/L presets + continuous zoom slider).
+    @discardableResult
+    func presentGalleryZoomPopover(sourceView: UIView? = nil) -> GalleryZoomPopoverViewController {
+        let popover = GalleryZoomPopoverViewController(
+            zoomSlider: galleryZoomSlider,
+            currentWidth: galleryTileWidth,
+            onSelectPreset: { [weak self] width in
+                self?.setGalleryTileWidth(width)
+            }
+        )
+        activeGalleryZoomPopover = popover
+        if view.window != nil && presentedViewController == nil {
+            popover.modalPresentationStyle = .popover
+            if let pc = popover.popoverPresentationController {
+                pc.sourceView = sourceView ?? toolbarView.galleryZoomButton
+                pc.sourceRect = (sourceView ?? toolbarView.galleryZoomButton).bounds
+                pc.permittedArrowDirections = [.up, .down]
+            }
+            present(popover, animated: true)
+        }
+        return popover
+    }
+
+    /// Toggles one quick filter chip ID and re-queries the view using Rust `presentationApplyQuickFiltersJson`.
+    @discardableResult
+    func toggleQuickFilter(chipId: String) async -> ViewSpec? {
+        if let idx = activeQuickFilterIds.firstIndex(of: chipId) {
+            activeQuickFilterIds.remove(at: idx)
+        } else {
+            activeQuickFilterIds.append(chipId)
+        }
+        return await applyActiveQuickFilters()
+    }
+
+    /// Clears all active temporary quick filters and restores the base view query.
+    @discardableResult
+    func clearQuickFilters() async -> ViewSpec? {
+        guard !activeQuickFilterIds.isEmpty else { return lastAppliedQuickFilterSpec }
+        activeQuickFilterIds.removeAll()
+        return await applyActiveQuickFilters()
+    }
+
+    /// Builds a mount-stripped filtered `ViewSpec` via Rust `presentationApplyQuickFiltersJson`
+    /// and saves it as a new view through `TroveUiViewEditor` / `DualClassCommandJournal` Save-As CAS.
+    @discardableResult
+    func triggerSaveFilteredViewAs(newName: String? = nil) async -> ViewRecord? {
+        guard !activeQuickFilterIds.isEmpty else {
+            return await triggerSaveAs(newName: newName)
+        }
+        let isReadOnly = (currentSnapshot?.readOnlyCeiling ?? false) || (currentTargetStatus?.readOnlyCeiling ?? false) || host.isReadOnlyEnforced
+        guard !isReadOnly else { return nil }
+        let base = resolvedBaseViewSpecForQuickFilters()
+        let activeLabels = activeQuickFilterIds.compactMap { id in
+            availableQuickFilterChips.first(where: { $0.id == id })?.label
+        }
+        let suggestedTitle = newName ?? "\(base.name) (\(activeLabels.joined(separator: ", ")))"
+        guard let saveAsSpec = host.applyQuickFilters(
+            baseSpec: base,
+            activeChipIds: activeQuickFilterIds,
+            saveAsTitle: suggestedTitle
+        ) else {
+            return nil
+        }
+        lastAppliedQuickFilterSpec = saveAsSpec
+        return await host.saveFilteredViewAs(
+            sourceViewId: currentSnapshot?.viewId ?? viewId,
+            filteredSpec: saveAsSpec,
+            newName: saveAsSpec.name,
+            preferredLayout: currentSnapshot?.layout
+        )
+    }
+
+    private func resolvedBaseViewSpecForQuickFilters() -> ViewSpec {
+        if let baseQuickFilterSpec {
+            return baseQuickFilterSpec
+        }
+        let snap = currentSnapshot
+        let resolved = host.resolveBaseViewSpec(
+            viewId: snap?.viewId ?? viewId,
+            sourceKind: snap?.sourceKind ?? .works,
+            title: snap?.title ?? "View",
+            layout: snap?.layout ?? .list
+        )
+        baseQuickFilterSpec = resolved
+        return resolved
+    }
+
+    @discardableResult
+    private func applyActiveQuickFilters() async -> ViewSpec? {
+        refreshQuickFilterChipStates()
+        let base = resolvedBaseViewSpecForQuickFilters()
+        guard let filteredSpec = host.applyQuickFilters(
+            baseSpec: base,
+            activeChipIds: activeQuickFilterIds,
+            saveAsTitle: nil
+        ) else {
+            return nil
+        }
+        lastAppliedQuickFilterSpec = filteredSpec
+        _ = await host.dispatchView(
+            sessionId: sessionId,
+            .changeQuery(spec: filteredSpec, queryOverride: activeQuickFilterIds.isEmpty ? nil : filteredSpec.query)
+        )
+        return filteredSpec
+    }
+
+    /// Freezes a specific List or Gallery row target in Rust and dispatches a 1-click rating or clear.
+    @discardableResult
+    func performInlineRowRating(row: ViewRow, stars: UInt8) async -> Bool {
+        let targetStars: UInt8? = (stars == 0) ? nil : stars
+        let activeFilterMayExclude = !activeQuickFilterIds.isEmpty || (currentSnapshot?.search.isActive == true)
+        return await host.rateFrozenViewRow(
+            sessionId: sessionId,
+            row: row,
+            stars: targetStars,
+            toggleClearOnSameStar: true,
+            activeFilterMayExclude: activeFilterMayExclude
+        )
+    }
     var stickyListHeader: StickyListHeaderView { stickyHeaderView }
     var visiblePhaseBannerText: String? { phaseBannerView.isHidden ? nil : phaseBannerLabel.text }
     var isViewConflictBannerVisible: Bool { !conflictBannerView.isHidden }
@@ -1163,6 +1329,9 @@ final class ViewPaneViewController: UIViewController {
         view.addSubview(toolbarView)
 
         toolbarView.onSwitchLayout = { [weak self] layout in self?.switchLayout(layout) }
+        toolbarView.onOpenGalleryZoom = { [weak self] anchor in
+            _ = self?.presentGalleryZoomPopover(sourceView: anchor)
+        }
         toolbarView.connectionBadgeButton.onOpen = { [weak self] in self?.host.onOpenTargetConfiguration?() }
         toolbarView.searchToggleButton.addTarget(self, action: #selector(handleSearchToggleTapped), for: .touchUpInside)
         toolbarView.searchActivePillButton.addTarget(self, action: #selector(handleSearchToggleTapped), for: .touchUpInside)
@@ -1174,6 +1343,160 @@ final class ViewPaneViewController: UIViewController {
         toolbarView.saveAsButton.addTarget(self, action: #selector(handleSaveAsTapped), for: .touchUpInside)
         toolbarView.refreshPillButton.addTarget(self, action: #selector(handleRefreshPillTapped), for: .touchUpInside)
         toolbarView.inspectorToggleButton.addTarget(self, action: #selector(handleInspectorToggleTapped), for: .touchUpInside)
+    }
+
+    private func buildQuickFilterBar() {
+        quickFilterBar.translatesAutoresizingMaskIntoConstraints = false
+        quickFilterBar.backgroundColor = .systemBackground
+        quickFilterBar.isHidden = true
+        quickFilterBar.accessibilityIdentifier = "trove.view.quick-filters"
+        view.addSubview(quickFilterBar)
+
+        quickFilterScrollView.translatesAutoresizingMaskIntoConstraints = false
+        quickFilterScrollView.showsHorizontalScrollIndicator = false
+        quickFilterScrollView.showsVerticalScrollIndicator = false
+        quickFilterScrollView.alwaysBounceHorizontal = true
+        quickFilterBar.addSubview(quickFilterScrollView)
+
+        quickFilterStack.axis = .horizontal
+        quickFilterStack.alignment = .center
+        quickFilterStack.spacing = 6
+        quickFilterStack.translatesAutoresizingMaskIntoConstraints = false
+        quickFilterScrollView.addSubview(quickFilterStack)
+
+        var clearCfg = UIButton.Configuration.plain()
+        clearCfg.title = "Clear"
+        clearCfg.baseForegroundColor = .secondaryLabel
+        clearCfg.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8)
+        clearCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var attrs = incoming
+            attrs.font = .systemFont(ofSize: 11, weight: .medium)
+            return attrs
+        }
+        quickFilterClearButton.configuration = clearCfg
+        quickFilterClearButton.isHidden = true
+        quickFilterClearButton.accessibilityIdentifier = "trove.view.quick-filter.clear"
+        quickFilterClearButton.addTarget(self, action: #selector(handleClearQuickFiltersTapped), for: .touchUpInside)
+
+        var saveAsCfg = UIButton.Configuration.tinted()
+        saveAsCfg.title = "Save as View…"
+        saveAsCfg.image = UIImage(
+            systemName: "doc.badge.plus",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        )
+        saveAsCfg.imagePadding = 4
+        saveAsCfg.cornerStyle = .capsule
+        saveAsCfg.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 9, bottom: 2, trailing: 9)
+        saveAsCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var attrs = incoming
+            attrs.font = .systemFont(ofSize: 11, weight: .semibold)
+            return attrs
+        }
+        quickFilterSaveAsButton.configuration = saveAsCfg
+        quickFilterSaveAsButton.isHidden = true
+        quickFilterSaveAsButton.accessibilityIdentifier = "trove.view.quick-filter.save-as"
+        quickFilterSaveAsButton.addTarget(self, action: #selector(handleSaveFilteredViewAsTapped), for: .touchUpInside)
+
+        let hairline = UIView()
+        hairline.backgroundColor = .separator.withAlphaComponent(0.55)
+        hairline.translatesAutoresizingMaskIntoConstraints = false
+        quickFilterBar.addSubview(hairline)
+
+        quickFilterBarHeightConstraint = quickFilterBar.heightAnchor.constraint(equalToConstant: 0)
+        NSLayoutConstraint.activate([
+            quickFilterBarHeightConstraint,
+
+            quickFilterScrollView.topAnchor.constraint(equalTo: quickFilterBar.topAnchor),
+            quickFilterScrollView.leadingAnchor.constraint(equalTo: quickFilterBar.leadingAnchor, constant: 10),
+            quickFilterScrollView.trailingAnchor.constraint(equalTo: quickFilterBar.trailingAnchor, constant: -10),
+            quickFilterScrollView.bottomAnchor.constraint(equalTo: hairline.topAnchor),
+
+            quickFilterStack.topAnchor.constraint(equalTo: quickFilterScrollView.contentLayoutGuide.topAnchor),
+            quickFilterStack.bottomAnchor.constraint(equalTo: quickFilterScrollView.contentLayoutGuide.bottomAnchor),
+            quickFilterStack.leadingAnchor.constraint(equalTo: quickFilterScrollView.contentLayoutGuide.leadingAnchor),
+            quickFilterStack.trailingAnchor.constraint(equalTo: quickFilterScrollView.contentLayoutGuide.trailingAnchor),
+            quickFilterStack.heightAnchor.constraint(equalTo: quickFilterScrollView.frameLayoutGuide.heightAnchor),
+
+            hairline.leadingAnchor.constraint(equalTo: quickFilterBar.leadingAnchor),
+            hairline.trailingAnchor.constraint(equalTo: quickFilterBar.trailingAnchor),
+            hairline.bottomAnchor.constraint(equalTo: quickFilterBar.bottomAnchor),
+            hairline.heightAnchor.constraint(equalToConstant: 1.0 / max(1.0, UIScreen.main.scale)),
+        ])
+    }
+
+    private func updateQuickFilterChips(for sourceKind: ViewSourceKind) {
+        if quickFilterSourceKind == sourceKind && !availableQuickFilterChips.isEmpty {
+            refreshQuickFilterChipStates()
+            return
+        }
+        quickFilterSourceKind = sourceKind
+        let chips = host.quickFilterChips(for: sourceKind)
+        availableQuickFilterChips = chips
+        quickFilterChipButtons.removeAll()
+        quickFilterStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
+        guard !chips.isEmpty else {
+            quickFilterBar.isHidden = true
+            quickFilterBarHeightConstraint.constant = 0
+            return
+        }
+
+        for chip in chips {
+            let btn = UIButton(type: .system)
+            var cfg = UIButton.Configuration.plain()
+            cfg.title = chip.label
+            cfg.cornerStyle = .capsule
+            cfg.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 9, bottom: 2, trailing: 9)
+            cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                var attrs = incoming
+                attrs.font = .systemFont(ofSize: 11.5, weight: .medium)
+                return attrs
+            }
+            btn.configuration = cfg
+            btn.layer.cornerRadius = 10
+            btn.layer.cornerCurve = .continuous
+            btn.accessibilityIdentifier = "trove.view.quick-filter.\(chip.id)"
+            btn.heightAnchor.constraint(equalToConstant: 20).isActive = true
+            let chipId = chip.id
+            btn.addAction(UIAction { [weak self] _ in
+                Task { @MainActor in
+                    _ = await self?.toggleQuickFilter(chipId: chipId)
+                }
+            }, for: .touchUpInside)
+            quickFilterChipButtons[chip.id] = btn
+            quickFilterStack.addArrangedSubview(btn)
+        }
+        quickFilterStack.addArrangedSubview(quickFilterClearButton)
+        quickFilterStack.addArrangedSubview(quickFilterSaveAsButton)
+
+        quickFilterBar.isHidden = false
+        quickFilterBarHeightConstraint.constant = Self.quickFilterBarHeight
+        refreshQuickFilterChipStates()
+    }
+
+    private func refreshQuickFilterChipStates() {
+        let activeSet = Set(activeQuickFilterIds)
+        for (chipId, btn) in quickFilterChipButtons {
+            let isActive = activeSet.contains(chipId)
+            btn.isSelected = isActive
+            if var cfg = btn.configuration {
+                cfg.baseForegroundColor = isActive ? .tintColor : .secondaryLabel
+                cfg.background.backgroundColor = isActive
+                    ? UIColor.tintColor.withAlphaComponent(0.16)
+                    : .tertiarySystemFill
+                cfg.background.strokeColor = isActive
+                    ? UIColor.tintColor.withAlphaComponent(0.45)
+                    : .clear
+                cfg.background.strokeWidth = isActive ? 1.0 : 0.0
+                btn.configuration = cfg
+            }
+        }
+        let hasActive = !activeQuickFilterIds.isEmpty
+        quickFilterClearButton.isHidden = !hasActive
+        quickFilterSaveAsButton.isHidden = !hasActive
+        let isReadOnly = (currentSnapshot?.readOnlyCeiling ?? false) || (currentTargetStatus?.readOnlyCeiling ?? false) || host.isReadOnlyEnforced
+        quickFilterSaveAsButton.isEnabled = hasActive && !isReadOnly
+        quickFilterSaveAsButton.alpha = quickFilterSaveAsButton.isEnabled ? 1.0 : 0.45
     }
 
     private func buildPhaseBanner() {
@@ -1276,18 +1599,6 @@ final class ViewPaneViewController: UIViewController {
             let resolvedArtifactId: String? = isOrphan ? nil : (inspSnap.resolvedArtifactId ?? member.artifactId)
             let resolvedBindingId: String? = isOrphan ? nil : (inspSnap.resolvedBindingId ?? member.bindingId)
             let canonicalRowId = inspSnap.target?.rowId ?? self.currentSnapshot?.selection ?? member.fileId
-            let binding = MediaPaneBinding(
-                title: member.title,
-                rowId: canonicalRowId,
-                workId: resolvedWorkId,
-                artifactId: resolvedArtifactId,
-                bindingId: resolvedBindingId,
-                fileId: member.fileId,
-                expectedHash: member.expectedHash,
-                expectedSize: member.expectedSize,
-                aliasOccurrence: nil,
-                mediaKind: member.mediaKind
-            )
             let currentTab = self.resolvedTabId
             let openTarget = MediaOpenTarget(
                 sessionId: self.sessionId,
@@ -1303,19 +1614,12 @@ final class ViewPaneViewController: UIViewController {
                 aliasOccurrence: nil,
                 mediaKind: member.mediaKind
             )
-            let memberIndex = inspSnap.detail?.members.firstIndex(where: { $0.fileId == member.fileId }).map { UInt32($0) }
-            self.host.registerPendingMediaOpenSource(
-                sessionId: self.sessionId,
-                queryGeneration: self.currentSnapshot?.generation ?? 1,
-                target: openTarget,
-                memberIndex: memberIndex
-            )
             Task { @MainActor in
-                _ = await self.host.dispatchWorkspace(.doubleClickMedia(
+                _ = await self.host.openMediaFromView(
                     tabId: currentTab,
-                    paneId: self.paneId,
-                    media: binding
-                ))
+                    viewPaneId: self.paneId,
+                    target: openTarget
+                )
             }
         }
 
@@ -1359,7 +1663,7 @@ final class ViewPaneViewController: UIViewController {
                     .resizeListColumn(fieldKey: fieldKey, width: newWidth)
                 ) {
                     // 3A-P1-13: Persist updated column preferences for restart recovery.
-                    self.host.saveListColumnPreferences(from: updated, forViewId: self.viewId)
+                    await self.host.saveListColumnPreferences(from: updated, forViewId: self.viewId)
                 }
             }
         }
@@ -1371,7 +1675,7 @@ final class ViewPaneViewController: UIViewController {
                     sessionId: self.sessionId,
                     .reorderListColumn(fromIndex: fromIdx, toIndex: toIdx)
                 ) {
-                    self.host.saveListColumnPreferences(from: updated, forViewId: self.viewId)
+                    await self.host.saveListColumnPreferences(from: updated, forViewId: self.viewId)
                 }
             }
         }
@@ -1434,25 +1738,15 @@ final class ViewPaneViewController: UIViewController {
         galleryContainer.isHidden = true
         contentArea.addSubview(galleryContainer)
 
-        galleryZoomBar.translatesAutoresizingMaskIntoConstraints = false
-        galleryZoomBar.backgroundColor = .secondarySystemBackground
-        galleryContainer.addSubview(galleryZoomBar)
-
-        let zoomLabel = UILabel()
-        zoomLabel.text = "Zoom"
-        zoomLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        zoomLabel.textColor = .secondaryLabel
-        zoomLabel.translatesAutoresizingMaskIntoConstraints = false
-
+        // Collapse the always-on top galleryZoomBar strip: host the slider inside the compact toolbar popover
+        // to reclaim vertical viewport height while keeping `trove.view.gallery-zoom` accessible.
+        galleryZoomBar.isHidden = true
         galleryZoomSlider.minimumValue = 100
         galleryZoomSlider.maximumValue = 260
         galleryZoomSlider.value = Float(galleryTileWidth)
-        galleryZoomSlider.translatesAutoresizingMaskIntoConstraints = false
         galleryZoomSlider.accessibilityIdentifier = "trove.view.gallery-zoom"
+        galleryZoomSlider.accessibilityLabel = "Gallery tile size"
         galleryZoomSlider.addTarget(self, action: #selector(handleGalleryZoomChanged), for: .valueChanged)
-
-        galleryZoomBar.addSubview(zoomLabel)
-        galleryZoomBar.addSubview(galleryZoomSlider)
 
         let flow = UICollectionViewFlowLayout()
         flow.scrollDirection = .vertical
@@ -1487,19 +1781,7 @@ final class ViewPaneViewController: UIViewController {
             galleryContainer.trailingAnchor.constraint(equalTo: contentArea.safeAreaLayoutGuide.trailingAnchor),
             galleryContainer.bottomAnchor.constraint(equalTo: contentArea.safeAreaLayoutGuide.bottomAnchor),
 
-            galleryZoomBar.topAnchor.constraint(equalTo: galleryContainer.topAnchor),
-            galleryZoomBar.leadingAnchor.constraint(equalTo: galleryContainer.leadingAnchor),
-            galleryZoomBar.trailingAnchor.constraint(equalTo: galleryContainer.trailingAnchor),
-            galleryZoomBar.heightAnchor.constraint(equalToConstant: 28),
-
-            zoomLabel.leadingAnchor.constraint(equalTo: galleryZoomBar.leadingAnchor, constant: 10),
-            zoomLabel.centerYAnchor.constraint(equalTo: galleryZoomBar.centerYAnchor),
-
-            galleryZoomSlider.leadingAnchor.constraint(equalTo: zoomLabel.trailingAnchor, constant: 8),
-            galleryZoomSlider.widthAnchor.constraint(equalToConstant: 140),
-            galleryZoomSlider.centerYAnchor.constraint(equalTo: galleryZoomBar.centerYAnchor),
-
-            galleryCollectionView.topAnchor.constraint(equalTo: galleryZoomBar.bottomAnchor),
+            galleryCollectionView.topAnchor.constraint(equalTo: galleryContainer.topAnchor),
             galleryCollectionView.leadingAnchor.constraint(equalTo: galleryContainer.leadingAnchor),
             galleryCollectionView.trailingAnchor.constraint(equalTo: galleryContainer.trailingAnchor),
             galleryCollectionView.bottomAnchor.constraint(equalTo: galleryContainer.bottomAnchor),
@@ -1594,7 +1876,11 @@ final class ViewPaneViewController: UIViewController {
             toolbarView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             toolbarView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
-            bannersStackView.topAnchor.constraint(equalTo: toolbarView.bottomAnchor),
+            quickFilterBar.topAnchor.constraint(equalTo: toolbarView.bottomAnchor),
+            quickFilterBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            quickFilterBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            bannersStackView.topAnchor.constraint(equalTo: quickFilterBar.bottomAnchor),
             bannersStackView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bannersStackView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
@@ -1614,9 +1900,20 @@ final class ViewPaneViewController: UIViewController {
         fittedListWidth = contentArea.bounds.width > 1 ? Double(contentArea.bounds.width) : layout.availableWidth
         let budget = max(1, fittedListWidth - listActionWidth)
         let compact = layout.isCompact || layout.visibleColumns.isEmpty
-        let widths = compact ? [budget] : ListColumnWidthFitter.fittedWidths(
-            for: layout.visibleColumns, paneWidth: fittedListWidth, availableWidth: budget
+        let fittedResult = host.fitListColumnsResult(
+            columns: layout.visibleColumns,
+            paneWidth: fittedListWidth,
+            availableWidth: budget
         )
+        fittedTitleFieldKeys = Set((fittedResult?.visibleColumns ?? []).filter(\.isTitle).map(\.fieldKey))
+        let widths: [Double]
+        if compact {
+            widths = [budget]
+        } else if let fitted = fittedResult, fitted.visibleColumns.count == layout.visibleColumns.count {
+            widths = fitted.visibleColumns.map(\.widthPt)
+        } else {
+            widths = layout.visibleColumns.map { max($0.minWidth, $0.width) }
+        }
         stickyHeaderView.configure(
             columns: compact ? [] : layout.visibleColumns,
             widths: compact ? [] : widths,
@@ -1876,6 +2173,7 @@ final class ViewPaneViewController: UIViewController {
         updateWriteCeilingButtons()
         wasSearchActive = snapshot.search.isActive || awaitingRelocation
         toolbarView.apply(snapshot)
+        updateQuickFilterChips(for: snapshot.sourceKind)
 
         // Propagate D06 batch-member highlights for the selected row to the pane-local Inspector.
         if let selId = snapshot.selection,
@@ -1892,7 +2190,9 @@ final class ViewPaneViewController: UIViewController {
         galleryContainer.isHidden = snapshot.layout != .gallery
         columnContainer.isHidden = snapshot.layout != .column
 
-        if previousLayout == .gallery && snapshot.layout != .gallery {
+        if (previousLayout == .gallery || previousLayout == .list)
+            && snapshot.layout != .gallery && snapshot.layout != .list
+        {
             withdrawThumbnailViewport()
         }
 
@@ -1978,8 +2278,10 @@ final class ViewPaneViewController: UIViewController {
             lastRestoredAnchorKey = "\(snapshot.generation)|\(snapshot.layout.rawValue)|\(firstId)|\(effectiveRowId)"
         }
 
-        if snapshot.layout == .gallery, rowsChanged || previousSnapshot?.generation != snapshot.generation {
-            syncGalleryThumbnailViewport()
+        if (snapshot.layout == .gallery || snapshot.layout == .list),
+           rowsChanged || previousSnapshot?.generation != snapshot.generation || previousLayout != snapshot.layout
+        {
+            syncThumbnailViewport()
         }
         // 3A-P1-8: Sync context changes back to Workspace so split clones & restart preserve full context.
         syncContextToWorkspaceIfChanged(snapshot)
@@ -2209,10 +2511,17 @@ final class ViewPaneViewController: UIViewController {
     }
 
     /// Consumes the canonical `directoryIdentityKey` emitted directly by Rust `ColumnState` (P1-6),
-    /// falling back only to `path:<index>:<path>` for synthetic mock columns that omit it.
+    /// falling back to canonical `directoryKey` JSON or `path:<index>:<path>` for synthetic mock columns.
     nonisolated static func rustColumnIdentityKey(for state: ColumnState) -> String {
         if !state.directoryIdentityKey.isEmpty {
             return state.directoryIdentityKey
+        }
+        if let key = state.directoryKey {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(key), let canonical = String(data: data, encoding: .utf8) {
+                return "dir:\(state.columnIndex):\(canonical)"
+            }
         }
         return "path:\(state.columnIndex):\(state.path.joined(separator: "/"))"
     }
@@ -2319,8 +2628,9 @@ final class ViewPaneViewController: UIViewController {
     }
 
     private func updateWriteCeilingButtons() {
-        let isReadOnly = (currentSnapshot?.readOnlyCeiling ?? false) || (currentTargetStatus?.readOnlyCeiling ?? false)
+        let isReadOnly = (currentSnapshot?.readOnlyCeiling ?? false) || (currentTargetStatus?.readOnlyCeiling ?? false) || host.isReadOnlyEnforced
         toolbarView.setReadOnly(isReadOnly)
+        refreshQuickFilterChipStates()
     }
 
     private func showLoadingBanner() {
@@ -2649,7 +2959,7 @@ final class ViewPaneViewController: UIViewController {
         toolbarView.inspectorToggleButton.accessibilityValue = show ? "Shown" : "Hidden"
     }
 
-    // MARK: - Thumbnail Viewport Sync (Gallery)
+    // MARK: - Thumbnail Viewport Sync (List + Gallery)
 
     private func firstVisibleGalleryRowId() -> String? {
         guard !renderedSections.isEmpty else { return nil }
@@ -2659,19 +2969,28 @@ final class ViewPaneViewController: UIViewController {
     }
 
     private func syncGalleryThumbnailViewport(scrolling: Bool = false) {
-        guard let snapshot = currentSnapshot, snapshot.layout == .gallery else { return }
+        syncThumbnailViewport(scrolling: scrolling)
+    }
+
+    private func syncThumbnailViewport(scrolling: Bool = false) {
+        guard let snapshot = currentSnapshot,
+              snapshot.layout == .gallery || snapshot.layout == .list
+        else { return }
         let rows = snapshot.rows
         guard !rows.isEmpty else {
             withdrawThumbnailViewport()
             return
         }
 
-        let visibleIndices = galleryCollectionView.indexPathsForVisibleItems
+        let targetCollection: UICollectionView = (snapshot.layout == .list) ? listCollectionView : galleryCollectionView
+        let requestWidth: CGFloat = (snapshot.layout == .list) ? 96 : galleryTileWidth
+
+        let visibleIndices = targetCollection.indexPathsForVisibleItems
             .compactMap { flatIndex(for: $0) }
             .sorted()
         let visibleRange: [Int]
         if visibleIndices.isEmpty {
-            visibleRange = Array(0..<min(rows.count, 12))
+            visibleRange = Array(0..<min(rows.count, 16))
         } else {
             visibleRange = visibleIndices
         }
@@ -2682,7 +3001,7 @@ final class ViewPaneViewController: UIViewController {
         lastThumbnailIndices = visibleRange
         let visibleRequests = visibleRange.compactMap { idx -> ThumbnailRequest? in
             guard rows.indices.contains(idx) else { return nil }
-            return Self.thumbnailRequest(for: rows[idx], tileWidth: galleryTileWidth)
+            return Self.thumbnailRequest(for: rows[idx], tileWidth: requestWidth)
         }
 
         let maxVisible = visibleRange.last ?? 0
@@ -2690,8 +3009,10 @@ final class ViewPaneViewController: UIViewController {
         let prefetchRange = (maxVisible + 1)..<prefetchEnd
         let prefetchRequests = prefetchRange.compactMap { idx -> ThumbnailRequest? in
             guard rows.indices.contains(idx) else { return nil }
-            return Self.thumbnailRequest(for: rows[idx], tileWidth: galleryTileWidth)
+            return Self.thumbnailRequest(for: rows[idx], tileWidth: requestWidth)
         }
+
+        guard !visibleRequests.isEmpty || !prefetchRequests.isEmpty else { return }
 
         thumbnailViewportGeneration += 1
         let paneId = self.paneId
@@ -2716,10 +3037,17 @@ final class ViewPaneViewController: UIViewController {
     }
 
     private func applyDecodedThumbnail(key: ThumbnailKey, image: UIImage?) {
-        guard currentSnapshot?.layout == .gallery else { return }
-        for cell in galleryCollectionView.visibleCells {
-            if let tile = cell as? GalleryTileCell, tile.currentThumbnailKey == key {
-                tile.applyThumbnailImage(image)
+        if currentSnapshot?.layout == .gallery {
+            for cell in galleryCollectionView.visibleCells {
+                if let tile = cell as? GalleryTileCell, tile.currentThumbnailKey == key {
+                    tile.applyThumbnailImage(image)
+                }
+            }
+        } else if currentSnapshot?.layout == .list {
+            for cell in listCollectionView.visibleCells {
+                if let rowCell = cell as? CompactListRowCell, rowCell.currentThumbnailKey == key {
+                    rowCell.applyThumbnailImage(image)
+                }
             }
         }
     }
@@ -2828,8 +3156,19 @@ final class ViewPaneViewController: UIViewController {
     }
 
     @objc private func handleInspectorToggleTapped() {
-        inspectorVisibilityOverride = inspectorContainer.isHidden
-        updateInspectorVisibility()
+        toggleInspectorVisibility()
+    }
+
+    @objc private func handleClearQuickFiltersTapped() {
+        Task { @MainActor in
+            _ = await clearQuickFilters()
+        }
+    }
+
+    @objc private func handleSaveFilteredViewAsTapped() {
+        Task { @MainActor in
+            _ = await triggerSaveFilteredViewAs()
+        }
     }
 
     @objc private func handleGalleryZoomChanged() {
@@ -2950,14 +3289,20 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
                 withReuseIdentifier: CompactListRowCell.reuseId,
                 for: indexPath
             ) as! CompactListRowCell
-            let isReadOnly = snapshot.readOnlyCeiling || (currentTargetStatus?.readOnlyCeiling ?? false)
+            let isReadOnly = snapshot.readOnlyCeiling || (currentTargetStatus?.readOnlyCeiling ?? false) || host.isReadOnlyEnforced
+            let thumbKey = Self.thumbnailRequest(for: row, tileWidth: 96)?.key
+            let decoded = thumbKey.flatMap { host.decodedThumbnail(for: $0) }
             cell.configure(
                 row: row,
                 sourceKind: snapshot.sourceKind,
                 columnsLayout: snapshot.listColumns,
                 widths: listColumnWidths,
+                titleFieldKeys: fittedTitleFieldKeys,
                 selected: isSelected,
+                canRateView: snapshot.capabilities.canRate,
                 isReadOnlyCeiling: isReadOnly,
+                thumbnailKey: thumbKey,
+                thumbnailImage: decoded,
                 onTriggerRowAction: { [weak self, presented = RowActionTarget(row)] rowId, action, payloadJson in
                     Task { @MainActor in
                         // A retained button owns an identity, never a stale page version or index path.
@@ -2968,6 +3313,11 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
                               target.availableActions.contains(action), action.enabled else { return }
                         _ = await self.triggerRowAction(target: presented, actionKey: action.key, payloadJson: payloadJson)
                     }
+                },
+                onInlineRate: { [weak self, frozenRow = row] stars in
+                    Task { @MainActor in
+                        _ = await self?.performInlineRowRating(row: frozenRow, stars: stars)
+                    }
                 }
             )
             return cell
@@ -2976,9 +3326,24 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
                 withReuseIdentifier: GalleryTileCell.reuseId,
                 for: indexPath
             ) as! GalleryTileCell
+            let isReadOnly = snapshot.readOnlyCeiling || (currentTargetStatus?.readOnlyCeiling ?? false) || host.isReadOnlyEnforced
             let thumbKey = Self.thumbnailRequest(for: row, tileWidth: galleryTileWidth)?.key
             let decoded = thumbKey.flatMap { host.decodedThumbnail(for: $0) }
-            cell.configure(row: row, selected: isSelected, thumbnailKey: thumbKey, thumbnailImage: decoded)
+            let ratingBadgeText = row.effectiveRating100.map { host.formatRating100Label($0) }
+            cell.configure(
+                row: row,
+                selected: isSelected,
+                canRateView: snapshot.capabilities.canRate,
+                isReadOnlyCeiling: isReadOnly,
+                ratingBadgeText: ratingBadgeText,
+                thumbnailKey: thumbKey,
+                thumbnailImage: decoded,
+                onInlineRate: { [weak self, frozenRow = row] stars in
+                    Task { @MainActor in
+                        _ = await self?.performInlineRowRating(row: frozenRow, stars: stars)
+                    }
+                }
+            )
             return cell
         }
     }
@@ -3054,8 +3419,12 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
         let actions = target.availableActions.filter { $0.scope == .row && $0.enabled }
         var items: [UIMenuElement] = []
         let canOpen = actions.contains { $0.key == "item.open" }
-        if canOpen || actions.contains(where: { $0.key == "item.preview" }) {
-            items.append(UIAction(title: canOpen ? "Open" : "Preview") { _ in
+        let canPreview = actions.contains { $0.key == "item.preview" }
+        if canOpen || canPreview {
+            items.append(UIAction(
+                title: canOpen ? "Open" : "Preview",
+                image: UIImage(systemName: canOpen ? "play.rectangle" : "eye")
+            ) { _ in
                 Task { @MainActor in
                     guard let pane = currentPane() else { return }
                     _ = await pane.host.dispatchView(
@@ -3063,8 +3432,44 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
                     )
                 }
             })
+            items.append(UIAction(
+                title: "Open in Split Pane",
+                image: UIImage(systemName: "rectangle.split.2x1")
+            ) { _ in
+                Task { @MainActor in
+                    guard let pane = currentPane() else { return }
+                    if let media = target.mediaRef {
+                        let openTarget = MediaOpenTarget(
+                            sessionId: pane.sessionId,
+                            queryGeneration: pane.currentSnapshot?.generation ?? 1,
+                            rowId: target.rowId,
+                            title: target.title,
+                            workId: target.workId,
+                            artifactId: target.binding?.artifactId,
+                            bindingId: target.binding?.bindingId,
+                            fileId: media.fileId,
+                            expectedHash: media.expectedHash,
+                            expectedSize: media.expectedSize,
+                            aliasOccurrence: nil,
+                            mediaKind: media.mediaKind
+                        )
+                        _ = await pane.host.openMediaFromView(
+                            tabId: pane.resolvedTabId,
+                            viewPaneId: pane.paneId,
+                            target: openTarget
+                        )
+                    } else {
+                        _ = await pane.host.dispatchView(
+                            sessionId: pane.sessionId, .openMedia(rowId: target.rowId, memberIndex: nil)
+                        )
+                    }
+                }
+            })
         }
-        items.append(UIAction(title: "Show in Inspector") { _ in
+        items.append(UIAction(
+            title: "Show in Inspector",
+            image: UIImage(systemName: "sidebar.right")
+        ) { _ in
             guard let pane = currentPane() else { return }
             pane.inspectorVisibilityOverride = true
             pane.updateInspectorVisibility()
@@ -3133,6 +3538,7 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
             triggerDirectionalPaginationIfNeeded(for: galleryCollectionView, snapshot: snapshot)
         }
         if scrollView === listCollectionView && snapshot.layout == .list {
+            syncThumbnailViewport(scrolling: true)
             reportViewportAnchor(for: listCollectionView)
             triggerDirectionalPaginationIfNeeded(for: listCollectionView, snapshot: snapshot)
         }
@@ -3166,38 +3572,6 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
             lastPrevPageRequestKey = prevKey
             dispatchViewIntent(.requestPage(direction: .prev))
         }
-    }
-}
-
-// MARK: - Fitted Column Width Calculation (3A-P1-13: Fits 494pt..640pt Without Horizontal Overflow)
-
-enum ListColumnWidthFitter {
-    static func fittedWidths(for columns: [ListColumnSpec], paneWidth: Double, availableWidth: Double) -> [Double] {
-        let preferred = columns.map { max($0.minWidth, $0.width) }
-        let totalPreferred = preferred.reduce(0, +)
-        guard totalPreferred > availableWidth, availableWidth > 0 else { return preferred }
-
-        // Rust chooses the wide layout against the full pane. Fit preferences there first,
-        // then reserve the row actions without discarding resized widths on narrow panes.
-        let totalMin = columns.map(\.minWidth).reduce(0, +)
-        let fitted = min(totalPreferred, max(totalMin, paneWidth))
-        let scale = availableWidth / fitted
-        let fraction = totalPreferred > totalMin ? (fitted - totalMin) / (totalPreferred - totalMin) : 0
-        return zip(columns, preferred).map { col, pref in
-            (col.minWidth + (pref - col.minWidth) * fraction) * scale
-        }
-    }
-
-    static func isTitleFieldKey(_ key: String) -> Bool {
-        key == "work.title" || key == "file.title" || key == "dir.name"
-            || key == "item.title" || key == "search.title" || key == "title"
-    }
-
-    static func ratingValue(in row: ViewRow) -> RowFieldValue? {
-        row.fieldValue(for: "work.rating100")
-            ?? row.fieldValue(for: "dir.rating100")
-            ?? row.fieldValue(for: "search.rating100")
-            ?? row.fieldValue(for: "rating")
     }
 }
 
@@ -3562,54 +3936,341 @@ final class ViewSectionHeaderView: UICollectionReusableView {
     }
 }
 
-// MARK: - Compact List Row Cell (<= 34pt Height, Wide Columns vs Narrow Single-Row Auto-Collapse)
+// MARK: - Inline 1-Click 5-Star Rating Control (List Rows & Gallery Cards)
+
+@MainActor
+final class InlineStarRatingControl: UIView {
+    private let stack = UIStackView()
+    private(set) var starButtons: [UIButton] = []
+    private var onRate: ((UInt8) -> Void)?
+    private var currentRating100: Int64?
+    private var interactive: Bool = true
+    private let starPointSize: CGFloat
+
+    init(starPointSize: CGFloat = 11.5, spacing: CGFloat = 1) {
+        self.starPointSize = starPointSize
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        backgroundColor = .clear
+
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.distribution = .fillEqually
+        stack.spacing = spacing
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        let cfg = UIImage.SymbolConfiguration(pointSize: starPointSize, weight: .regular)
+        for star in 1...5 {
+            let btn = UIButton(type: .system)
+            btn.tag = star
+            btn.setImage(UIImage(systemName: "star", withConfiguration: cfg), for: .normal)
+            btn.tintColor = .tertiaryLabel
+            btn.accessibilityLabel = "Rate \(star) stars"
+            btn.addTarget(self, action: #selector(handleStarTapped(_:)), for: .touchUpInside)
+            btn.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            starButtons.append(btn)
+            stack.addArrangedSubview(btn)
+        }
+
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -4),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 96),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func configure(
+        rating100: Int64?,
+        interactive: Bool,
+        idPrefix: String,
+        emptyTint: UIColor = .tertiaryLabel,
+        onRate: @escaping (UInt8) -> Void
+    ) {
+        self.currentRating100 = rating100
+        self.interactive = interactive
+        self.onRate = onRate
+
+        let filledStars: Int
+        if let score = rating100, score > 0 {
+            filledStars = min(5, max(0, Int((score + 10) / 20)))
+        } else {
+            filledStars = 0
+        }
+
+        let filledCfg = UIImage.SymbolConfiguration(pointSize: starPointSize, weight: .semibold)
+        let emptyCfg = UIImage.SymbolConfiguration(pointSize: starPointSize, weight: .regular)
+        for (idx, btn) in starButtons.enumerated() {
+            let starNum = idx + 1
+            let isFilled = starNum <= filledStars
+            btn.setImage(
+                UIImage(systemName: isFilled ? "star.fill" : "star", withConfiguration: isFilled ? filledCfg : emptyCfg),
+                for: .normal
+            )
+            btn.tintColor = isFilled ? InspectorViewController.warmGoldStarColor : emptyTint
+            btn.isEnabled = interactive
+            btn.alpha = interactive ? 1.0 : 0.4
+            btn.accessibilityIdentifier = "\(idPrefix).star.\(starNum)"
+        }
+    }
+
+    @objc private func handleStarTapped(_ sender: UIButton) {
+        guard interactive else { return }
+        onRate?(UInt8(max(1, min(5, sender.tag))))
+    }
+}
+
+// MARK: - List Title Column Label with Embedded 4:3 Thumbnail (`48x36pt`, rounded `6pt`)
+
+@MainActor
+final class ListTitleColumnLabel: UILabel {
+    static let thumbnailSize = CGSize(width: 48, height: 36)
+    private static let leadingMargin: CGFloat = 6
+    private static let textSpacing: CGFloat = 8
+
+    let thumbnailContainer = UIView()
+    let thumbnailImageView = UIImageView()
+    let placeholderIconView = UIImageView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+        isUserInteractionEnabled = false
+
+        thumbnailContainer.backgroundColor = .tertiarySystemFill
+        thumbnailContainer.layer.cornerRadius = 6
+        thumbnailContainer.layer.cornerCurve = .continuous
+        thumbnailContainer.clipsToBounds = true
+        thumbnailContainer.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(thumbnailContainer)
+
+        thumbnailImageView.contentMode = .scaleAspectFill
+        thumbnailImageView.clipsToBounds = true
+        thumbnailImageView.translatesAutoresizingMaskIntoConstraints = false
+        thumbnailContainer.addSubview(thumbnailImageView)
+
+        let cfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        placeholderIconView.image = UIImage(systemName: "doc", withConfiguration: cfg)
+        placeholderIconView.tintColor = .tertiaryLabel
+        placeholderIconView.contentMode = .scaleAspectFit
+        placeholderIconView.translatesAutoresizingMaskIntoConstraints = false
+        thumbnailContainer.addSubview(placeholderIconView)
+
+        NSLayoutConstraint.activate([
+            thumbnailContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.leadingMargin),
+            thumbnailContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
+            thumbnailContainer.widthAnchor.constraint(equalToConstant: Self.thumbnailSize.width),
+            thumbnailContainer.heightAnchor.constraint(equalToConstant: Self.thumbnailSize.height),
+
+            thumbnailImageView.topAnchor.constraint(equalTo: thumbnailContainer.topAnchor),
+            thumbnailImageView.leadingAnchor.constraint(equalTo: thumbnailContainer.leadingAnchor),
+            thumbnailImageView.trailingAnchor.constraint(equalTo: thumbnailContainer.trailingAnchor),
+            thumbnailImageView.bottomAnchor.constraint(equalTo: thumbnailContainer.bottomAnchor),
+
+            placeholderIconView.centerXAnchor.constraint(equalTo: thumbnailContainer.centerXAnchor),
+            placeholderIconView.centerYAnchor.constraint(equalTo: thumbnailContainer.centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func configureThumbnail(rowId: String, mediaKind: MediaItemKind?, image: UIImage?) {
+        thumbnailContainer.accessibilityIdentifier = "trove.view.list.row.\(rowId).thumb"
+        thumbnailImageView.accessibilityIdentifier = "trove.view.list.row.\(rowId).thumb.image"
+        let symbol = mediaKind?.sfSymbolName ?? "doc"
+        let cfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        placeholderIconView.image = UIImage(systemName: symbol, withConfiguration: cfg)
+        applyThumbnailImage(image)
+    }
+
+    func applyThumbnailImage(_ image: UIImage?) {
+        thumbnailImageView.image = image
+        placeholderIconView.isHidden = (image != nil)
+    }
+
+    override func drawText(in rect: CGRect) {
+        let insetLeft = Self.leadingMargin + Self.thumbnailSize.width + Self.textSpacing
+        let insetRect = rect.inset(by: UIEdgeInsets(top: 0, left: insetLeft, bottom: 0, right: 6))
+        super.drawText(in: insetRect)
+    }
+}
+
+// MARK: - Compact Gallery Size Popover (`S` / `M` / `L` Presets + Continuous Slider)
+
+@MainActor
+final class GalleryZoomPopoverViewController: UIViewController {
+    let zoomSlider: UISlider
+    private let onSelectPreset: (CGFloat) -> Void
+    private var currentWidth: CGFloat
+
+    init(zoomSlider: UISlider, currentWidth: CGFloat, onSelectPreset: @escaping (CGFloat) -> Void) {
+        self.zoomSlider = zoomSlider
+        self.currentWidth = currentWidth
+        self.onSelectPreset = onSelectPreset
+        super.init(nibName: nil, bundle: nil)
+        preferredContentSize = CGSize(width: 240, height: 102)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        view.accessibilityIdentifier = "trove.view.gallery-zoom-popover"
+
+        let titleLabel = UILabel()
+        titleLabel.text = "Card Size"
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = .secondaryLabel
+
+        let presetsStack = UIStackView()
+        presetsStack.axis = .horizontal
+        presetsStack.spacing = 6
+        presetsStack.distribution = .fillEqually
+        for (title, width, id) in [
+            ("S", CGFloat(116), "small"),
+            ("M", CGFloat(156), "medium"),
+            ("L", CGFloat(220), "large"),
+        ] {
+            var cfg = UIButton.Configuration.tinted()
+            cfg.title = title
+            cfg.cornerStyle = .capsule
+            cfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8)
+            let btn = UIButton(configuration: cfg)
+            btn.accessibilityIdentifier = "trove.view.gallery-zoom.preset.\(id)"
+            btn.addAction(UIAction { [weak self] _ in
+                self?.currentWidth = width
+                self?.onSelectPreset(width)
+            }, for: .touchUpInside)
+            presetsStack.addArrangedSubview(btn)
+        }
+
+        zoomSlider.removeFromSuperview()
+        zoomSlider.translatesAutoresizingMaskIntoConstraints = false
+        zoomSlider.value = Float(currentWidth)
+
+        let stack = UIStackView(arrangedSubviews: [titleLabel, presetsStack, zoomSlider])
+        stack.axis = .vertical
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 10),
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
+        ])
+    }
+}
+
+// MARK: - Compact List Row Cell (<= 36pt Height, 4:3 Small Thumbnails + Inline 1-Click 5-Star Rating)
 
 final class CompactListRowCell: UICollectionViewCell {
     static let reuseId = "CompactListRowCell"
 
+    private enum ColumnSlotKind: Equatable {
+        case title
+        case rating
+        case text
+    }
+
     private let stackView = UIStackView()
     private struct Geometry: Equatable {
         let compact: Bool
+        let slotKinds: [ColumnSlotKind]
         let widths: [Double]
         let actions: Int
     }
     private var geometry: Geometry?
-    private var labels: [UILabel] = []
+    private var columnViews: [UIView] = []
+    private var titleLabelView: ListTitleColumnLabel?
+    private var compactStarControl: InlineStarRatingControl?
+    private var compactSummaryLabel: UILabel?
     private var widthConstraints: [NSLayoutConstraint] = []
+    private(set) var currentThumbnailKey: ThumbnailKey?
 
     func updateWidths(_ widths: [Double]) {
         guard let geometry, widthConstraints.count == widths.count, geometry.widths != widths else { return }
-        self.geometry = Geometry(compact: geometry.compact, widths: widths, actions: geometry.actions)
+        self.geometry = Geometry(
+            compact: geometry.compact,
+            slotKinds: geometry.slotKinds,
+            widths: widths,
+            actions: geometry.actions
+        )
         for (constraint, width) in zip(widthConstraints, widths) {
             constraint.constant = width
         }
         contentView.setNeedsLayout()
     }
 
-    private func prepareLabels(_ next: Geometry) {
+    func applyThumbnailImage(_ image: UIImage?) {
+        titleLabelView?.applyThumbnailImage(image)
+    }
+
+    private func prepareColumns(_ next: Geometry) {
         guard geometry != next else { return }
-        if geometry?.compact == next.compact, geometry?.actions == next.actions,
-           widthConstraints.count == next.widths.count {
+        if geometry?.compact == next.compact,
+           geometry?.slotKinds == next.slotKinds,
+           geometry?.actions == next.actions,
+           widthConstraints.count == next.widths.count
+        {
             updateWidths(next.widths)
             return
         }
         geometry = next
         widthConstraints.removeAll()
         stackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        labels = (0..<(next.compact ? 2 : next.widths.count)).map { _ in UILabel() }
+        columnViews.removeAll()
+        titleLabelView = nil
+        compactStarControl = nil
+        compactSummaryLabel = nil
+
         if next.compact {
-            let inner = UIStackView(arrangedSubviews: labels)
+            let title = ListTitleColumnLabel()
+            title.heightAnchor.constraint(equalToConstant: ViewPaneViewController.compactListRowHeight).isActive = true
+            let stars = InlineStarRatingControl(starPointSize: 10.5, spacing: 0)
+            stars.heightAnchor.constraint(equalToConstant: ViewPaneViewController.compactListRowHeight).isActive = true
+            stars.setContentCompressionResistancePriority(.required, for: .horizontal)
+            stars.setContentHuggingPriority(.required, for: .horizontal)
+            let summary = UILabel()
+            titleLabelView = title
+            compactStarControl = stars
+            compactSummaryLabel = summary
+
+            let inner = UIStackView(arrangedSubviews: [title, stars, summary])
             inner.axis = .horizontal
             inner.alignment = .center
             inner.spacing = 6
-            inner.layoutMargins = UIEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+            inner.layoutMargins = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 8)
             inner.isLayoutMarginsRelativeArrangement = true
             widthConstraints = [inner.widthAnchor.constraint(equalToConstant: next.widths[0])]
             stackView.addArrangedSubview(inner)
+            columnViews = [title, stars, summary]
         } else {
-            for (label, width) in zip(labels, next.widths) {
-                widthConstraints.append(label.widthAnchor.constraint(equalToConstant: width))
-                stackView.addArrangedSubview(label)
+            for (kind, width) in zip(next.slotKinds, next.widths) {
+                let slotView: UIView
+                switch kind {
+                case .title:
+                    let title = ListTitleColumnLabel()
+                    title.heightAnchor.constraint(equalToConstant: ViewPaneViewController.compactListRowHeight).isActive = true
+                    titleLabelView = title
+                    slotView = title
+                case .rating:
+                    let stars = InlineStarRatingControl(starPointSize: 11.5, spacing: 1)
+                    stars.heightAnchor.constraint(equalToConstant: ViewPaneViewController.compactListRowHeight).isActive = true
+                    slotView = stars
+                case .text:
+                    slotView = UILabel()
+                }
+                widthConstraints.append(slotView.widthAnchor.constraint(equalToConstant: width))
+                columnViews.append(slotView)
+                stackView.addArrangedSubview(slotView)
             }
         }
         NSLayoutConstraint.activate(widthConstraints)
@@ -3642,7 +4303,7 @@ final class CompactListRowCell: UICollectionViewCell {
             stackView.topAnchor.constraint(equalTo: contentView.topAnchor),
             stackView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             stackView.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor),
-            stackView.bottomAnchor.constraint(equalTo: separator.topAnchor),
+            stackView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
 
             separator.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 8),
             separator.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
@@ -3654,8 +4315,18 @@ final class CompactListRowCell: UICollectionViewCell {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        currentThumbnailKey = nil
+        titleLabelView?.applyThumbnailImage(nil)
+    }
+
     func applySelection(_ selected: Bool) {
         contentView.backgroundColor = selected ? UIColor.tintColor.withAlphaComponent(0.14) : .clear
+    }
+
+    private static func isRatingColumnKey(_ fieldKey: String) -> Bool {
+        fieldKey.hasSuffix(".rating100") || fieldKey == "work.rating" || fieldKey == "rating100" || fieldKey == "rating"
     }
 
     func configure(
@@ -3663,12 +4334,18 @@ final class CompactListRowCell: UICollectionViewCell {
         sourceKind: ViewSourceKind,
         columnsLayout: ListColumnsLayoutSnapshot,
         widths: [Double],
+        titleFieldKeys: Set<String> = [],
         selected: Bool,
+        canRateView: Bool = true,
         isReadOnlyCeiling: Bool = false,
-        onTriggerRowAction: ((String, AvailableAction, String?) -> Void)? = nil
+        thumbnailKey: ThumbnailKey? = nil,
+        thumbnailImage: UIImage? = nil,
+        onTriggerRowAction: ((String, AvailableAction, String?) -> Void)? = nil,
+        onInlineRate: ((UInt8) -> Void)? = nil
     ) {
         applySelection(selected)
         accessibilityIdentifier = "trove.view.list.row.\(row.rowId)"
+        currentThumbnailKey = thumbnailKey
 
         let rowActions = row.availableActions.filter { Self.isRowAction($0) }
         let actionButtons = bindRowActionButtons(
@@ -3678,11 +4355,20 @@ final class CompactListRowCell: UICollectionViewCell {
             onTriggerRowAction: onTriggerRowAction
         )
 
+        let explicitlyDisabledRate = row.availableActions.contains {
+            $0.scope == .row && ($0.key == "work.rate" || $0.key == "rate_work") && !$0.enabled
+        }
+        let inlineRateInteractive = !isReadOnlyCeiling && canRateView && row.workId != nil && !explicitlyDisabledRate
+        let effectiveRating100 = row.effectiveRating100
+
         if columnsLayout.isCompact || columnsLayout.visibleColumns.isEmpty {
             // Narrow single-row compact auto-collapse: strictly honor `columnsLayout.visibleColumns` so
             // custom views that hide `work.source` NEVER leak `row.subtitle` / source text (A05)!
-            prepareLabels(Geometry(compact: true, widths: widths, actions: actionButtons.count))
-            let title = labels[0]
+            prepareColumns(Geometry(compact: true, slotKinds: [.title, .rating, .text], widths: widths, actions: actionButtons.count))
+            guard let title = titleLabelView, let stars = compactStarControl, let summary = compactSummaryLabel else {
+                return
+            }
+            title.configureThumbnail(rowId: row.rowId, mediaKind: row.mediaRef?.mediaKind, image: thumbnailImage)
             title.text = row.title
             #if TROVE_UI_SMOKE
             title.accessibilityIdentifier = "trove.smoke.row-title"
@@ -3691,9 +4377,19 @@ final class CompactListRowCell: UICollectionViewCell {
             title.textColor = .label
             title.lineBreakMode = .byTruncatingTail
             title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            title.translatesAutoresizingMaskIntoConstraints = false
 
-            let summary = labels[1]
+            let showInlineStars = (row.workId != nil || effectiveRating100 != nil)
+            stars.isHidden = !showInlineStars
+            if showInlineStars {
+                stars.configure(
+                    rating100: effectiveRating100,
+                    interactive: inlineRateInteractive,
+                    idPrefix: "trove.view.list.row.\(row.rowId)"
+                ) { tappedStar in
+                    onInlineRate?(tappedStar)
+                }
+            }
+
             let batchBadgeText = row.highlightedMemberIds.isEmpty ? nil : "+\(row.highlightedMemberIds.count) new"
             let visibleFieldKeys = Set(columnsLayout.visibleColumns.map(\.fieldKey))
             let allowsSource = visibleFieldKeys.contains("work.source") || visibleFieldKeys.contains("work.sourceProvider")
@@ -3702,7 +4398,9 @@ final class CompactListRowCell: UICollectionViewCell {
             if let batchBadgeText { summaryParts.append(batchBadgeText) }
 
             if !columnsLayout.visibleColumns.isEmpty {
-                for col in columnsLayout.visibleColumns where !ListColumnWidthFitter.isTitleFieldKey(col.fieldKey) {
+                for col in columnsLayout.visibleColumns
+                    where !titleFieldKeys.contains(col.fieldKey) && !Self.isRatingColumnKey(col.fieldKey)
+                {
                     if let fv = row.fieldValue(for: col.fieldKey) {
                         let text = fv.value.formattedShort
                         if !text.isEmpty && text != "—" {
@@ -3715,8 +4413,6 @@ final class CompactListRowCell: UICollectionViewCell {
                     }
                 }
             } else {
-                // Fallback when a synthetic snapshot provided no explicit `visibleColumns`:
-                // never display `work.source` if `row.fields` explicitly omitted it on a Works view.
                 if sourceKind != .works, let sub = row.subtitle, !sub.isEmpty {
                     summaryParts.append(sub)
                 } else if allowsSource, let sub = row.subtitle, !sub.isEmpty {
@@ -3724,14 +4420,10 @@ final class CompactListRowCell: UICollectionViewCell {
                 } else if let src = row.fieldValue(for: "work.source")?.value.formattedShort, !src.isEmpty, src != "—" {
                     summaryParts.append(src)
                 }
-                if let ratingText = ListColumnWidthFitter.ratingValue(in: row)?.value.formattedShort,
-                   !ratingText.isEmpty, ratingText != "—"
-                {
-                    summaryParts.append(ratingText)
-                }
             }
 
             summary.text = summaryParts.joined(separator: " • ")
+            summary.isHidden = summaryParts.isEmpty
             summary.font = .systemFont(ofSize: 11, weight: row.highlightedMemberIds.isEmpty ? .regular : .semibold)
             summary.textColor = row.highlightedMemberIds.isEmpty ? .secondaryLabel : .systemGreen
             summary.textAlignment = .right
@@ -3746,45 +4438,74 @@ final class CompactListRowCell: UICollectionViewCell {
         }
 
         // Wide mode: align each cell strictly with fitted sticky column widths (3A-P1-13 & A05).
-        prepareLabels(Geometry(compact: false, widths: widths, actions: actionButtons.count))
-        for (col, label) in zip(columnsLayout.visibleColumns, labels) {
-            let isTitle = ListColumnWidthFitter.isTitleFieldKey(col.fieldKey)
-            let isRatingColumn = col.fieldKey.hasSuffix(".rating100") || col.fieldKey == "rating"
-            label.font = isTitle ? .systemFont(ofSize: 13, weight: .medium) : .systemFont(ofSize: 12)
-            label.textColor = isTitle ? .label : .secondaryLabel
-            label.lineBreakMode = .byTruncatingTail
-            if isTitle {
+        let slotKinds: [ColumnSlotKind] = columnsLayout.visibleColumns.map { col in
+            if titleFieldKeys.contains(col.fieldKey) {
+                return .title
+            }
+            if Self.isRatingColumnKey(col.fieldKey) {
+                return .rating
+            }
+            return .text
+        }
+        prepareColumns(Geometry(compact: false, slotKinds: slotKinds, widths: widths, actions: actionButtons.count))
+
+        for ((col, kind), slotView) in zip(zip(columnsLayout.visibleColumns, slotKinds), columnViews) {
+            switch kind {
+            case .title:
+                guard let titleLabel = slotView as? ListTitleColumnLabel else { continue }
+                titleLabel.configureThumbnail(rowId: row.rowId, mediaKind: row.mediaRef?.mediaKind, image: thumbnailImage)
+                titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+                titleLabel.textColor = .label
+                titleLabel.lineBreakMode = .byTruncatingTail
                 let batchPrefix = row.highlightedMemberIds.isEmpty ? "" : "[+\(row.highlightedMemberIds.count) new] "
-                label.text = "  " + batchPrefix + row.title
+                titleLabel.text = batchPrefix + row.title
                 if !row.highlightedMemberIds.isEmpty {
-                    label.accessibilityIdentifier = "trove.view.batch-highlight.\(row.rowId)"
+                    titleLabel.accessibilityIdentifier = "trove.view.batch-highlight.\(row.rowId)"
                 } else {
-                    label.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
+                    titleLabel.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
                 }
                 #if TROVE_UI_SMOKE
-                label.accessibilityIdentifier = "trove.smoke.row-title"
+                titleLabel.accessibilityIdentifier = "trove.smoke.row-title"
                 #endif
-            } else if let fv = row.fieldValue(for: col.fieldKey) {
-                label.text = "  " + fv.value.formattedShort
-                if isRatingColumn {
-                    if case let .rating100(score) = fv.value, score > 0 {
-                        label.textColor = InspectorViewController.warmGoldStarColor
-                    } else if case .empty = fv.value {
+
+            case .rating:
+                guard let starsControl = slotView as? InlineStarRatingControl else { continue }
+                let colRating: Int64? = {
+                    if case let .rating100(score)? = row.fieldValue(for: col.fieldKey)?.value {
+                        return score
+                    }
+                    return effectiveRating100
+                }()
+                starsControl.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
+                starsControl.configure(
+                    rating100: colRating,
+                    interactive: inlineRateInteractive,
+                    idPrefix: "trove.view.list.row.\(row.rowId)"
+                ) { tappedStar in
+                    onInlineRate?(tappedStar)
+                }
+
+            case .text:
+                guard let label = slotView as? UILabel else { continue }
+                label.font = .systemFont(ofSize: 12)
+                label.textColor = .secondaryLabel
+                label.lineBreakMode = .byTruncatingTail
+                if let fv = row.fieldValue(for: col.fieldKey) {
+                    label.text = "  " + fv.value.formattedShort
+                    if case .empty = fv.value {
                         label.textColor = .tertiaryLabel
                     }
-                } else if case .empty = fv.value {
+                    label.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
+                } else if (col.fieldKey == "work.source" || col.fieldKey == "work.sourceProvider"),
+                          let sub = row.subtitle, !sub.isEmpty
+                {
+                    label.text = "  " + sub
+                    label.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
+                } else {
+                    label.text = "  —"
                     label.textColor = .tertiaryLabel
+                    label.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
                 }
-                label.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
-            } else if (col.fieldKey == "work.source" || col.fieldKey == "work.sourceProvider"),
-                      let sub = row.subtitle, !sub.isEmpty
-            {
-                label.text = "  " + sub
-                label.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
-            } else {
-                label.text = "  —"
-                label.textColor = .tertiaryLabel
-                label.accessibilityIdentifier = "trove.view.list.row.\(row.rowId).col.\(col.fieldKey)"
             }
         }
     }
@@ -3945,21 +4666,30 @@ final class CompactListRowCell: UICollectionViewCell {
     }
 }
 
-// MARK: - Gallery Cover Tile Cell (Fixed Placeholder Geometry + Real Decoded Thumbnail Surface 3A-P1-15)
+// MARK: - Gallery Cover Tile Cell (Metadata Pill Badges + Inline Quick-Rate + Real Thumbnail Surface)
 
 final class GalleryTileCell: UICollectionViewCell {
     static let reuseId = "GalleryTileCell"
 
     private let placeholderView = UIView()
     let thumbnailImageView = UIImageView()
-    private let badgeLabel = UILabel()
+    private let placeholderIconView = UIImageView()
+    private let memberCountBadge = UILabel()
+    private let durationBadge = UILabel()
+    private let ratingPillBadge = UILabel()
     private let batchHighlightLabel = UILabel()
+    private let quickRateOverlay = UIView()
+    private let quickRateStars = InlineStarRatingControl(starPointSize: 10.5, spacing: 0)
     private let titleLabel = UILabel()
     private(set) var currentThumbnailKey: ThumbnailKey?
+    private var isTileSelected: Bool = false
+    private var isHovered: Bool = false
+    private var hasRateableWork: Bool = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         contentView.layer.cornerRadius = 8
+        contentView.layer.cornerCurve = .continuous
         contentView.clipsToBounds = true
         contentView.backgroundColor = .secondarySystemBackground
 
@@ -3974,10 +4704,21 @@ final class GalleryTileCell: UICollectionViewCell {
         thumbnailImageView.accessibilityIdentifier = "trove.view.gallery.tile.image"
         placeholderView.addSubview(thumbnailImageView)
 
-        badgeLabel.font = .systemFont(ofSize: 10, weight: .semibold)
-        badgeLabel.textColor = .secondaryLabel
-        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        placeholderView.addSubview(badgeLabel)
+        let iconCfg = UIImage.SymbolConfiguration(pointSize: 22, weight: .light)
+        placeholderIconView.image = UIImage(systemName: "photo", withConfiguration: iconCfg)
+        placeholderIconView.tintColor = .tertiaryLabel
+        placeholderIconView.contentMode = .scaleAspectFit
+        placeholderIconView.translatesAutoresizingMaskIntoConstraints = false
+        placeholderView.addSubview(placeholderIconView)
+
+        Self.styleOverlayPill(memberCountBadge, textColor: .white)
+        placeholderView.addSubview(memberCountBadge)
+
+        Self.styleOverlayPill(durationBadge, textColor: .white)
+        placeholderView.addSubview(durationBadge)
+
+        Self.styleOverlayPill(ratingPillBadge, textColor: InspectorViewController.warmGoldStarColor)
+        placeholderView.addSubview(ratingPillBadge)
 
         batchHighlightLabel.font = .systemFont(ofSize: 10, weight: .bold)
         batchHighlightLabel.textColor = .white
@@ -3988,11 +4729,24 @@ final class GalleryTileCell: UICollectionViewCell {
         batchHighlightLabel.translatesAutoresizingMaskIntoConstraints = false
         placeholderView.addSubview(batchHighlightLabel)
 
+        quickRateOverlay.backgroundColor = UIColor(white: 0.06, alpha: 0.78)
+        quickRateOverlay.layer.cornerRadius = 8
+        quickRateOverlay.layer.cornerCurve = .continuous
+        quickRateOverlay.layer.borderWidth = 0.5
+        quickRateOverlay.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        quickRateOverlay.isHidden = true
+        quickRateOverlay.translatesAutoresizingMaskIntoConstraints = false
+        quickRateOverlay.addSubview(quickRateStars)
+        placeholderView.addSubview(quickRateOverlay)
+
         titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
         titleLabel.textColor = .label
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(titleLabel)
+
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        contentView.addGestureRecognizer(hover)
 
         NSLayoutConstraint.activate([
             placeholderView.topAnchor.constraint(equalTo: contentView.topAnchor),
@@ -4005,16 +4759,51 @@ final class GalleryTileCell: UICollectionViewCell {
             thumbnailImageView.trailingAnchor.constraint(equalTo: placeholderView.trailingAnchor),
             thumbnailImageView.bottomAnchor.constraint(equalTo: placeholderView.bottomAnchor),
 
-            badgeLabel.centerXAnchor.constraint(equalTo: placeholderView.centerXAnchor),
-            badgeLabel.centerYAnchor.constraint(equalTo: placeholderView.centerYAnchor),
+            placeholderIconView.centerXAnchor.constraint(equalTo: placeholderView.centerXAnchor),
+            placeholderIconView.centerYAnchor.constraint(equalTo: placeholderView.centerYAnchor),
+
+            memberCountBadge.topAnchor.constraint(equalTo: placeholderView.topAnchor, constant: 6),
+            memberCountBadge.leadingAnchor.constraint(equalTo: placeholderView.leadingAnchor, constant: 6),
+            memberCountBadge.heightAnchor.constraint(equalToConstant: 18),
 
             batchHighlightLabel.topAnchor.constraint(equalTo: placeholderView.topAnchor, constant: 6),
             batchHighlightLabel.trailingAnchor.constraint(equalTo: placeholderView.trailingAnchor, constant: -6),
+
+            ratingPillBadge.leadingAnchor.constraint(equalTo: placeholderView.leadingAnchor, constant: 6),
+            ratingPillBadge.bottomAnchor.constraint(equalTo: placeholderView.bottomAnchor, constant: -6),
+            ratingPillBadge.heightAnchor.constraint(equalToConstant: 18),
+
+            durationBadge.trailingAnchor.constraint(equalTo: placeholderView.trailingAnchor, constant: -6),
+            durationBadge.bottomAnchor.constraint(equalTo: placeholderView.bottomAnchor, constant: -6),
+            durationBadge.heightAnchor.constraint(equalToConstant: 18),
+
+            quickRateOverlay.centerXAnchor.constraint(equalTo: placeholderView.centerXAnchor),
+            quickRateOverlay.bottomAnchor.constraint(equalTo: placeholderView.bottomAnchor, constant: -28),
+            quickRateOverlay.heightAnchor.constraint(equalToConstant: 24),
+            quickRateOverlay.widthAnchor.constraint(equalToConstant: 92),
+
+            quickRateStars.topAnchor.constraint(equalTo: quickRateOverlay.topAnchor),
+            quickRateStars.bottomAnchor.constraint(equalTo: quickRateOverlay.bottomAnchor),
+            quickRateStars.leadingAnchor.constraint(equalTo: quickRateOverlay.leadingAnchor),
+            quickRateStars.trailingAnchor.constraint(equalTo: quickRateOverlay.trailingAnchor),
 
             titleLabel.topAnchor.constraint(equalTo: placeholderView.bottomAnchor, constant: 6),
             titleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 6),
             titleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -6),
         ])
+    }
+
+    private static func styleOverlayPill(_ label: UILabel, textColor: UIColor) {
+        label.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        label.textColor = textColor
+        label.backgroundColor = UIColor(white: 0.06, alpha: 0.74)
+        label.layer.cornerRadius = 6
+        label.layer.cornerCurve = .continuous
+        label.layer.borderWidth = 0.5
+        label.layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
+        label.clipsToBounds = true
+        label.isHidden = true
+        label.translatesAutoresizingMaskIntoConstraints = false
     }
 
     @available(*, unavailable)
@@ -4024,23 +4813,73 @@ final class GalleryTileCell: UICollectionViewCell {
         super.prepareForReuse()
         currentThumbnailKey = nil
         thumbnailImageView.image = nil
-        badgeLabel.isHidden = false
+        placeholderIconView.isHidden = false
+        memberCountBadge.isHidden = true
+        durationBadge.isHidden = true
+        ratingPillBadge.isHidden = true
         batchHighlightLabel.isHidden = true
+        quickRateOverlay.isHidden = true
+        isHovered = false
+        isTileSelected = false
+        hasRateableWork = false
     }
 
     func configure(
         row: ViewRow,
         selected: Bool,
+        canRateView: Bool = true,
+        isReadOnlyCeiling: Bool = false,
+        ratingBadgeText: String? = nil,
         thumbnailKey: ThumbnailKey? = nil,
-        thumbnailImage: UIImage? = nil
+        thumbnailImage: UIImage? = nil,
+        onInlineRate: ((UInt8) -> Void)? = nil
     ) {
         currentThumbnailKey = thumbnailKey
         titleLabel.text = row.title
         #if TROVE_UI_SMOKE
         titleLabel.accessibilityIdentifier = "trove.smoke.row-title"
         #endif
-        badgeLabel.text = row.mediaRef?.mediaKind.rawValue.uppercased() ?? "ITEM"
+        let iconCfg = UIImage.SymbolConfiguration(pointSize: 22, weight: .light)
+        placeholderIconView.image = UIImage(
+            systemName: row.mediaRef?.mediaKind.sfSymbolName ?? "photo",
+            withConfiguration: iconCfg
+        )
         applyThumbnailImage(thumbnailImage)
+
+        // Video / audio duration dark-pill badge (tabular numerals)
+        if let durationMs = row.durationMs {
+            durationBadge.isHidden = false
+            durationBadge.text = "  \(ViewRow.formatDurationMs(durationMs))  "
+            durationBadge.accessibilityIdentifier = "trove.view.gallery.tile.\(row.rowId).duration"
+        } else {
+            durationBadge.isHidden = true
+            durationBadge.text = nil
+            durationBadge.accessibilityIdentifier = nil
+        }
+
+        // Multi-member count dark-pill badge
+        if let count = row.memberCount, count > 1 {
+            memberCountBadge.isHidden = false
+            memberCountBadge.text = "  \(count)  "
+            memberCountBadge.accessibilityIdentifier = "trove.view.gallery.tile.\(row.rowId).member-count"
+        } else {
+            memberCountBadge.isHidden = true
+            memberCountBadge.text = nil
+            memberCountBadge.accessibilityIdentifier = nil
+        }
+
+        // Warm gold rating star badge when rated
+        if let score = row.effectiveRating100 {
+            let label = ratingBadgeText ?? "\(max(0, score / 20))★"
+            ratingPillBadge.isHidden = false
+            ratingPillBadge.text = "  \(label)  "
+            ratingPillBadge.accessibilityIdentifier = "trove.view.gallery.tile.\(row.rowId).rating-badge"
+        } else {
+            ratingPillBadge.isHidden = true
+            ratingPillBadge.text = nil
+            ratingPillBadge.accessibilityIdentifier = nil
+        }
+
         if !row.highlightedMemberIds.isEmpty {
             batchHighlightLabel.isHidden = false
             batchHighlightLabel.text = " +\(row.highlightedMemberIds.count) new "
@@ -4048,19 +4887,53 @@ final class GalleryTileCell: UICollectionViewCell {
         } else {
             batchHighlightLabel.isHidden = true
         }
+
+        let explicitlyDisabledRate = row.availableActions.contains {
+            $0.scope == .row && ($0.key == "work.rate" || $0.key == "rate_work") && !$0.enabled
+        }
+        hasRateableWork = row.workId != nil && !explicitlyDisabledRate
+        let interactive = !isReadOnlyCeiling && canRateView && hasRateableWork
+        quickRateStars.accessibilityIdentifier = "trove.view.gallery.tile.\(row.rowId).stars"
+        quickRateStars.configure(
+            rating100: row.effectiveRating100,
+            interactive: interactive,
+            idPrefix: "trove.view.gallery.tile.\(row.rowId)",
+            emptyTint: UIColor.white.withAlphaComponent(0.55)
+        ) { tappedStar in
+            onInlineRate?(tappedStar)
+        }
+
         applySelection(selected)
         accessibilityIdentifier = "trove.view.gallery.tile.\(row.rowId)"
     }
 
     func applySelection(_ selected: Bool) {
+        isTileSelected = selected
         let color: UIColor? = selected ? .tintColor : (batchHighlightLabel.isHidden ? nil : .systemGreen)
         contentView.layer.borderWidth = color == nil ? 0 : 2
         contentView.layer.borderColor = color?.cgColor
+        updateQuickRateVisibility()
     }
 
     func applyThumbnailImage(_ image: UIImage?) {
         thumbnailImageView.image = image
-        badgeLabel.isHidden = (image != nil)
+        placeholderIconView.isHidden = (image != nil)
+    }
+
+    private func updateQuickRateVisibility() {
+        quickRateOverlay.isHidden = !(hasRateableWork && (isTileSelected || isHovered))
+    }
+
+    @objc private func handleHover(_ gesture: UIHoverGestureRecognizer) {
+        switch gesture.state {
+        case .began, .changed:
+            isHovered = true
+        case .ended, .cancelled:
+            isHovered = false
+        default:
+            break
+        }
+        updateQuickRateVisibility()
     }
 }
 

@@ -1817,7 +1817,7 @@ enum WorkspaceIntent: Sendable, Encodable, Equatable {
     }
 }
 
-/// Ordered work directives mirrored onto `TroveUiWorkspace.facts()` as `work.<tag>`.
+/// Ordered work directives mirrored onto the workspace coordinator facts stream as `work.<tag>`.
 enum WorkspaceWorkDirective: Sendable, Decodable, Equatable {
     case muteAudioPane(paneId: String)
     case applyAudioState(paneId: String, volume: Float, effectiveMuted: Bool)
@@ -2455,7 +2455,7 @@ struct ResolvedViewReference: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-/// Wire payload accepted by Rust `TroveUiApp.open_view_with_context(..., context_json:)`.
+/// Wire payload carrying restored view layout, query, selection, and column preferences.
 struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
     let layout: ViewLayout?
     let path: [String]?
@@ -8769,5 +8769,837 @@ extension ManagementSnapshot: UiRowModel {
 
     mutating func installRowLists(_ lists: [[JobRowState]]) {
         activity.jobs = lists[0]
+    }
+}
+
+// MARK: - Rust Presentation Wire DTOs (`trove_ui::presentation`)
+
+extension FieldOp {
+    /// Natural-language operator label matching Rust `trove_ui::presentation::humanize_operator_label`.
+    var naturalLanguageLabel: String {
+        switch self {
+        case .eq: return "is"
+        case .ne: return "is not"
+        case .gt: return "is greater than"
+        case .gte: return "is at least"
+        case .lt: return "is less than"
+        case .lte: return "is at most"
+        case .in: return "is one of"
+        case .contains: return "contains"
+        case .missing: return "is empty"
+        case .present: return "is set"
+        }
+    }
+}
+
+extension MediaItemKind {
+    /// Consistent SF Symbol name for uncached placeholders and badges.
+    var sfSymbolName: String {
+        switch self {
+        case .video: return "film"
+        case .audio: return "waveform"
+        case .image: return "photo"
+        case .comic: return "book.pages"
+        case .other: return "doc"
+        }
+    }
+
+    var displayLabel: String {
+        switch self {
+        case .video: return "Video"
+        case .audio: return "Audio"
+        case .image: return "Image"
+        case .comic: return "Comic"
+        case .other: return "File"
+        }
+    }
+}
+
+extension ViewRow {
+    /// Resolves the primary rating field value attached to this row, if present.
+    var ratingFieldValue: RowFieldValue? {
+        fieldValue(for: "work.rating100")
+            ?? fieldValue(for: "dir.rating100")
+            ?? fieldValue(for: "search.rating100")
+            ?? fieldValue(for: "work.rating")
+            ?? fieldValue(for: "rating100")
+            ?? fieldValue(for: "rating")
+    }
+
+    /// Resolves the authoritative rating100 score (`0...100`) from `currentRating100` or the rating field.
+    var effectiveRating100: Int64? {
+        if let direct = currentRating100 {
+            return direct
+        }
+        if case let .rating100(score)? = ratingFieldValue?.value {
+            return score
+        }
+        return nil
+    }
+
+    /// Resolves video/audio duration in milliseconds from `mediaRef` or duration metadata fields.
+    var durationMs: Int64? {
+        if let ms = mediaRef?.durationMs, ms > 0 {
+            return ms
+        }
+        for key in ["work.durationMs", "file.durationMs", "durationMs"] {
+            if case let .durationMs(ms)? = fieldValue(for: key)?.value, ms > 0 {
+                return ms
+            }
+            if case let .integer(ms)? = fieldValue(for: key)?.value, ms > 0 {
+                return ms
+            }
+        }
+        return nil
+    }
+
+    /// Resolves multi-member count for gallery cards and inspector headers.
+    var memberCount: Int64? {
+        for key in ["work.mediaCount", "memberCount", "work.memberCount"] {
+            if case let .integer(count)? = fieldValue(for: key)?.value, count > 0 {
+                return count
+            }
+        }
+        return nil
+    }
+
+    /// Formats duration milliseconds with tabular numerals (`m:ss` or `h:mm:ss`).
+    static func formatDurationMs(_ ms: Int64) -> String {
+        let total = max(0, ms / 1000)
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let seconds = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%d:%02d", minutes, seconds)
+    }
+}
+
+struct PresentationActionLabel: Sendable, Codable, Equatable {
+    let label: String
+    let shortLabel: String
+    let iconToken: String
+    let destructive: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case label
+        case shortLabel = "short_label"
+        case iconToken = "icon_token"
+        case destructive
+    }
+}
+
+enum PresentationFieldFormatHint: String, Sendable, Codable, Equatable {
+    case text
+    case number
+    case bytes
+    case rating
+    case date
+    case duration
+    case toggle
+    case progress
+    case badge
+    case path
+    case stringList = "string_list"
+}
+
+struct PresentationFieldPresentation: Sendable, Codable, Equatable {
+    let label: String
+    let hiddenWhenRedundant: Bool
+    let formatHint: PresentationFieldFormatHint
+
+    enum CodingKeys: String, CodingKey {
+        case label
+        case hiddenWhenRedundant = "hidden_when_redundant"
+        case formatHint = "format_hint"
+    }
+}
+
+struct UndoToastPresentation: Sendable, Codable, Equatable {
+    let message: String
+    let targetLabel: String
+    let undoButtonLabel: String
+    let ratingBadge: String?
+    let autoDismissMs: UInt32
+
+    enum CodingKeys: String, CodingKey {
+        case message
+        case targetLabel = "target_label"
+        case undoButtonLabel = "undo_button_label"
+        case ratingBadge = "rating_badge"
+        case autoDismissMs = "auto_dismiss_ms"
+    }
+}
+
+struct ConflictBannerPresentation: Sendable, Codable, Equatable {
+    let title: String
+    let message: String
+    let targetLabel: String
+    let reloadActionLabel: String
+    let technicalDetail: String?
+
+    enum CodingKeys: String, CodingKey {
+        case title
+        case message
+        case targetLabel = "target_label"
+        case reloadActionLabel = "reload_action_label"
+        case technicalDetail = "technical_detail"
+    }
+}
+
+enum QuickFilterPredicateKind: String, Sendable, Codable, Equatable, Hashable {
+    case unrated
+    case rated4Plus = "rated4_plus"
+    case rated5 = "rated5"
+    case videosOnly = "videos_only"
+    case imagesOnly = "images_only"
+    case comicsOnly = "comics_only"
+    case recent7Days = "recent7_days"
+}
+
+struct QuickFilterChip: Sendable, Codable, Equatable, Hashable {
+    let id: String
+    let label: String
+    let predicateKind: QuickFilterPredicateKind
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case label
+        case predicateKind = "predicate_kind"
+    }
+}
+
+enum StillZoomAction: String, Sendable, Codable, Equatable, Hashable {
+    case fitToWindow = "fit_to_window"
+    case actualSize100 = "actual_size100"
+    case zoomIn = "zoom_in"
+    case zoomOut = "zoom_out"
+    case resetZoom = "reset_zoom"
+}
+
+enum ComicControlAction: String, Sendable, Codable, Equatable, Hashable {
+    case previousPage = "previous_page"
+    case nextPage = "next_page"
+    case toggleSpreadMode = "toggle_spread_mode"
+    case toggleReadingDirection = "toggle_reading_direction"
+}
+
+struct MediaStageControlsSpec: Sendable, Codable, Equatable {
+    let mediaKind: MediaItemKind
+    let isFullscreen: Bool
+    let showPlaybackTransport: Bool
+    let showTimelineScrubber: Bool
+    let showAudioControls: Bool
+    let showStillZoomControls: Bool
+    let showComicPageControls: Bool
+    let showTopRatingStars: Bool
+    let hudAutoHideMs: UInt32?
+    let stillZoomActions: [StillZoomAction]
+    let comicActions: [ComicControlAction]
+    let supportsDoubleClickMaximize: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case mediaKind = "media_kind"
+        case isFullscreen = "is_fullscreen"
+        case showPlaybackTransport = "show_playback_transport"
+        case showTimelineScrubber = "show_timeline_scrubber"
+        case showAudioControls = "show_audio_controls"
+        case showStillZoomControls = "show_still_zoom_controls"
+        case showComicPageControls = "show_comic_page_controls"
+        case showTopRatingStars = "show_top_rating_stars"
+        case hudAutoHideMs = "hud_auto_hide_ms"
+        case stillZoomActions = "still_zoom_actions"
+        case comicActions = "comic_actions"
+        case supportsDoubleClickMaximize = "supports_double_click_maximize"
+    }
+
+    init(
+        mediaKind: MediaItemKind,
+        isFullscreen: Bool,
+        showPlaybackTransport: Bool,
+        showTimelineScrubber: Bool,
+        showAudioControls: Bool,
+        showStillZoomControls: Bool,
+        showComicPageControls: Bool,
+        showTopRatingStars: Bool,
+        hudAutoHideMs: UInt32?,
+        stillZoomActions: [StillZoomAction] = [],
+        comicActions: [ComicControlAction] = [],
+        supportsDoubleClickMaximize: Bool = true
+    ) {
+        self.mediaKind = mediaKind
+        self.isFullscreen = isFullscreen
+        self.showPlaybackTransport = showPlaybackTransport
+        self.showTimelineScrubber = showTimelineScrubber
+        self.showAudioControls = showAudioControls
+        self.showStillZoomControls = showStillZoomControls
+        self.showComicPageControls = showComicPageControls
+        self.showTopRatingStars = showTopRatingStars
+        self.hudAutoHideMs = hudAutoHideMs
+        self.stillZoomActions = stillZoomActions
+        self.comicActions = comicActions
+        self.supportsDoubleClickMaximize = supportsDoubleClickMaximize
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mediaKind = try c.decode(MediaItemKind.self, forKey: .mediaKind)
+        isFullscreen = try c.decode(Bool.self, forKey: .isFullscreen)
+        showPlaybackTransport = try c.decode(Bool.self, forKey: .showPlaybackTransport)
+        showTimelineScrubber = try c.decode(Bool.self, forKey: .showTimelineScrubber)
+        showAudioControls = try c.decode(Bool.self, forKey: .showAudioControls)
+        showStillZoomControls = try c.decode(Bool.self, forKey: .showStillZoomControls)
+        showComicPageControls = try c.decode(Bool.self, forKey: .showComicPageControls)
+        showTopRatingStars = try c.decode(Bool.self, forKey: .showTopRatingStars)
+        hudAutoHideMs = try c.decodeIfPresent(UInt32.self, forKey: .hudAutoHideMs)
+        stillZoomActions = try c.decodeIfPresent([StillZoomAction].self, forKey: .stillZoomActions) ?? []
+        comicActions = try c.decodeIfPresent([ComicControlAction].self, forKey: .comicActions) ?? []
+        supportsDoubleClickMaximize = try c.decodeIfPresent(Bool.self, forKey: .supportsDoubleClickMaximize) ?? true
+    }
+}
+
+enum CommandPaletteCategory: String, Sendable, Codable, Equatable, Hashable {
+    case views
+    case tabs
+    case quickFilters = "quick_filters"
+    case layout
+    case rating
+    case media
+    case editing
+    case management
+
+    var displayLabel: String {
+        switch self {
+        case .views: return "Views"
+        case .tabs: return "Tabs"
+        case .quickFilters: return "Quick Filters"
+        case .layout: return "Layout"
+        case .rating: return "Rating"
+        case .media: return "Media"
+        case .editing: return "View Editor"
+        case .management: return "Management"
+        }
+    }
+}
+
+enum ManagementSurfaceKind: String, Sendable, Codable, Equatable, Hashable {
+    case subscriptions
+    case routes
+    case jobs
+    case connectionStatus = "connection_status"
+}
+
+enum CommandPaletteActionKind: Sendable, Codable, Equatable, Hashable {
+    case openView(viewId: String)
+    case switchTab(tabId: String)
+    case toggleQuickFilter(chipId: String)
+    case clearQuickFilters
+    case toggleInspector
+    case splitPane
+    case closePane
+    case closeTab
+    case undoLastRating
+    case rateSelectedWork(stars: UInt8)
+    case clearSelectedWorkRating
+    case mediaPlayPause
+    case mediaToggleMute
+    case mediaNextItem
+    case mediaPreviousItem
+    case mediaToggleFullscreen
+    case openViewEditor
+    case createNewView
+    case saveFilteredViewAs
+    case openManagementSurface(surface: ManagementSurfaceKind)
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case viewId = "view_id"
+        case tabId = "tab_id"
+        case chipId = "chip_id"
+        case stars
+        case surface
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decode(String.self, forKey: .kind)
+        switch kind {
+        case "open_view":
+            self = .openView(viewId: try c.decode(String.self, forKey: .viewId))
+        case "switch_tab":
+            self = .switchTab(tabId: try c.decode(String.self, forKey: .tabId))
+        case "toggle_quick_filter":
+            self = .toggleQuickFilter(chipId: try c.decode(String.self, forKey: .chipId))
+        case "clear_quick_filters":
+            self = .clearQuickFilters
+        case "toggle_inspector":
+            self = .toggleInspector
+        case "split_pane":
+            self = .splitPane
+        case "close_pane":
+            self = .closePane
+        case "close_tab":
+            self = .closeTab
+        case "undo_last_rating":
+            self = .undoLastRating
+        case "rate_selected_work":
+            self = .rateSelectedWork(stars: try c.decode(UInt8.self, forKey: .stars))
+        case "clear_selected_work_rating":
+            self = .clearSelectedWorkRating
+        case "media_play_pause":
+            self = .mediaPlayPause
+        case "media_toggle_mute":
+            self = .mediaToggleMute
+        case "media_next_item":
+            self = .mediaNextItem
+        case "media_previous_item":
+            self = .mediaPreviousItem
+        case "media_toggle_fullscreen":
+            self = .mediaToggleFullscreen
+        case "open_view_editor":
+            self = .openViewEditor
+        case "create_new_view":
+            self = .createNewView
+        case "save_filtered_view_as":
+            self = .saveFilteredViewAs
+        case "open_management_surface":
+            self = .openManagementSurface(surface: try c.decode(ManagementSurfaceKind.self, forKey: .surface))
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .kind,
+                in: c,
+                debugDescription: "Unknown CommandPaletteActionKind: \(kind)"
+            )
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .openView(viewId):
+            try c.encode("open_view", forKey: .kind)
+            try c.encode(viewId, forKey: .viewId)
+        case let .switchTab(tabId):
+            try c.encode("switch_tab", forKey: .kind)
+            try c.encode(tabId, forKey: .tabId)
+        case let .toggleQuickFilter(chipId):
+            try c.encode("toggle_quick_filter", forKey: .kind)
+            try c.encode(chipId, forKey: .chipId)
+        case .clearQuickFilters:
+            try c.encode("clear_quick_filters", forKey: .kind)
+        case .toggleInspector:
+            try c.encode("toggle_inspector", forKey: .kind)
+        case .splitPane:
+            try c.encode("split_pane", forKey: .kind)
+        case .closePane:
+            try c.encode("close_pane", forKey: .kind)
+        case .closeTab:
+            try c.encode("close_tab", forKey: .kind)
+        case .undoLastRating:
+            try c.encode("undo_last_rating", forKey: .kind)
+        case let .rateSelectedWork(stars):
+            try c.encode("rate_selected_work", forKey: .kind)
+            try c.encode(stars, forKey: .stars)
+        case .clearSelectedWorkRating:
+            try c.encode("clear_selected_work_rating", forKey: .kind)
+        case .mediaPlayPause:
+            try c.encode("media_play_pause", forKey: .kind)
+        case .mediaToggleMute:
+            try c.encode("media_toggle_mute", forKey: .kind)
+        case .mediaNextItem:
+            try c.encode("media_next_item", forKey: .kind)
+        case .mediaPreviousItem:
+            try c.encode("media_previous_item", forKey: .kind)
+        case .mediaToggleFullscreen:
+            try c.encode("media_toggle_fullscreen", forKey: .kind)
+        case .openViewEditor:
+            try c.encode("open_view_editor", forKey: .kind)
+        case .createNewView:
+            try c.encode("create_new_view", forKey: .kind)
+        case .saveFilteredViewAs:
+            try c.encode("save_filtered_view_as", forKey: .kind)
+        case let .openManagementSurface(surface):
+            try c.encode("open_management_surface", forKey: .kind)
+            try c.encode(surface, forKey: .surface)
+        }
+    }
+}
+
+struct CommandPaletteEntry: Sendable, Codable, Equatable, Hashable {
+    let id: String
+    let title: String
+    let subtitle: String?
+    let category: CommandPaletteCategory
+    let shortcutHint: String?
+    let actionKind: CommandPaletteActionKind
+    let enabled: Bool
+    let disabledReason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, subtitle, category, enabled
+        case shortcutHint = "shortcut_hint"
+        case actionKind = "action_kind"
+        case disabledReason = "disabled_reason"
+    }
+}
+
+struct CommandPaletteViewItem: Sendable, Codable, Equatable {
+    let viewId: String
+    let title: String
+    let subtitle: String?
+
+    enum CodingKeys: String, CodingKey {
+        case viewId = "view_id"
+        case title, subtitle
+    }
+
+    init(viewId: String, title: String, subtitle: String? = nil) {
+        self.viewId = viewId
+        self.title = title
+        self.subtitle = subtitle
+    }
+}
+
+struct CommandPaletteTabItem: Sendable, Codable, Equatable {
+    let tabId: String
+    let title: String
+    let isActive: Bool
+    let isPinned: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case tabId = "tab_id"
+        case title
+        case isActive = "is_active"
+        case isPinned = "is_pinned"
+    }
+
+    init(tabId: String, title: String, isActive: Bool = false, isPinned: Bool = false) {
+        self.tabId = tabId
+        self.title = title
+        self.isActive = isActive
+        self.isPinned = isPinned
+    }
+}
+
+struct CommandPaletteContext: Sendable, Codable, Equatable {
+    var capabilities: Capabilities
+    var readOnlyCeiling: Bool
+    var views: [CommandPaletteViewItem]
+    var tabs: [CommandPaletteTabItem]
+    var activeQuickFilterIds: [String]
+    var activeViewSource: ViewSourceKind?
+    var inspectorOpen: Bool
+    var canSplitPane: Bool
+    var canClosePane: Bool
+    var canCloseActiveTab: Bool
+    var hasUndoAvailable: Bool
+    var undoTargetTitle: String?
+    var hasSelectedRateableWork: Bool
+    var selectedWorkTitle: String?
+    var ratingDisabledReason: String?
+    var activeMediaKind: MediaItemKind?
+    var mediaIsPlaying: Bool
+    var mediaIsMuted: Bool
+    var canEditActiveView: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case capabilities
+        case readOnlyCeiling = "read_only_ceiling"
+        case views, tabs
+        case activeQuickFilterIds = "active_quick_filter_ids"
+        case activeViewSource = "active_view_source"
+        case inspectorOpen = "inspector_open"
+        case canSplitPane = "can_split_pane"
+        case canClosePane = "can_close_pane"
+        case canCloseActiveTab = "can_close_active_tab"
+        case hasUndoAvailable = "has_undo_available"
+        case undoTargetTitle = "undo_target_title"
+        case hasSelectedRateableWork = "has_selected_rateable_work"
+        case selectedWorkTitle = "selected_work_title"
+        case ratingDisabledReason = "rating_disabled_reason"
+        case activeMediaKind = "active_media_kind"
+        case mediaIsPlaying = "media_is_playing"
+        case mediaIsMuted = "media_is_muted"
+        case canEditActiveView = "can_edit_active_view"
+    }
+
+    init(
+        capabilities: Capabilities = Capabilities(
+            localLibrary: true,
+            localManagement: false,
+            remoteMedia: false,
+            remoteManagement: false,
+            searchReady: true
+        ),
+        readOnlyCeiling: Bool = false,
+        views: [CommandPaletteViewItem] = [],
+        tabs: [CommandPaletteTabItem] = [],
+        activeQuickFilterIds: [String] = [],
+        activeViewSource: ViewSourceKind? = nil,
+        inspectorOpen: Bool = false,
+        canSplitPane: Bool = false,
+        canClosePane: Bool = false,
+        canCloseActiveTab: Bool = false,
+        hasUndoAvailable: Bool = false,
+        undoTargetTitle: String? = nil,
+        hasSelectedRateableWork: Bool = false,
+        selectedWorkTitle: String? = nil,
+        ratingDisabledReason: String? = nil,
+        activeMediaKind: MediaItemKind? = nil,
+        mediaIsPlaying: Bool = false,
+        mediaIsMuted: Bool = false,
+        canEditActiveView: Bool = false
+    ) {
+        self.capabilities = capabilities
+        self.readOnlyCeiling = readOnlyCeiling
+        self.views = views
+        self.tabs = tabs
+        self.activeQuickFilterIds = activeQuickFilterIds
+        self.activeViewSource = activeViewSource
+        self.inspectorOpen = inspectorOpen
+        self.canSplitPane = canSplitPane
+        self.canClosePane = canClosePane
+        self.canCloseActiveTab = canCloseActiveTab
+        self.hasUndoAvailable = hasUndoAvailable
+        self.undoTargetTitle = undoTargetTitle
+        self.hasSelectedRateableWork = hasSelectedRateableWork
+        self.selectedWorkTitle = selectedWorkTitle
+        self.ratingDisabledReason = ratingDisabledReason
+        self.activeMediaKind = activeMediaKind
+        self.mediaIsPlaying = mediaIsPlaying
+        self.mediaIsMuted = mediaIsMuted
+        self.canEditActiveView = canEditActiveView
+    }
+}
+
+struct PresentationColumnSpec: Sendable, Codable, Equatable {
+    let fieldKey: String
+    let label: String
+    let preferredWidthPt: Double
+    let minWidthPt: Double
+    let maxWidthPt: Double?
+    let flexWeight: Double
+    let sortable: Bool
+    let compactPriority: UInt8
+
+    enum CodingKeys: String, CodingKey {
+        case fieldKey = "field_key"
+        case label
+        case preferredWidthPt = "preferred_width_pt"
+        case minWidthPt = "min_width_pt"
+        case maxWidthPt = "max_width_pt"
+        case flexWeight = "flex_weight"
+        case sortable
+        case compactPriority = "compact_priority"
+    }
+
+    init(
+        fieldKey: String,
+        label: String,
+        preferredWidthPt: Double,
+        minWidthPt: Double,
+        maxWidthPt: Double? = nil,
+        flexWeight: Double = 0,
+        sortable: Bool = false,
+        compactPriority: UInt8 = 0
+    ) {
+        self.fieldKey = fieldKey
+        self.label = label
+        self.preferredWidthPt = preferredWidthPt
+        self.minWidthPt = minWidthPt
+        self.maxWidthPt = maxWidthPt
+        self.flexWeight = flexWeight
+        self.sortable = sortable
+        self.compactPriority = compactPriority
+    }
+
+    init(listColumn: ListColumnSpec) {
+        self.init(
+            fieldKey: listColumn.fieldKey,
+            label: listColumn.label,
+            preferredWidthPt: listColumn.width,
+            minWidthPt: listColumn.minWidth,
+            maxWidthPt: nil,
+            flexWeight: 0,
+            sortable: listColumn.sortable,
+            compactPriority: listColumn.compactPriority
+        )
+    }
+}
+
+struct PresentationColumnWidthBudget: Sendable, Codable, Equatable {
+    let viewportWidthPt: Double
+    let leadingReservedPt: Double
+    let trailingReservedPt: Double
+    let columnGapPt: Double
+    let compactBreakpointPt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case viewportWidthPt = "viewport_width_pt"
+        case leadingReservedPt = "leading_reserved_pt"
+        case trailingReservedPt = "trailing_reserved_pt"
+        case columnGapPt = "column_gap_pt"
+        case compactBreakpointPt = "compact_breakpoint_pt"
+    }
+
+    init(
+        viewportWidthPt: Double,
+        leadingReservedPt: Double = 0,
+        trailingReservedPt: Double = 0,
+        columnGapPt: Double = 0,
+        compactBreakpointPt: Double = 0
+    ) {
+        self.viewportWidthPt = viewportWidthPt
+        self.leadingReservedPt = leadingReservedPt
+        self.trailingReservedPt = trailingReservedPt
+        self.columnGapPt = columnGapPt
+        self.compactBreakpointPt = compactBreakpointPt
+    }
+}
+
+struct PresentationFitColumnsRequest: Sendable, Codable, Equatable {
+    let budget: PresentationColumnWidthBudget
+    let columns: [PresentationColumnSpec]
+    let savedWidths: [String: Double]
+
+    enum CodingKeys: String, CodingKey {
+        case budget
+        case columns
+        case savedWidths = "saved_widths"
+    }
+
+    init(
+        budget: PresentationColumnWidthBudget,
+        columns: [PresentationColumnSpec],
+        savedWidths: [String: Double] = [:]
+    ) {
+        self.budget = budget
+        self.columns = columns
+        self.savedWidths = savedWidths
+    }
+}
+
+struct FittedListColumn: Sendable, Codable, Equatable {
+    let fieldKey: String
+    let label: String
+    let widthPt: Double
+    let minWidthPt: Double
+    let maxWidthPt: Double?
+    let sortable: Bool
+    let isTitle: Bool
+    let compactPriority: UInt8
+
+    enum CodingKeys: String, CodingKey {
+        case fieldKey = "field_key"
+        case label
+        case widthPt = "width_pt"
+        case minWidthPt = "min_width_pt"
+        case maxWidthPt = "max_width_pt"
+        case sortable
+        case isTitle = "is_title"
+        case compactPriority = "compact_priority"
+    }
+}
+
+struct ColumnWidthResult: Sendable, Codable, Equatable {
+    let isCompact: Bool
+    let showStickyHeader: Bool
+    let viewportWidthPt: Double
+    let availableWidthPt: Double
+    let minWideWidthPt: Double
+    let totalFittedWidthPt: Double
+    let visibleColumns: [FittedListColumn]
+    let overflowToInspector: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case isCompact = "is_compact"
+        case showStickyHeader = "show_sticky_header"
+        case viewportWidthPt = "viewport_width_pt"
+        case availableWidthPt = "available_width_pt"
+        case minWideWidthPt = "min_wide_width_pt"
+        case totalFittedWidthPt = "total_fitted_width_pt"
+        case visibleColumns = "visible_columns"
+        case overflowToInspector = "overflow_to_inspector"
+    }
+}
+
+struct RatingTargetFreezeRequest: Sendable, Codable, Equatable {
+    let workId: String
+    let bindingId: String?
+    let expectedVersion: ItemVersion?
+    let previousRating100: Int64?
+    let workTitle: String?
+    let input: WorkRatingInput
+    let toggleClearOnSameStar: Bool
+    let activeFilterMayExclude: Bool
+    let canWriteRating: Bool
+    let readOnlyCeiling: Bool
+    let ratingLocked: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case workId = "work_id"
+        case bindingId = "binding_id"
+        case expectedVersion = "expected_version"
+        case previousRating100 = "previous_rating100"
+        case workTitle = "work_title"
+        case input
+        case toggleClearOnSameStar = "toggle_clear_on_same_star"
+        case activeFilterMayExclude = "active_filter_may_exclude"
+        case canWriteRating = "can_write_rating"
+        case readOnlyCeiling = "read_only_ceiling"
+        case ratingLocked = "rating_locked"
+    }
+
+    init(
+        workId: String,
+        bindingId: String? = nil,
+        expectedVersion: ItemVersion? = nil,
+        previousRating100: Int64? = nil,
+        workTitle: String? = nil,
+        input: WorkRatingInput,
+        toggleClearOnSameStar: Bool = false,
+        activeFilterMayExclude: Bool = false,
+        canWriteRating: Bool = true,
+        readOnlyCeiling: Bool = false,
+        ratingLocked: Bool = false
+    ) {
+        self.workId = workId
+        self.bindingId = bindingId
+        self.expectedVersion = expectedVersion
+        self.previousRating100 = previousRating100
+        self.workTitle = workTitle
+        self.input = input
+        self.toggleClearOnSameStar = toggleClearOnSameStar
+        self.activeFilterMayExclude = activeFilterMayExclude
+        self.canWriteRating = canWriteRating
+        self.readOnlyCeiling = readOnlyCeiling
+        self.ratingLocked = ratingLocked
+    }
+}
+
+struct FrozenRatingTarget: Sendable, Codable, Equatable {
+    let workId: String
+    let bindingId: String?
+    let expectedVersion: ItemVersion
+    let previousRating100: Int64?
+    let targetRating100: Int64?
+    let workTitle: String
+    let actionKey: String
+    let effectiveInput: WorkRatingInput
+    let activeFilterMayExclude: Bool
+    let isNoop: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case workId = "work_id"
+        case bindingId = "binding_id"
+        case expectedVersion = "expected_version"
+        case previousRating100 = "previous_rating100"
+        case targetRating100 = "target_rating100"
+        case workTitle = "work_title"
+        case actionKey = "action_key"
+        case effectiveInput = "effective_input"
+        case activeFilterMayExclude = "active_filter_may_exclude"
+        case isNoop = "is_noop"
     }
 }

@@ -138,6 +138,15 @@ export function validateBindingsModule(mod, sourceLabel = "trove-electron bindin
       `${sourceLabel} is missing trove_ffi.TroveUiApp.fromLibrary. Rebuild with "python3 tools/electron-bindings.py build".`,
     );
   }
+  if (
+    typeof TroveUiApp === "function" &&
+    typeof TroveUiApp.prototype?.openCoordinator !== "function"
+  ) {
+    throw makeBindingsError(
+      "BINDINGS_MISSING_EXPORTS",
+      `${sourceLabel} is missing single-root trove_ffi.TroveUiApp.prototype.openCoordinator. Rebuild with "python3 tools/electron-bindings.py build".`,
+    );
+  }
 
   const TroveMediaBuffer = api.TroveMediaBuffer;
   const hasCopyBytes = Boolean(

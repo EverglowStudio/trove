@@ -1,5 +1,9 @@
-import { resetStream, seededActivity } from "./row-fixtures.ts";
-import { coordinatorFixture, portableFixture, claimFixture } from "./coordinator-fixture.ts";
+import {
+  coordinatorFixture,
+  encodeEnvelopeJson,
+  makeEnvelope,
+  portableFixture,
+} from "./coordinator-fixture.ts";
 import { describe, expect, it } from "bun:test";
 import {
   act,
@@ -23,24 +27,16 @@ import type {
 import { WEB_CAPABILITY_REASONS } from "../src/capabilities.ts";
 import {
   createInMemoryWorkerTransport,
-  createMemoryOpaqueLedgerStorage,
   createWebTroveHostClient,
   TroveUiWorkerClient,
   WorkerRpcError,
 } from "../src/worker/client.ts";
 import {
-  createBrowserOpaqueLedgerStorage,
-  OpaqueLedgerStorageError,
-} from "../src/worker/command-journal.ts";
-import { createWebManagementActivityExecutor } from "../src/worker/activity-bridge.ts";
-import { createWebManagementOpsExecutor } from "../src/worker/management-bridge.ts";
-import { createWasmWorkerBackend } from "../src/worker/wasm-backend.ts";
-import {
   createInitialViewSnapshot,
   createInitialMediaStageSnapshot,
+  type HostTaskRef,
   type WorkerConnectConfig,
   type WorkerOutboundMessage,
-  type WorkerRequest,
 } from "../src/worker/protocol.ts";
 import type {
   WorkerAsyncStream,
@@ -48,10 +44,14 @@ import type {
   WorkerLibraryMediaHandle,
   WorkerSessionHandle,
   WorkerSnapshotEnvelope,
+  WorkerTaskRef,
   WorkerUiAppHandle,
   WorkerViewEditorSessionHandle,
   WorkerWasmBackend,
 } from "../src/worker/runtime.ts";
+import {
+  createWasmWorkerBackend,
+} from "../src/worker/wasm-backend.ts";
 import {
   createLazyMediaHostStarter,
   resolveInitialWebSurface,
@@ -118,14 +118,16 @@ function makeSessionBox<S>(
     readonly onDispatch?: (intent: unknown) => void;
   } = {},
 ) {
+  const instanceId = crypto.randomUUID();
   let state = initial;
   let rev = 1n;
   const stream = makeSimpleStream();
-  const env = (): WorkerSnapshotEnvelope => ({
-    generation: 1n,
-    revision: rev,
-    json: JSON.stringify(state),
-  });
+  const env = (): WorkerSnapshotEnvelope =>
+    makeEnvelope(JSON.stringify(state), {
+      instanceId,
+      generation: 1n,
+      revision: rev,
+    });
   const handle: WorkerSessionHandle = {
     snapshot: () => env(),
     dispatchJson: async (intentJson: string) => {
@@ -256,17 +258,10 @@ function makeBaseBackend(overrides: {
       });
 
       const app: WorkerUiAppHandle = track({
-        libraryIdentity: () => `identity:${wsId}`,
-        setReadOnlyCeiling: () => {},
-        setWriteAuthorization: () => {},
-        setManagementAuthorization: () => {},
-        exportPendingSaveAsLedgerJson: () => opaqueLedger,
-        restorePendingSaveAsLedgerJson: (json: string) => {
-          if (overrides.restoreLedgerThrows) {
-            throw new Error("Library identity mismatch in PendingSaveAsLedger");
-          }
-          opaqueLedger = json;
-        },
+        saveAsLibraryIdentity: () => `identity:${wsId}`,
+        setReadOnlyCeiling: async () => "{}",
+        setWriteAuthorization: async () => "{}",
+        setManagementAuthorization: async () => "{}",
         openCoordinator: coordinatorFixture({
           connection: (nId, wId) => {
             const initial: ConnectionSnapshot = {
@@ -396,7 +391,13 @@ function makeBaseBackend(overrides: {
           media: (paneId: string) => {
             const completed: Array<{ taskId: string; reply: Record<string, unknown> }> = [];
             mediaCompletedWork.set(paneId, completed);
-            let pendingWork: Array<{ task_id: number; work: Record<string, unknown> }> = [];
+            let pendingWork: Array<{
+              instance_id: string;
+              session_id: string;
+              generation: string;
+              task_id: string;
+              work: Record<string, unknown>;
+            }> = [];
             let closeWorkEmitted = false;
             let closeResolve: (() => void) | null = null;
             let mediaHandle: WorkerLibraryMediaHandle | null = null;
@@ -417,8 +418,12 @@ function makeBaseBackend(overrides: {
                   );
                 }
                 if (overrides.emitMediaPendingWorkOnOpen) {
+                  const iid = box.handle.snapshot().instanceId;
                   pendingWork.push({
-                    task_id: nextGenNum * 10 + 1,
+                    instance_id: iid,
+                    session_id: paneId,
+                    generation: nextGen,
+                    task_id: String(nextGenNum * 10 + 1),
                     work: { kind: "retire_native_media", pane_id: paneId, generation: String(nextGenNum - 1) },
                   });
                 }
@@ -440,10 +445,10 @@ function makeBaseBackend(overrides: {
               ...box.handle,
               activeMedia: () => mediaHandle,
               pendingWorkJson: () => JSON.stringify(pendingWork),
-              completeWorkJson: async (taskId: bigint, replyJson: string) => {
+              completeWorkJson: async (task: WorkerTaskRef, replyJson: string) => {
                 const reply = JSON.parse(replyJson) as Record<string, unknown>;
-                completed.push({ taskId: taskId.toString(10), reply });
-                pendingWork = pendingWork.filter((d) => BigInt(d.task_id) !== taskId);
+                completed.push({ taskId: task.taskId.toString(10), reply });
+                pendingWork = pendingWork.filter((d) => BigInt(d.task_id) !== task.taskId);
                 if (reply.kind === "backend_closed" && closeResolve) {
                   const fn = closeResolve;
                   closeResolve = null;
@@ -454,10 +459,12 @@ function makeBaseBackend(overrides: {
               close: async () => {
                 if (overrides.emitMediaCloseWork && !closeWorkEmitted) {
                   closeWorkEmitted = true;
+                  const iid = box.handle.snapshot().instanceId;
+                  const gen = String(box.getState().media_generation);
                   pendingWork.push(
-                    { task_id: 901, work: { kind: "stop_audio", pane_id: paneId } },
-                    { task_id: 902, work: { kind: "release_surfaces", pane_id: paneId } },
-                    { task_id: 903, work: { kind: "await_backend_close", pane_id: paneId } },
+                    { instance_id: iid, session_id: paneId, generation: gen, task_id: "901", work: { kind: "stop_audio", pane_id: paneId } },
+                    { instance_id: iid, session_id: paneId, generation: gen, task_id: "902", work: { kind: "release_surfaces", pane_id: paneId } },
+                    { instance_id: iid, session_id: paneId, generation: gen, task_id: "903", work: { kind: "await_backend_close", pane_id: paneId } },
                   );
                   await new Promise<void>((resolve) => {
                     closeResolve = resolve;
@@ -513,7 +520,13 @@ function makeBaseBackend(overrides: {
             return track(box.handle);
           },
           thumbnails: () => {
-            let pendingWork: Array<{ task_id: number; work: Record<string, unknown> }> = [];
+            let pendingWork: Array<{
+              instance_id: string;
+              session_id: string;
+              generation: string;
+              task_id: string;
+              work: Record<string, unknown>;
+            }> = [];
             let taskSeq = 500;
             const init = {
               viewport_id: "web-main",
@@ -530,14 +543,19 @@ function makeBaseBackend(overrides: {
                 visible?: Array<{ key: Record<string, unknown>; file_id: string; expected_size: number }>;
               };
               if (raw.kind === "set_viewport" && overrides.emitThumbnailWorkOnViewport) {
+                const iid = box.handle.snapshot().instanceId;
+                const gen = String(raw.generation ?? "1");
                 for (const req of raw.visible ?? []) {
                   taskSeq += 1;
                   pendingWork.push({
-                    task_id: taskSeq,
+                    instance_id: iid,
+                    session_id: "thumbnails",
+                    generation: gen,
+                    task_id: String(taskSeq),
                     work: {
                       kind: "decode_thumbnail",
                       viewport_id: raw.viewport_id ?? "web-main",
-                      generation: String(raw.generation ?? "1"),
+                      generation: gen,
                       priority: "visible",
                       request: req,
                     },
@@ -551,21 +569,26 @@ function makeBaseBackend(overrides: {
             overrides.onOpenThumbnailsReady?.({
               triggerEvict: (key) => {
                 taskSeq += 1;
+                const iid = box.handle.snapshot().instanceId;
+                const nextGen = String(BigInt(box.getState().generation) + 1n);
                 pendingWork.push({
-                  task_id: taskSeq,
+                  instance_id: iid,
+                  session_id: "thumbnails",
+                  generation: nextGen,
+                  task_id: String(taskSeq),
                   work: { kind: "evict_cache_entry", key },
                 });
-                box.push({ ...box.getState(), generation: String(BigInt(box.getState().generation) + 1n) });
+                box.push({ ...box.getState(), generation: nextGen });
               },
             });
 
             const th = track({
               ...box.handle,
               pendingWorkJson: () => JSON.stringify(pendingWork),
-              completeWorkJson: async (taskId: bigint, replyJson: string) => {
+              completeWorkJson: async (task: WorkerTaskRef, replyJson: string) => {
                 const parsed = JSON.parse(replyJson) as Record<string, unknown>;
-                overrides.onThumbnailsComplete?.(taskId.toString(10), parsed);
-                pendingWork = pendingWork.filter((d) => BigInt(d.task_id) !== taskId);
+                overrides.onThumbnailsComplete?.(task.taskId.toString(10), parsed);
+                pendingWork = pendingWork.filter((d) => BigInt(d.task_id) !== task.taskId);
                 return box.handle.snapshot();
               },
             });
@@ -619,50 +642,56 @@ function makeBaseBackend(overrides: {
           });
           return eh;
         },
-        openActivity: (nId: string, canControlJobs: boolean) => {
-          overrides.openActivitySpy?.(nId, canControlJobs);
-          const init: ActivitySnapshot = {
-            node_id: nId,
-            workspace_id: wsId,
-            available: true,
-            availability_reason: null,
-            can_control_jobs: canControlJobs,
-            jobs: overrides.activityJobs ?? [],
-            expanded_job_ids: [],
-            target_pages: {},
-            active_target_samples: {},
-            status_filter: null,
-            provider_filter: null,
-            loading: false,
-            last_error: null,
-            closed: false,
-          };
-          const box = makeSessionBox(init, (_i, s) => s, {
-            onDispatch: (intent) => overrides.onActivityDispatch?.(intent),
-          });
-          return track(seededActivity({
-            ...box.handle,
-            rowUpdates: () => resetStream("activity", box.handle.states(), box.handle.snapshot()),
-          }).openActivity());
-        },
-        openPortableManagementWithTransport: (id) => {
-          const node = id!;
+        openPortableManagementBrowserFetch: (_endpoint, node, _wsId) => {
           overrides.openPortableSpy?.(node);
-          const snapshotJson = () => JSON.stringify({
-              subscriptions: { node_id: node, workspace_id: wsId, groups: [] },
-              routes: { node_id: node, frozen_active_routes: {} },
-          });
-          return portableFixture({
-            snapshotJson,
-            dispatchSubscriptionsJson: async (intent) => {
-              overrides.onManagementIntent?.("subscriptions", JSON.parse(intent).kind);
-              return snapshotJson();
+          if (overrides.restoreLedgerThrows) {
+            throw { code: "unauthenticated", message: "Auth failed for token=SUPER_SECRET_MGMT_TOKEN_P04_XYZ while reaching https://secret-internal.invalid/leak" };
+          }
+          const mgmtId = crypto.randomUUID();
+          const payload = JSON.stringify({
+            subscriptions: { node_id: node, workspace_id: wsId, groups: [], paid_sync_preview: null, last_paid_sync_receipt: null, in_flight_paid_sync_applies: [], loading_groups: false, last_error: null, closed: false },
+            routes: { node_id: node, catalog: { generation: "1", direct_enabled: true, active_leases: 0, queued_leases: 0, closed: false, candidate_pending: false, failure: null, subscriptions: [], nodes: [], pools: [] }, provider_overrides: {}, frozen_active_routes: {}, refreshing_subscriptions: [], loading: false, last_error: null, closed: false },
+            activity: {
+              node_id: node,
+              workspace_id: wsId,
+              jobs: overrides.activityJobs ?? [],
+              next_cursor: null,
+              has_more: false,
+              badge: { active_count: 0, has_error: false },
+              active_observation_counts: {},
+              view_this_batch: null,
+              loading: false,
+              last_error: null,
+              availability: { available: true },
+              closed: false,
             },
-            dispatchRoutesJson: async (intent) => {
-              overrides.onManagementIntent?.("routes", JSON.parse(intent).kind);
-              return snapshotJson();
-            },
+            closed: false,
           });
+          const env = makeEnvelope(payload, { instanceId: mgmtId, revision: 1n, generation: 1n });
+          return track(
+            portableFixture({
+              managementInstanceId: () => mgmtId,
+              snapshotEnvelope: () => env,
+              snapshotJson: () => payload,
+              statesJson: () => ({
+                async *[Symbol.asyncIterator]() {
+                  yield encodeEnvelopeJson(env);
+                },
+              }),
+              dispatchSubscriptionsJson: async (intent) => {
+                overrides.onManagementIntent?.("subscriptions", JSON.parse(intent).kind);
+                return payload;
+              },
+              dispatchRoutesJson: async (intent) => {
+                overrides.onManagementIntent?.("routes", JSON.parse(intent).kind);
+                return payload;
+              },
+              dispatchActivityJson: async (intent) => {
+                overrides.onActivityDispatch?.(JSON.parse(intent));
+                return payload;
+              },
+            }),
+          );
         },
         openMediaTarget: async () => {
           const bytes = overrides.mediaBytes ?? new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -680,40 +709,9 @@ function makeBaseBackend(overrides: {
         close: async () => ({ clean: true, errors: [] }),
       });
 
-      const mgmtEndpoint =
-        config.mode === "https_remote" ? (config.remoteManagementEndpoint ?? config.url) : null;
-      const mgmtToken = config.mode === "https_remote" ? (config.managementToken ?? "") : "";
-      const hasMgmt =
-        config.mode === "https_remote" &&
-        Boolean(config.managementAuthorized) &&
-        Boolean(mgmtEndpoint) &&
-        mgmtToken.length > 0 &&
-        Boolean(overrides.managementFetchImpl);
-
       return {
         library,
         app,
-        ...(hasMgmt && mgmtEndpoint
-          ? {
-              activityExecutor: createWebManagementActivityExecutor({
-                baseUrl: mgmtEndpoint,
-                workspaceId: wsId,
-                nodeId,
-                token: config.mode === "https_remote" ? config.token : "",
-                managementToken: mgmtToken,
-                fetchImpl: overrides.managementFetchImpl,
-                stalenessCheckIntervalMs: 0,
-              }),
-              managementOpsExecutor: createWebManagementOpsExecutor({
-                endpoint: mgmtEndpoint,
-                workspaceId: wsId,
-                nodeId,
-                managementToken: mgmtToken,
-                bearerToken: config.mode === "https_remote" ? config.token : undefined,
-                fetchImpl: overrides.managementFetchImpl,
-              }),
-            }
-          : {}),
         opfsSupported: true,
         opfsUnavailableReason: null,
       };
@@ -738,177 +736,48 @@ function makeBaseBackend(overrides: {
 }
 
 // ---------------------------------------------------------------------------
-// P0-1: Management bridge redirect defense (redirect: "error", credentials: "omit", cache: "no-store")
-// ---------------------------------------------------------------------------
-
-describe("P0-1: Management bridge blocks cross-origin redirects on write-only payloads & auth headers", () => {
-  it("passes redirect='error', credentials='omit', cache='no-store' and rejects redirected responses with sanitized errors", async () => {
-    const capturedInits: RequestInit[] = [];
-    const secretUrl = "https://secret-origin.invalid/private?key=P01_SECRET_VALUE";
-    const secretToken = "P01_MGMT_BEARER_SECRET";
-
-    let mode: "redirect_flag" | "type_error" = "redirect_flag";
-    const fetchImpl: typeof fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
-      capturedInits.push(init ?? {});
-      if (mode === "redirect_flag") {
-        const res = new Response(
-          JSON.stringify({ message: `redirected with ${secretToken} and ${secretUrl}` }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-        Object.defineProperty(res, "redirected", { value: true });
-        return res;
-      }
-      throw new TypeError(`Failed to fetch (redirect error) for ${secretUrl} ${secretToken}`);
-    }) as typeof fetch;
-
-    const replies: Array<Record<string, unknown>> = [];
-    let pending: Array<{ task_id: number; work: Record<string, unknown> }> = [
-      {
-        task_id: 1,
-        work: {
-          kind: "subscribe_feed",
-          subscription_id: "sub-p01",
-          url: secretUrl,
-          first_port: 0,
-          fetch_route: { kind: "direct" },
-        },
-      },
-    ];
-
-    const routeHandle = claimFixture("routes",
-      () => {
-        const out = JSON.stringify(pending);
-        pending = [];
-        return out;
-      },
-      async (_taskId, replyJson) => {
-        replies.push(JSON.parse(replyJson) as Record<string, unknown>);
-        return { generation: 1n, revision: 2n, json: "{}" };
-      },
-    );
-
-    const exec = createWebManagementOpsExecutor({
-      endpoint: "https://nas.example.test",
-      workspaceId: "ws-p01",
-      nodeId: "node-p01",
-      managementToken: secretToken,
-      fetchImpl,
-    });
-    exec.attachPortableManagement(routeHandle, { onSnapshotJson: () => {}, onAuthRevoked: () => {} });
-    await flushMicrotasks(16);
-
-    expect(capturedInits).toHaveLength(1);
-    expect(capturedInits[0]?.redirect).toBe("error");
-    expect(capturedInits[0]?.credentials).toBe("omit");
-    expect(capturedInits[0]?.cache).toBe("no-store");
-    expect(replies).toHaveLength(1);
-    expect(replies[0]?.kind).toBe("failed");
-    expect(JSON.stringify(replies[0])).not.toContain(secretUrl);
-    expect(JSON.stringify(replies[0])).not.toContain(secretToken);
-
-    // Also verify redirect TypeError branch + Activity bridge redirect rejection
-    mode = "type_error";
-    pending = [
-      {
-        task_id: 2,
-        work: {
-          kind: "subscribe_feed",
-          subscription_id: "sub-p01b",
-          url: secretUrl,
-          first_port: 0,
-          fetch_route: { kind: "direct" },
-        },
-      },
-    ];
-    exec.pumpPortableWork("routes");
-    await flushMicrotasks(16);
-    expect(replies).toHaveLength(2);
-    expect(JSON.stringify(replies[1])).not.toContain(secretUrl);
-    expect(JSON.stringify(replies[1])).not.toContain(secretToken);
-    await exec.close();
-
-    // Verify activity-bridge rejects redirected responses too
-    const actExec = createWebManagementActivityExecutor({
-      baseUrl: "https://nas.example.test",
-      workspaceId: "ws-p01",
-      nodeId: "node-p01",
-      token: "tok",
-      managementToken: secretToken,
-      fetchImpl: (async (_u: RequestInfo | URL, init?: RequestInit) => {
-        expect(init?.redirect).toBe("error");
-        const res = new Response(JSON.stringify({ jobs: [] }), { status: 200 });
-        Object.defineProperty(res, "redirected", { value: true });
-        return res;
-      }) as typeof fetch,
-      stalenessCheckIntervalMs: 0,
-    });
-    const probe = await actExec.verifyAuthorization();
-    expect(probe.ok).toBe(false);
-    await actExec.close();
-  });
-});
-
-// ---------------------------------------------------------------------------
 // P0-2: Read-only remote fails closed on BOTH capabilities AND Worker dispatchActivity RPC
 // ---------------------------------------------------------------------------
 
-describe("P0-2: Read-only remote blocks Activity job controls in capabilities, openActivity, and Worker RPC", () => {
-  it("passes canControlJobs=false to openActivity and rejects pause/resume/cancel RPCs when writable=false", async () => {
-    const openActivityCalls: Array<{ nodeId: string; canControlJobs: boolean }> = [];
+describe("P0-2: Read-only remote blocks Activity job controls in capabilities and Worker RPC", () => {
+  it("clamps job controls fail-closed and rejects pause/resume/cancel RPCs when writable=false", async () => {
     const forwardedActivityIntents: unknown[] = [];
 
-    const mgmtFetch: typeof fetch = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("/ListJobs")) {
-        return new Response(JSON.stringify({ nodeId: "nas-ro-1", jobs: [] }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      return new Response(JSON.stringify({ nodeId: "nas-ro-1", groups: [] }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    }) as typeof fetch;
-
     const harness = makeBaseBackend({
-      openActivitySpy: (nodeId, canControlJobs) =>
-        openActivityCalls.push({ nodeId, canControlJobs }),
       onActivityDispatch: (intent) => forwardedActivityIntents.push(intent),
-      managementFetchImpl: mgmtFetch,
       activityJobs: [
         {
           run_command_id: "job-ro-1",
-          provider_key: "generic.feed",
-          job_kind: "sync",
-          title: "Feed Sync",
-          created_at_ms: 1000,
-          updated_at_ms: 2000,
+          namespace: "trove",
+          workspace_id: "ws-ro",
+          node_id: "nas-ro-1",
+          name: "Feed Sync",
+          provider_id: "generic.feed",
+          origin: "manual",
+          durable_revision: 1,
           progress: {
+            watermark: { attempt: 1, generation: 1, sequence: 1, stage_instance: 0, observation_id: "" },
+            observation_status: "live",
             state: "paused",
-            percent: 40,
-            completed_units: 4,
-            total_units: 10,
-            unit_label: "items",
-            active_target_count: 1,
-            aggregate_bytes_per_second: 0,
-            stalled: false,
-            disconnected: false,
+            phase: "paused",
+            completed: 4,
+            total: 10,
+            total_kind: "exact",
+            bytes_retried: 0,
+            waiting_reason: "paused",
+            observation_stale: false,
+            targets_known: 1,
+            targets_done: 0,
+            targets_final: true,
+            stage_meters: [],
           },
+          expanded: false,
+          targets: {},
+          has_more_targets: false,
           supports_pause: true,
           supports_resume: true,
           supports_cancel: true,
           supports_retry: false,
-          can_pause: true,
-          can_resume: true,
-          can_cancel: true,
-          can_retry: false,
-          target_count: 1,
-          completed_targets: 0,
-          failed_targets: 0,
-          skipped_targets: 0,
-          summary_text: null,
-          error: null,
         },
       ],
     });
@@ -922,15 +791,19 @@ describe("P0-2: Read-only remote blocks Activity job controls in capabilities, o
       token: "tok-ro",
       remoteManagementEndpoint: "https://nas.example.test",
       managementToken: "mgmt-ro",
+      managementNodeId: "nas-ro-1",
       writable: false,
       managementAuthorized: true,
     });
+    await flushMicrotasks(12);
 
-    expect(openActivityCalls).toEqual([{ nodeId: "nas-ro-1", canControlJobs: false }]);
     expect(client.statusStore.getSnapshot().capabilities.jobControls).toEqual({
       allowed: false,
       reason: WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE,
     });
+    expect(client.activityStore.getSnapshot().jobs[0]?.supports_pause).toBe(false);
+    expect(client.activityStore.getSnapshot().jobs[0]?.supports_resume).toBe(false);
+    expect(client.activityStore.getSnapshot().jobs[0]?.supports_cancel).toBe(false);
 
     forwardedActivityIntents.length = 0;
     for (const kind of ["pause_job", "resume_job", "cancel_job"] as const) {
@@ -944,248 +817,15 @@ describe("P0-2: Read-only remote blocks Activity job controls in capabilities, o
 });
 
 // ---------------------------------------------------------------------------
-// P0-3: PendingSaveAsLedger unique identity isolation, atomic OPFS A/B writes, fail-closed restore
+// P0-4: Management error channels NEVER leak tokens or URLs over postMessage
 // ---------------------------------------------------------------------------
 
-describe("P0-3: PendingSaveAsLedger isolation, atomic A/B OPFS persistence, and fail-closed corrupt restore", () => {
-  it("isolates ledgers across different OPFS storageKeys and remote origins sharing the same workspaceId", async () => {
-    const sharedStorage = createMemoryOpaqueLedgerStorage();
-    const writtenKeys: string[] = [];
-    const trackedStorage = {
-      load: (k: string) => sharedStorage.load(k),
-      save: async (k: string, v: string) => {
-        writtenKeys.push(k);
-        await sharedStorage.save(k, v);
-      },
-      remove: (k: string) => sharedStorage.remove(k),
-    };
-
-    const h1 = makeBaseBackend();
-    const c1 = createWebTroveHostClient({
-      transport: createInMemoryWorkerTransport(h1.backend, {
-        opaqueLedgerStorage: trackedStorage,
-      }).transport,
-    });
-    await c1.connectOpfsLocal({ workspaceId: "shared-ws", storageKey: "opfs-lib-alpha" });
-    await c1.openViewEditor(null);
-    await c1.dispatchViewEditor({ kind: "save_as", command_id: "cmd-a", new_name: "Alpha View" });
-    await c1.dispose();
-
-    const h2 = makeBaseBackend();
-    const c2 = createWebTroveHostClient({
-      transport: createInMemoryWorkerTransport(h2.backend, {
-        opaqueLedgerStorage: trackedStorage,
-      }).transport,
-    });
-    await c2.connectOpfsLocal({ workspaceId: "shared-ws", storageKey: "opfs-lib-beta" });
-    await c2.openViewEditor(null);
-    await c2.dispatchViewEditor({ kind: "save_as", command_id: "cmd-b", new_name: "Beta View" });
-    await c2.dispose();
-
-    const h3 = makeBaseBackend();
-    const c3 = createWebTroveHostClient({
-      transport: createInMemoryWorkerTransport(h3.backend, {
-        opaqueLedgerStorage: trackedStorage,
-      }).transport,
-    });
-    await c3.connectHttpsRemote({
-      workspaceId: "shared-ws",
-      url: "https://origin-one.example.test/lib",
-      token: "tok-1",
-      writable: true,
-    });
-    await c3.openViewEditor(null);
-    await c3.dispatchViewEditor({ kind: "save_as", command_id: "cmd-c", new_name: "Origin One" });
-    await c3.dispose();
-
-    const h4 = makeBaseBackend();
-    const c4 = createWebTroveHostClient({
-      transport: createInMemoryWorkerTransport(h4.backend, {
-        opaqueLedgerStorage: trackedStorage,
-      }).transport,
-    });
-    await c4.connectHttpsRemote({
-      workspaceId: "shared-ws",
-      url: "https://origin-two.example.test/lib",
-      token: "tok-2",
-      writable: true,
-    });
-    await c4.openViewEditor(null);
-    await c4.dispatchViewEditor({ kind: "save_as", command_id: "cmd-d", new_name: "Origin Two" });
-    await c4.dispose();
-
-    const uniqueKeys = new Set(writtenKeys);
-    expect(uniqueKeys.size).toBe(4);
-    for (const k of uniqueKeys) {
-      expect(await sharedStorage.load(k)).not.toBeNull();
-    }
-  });
-
-  it("recovers intact committed A/B OPFS slot on mid-write crash/corruption and throws on total corruption", async () => {
-    const files = new Map<string, string>();
-    const writeLog: string[] = [];
-    let crashNextWrite = false;
-    const makeFakeDir = () => ({
-      getDirectoryHandle: async () => makeFakeDir(),
-      getFileHandle: async (name: string, opts?: { create?: boolean }) => {
-        if (!files.has(name) && !opts?.create) {
-          const err = new Error("NotFoundError");
-          err.name = "NotFoundError";
-          throw err;
-        }
-        return {
-          getFile: async () => ({ text: async () => files.get(name) ?? "" }),
-          createWritable: async () => {
-            let pending = "";
-            return {
-              write: async (data: string) => {
-                writeLog.push(name);
-                if (crashNextWrite) {
-                  // Simulate crash mid-write leaving partial corrupt JSON in inactive slot!
-                  files.set(name, "{corrupted-mid-write-trunc");
-                  throw new Error("Simulated crash mid-write");
-                }
-                pending = data;
-              },
-              truncate: async () => {
-                pending = "";
-              },
-              close: async () => {
-                if (!crashNextWrite) {
-                  files.set(name, pending);
-                }
-              },
-            };
-          },
-        };
-      },
-      removeEntry: async (name: string) => {
-        files.delete(name);
-      },
-    });
-
-    const prevStorage = (globalThis as { navigator?: { storage?: unknown } }).navigator?.storage;
-    Object.defineProperty(globalThis, "navigator", {
-      configurable: true,
-      value: {
-        storage: {
-          getDirectory: async () => makeFakeDir(),
-        },
-      },
-    });
-
-    try {
-      const storage = createBrowserOpaqueLedgerStorage({ namespace: "test-ab" });
-      await storage.save("lib-k", JSON.stringify({ step: 1 }));
-      expect(files.size).toBe(1);
-      const slotAfter1 = Array.from(files.keys())[0]!;
-
-      // Crash while writing step 2 into the ALTERNATE slot -> throws write error AND preserves slot 1 untouched!
-      crashNextWrite = true;
-      await expect(storage.save("lib-k", JSON.stringify({ step: 2 }))).rejects.toThrow();
-      crashNextWrite = false;
-      expect(writeLog[1]).not.toBe(slotAfter1); // Wrote alternate slot — NEVER truncated active slot in place!
-      expect(files.size).toBe(2); // Active slot intact + corrupted alternate slot!
-      expect(await storage.load("lib-k")).toBe(JSON.stringify({ step: 1 }));
-
-      // Corrupt BOTH slots -> MUST throw OpaqueLedgerStorageError (NEVER silently return null!)
-      for (const n of Array.from(files.keys())) {
-        files.set(n, "corrupted-both-slots");
-      }
-      await expect(storage.load("lib-k")).rejects.toBeInstanceOf(OpaqueLedgerStorageError);
-    } finally {
-      Object.defineProperty(globalThis, "navigator", {
-        configurable: true,
-        value: prevStorage ? { storage: prevStorage } : undefined,
-      });
-    }
-  });
-
-  it("fails closed on corrupt or mismatched ledger restore: blocks openViewEditor & preserves stored ledger untouched", async () => {
-    let savedAfterFailure = false;
-    const corruptStorage = {
-      load: async () => {
-        throw new OpaqueLedgerStorageError("corrupt", "Corrupt A/B checksum");
-      },
-      save: async () => {
-        savedAfterFailure = true;
-      },
-      remove: async () => {
-        savedAfterFailure = true;
-      },
-    };
-
-    const h1 = makeBaseBackend();
-    const c1 = createWebTroveHostClient({
-      transport: createInMemoryWorkerTransport(h1.backend, {
-        opaqueLedgerStorage: corruptStorage,
-      }).transport,
-    });
-    await c1.connectOpfsLocal({ workspaceId: "ws-corrupt", storageKey: "opfs-corrupt" });
-    await expect(c1.openViewEditor(null)).rejects.toMatchObject({ code: "failed_precondition" });
-    await expect(c1.reconcilePendingSaveAs()).rejects.toMatchObject({ code: "failed_precondition" });
-    await c1.dispose();
-    expect(savedAfterFailure).toBe(false);
-
-    // Also test Rust restorePendingSaveAsLedgerJson throwing identity mismatch!
-    const storedMap = createMemoryOpaqueLedgerStorage();
-    const hSeed = makeBaseBackend();
-    const cSeed = createWebTroveHostClient({
-      transport: createInMemoryWorkerTransport(hSeed.backend, {
-        opaqueLedgerStorage: storedMap,
-      }).transport,
-    });
-    await cSeed.connectOpfsLocal({ workspaceId: "ws-mismatch", storageKey: "opfs-mismatch" });
-    await cSeed.openViewEditor(null);
-    await cSeed.dispatchViewEditor({ kind: "save_as", command_id: "cmd-m", new_name: "Preserved" });
-    await cSeed.dispose();
-
-    const hMismatch = makeBaseBackend({ restoreLedgerThrows: true });
-    let overwriteAttempted = false;
-    const guardedStorage = {
-      load: (k: string) => storedMap.load(k),
-      save: async () => {
-        overwriteAttempted = true;
-      },
-      remove: async () => {
-        overwriteAttempted = true;
-      },
-    };
-    const cMismatch = createWebTroveHostClient({
-      transport: createInMemoryWorkerTransport(hMismatch.backend, {
-        opaqueLedgerStorage: guardedStorage,
-      }).transport,
-    });
-    await cMismatch.connectOpfsLocal({ workspaceId: "ws-mismatch", storageKey: "opfs-mismatch" });
-    await expect(cMismatch.openViewEditor(null)).rejects.toMatchObject({
-      code: "failed_precondition",
-    });
-    await cMismatch.dispose();
-    expect(overwriteAttempted).toBe(false);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// P0-4: Management & auth probe error channels NEVER leak tokens or URLs over postMessage
-// ---------------------------------------------------------------------------
-
-describe("P0-4: Auth probe and management error channels never leak tokens or secret URLs across postMessage", () => {
-  it("sanitizes raw HTTP error bodies echoing x-trove-management token & secret URL", async () => {
+describe("P0-4: Management error channels never leak tokens or secret URLs across postMessage", () => {
+  it("sanitizes raw management open errors echoing secret token & secret URL", async () => {
     const secretToken = "SUPER_SECRET_MGMT_TOKEN_P04_XYZ";
-    const secretUrl = "https://secret-internal.invalid/leak?tok=SUPER_SECRET_MGMT_TOKEN_P04_XYZ";
     const outboundMessages: WorkerOutboundMessage[] = [];
 
-    const leakyFetch: typeof fetch = (async () => {
-      return new Response(
-        JSON.stringify({
-          code: "unauthenticated",
-          message: `Auth failed for token=${secretToken} while reaching ${secretUrl}`,
-        }),
-        { status: 401, headers: { "content-type": "application/json" } },
-      );
-    }) as typeof fetch;
-
-    const harness = makeBaseBackend({ managementFetchImpl: leakyFetch });
+    const harness = makeBaseBackend({ restoreLedgerThrows: true });
     const { transport } = createInMemoryWorkerTransport(harness.backend);
     const origOnMessage = transport.onMessage.bind(transport);
     const wrappedTransport = {
@@ -1214,96 +854,6 @@ describe("P0-4: Auth probe and management error channels never leak tokens or se
     expect(serialized).not.toContain("secret-internal.invalid");
     expect(client.statusStore.getSnapshot().capabilities.activityAvailable).toBe(false);
     await client.close();
-  });
-});
-
-// ---------------------------------------------------------------------------
-// P1-1: Real remote Subscriptions node_id probing + non-hanging completeWorkJson errors
-// ---------------------------------------------------------------------------
-
-describe("P1-1: Probes authoritative server node_id and settles completeWorkJson mismatches without stalling", () => {
-  it("probes store.node_id from ListSubscriptionProviderGroups before opening management sessions and settles mismatch errors honestly", async () => {
-    const openedPortable: string[] = [];
-    const dispatched: string[][] = [];
-    const openedAct: Array<{ nodeId: string; canControlJobs: boolean }> = [];
-
-    const mgmtFetch: typeof fetch = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("/ListJobs")) {
-        // ListJobs intentionally omits nodeId so Worker probes ListSubscriptionProviderGroups!
-        return new Response(JSON.stringify({ jobs: [] }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      if (url.endsWith("/ListSubscriptionProviderGroups")) {
-        return new Response(JSON.stringify({ nodeId: "nas-real-store-node-77", groups: [] }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      return new Response(JSON.stringify({}), { status: 200 });
-    }) as typeof fetch;
-
-    const harness = makeBaseBackend({
-      openPortableSpy: (node) => openedPortable.push(node),
-      onManagementIntent: (domain, kind) => dispatched.push([domain, kind]),
-      openActivitySpy: (nodeId, canControlJobs) => openedAct.push({ nodeId, canControlJobs }),
-      managementFetchImpl: mgmtFetch,
-    });
-    const client = createWebTroveHostClient({
-      transport: createInMemoryWorkerTransport(harness.backend).transport,
-    });
-
-    await client.connectHttpsRemote({
-      workspaceId: "ws-p11",
-      url: "https://nas.example.test",
-      token: "tok-p11",
-      remoteManagementEndpoint: "https://nas.example.test",
-      managementToken: "mgmt-p11",
-      writable: true,
-      managementAuthorized: true,
-    });
-
-    expect(openedAct).toEqual([{ nodeId: "nas-real-store-node-77", canControlJobs: true }]);
-    expect(openedPortable).toEqual(["nas-real-store-node-77"]);
-    await client.dispatchSubscriptions({ kind: "load_provider_groups" });
-    await client.dispatchRoutes({ kind: "load_routes" });
-    expect(dispatched).toEqual([["subscriptions", "load_provider_groups"], ["routes", "load_routes"]]);
-    await client.dispose();
-
-    // Now test server node_id mismatch -> executor settles with `failed` reply (NEVER hangs loading!)
-    const settledReplies: Array<Record<string, unknown>> = [];
-    let pendingSubs = [{ task_id: 41, work: { kind: "list_provider_groups" } }];
-    const subHandle = claimFixture("subscriptions",
-      () => {
-        const out = JSON.stringify(pendingSubs);
-        pendingSubs = [];
-        return out;
-      },
-      async (_tid, replyJson) => {
-        settledReplies.push(JSON.parse(replyJson) as Record<string, unknown>);
-        return { generation: 1n, revision: 2n, json: "{}" };
-      },
-    );
-
-    const exec = createWebManagementOpsExecutor({
-      endpoint: "https://nas.example.test",
-      workspaceId: "ws-p11",
-      nodeId: "expected-node-A",
-      managementToken: "mgmt-p11",
-      fetchImpl: (async () =>
-        new Response(JSON.stringify({ nodeId: "wrong-node-B", groups: [] }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        })) as typeof fetch,
-    });
-    exec.attachPortableManagement(subHandle, { onSnapshotJson: () => {}, onAuthRevoked: () => {} });
-    await flushMicrotasks(16);
-
-    expect(settledReplies).toHaveLength(1);
-    expect(settledReplies[0]?.kind).toBe("failed");
-    await exec.close();
   });
 });
 
@@ -1529,11 +1079,11 @@ describe("P1-6: MediaStage waits for genuine main-thread settle and reports hone
     const client = new TroveUiWorkerClient(transport);
     await client.connectOpfsLocal({ workspaceId: "ws-p16", storageKey: "opfs-p16" });
 
-    let capturedTaskId: string | null = null;
+    let capturedTask: HostTaskRef | null = null;
     const unsub = client.onFact((fact) => {
       if (fact.domain === "mediaStage" && fact.kind === "retire_native_media") {
-        const p = fact.payload as { taskId?: string };
-        capturedTaskId = p.taskId ?? null;
+        const p = fact.payload as { task?: HostTaskRef };
+        capturedTask = p.task ?? null;
       }
     });
 
@@ -1551,13 +1101,13 @@ describe("P1-6: MediaStage waits for genuine main-thread settle and reports hone
     await flushMicrotasks(8);
 
     // BEFORE main thread settles, Rust MUST NOT have received completeWorkJson yet!
-    expect(capturedTaskId).not.toBeNull();
+    expect(capturedTask).not.toBeNull();
     expect(harness.mediaCompletedWork.get("pane-m") ?? []).toHaveLength(0);
 
-    // Now main thread genuinely settles -> Rust immediately receives the real reply!
-    await client.settleMediaStageWork("pane-m", capturedTaskId!, {
+    // Now main thread genuinely settles with full 4-tuple HostTaskRef -> Rust receives exact reply!
+    await client.settleMediaStageWork("pane-m", capturedTask!, {
       kind: "native_media_retired",
-      generation: 0,
+      generation: "0",
       error: null,
     });
     await flushMicrotasks(8);
@@ -1902,7 +1452,6 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
 
 describe("P1-8: Persisted workspace media restore, no false 0ms seeked settle, and mediaGeneration remount sync", () => {
   it("restores the persisted workspace through the coordinator without a second media dispatch", async () => {
-    const wsStorage = createMemoryOpaqueLedgerStorage();
     const persistedWs: WorkspaceSnapshot = {
       workspace_id: "ws-p18",
       active_tab_id: "tab-1",
@@ -1960,28 +1509,13 @@ describe("P1-8: Persisted workspace media restore, no false 0ms seeked settle, a
       closed: false,
     };
 
-    const h1 = makeBaseBackend({
-      initialWorkspaceSnapshot: () => persistedWs,
-    });
-    const c1 = new TroveUiWorkerClient(
-      createInMemoryWorkerTransport(h1.backend, { workspaceStateStorage: wsStorage }).transport,
-    );
-    await c1.connectOpfsLocal({ workspaceId: "ws-p18", storageKey: "opfs-p18" });
-    await c1.close();
-
-    let restoredArg: string | null = null;
     const stageDispatches: unknown[] = [];
     const h2 = makeBaseBackend({
-      openCoordinatorSpy: (json) => {
-        restoredArg = json;
-      },
+      initialWorkspaceSnapshot: () => persistedWs,
       onMediaStageDispatch: (_paneId, intent) => stageDispatches.push(intent),
     });
-    const c2 = new TroveUiWorkerClient(
-      createInMemoryWorkerTransport(h2.backend, { workspaceStateStorage: wsStorage }).transport,
-    );
+    const c2 = new TroveUiWorkerClient(createInMemoryWorkerTransport(h2.backend).transport);
     await c2.connectOpfsLocal({ workspaceId: "ws-p18", storageKey: "opfs-p18" });
-    expect(restoredArg).not.toBeNull();
 
     const snap = await c2.openMediaStage("media-pane-1");
     expect(snap.restore_pending_position_ms).toBe(42500);

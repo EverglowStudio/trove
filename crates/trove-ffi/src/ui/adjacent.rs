@@ -350,43 +350,6 @@ pub(super) async fn take_adjacent_for_stage(
     slot.consume(&current, bytes)
 }
 
-#[uniffi::export]
-impl TroveUiMediaStage {
-    pub fn discard_adjacent_image(&self) {
-        discard_slot(&self.adjacent);
-    }
-}
-
-#[cfg_attr(not(feature = "owned-byte-bindings"), uniffi::export)]
-impl TroveUiMediaStage {
-    /// Only return a complete authorized input. The caller retains the input
-    /// lease through decoding, including the transient FFI copy.
-    pub async fn take_adjacent_image(
-        &self,
-        image: Arc<TroveImageSession>,
-    ) -> Result<AdjacentImageInput, MediaError> {
-        take_adjacent_for_stage(
-            || {
-                self.session
-                    .current_view()
-                    .map_err(|_| MediaError::Closed)
-            },
-            &self.active_media,
-            &self.adjacent,
-            || self.coordinator.library.is_closed(),
-            image,
-        )
-        .await
-    }
-}
-
-impl TroveUiMediaStage {
-    /// Diagnostic only. Readiness is never evidence of input consumption.
-    pub fn adjacent_image_ready(&self) -> bool {
-        slot_ready(&self.adjacent)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -128,10 +128,19 @@ interface DecodedFrame {
 
 /** One cursor per actual Rust subscription. Dispatch replies cannot advance it. */
 export class RowReader {
+  private instanceId: string | null = null;
   private session: string | null = null;
   private current: DecodedFrame | null = null;
 
-  constructor(private readonly domain: RowDomain, private readonly reset: () => WorkerSnapshotEnvelope) {}
+  constructor(
+    private readonly domain: RowDomain,
+    private readonly reset: () => WorkerSnapshotEnvelope,
+    expectedInstanceId?: string | null,
+  ) {
+    if (expectedInstanceId && expectedInstanceId.length > 0) {
+      this.instanceId = expectedInstanceId;
+    }
+  }
 
   private decode(snapshot: WorkerSnapshotEnvelope): Snapshot {
     const value = JSON.parse(snapshot.json) as Snapshot;
@@ -143,26 +152,33 @@ export class RowReader {
 
   read(frame: RowFrame): DecodedFrame | null {
     const envelope = frame.snapshot;
+    if (!envelope.instanceId) return null;
+    if (this.instanceId !== null && envelope.instanceId !== this.instanceId) {
+      return null;
+    }
     const prev = this.current;
     const same = frame.sessionId === this.session;
-    const outdated = (next: WorkerSnapshotEnvelope) => prev && (
-      BigInt(next.generation) < BigInt(prev.envelope.generation) ||
-      (BigInt(next.generation) === BigInt(prev.envelope.generation) &&
-        BigInt(next.revision) <= BigInt(prev.envelope.revision))
+    const outdated = (next: WorkerSnapshotEnvelope) => prev !== null && (
+      next.instanceId !== prev.envelope.instanceId ||
+      next.generation < prev.envelope.generation ||
+      next.sequence < prev.envelope.sequence ||
+      (next.generation === prev.envelope.generation && next.revision <= prev.envelope.revision)
     );
     if (same && outdated(envelope)) return null;
+    if (this.instanceId === null) this.instanceId = envelope.instanceId;
     if (this.session === null && frame.sessionId) this.session = frame.sessionId;
-    if (frame.sessionId === this.session) {
+    if (frame.sessionId === this.session && envelope.instanceId === this.instanceId) {
       try {
         if (frame.base === null && frame.lists.length === 0) {
           return this.current = { value: this.decode(envelope), envelope, patch: null };
         }
         if (same && prev && frame.base !== null &&
-            BigInt(envelope.generation) === BigInt(prev.envelope.generation) &&
-            BigInt(prev.envelope.revision) === BigInt(frame.base) &&
-            BigInt(envelope.revision) === BigInt(frame.base) + 1n) {
+            envelope.instanceId === prev.envelope.instanceId &&
+            envelope.generation === prev.envelope.generation &&
+            prev.envelope.revision === frame.base &&
+            envelope.revision === frame.base + 1n) {
           const patch: DisplayPatch = {
-            base: BigInt(frame.base),
+            base: frame.base,
             lists: frame.lists.map((list) => ({
               ...list, runs: list.runs.map((run) => ({
                 start: run.start, count: run.count,
@@ -178,6 +194,9 @@ export class RowReader {
       }
     }
     const fresh = this.reset();
+    if (!fresh.instanceId || (this.instanceId !== null && fresh.instanceId !== this.instanceId)) {
+      return null;
+    }
     if (outdated(fresh)) return null;
     return this.current = { value: this.decode(fresh), envelope: fresh, patch: null };
   }

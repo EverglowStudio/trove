@@ -942,8 +942,8 @@ async fn app_open_coordinator_enforces_single_root_rollback_and_reopen_after_clo
 
 #[cfg(unix)]
 #[tokio::test]
-async fn r3_subscriptions_session_publishes_out_of_commit_claim_on_unified_states_stream() {
-    use trove_ffi::{TroveLibrary, TroveUiApp};
+async fn r3_portable_management_publishes_out_of_commit_claim_on_unified_states_stream() {
+    use trove_ffi::{TroveLibrary, TroveUiApp, UiSnapshotEnvelope};
     use trove_ui::SubscriptionOpsIntent;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -957,36 +957,52 @@ async fn r3_subscriptions_session_publishes_out_of_commit_claim_on_unified_state
         .await
         .expect("authorize local management");
 
-    let subs = app
-        .open_subscriptions(Some("node-r3-subs".into()), Some(true))
-        .expect("open_subscriptions");
-    let mut states = subs.states();
-    let initial = next_envelope(&mut states, "initial subscriptions state").await;
+    let mgmt = app
+        .open_portable_management(Some("node-r3-subs".into()))
+        .expect("open_portable_management");
+    let mut states = mgmt.states_json();
+    let initial_raw = tokio::time::timeout(Duration::from_secs(3), states.next())
+        .await
+        .expect("initial mgmt timeout")
+        .expect("initial mgmt stream open")
+        .expect("initial mgmt stream ok");
+    let initial: UiSnapshotEnvelope = serde_json::from_str(&initial_raw).expect("parse initial");
     assert_eq!(initial.pending_revision, 0);
 
     // Enqueue host work via Store commit.
-    let _ = subs
-        .dispatch_json(
+    let _ = mgmt
+        .dispatch_subscriptions_json(
             serde_json::to_string(&SubscriptionOpsIntent::LoadProviderGroups)
                 .expect("serialize intent"),
         )
         .await
         .expect("dispatch LoadProviderGroups");
-    let after_dispatch = next_envelope(&mut states, "post-dispatch subscriptions state").await;
+    let after_dispatch_raw = tokio::time::timeout(Duration::from_secs(3), states.next())
+        .await
+        .expect("post-dispatch mgmt timeout")
+        .expect("post-dispatch mgmt stream open")
+        .expect("post-dispatch mgmt stream ok");
+    let after_dispatch: UiSnapshotEnvelope =
+        serde_json::from_str(&after_dispatch_raw).expect("parse post-dispatch");
     assert!(after_dispatch.pending_revision >= 1);
 
-    // Out-of-commit claim via `take_pending_work_json` MUST emit a monotonic ordered frame.
-    let claimed_json = subs
-        .take_pending_work_json()
-        .await
-        .expect("take_pending_work_json");
+    // Out-of-commit claim via `claim_ready_json` MUST emit a monotonic ordered frame.
+    let claimed_json = mgmt
+        .claim_ready_json("subscriptions".into())
+        .expect("claim_ready_json");
     let claimed: Value = serde_json::from_str(&claimed_json).expect("parse claimed");
     assert!(
         !claimed.as_array().expect("claimed array").is_empty(),
         "expected claimed subscription work"
     );
 
-    let after_claim = next_envelope(&mut states, "post-claim subscriptions state").await;
+    let after_claim_raw = tokio::time::timeout(Duration::from_secs(3), states.next())
+        .await
+        .expect("post-claim mgmt timeout")
+        .expect("post-claim mgmt stream open")
+        .expect("post-claim mgmt stream ok");
+    let after_claim: UiSnapshotEnvelope =
+        serde_json::from_str(&after_claim_raw).expect("parse post-claim");
     assert_eq!(after_claim.instance_id, after_dispatch.instance_id);
     assert_eq!(after_claim.sequence, after_dispatch.sequence);
     assert_eq!(after_claim.view_revision, after_dispatch.view_revision);
@@ -994,7 +1010,7 @@ async fn r3_subscriptions_session_publishes_out_of_commit_claim_on_unified_state
     assert!(after_claim.pending_revision > after_dispatch.pending_revision);
 
     drop(states);
-    let _ = subs.close().await;
+    let _ = mgmt.close().await;
     let _ = app.close().await;
     assert!(library.close().await.first_error.is_none());
 }

@@ -2,9 +2,8 @@
 //! library pairing verification, and target routing state.
 
 use super::{
-    ClosableSession, SaveAsLedgerStore, TroveUiActionCenter, TroveUiActivity, TroveUiConnection,
-    TroveUiCoordinatorHandle, TroveUiPortableManagement, TroveUiRoutes, TroveUiSubscriptions,
-    TroveUiView, TroveUiViewEditor, UiCloseReport, UiFfiError, registry,
+    ClosableSession, TroveUiCoordinatorHandle, TroveUiPortableManagement, TroveUiViewEditor,
+    UiCloseReport, UiFfiError, registry,
 };
 use crate::library::TroveLibrary;
 use rust_runtime::BoxFuture;
@@ -19,7 +18,7 @@ use tokio::sync::Notify;
 use trove_core::library::{ItemVersion, Library, views::ViewSpec};
 use trove_ui::{
     BuiltinViewAlias, Capabilities, CommandReceipt, ConnectionIntent, EditorPermissions,
-    SyncCommitRecord, SyncCommitState, UiError, ViewIntent,
+    SyncCommitRecord, SyncCommitState, UiError,
     driver::{
         connection_intent_for_action_receipt, connection_intent_for_view_save,
         resolve_view_reference,
@@ -45,17 +44,7 @@ pub(super) struct TargetStatusWire {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ChildTag {
-    View { session_id: String },
-    MediaStage { pane_id: String },
-    Workspace,
-    Inspector,
-    ActionCenter,
     ViewEditor,
-    Thumbnails,
-    Connection,
-    Activity,
-    Subscriptions,
-    Routes,
     PortableManagement,
 }
 
@@ -93,13 +82,7 @@ pub(super) struct RegistryState {
     pub(super) children: Vec<ChildEntry>,
     pub(super) closing_orphans: Vec<Arc<dyn ClosableSession>>,
     pub(super) retained_drains: Vec<Arc<dyn RetainedDrain>>,
-    pub(super) action_center: Option<Weak<TroveUiActionCenter>>,
-    pub(super) views: Vec<Weak<TroveUiView>>,
     pub(super) view_editors: Vec<Weak<TroveUiViewEditor>>,
-    pub(super) connections: Vec<Weak<TroveUiConnection>>,
-    pub(super) activities: Vec<Weak<TroveUiActivity>>,
-    pub(super) subscriptions: Vec<Weak<TroveUiSubscriptions>>,
-    pub(super) routes: Vec<Weak<TroveUiRoutes>>,
     pub(super) portable_managements: Vec<Weak<TroveUiPortableManagement>>,
 }
 
@@ -158,27 +141,6 @@ impl ChildRegistry {
         })
     }
 
-    pub(super) fn try_register_sync<T: ClosableSession + 'static>(
-        &self,
-        tag: ChildTag,
-        child: &Arc<T>,
-    ) -> Result<(), UiFfiError> {
-        let erased: Arc<dyn ClosableSession> = child.clone();
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if state.closing {
-            state.closing_orphans.push(erased);
-            return Err(UiFfiError::Closed);
-        }
-        state
-            .children
-            .retain(|entry| entry.session.strong_count() > 0);
-        state.children.push(ChildEntry {
-            tag,
-            session: Arc::downgrade(&erased),
-        });
-        Ok(())
-    }
-
     pub(super) fn mark_closing(&self) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         state.closing = true;
@@ -207,10 +169,6 @@ impl ChildRegistry {
                 push_unique_session(&mut out, session);
             }
         }
-        if let Some(ac) = state.action_center.take().and_then(|weak| weak.upgrade()) {
-            let erased: Arc<dyn ClosableSession> = ac;
-            push_unique_session(&mut out, erased);
-        }
         for orphan in std::mem::take(&mut state.closing_orphans) {
             push_unique_session(&mut out, orphan);
         }
@@ -237,177 +195,6 @@ impl ChildRegistry {
     pub(super) fn take_orphans(&self) -> Vec<Arc<dyn ClosableSession>> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         std::mem::take(&mut state.closing_orphans)
-    }
-
-    pub(super) fn live_matching(
-        &self,
-        view_session_ids: &[String],
-        media_pane_ids: &[String],
-    ) -> Vec<Arc<dyn ClosableSession>> {
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        state
-            .children
-            .retain(|entry| entry.session.strong_count() > 0);
-        let mut out = Vec::new();
-        for entry in &state.children {
-            let matches = match &entry.tag {
-                ChildTag::View { session_id } => view_session_ids.iter().any(|id| id == session_id),
-                ChildTag::MediaStage { pane_id } => media_pane_ids.iter().any(|id| id == pane_id),
-                _ => false,
-            };
-            if matches && let Some(session) = entry.session.upgrade() {
-                push_unique_session(&mut out, session);
-            }
-        }
-        out
-    }
-
-    pub(super) fn live_non_workspace_sessions(&self) -> Vec<Arc<dyn ClosableSession>> {
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        state
-            .children
-            .retain(|entry| entry.session.strong_count() > 0);
-        let mut out = Vec::new();
-        for entry in &state.children {
-            if matches!(entry.tag, ChildTag::Workspace) {
-                continue;
-            }
-            if let Some(session) = entry.session.upgrade() {
-                push_unique_session(&mut out, session);
-            }
-        }
-        if let Some(ac) = state.action_center.as_ref().and_then(|weak| weak.upgrade()) {
-            let erased: Arc<dyn ClosableSession> = ac;
-            push_unique_session(&mut out, erased);
-        }
-        drop(state);
-        for (hook, coord) in self.coordinator_roots.all_active_hooks() {
-            let erased: Arc<dyn ClosableSession> =
-                Arc::new(ClosingCoordinatorSession { coord, hook });
-            push_unique_session(&mut out, erased);
-        }
-        out
-    }
-
-    pub(super) async fn register_view_async(
-        &self,
-        session_id: String,
-        view: &Arc<TroveUiView>,
-    ) -> Result<(), UiFfiError> {
-        let erased: Arc<dyn ClosableSession> = view.clone();
-        let rejected = {
-            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-            if state.closing {
-                true
-            } else {
-                state
-                    .children
-                    .retain(|entry| entry.session.strong_count() > 0);
-                state.views.retain(|w| w.strong_count() > 0);
-                state.children.push(ChildEntry {
-                    tag: ChildTag::View { session_id },
-                    session: Arc::downgrade(&erased),
-                });
-                state.views.push(Arc::downgrade(view));
-                false
-            }
-        };
-        if rejected {
-            let _ = erased.close_erased().await;
-            return Err(UiFfiError::Closed);
-        }
-        Ok(())
-    }
-
-    pub(super) fn try_register_connection(
-        &self,
-        conn: &Arc<TroveUiConnection>,
-    ) -> Result<(), UiFfiError> {
-        let erased: Arc<dyn ClosableSession> = conn.clone();
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if state.closing {
-            state.closing_orphans.push(erased);
-            return Err(UiFfiError::Closed);
-        }
-        state
-            .children
-            .retain(|entry| entry.session.strong_count() > 0);
-        state.connections.retain(|w| w.strong_count() > 0);
-        state.children.push(ChildEntry {
-            tag: ChildTag::Connection,
-            session: Arc::downgrade(&erased),
-        });
-        state.connections.push(Arc::downgrade(conn));
-        Ok(())
-    }
-
-    pub(super) fn try_register_activity(
-        &self,
-        activity: &Arc<TroveUiActivity>,
-    ) -> Result<(), UiFfiError> {
-        let erased: Arc<dyn ClosableSession> = activity.clone();
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if state.closing {
-            state.closing_orphans.push(erased);
-            return Err(UiFfiError::Closed);
-        }
-        state
-            .children
-            .retain(|entry| entry.session.strong_count() > 0);
-        state.activities.retain(|w| w.strong_count() > 0);
-        state.children.push(ChildEntry {
-            tag: ChildTag::Activity,
-            session: Arc::downgrade(&erased),
-        });
-        state.activities.push(Arc::downgrade(activity));
-        Ok(())
-    }
-
-    pub(super) fn try_register_subscriptions(
-        &self,
-        subscriptions: &Arc<TroveUiSubscriptions>,
-    ) -> Result<(), UiFfiError> {
-        let erased: Arc<dyn ClosableSession> = subscriptions.clone();
-        let drain: Arc<dyn RetainedDrain> = subscriptions.drain.clone();
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if state.closing {
-            state.closing_orphans.push(erased);
-            return Err(UiFfiError::Closed);
-        }
-        state
-            .children
-            .retain(|entry| entry.session.strong_count() > 0);
-        state.subscriptions.retain(|w| w.strong_count() > 0);
-        state.retained_drains.retain(|d| !d.is_terminal());
-        state.children.push(ChildEntry {
-            tag: ChildTag::Subscriptions,
-            session: Arc::downgrade(&erased),
-        });
-        state.subscriptions.push(Arc::downgrade(subscriptions));
-        state.retained_drains.push(drain);
-        Ok(())
-    }
-
-    pub(super) fn try_register_routes(&self, routes: &Arc<TroveUiRoutes>) -> Result<(), UiFfiError> {
-        let erased: Arc<dyn ClosableSession> = routes.clone();
-        let drain: Arc<dyn RetainedDrain> = routes.drain.clone();
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if state.closing {
-            state.closing_orphans.push(erased);
-            return Err(UiFfiError::Closed);
-        }
-        state
-            .children
-            .retain(|entry| entry.session.strong_count() > 0);
-        state.routes.retain(|w| w.strong_count() > 0);
-        state.retained_drains.retain(|d| !d.is_terminal());
-        state.children.push(ChildEntry {
-            tag: ChildTag::Routes,
-            session: Arc::downgrade(&erased),
-        });
-        state.routes.push(Arc::downgrade(routes));
-        state.retained_drains.push(drain);
-        Ok(())
     }
 
     pub(super) fn try_register_portable_management(
@@ -567,12 +354,6 @@ impl ChildRegistry {
         Ok(())
     }
 
-    pub(super) fn live_views(&self) -> Vec<Arc<TroveUiView>> {
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        state.views.retain(|w| w.strong_count() > 0);
-        state.views.iter().filter_map(Weak::upgrade).collect()
-    }
-
     pub(super) fn live_view_editors(&self) -> Vec<Arc<TroveUiViewEditor>> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         state.view_editors.retain(|w| w.strong_count() > 0);
@@ -580,51 +361,6 @@ impl ChildRegistry {
             .view_editors
             .iter()
             .filter_map(Weak::upgrade)
-            .collect()
-    }
-
-    pub(super) fn live_connections(&self) -> Vec<Arc<TroveUiConnection>> {
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        state.connections.retain(|w| w.strong_count() > 0);
-        state.connections.iter().filter_map(Weak::upgrade).collect()
-    }
-
-    pub(super) fn live_activities(&self) -> Vec<Arc<TroveUiActivity>> {
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        state
-            .activities
-            .retain(|w| w.upgrade().is_some_and(|a| !a.is_closed()));
-        state
-            .activities
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|a| !a.is_closed())
-            .collect()
-    }
-
-    pub(super) fn live_subscriptions(&self) -> Vec<Arc<TroveUiSubscriptions>> {
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        state
-            .subscriptions
-            .retain(|w| w.upgrade().is_some_and(|s| !s.is_closed()));
-        state
-            .subscriptions
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|s| !s.is_closed())
-            .collect()
-    }
-
-    pub(super) fn live_routes(&self) -> Vec<Arc<TroveUiRoutes>> {
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        state
-            .routes
-            .retain(|w| w.upgrade().is_some_and(|r| !r.is_closed()));
-        state
-            .routes
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|r| !r.is_closed())
             .collect()
     }
 
@@ -639,11 +375,6 @@ impl ChildRegistry {
             .filter_map(Weak::upgrade)
             .filter(|m| !m.is_closed())
             .collect()
-    }
-
-    pub(super) fn live_action_center(&self) -> Option<Arc<TroveUiActionCenter>> {
-        let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        state.action_center.as_ref().and_then(Weak::upgrade)
     }
 }
 
@@ -962,9 +693,6 @@ pub(crate) struct AppCoordinator {
     pub(super) registry: Arc<ChildRegistry>,
     pub(super) target_state: Mutex<AppTargetState>,
     pub(super) tracked_commits: Arc<Mutex<BTreeMap<String, TrackedCommitEntry>>>,
-    /// Legacy Save-As ledger shim retained only for deprecated `export/restore_pending_save_as_ledger_json`
-    /// until Barrier B2 deletion; production `TroveUiViewEditor` persists directly in `DualClassCommandJournal`.
-    pub(super) save_as_ledger: SaveAsLedgerStore,
     #[cfg(unix)]
     pub(super) next_mgmt_handle_id: AtomicU64,
 }
@@ -1147,11 +875,11 @@ impl AppCoordinator {
             commit_ids: commit_ids.to_vec(),
             watermark: watermark.to_owned(),
         };
-        for conn in self.registry.live_connections() {
-            if source_conn_ptr == Some(Arc::as_ptr(&conn) as usize) {
+        for coord in self.registry.live_coordinators() {
+            if source_conn_ptr == Some(Arc::as_ptr(&coord) as usize) {
                 continue;
             }
-            let _ = conn.session.dispatch(intent.clone()).await;
+            coord.dispatch_connection_intent(intent.clone()).await;
         }
     }
 
@@ -1188,9 +916,8 @@ impl AppCoordinator {
     }
 
     pub(super) async fn broadcast_connection_intent(&self, intent: ConnectionIntent) {
-        let connections = self.registry.live_connections();
-        for conn in connections {
-            let _ = conn.session.dispatch(intent.clone()).await;
+        for coord in self.registry.live_coordinators() {
+            coord.dispatch_connection_intent(intent.clone()).await;
         }
     }
 
@@ -1207,24 +934,12 @@ impl AppCoordinator {
     }
 
     pub(super) async fn broadcast_management_ops_capabilities(&self) {
-        for subscriptions in self.registry.live_subscriptions() {
-            subscriptions.sync_live_capabilities().await;
-        }
-        for routes in self.registry.live_routes() {
-            routes.sync_live_capabilities().await;
-        }
         for mgmt in self.registry.live_portable_managements() {
             mgmt.sync_live_capabilities().await;
         }
     }
 
     pub(super) async fn broadcast_capabilities_and_editors(&self) {
-        let capabilities = self.capabilities();
-        self.broadcast_connection_intent(ConnectionIntent::UpdateCapabilities { capabilities })
-            .await;
-        for activity in self.registry.live_activities() {
-            activity.sync_live_capabilities().await;
-        }
         for coord in self.registry.live_coordinators() {
             coord.sync_live_permissions().await;
         }
@@ -1235,7 +950,7 @@ impl AppCoordinator {
     pub(super) async fn on_action_receipt(
         &self,
         receipt: &CommandReceipt,
-        rating_work_id: Option<String>,
+        _rating_work_id: Option<String>,
     ) {
         let remote_sync = self.is_remote_sync_configured();
         if let Some(intent) = connection_intent_for_action_receipt(receipt, remote_sync) {
@@ -1252,25 +967,6 @@ impl AppCoordinator {
                 );
             }
             self.broadcast_connection_intent(intent).await;
-        }
-        // Authoritatively propagate Work rating & Undo changes together with confirmed `ItemVersion`
-        // across all open TroveUiView instances so each view refilters/resorts according to its own
-        // predicate & order and preserves authoritative `(current_rating100, work_version)` for OCC.
-        if let Some(work_id) = rating_work_id
-            && (receipt.new_rating100.is_some() || receipt.rating_cleared)
-        {
-            let views = self.registry.live_views();
-            for view in views {
-                let _ = view
-                    .session
-                    .dispatch(ViewIntent::TargetedWorkInvalidatedVersioned {
-                        work_id: work_id.clone(),
-                        new_rating100: receipt.new_rating100,
-                        new_version: receipt.confirmed_version.clone(),
-                        removed_from_filter: false,
-                    })
-                    .await;
-            }
         }
     }
 
@@ -1295,29 +991,18 @@ impl AppCoordinator {
     ) {
         self.on_view_save(command_id, new_version.clone()).await;
         let effective_view_id = persisted_view_id.unwrap_or(original_view_id);
-        let views = self.registry.live_views();
-        for view in views {
-            let Ok(snap) = view.session.current_view() else {
-                continue;
-            };
-            if snap.session_id == source_session_id {
-                continue;
-            }
-            let same_view = snap.view_id == effective_view_id
-                || snap.view_id == original_view_id
-                || (source_alias.is_some() && view.canonical_alias() == source_alias);
-            if same_view {
-                view.record_effective_spec(updated_spec.clone());
-                let _ = view
-                    .session
-                    .dispatch(ViewIntent::DefinitionVersionedRefreshed {
-                        view_id: effective_view_id.to_owned(),
-                        spec: Box::new(updated_spec.clone()),
-                        rerandomized_scope: Some(rerandomized_scope.clone()),
-                        definition_version: Some(new_version.clone()),
-                    })
-                    .await;
-            }
+        for coord in self.registry.live_coordinators() {
+            coord
+                .notify_view_rerandomized(
+                    source_session_id,
+                    original_view_id,
+                    source_alias,
+                    effective_view_id,
+                    updated_spec,
+                    rerandomized_scope.clone(),
+                    new_version.clone(),
+                )
+                .await;
         }
     }
 

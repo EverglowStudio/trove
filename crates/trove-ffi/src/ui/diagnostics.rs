@@ -80,16 +80,4 @@ macro_rules! diagnostics {
     };
 }
 
-diagnostics!(
-    TroveUiWorkspace,
-    TroveUiView,
-    TroveUiInspector,
-    TroveUiActionCenter,
-    TroveUiViewEditor,
-    TroveUiMediaStage,
-    TroveUiThumbnails,
-    TroveUiConnection,
-    TroveUiActivity,
-    TroveUiSubscriptions,
-    TroveUiRoutes,
-);
+diagnostics!(TroveUiViewEditor);

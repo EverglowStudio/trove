@@ -1,8 +1,10 @@
 /**
- * Dedicated Web Worker hosting the Trove WASM runtime and `trove-ui` sessions.
+ * Dedicated Web Worker hosting the Trove WASM runtime and single-root
+ * `TroveUiCoordinatorHandle` sessions.
  *
- * All OPFS SQLite access, WASM queries, and HTTPS peer library RPCs run inside
- * this worker so the main browser UI thread remains responsive.
+ * All OPFS SQLite access (both local libraries and remote HTTPS client-state DBs),
+ * WASM queries, hardened browser-fetch ConnectRPC management, and HTTPS peer
+ * library RPCs run inside this worker so the browser UI thread remains responsive.
  */
 
 import {
@@ -12,12 +14,6 @@ import {
   releaseReference,
 } from "../bindings.ts";
 import type { WorkerOutboundMessage, WorkerRequest } from "./protocol.ts";
-import {
-  createBrowserCommandJournalStorage,
-  createBrowserOpaqueLedgerStorage,
-  createStrictIndexedDbUiStoragePort,
-  WebCommandJournal,
-} from "./command-journal.ts";
 import { TroveWorkerRuntime } from "./runtime.ts";
 import { createWasmWorkerBackend } from "./wasm-backend.ts";
 import type { GeneratedWasmApiLike } from "./wasm-backend.ts";
@@ -42,32 +38,23 @@ const backend = createWasmWorkerBackend({
   isCancelledError: (error) => isUniffiCancelled(error),
 });
 
-const commandJournal = new WebCommandJournal(createBrowserCommandJournalStorage());
-const storagePort = createStrictIndexedDbUiStoragePort();
-const workspaceStateStorage = createBrowserOpaqueLedgerStorage({
-  namespace: "workspace",
-  dirName: "trove-workspace-state",
-});
-
-// Production Web strictly uses `{ durability: "strict" }` single-transaction
-// IndexedDB CAS (`storagePort` + `browserLedgerStorage`) with ZERO volatile
-// memory fallback.
 const runtime = new TroveWorkerRuntime(
-  import.meta.env.MODE === "ui-smoke" ? {
-    ...backend,
-    async seedSmoke(workspaceId: string) {
-      const { api } = await initWebBindings();
-      const bindings = api as unknown as { seedUiSmokeOpfs: (key: string, workspace: string) => Promise<string> };
-      return bindings.seedUiSmokeOpfs(workspaceId, workspaceId);
-    },
-  } : backend,
+  import.meta.env.MODE === "ui-smoke"
+    ? {
+        ...backend,
+        async seedSmoke(workspaceId: string) {
+          const { api } = await initWebBindings();
+          const bindings = api as unknown as {
+            seedUiSmokeOpfs: (key: string, workspace: string) => Promise<string>;
+          };
+          return bindings.seedUiSmokeOpfs(workspaceId, workspaceId);
+        },
+      }
+    : backend,
   (message) => {
     workerScope.postMessage(message);
   },
   {
-    commandJournal,
-    storagePort,
-    workspaceStateStorage,
     snapshotCoalesceMs: 16,
   },
 );

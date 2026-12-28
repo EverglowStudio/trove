@@ -17,8 +17,13 @@ final class ImagePresentation: ObservableObject {
     private let report: (Error) -> Void
     private var clockTarget: ImageClockTarget?
 
-    init(media: TroveMediaSession, stage: TroveUiMediaStage? = nil, clock: Bool = true, report: @escaping (Error) -> Void) throws {
-        let pipeline = try AppleImagePipeline(media: media, stage: stage)
+    init(
+        media: TroveMediaSession,
+        adjacentSource: (any AdjacentImageSource)? = nil,
+        clock: Bool = true,
+        report: @escaping (Error) -> Void
+    ) throws {
+        let pipeline = try AppleImagePipeline(media: media, adjacentSource: adjacentSource)
         self.pipeline = pipeline
         state = pipeline.snapshot()
         let updates = pipeline.image.states()

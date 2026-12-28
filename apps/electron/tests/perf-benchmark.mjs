@@ -66,6 +66,34 @@ function createPushStream() {
   return stream;
 }
 
+function makeEnvelope(instanceId, rev, json, generation = 1n) {
+  return {
+    instanceId,
+    decisionJson: null,
+    sequence: rev,
+    revision: rev,
+    viewRevision: rev,
+    pendingRevision: 0n,
+    eventCursor: rev,
+    generation,
+    json,
+  };
+}
+
+function makeDecisionJson(instanceId, rev) {
+  const s = rev.toString(10);
+  return JSON.stringify({
+    admission: "applied",
+    instance_id: instanceId,
+    sequence: s,
+    revision: s,
+    view_revision: s,
+    pending_revision: "0",
+    event_cursor: s,
+    facts_json: [],
+  });
+}
+
 async function runVirtualWindowAndCoalescingBenchmarks() {
   const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "trove-electron-bench-"));
   const liveHandles = new Set();
@@ -87,10 +115,54 @@ async function runVirtualWindowAndCoalescingBenchmarks() {
     rating: idx % 6,
     tags: ["archive", `bucket-${idx % 20}`],
   }));
-  const fullCatalogBytes = Buffer.byteLength(JSON.stringify({ total_rows: TOTAL_ROWS, rows: allRows }));
+  const fullCatalogBytes = Buffer.byteLength(
+    JSON.stringify({ total_rows: TOTAL_ROWS, rows: allRows }),
+  );
 
-  let viewStream = null;
+  const streamsToClose = [];
+  const makeTrackedStream = () => {
+    const s = createPushStream();
+    streamsToClose.push(s);
+    return s;
+  };
+
+  let viewRowStream = null;
   let viewRev = 1n;
+  const viewInstanceId = "bench-view-inst-1";
+  let currentViewJson = JSON.stringify({
+    session_id: "pane-catalog",
+    pane_id: "pane-catalog",
+    phase: { phase: "ready" },
+    total_rows: TOTAL_ROWS,
+    window_start: 0,
+    rows: allRows.slice(0, VIEWPORT_ROWS),
+  });
+
+  const workspaceSnap = {
+    workspace_id: "ws-bench",
+    active_tab_id: "tab-1",
+    focused_pane_id: "pane-catalog",
+    tabs: {
+      "tab-1": {
+        tab_id: "tab-1",
+        root: {
+          node: "leaf",
+          pane_id: "pane-catalog",
+          kind: { kind: "view", session_id: "pane-catalog" },
+        },
+      },
+    },
+  };
+
+  const makeObserved = (instanceId, initialJson) => {
+    const updates = makeTrackedStream();
+    const facts = makeTrackedStream();
+    return track({
+      initialEnvelope: () => makeEnvelope(instanceId, 1n, initialJson),
+      updates: () => updates,
+      facts: () => facts,
+    });
+  };
 
   const mockBindings = {
     releaseReference,
@@ -110,47 +182,74 @@ async function runVirtualWindowAndCoalescingBenchmarks() {
         fromLibrary() {
           return track({
             targetStatusJson: () => JSON.stringify({ read_only_ceiling: false }),
-            openWorkspace: () =>
-              track({
-                snapshot: () => ({ revision: 1n, generation: 1n, json: "{}" }),
-                states: () => createPushStream(),
-                facts: () => createPushStream(),
-                async close() {
-                  return { clean: true, errors: [] };
-                },
-              }),
-            async openView(paneId) {
-              viewStream = createPushStream();
+            async openCoordinator() {
               return track({
-                snapshot: () => ({
-                  revision: 1n,
-                  generation: 1n,
-                  json: JSON.stringify({
-                    pane_id: paneId,
-                    total_rows: TOTAL_ROWS,
-                    window_start: 0,
-                    rows: allRows.slice(0, VIEWPORT_ROWS),
+                observeWorkspace: () => makeObserved("bench-ws-1", JSON.stringify(workspaceSnap)),
+                observeConnection: () => makeObserved("bench-conn-1", JSON.stringify({ phase: "connected" })),
+                observeActionCenter: () => makeObserved("bench-ac-1", JSON.stringify({ commands: {} })),
+                observeThumbnails: () => makeObserved("bench-thumb-1", JSON.stringify({ cache_bytes: 0 })),
+                workspacePendingUpdatesJson: () => makeTrackedStream(),
+                thumbnailsPendingUpdatesJson: () => makeTrackedStream(),
+                workspacePendingWorkJson: () => "[]",
+                thumbnailsPendingWorkJson: () => "[]",
+                workspaceSnapshotJson: () => JSON.stringify(workspaceSnap),
+                snapshotJson: () =>
+                  JSON.stringify({
+                    active_view_pane_ids: ["pane-catalog"],
+                    active_media_pane_ids: [],
+                    active_inspector_pane_ids: [],
                   }),
-                }),
-                states: () => viewStream,
-                facts: () => createPushStream(),
-                async dispatchJson(intentJson) {
-                  const intent = JSON.parse(intentJson);
-                  const start = Math.max(0, Math.min(TOTAL_ROWS - VIEWPORT_ROWS, intent.offset ?? 0));
-                  viewRev += 1n;
-                  return {
-                    revision: viewRev,
-                    generation: viewRev,
-                    json: JSON.stringify({
-                      pane_id: paneId,
-                      total_rows: TOTAL_ROWS,
-                      window_start: start,
-                      rows: allRows.slice(start, start + VIEWPORT_ROWS),
+                async reconcilePanesJson() {
+                  return JSON.stringify({
+                    spawned_view_panes: ["pane-catalog"],
+                    spawned_media_panes: [],
+                    spawned_inspector_panes: [],
+                    retired_view_panes: [],
+                    retired_media_panes: [],
+                    retired_inspector_panes: [],
+                    retirement_errors: [],
+                  });
+                },
+                viewPaneInstanceId: () => viewInstanceId,
+                viewSnapshotJson: () => currentViewJson,
+                viewSnapshotEnvelope: () => makeEnvelope(viewInstanceId, viewRev, currentViewJson),
+                observeViewRows: () => {
+                  viewRowStream = makeTrackedStream();
+                  return track({
+                    initialFrame: () => ({
+                      sessionId: "pane-catalog",
+                      base: null,
+                      snapshot: makeEnvelope(viewInstanceId, viewRev, currentViewJson),
+                      lists: [],
                     }),
-                  };
+                    updates: () => viewRowStream,
+                  });
+                },
+                async dispatchViewJson(_paneId, intentJson) {
+                  const intent = JSON.parse(intentJson);
+                  const start = Math.max(
+                    0,
+                    Math.min(TOTAL_ROWS - VIEWPORT_ROWS, intent.offset ?? 0),
+                  );
+                  viewRev += 1n;
+                  currentViewJson = JSON.stringify({
+                    session_id: "pane-catalog",
+                    pane_id: "pane-catalog",
+                    phase: { phase: "ready" },
+                    total_rows: TOTAL_ROWS,
+                    window_start: start,
+                    rows: allRows.slice(start, start + VIEWPORT_ROWS),
+                  });
+                  viewRowStream.push({
+                    sessionId: "pane-catalog",
+                    base: null,
+                    snapshot: makeEnvelope(viewInstanceId, viewRev, currentViewJson),
+                    lists: [],
+                  });
+                  return makeDecisionJson(viewInstanceId, viewRev);
                 },
                 async close() {
-                  viewStream?.close();
+                  for (const s of streamsToClose) s.close();
                   return { clean: true, errors: [] };
                 },
               });
@@ -176,7 +275,6 @@ async function runVirtualWindowAndCoalescingBenchmarks() {
 
   try {
     await host.connect({ mode: "openExisting", root: "/tmp/bench-lib", workspaceId: "ws-bench" });
-    await host.openPaneSession({ domain: "view", paneId: "pane-catalog", viewId: "all-10k" });
 
     // Benchmark 1: 10,000-row virtual window scroll dispatches (100 viewport jumps)
     const dispatchLatenciesMs = [];
@@ -184,14 +282,14 @@ async function runVirtualWindowAndCoalescingBenchmarks() {
     for (let step = 0; step < 100; step += 1) {
       const offset = (step * 97) % (TOTAL_ROWS - VIEWPORT_ROWS);
       const t0 = performance.now();
-      const cursor = await host.dispatch({
+      const decision = await host.dispatch({
         domain: "view",
         handleId: "pane-catalog",
         intent: { type: "ScrollWindow", offset },
       });
       const dt = performance.now() - t0;
       dispatchLatenciesMs.push(dt);
-      ipcFrameBytes.push(Buffer.byteLength(JSON.stringify(cursor)));
+      ipcFrameBytes.push(Buffer.byteLength(JSON.stringify(decision)));
     }
 
     // Benchmark 2: 1,000 rapid state updates coalescing ratio & IPC byte reduction
@@ -201,7 +299,9 @@ async function runVirtualWindowAndCoalescingBenchmarks() {
     for (let i = 1; i <= RAPID_UPDATES; i += 1) {
       const start = (i * 13) % (TOTAL_ROWS - VIEWPORT_ROWS);
       const payload = JSON.stringify({
+        session_id: "pane-catalog",
         pane_id: "pane-catalog",
+        phase: { phase: "ready" },
         total_rows: TOTAL_ROWS,
         window_start: start,
         tick: i,
@@ -209,7 +309,12 @@ async function runVirtualWindowAndCoalescingBenchmarks() {
       });
       rawUpdateBytes += Buffer.byteLength(payload);
       viewRev += 1n;
-      viewStream.push({ revision: viewRev, generation: viewRev, json: payload });
+      viewRowStream.push({
+        sessionId: "pane-catalog",
+        base: null,
+        snapshot: makeEnvelope(viewInstanceId, viewRev, payload),
+        lists: [],
+      });
     }
     await new Promise((r) => setTimeout(r, 40));
 
@@ -255,8 +360,6 @@ async function runVirtualWindowAndCoalescingBenchmarks() {
 
 async function runMediaStreamingBenchmark() {
   const MEDIA_SIZE = 64 * 1024 * 1024; // 64 MiB
-  // Reusable 1 MiB deterministic pattern block avoids allocating 64 MiB solely for mock data;
-  // each Rust readAt slice produces real owned chunks <= 256 KiB.
   const patternBlock = new Uint8Array(1024 * 1024);
   for (let i = 0; i < patternBlock.byteLength; i += 1) {
     patternBlock[i] = (i * 29 + 7) & 0xff;
@@ -324,7 +427,6 @@ async function runMediaStreamingBenchmark() {
 
   const rssBefore = process.memoryUsage().rss;
 
-  // 1. Measure first-byte latency + full 64 MiB sustained streaming throughput
   const streamStart = performance.now();
   const fullRes = await controller.handleRequest(new Request(reg.url));
   if (fullRes.status !== 200) {
@@ -349,7 +451,6 @@ async function runMediaStreamingBenchmark() {
   const throughputMiBPerSec =
     (totalStreamed / (1024 * 1024)) / Math.max(0.0001, streamElapsedMs / 1000);
 
-  // 2. Measure 50 random Range seeks (each reading a 64 KiB window)
   const seekLatenciesMs = [];
   const SEEK_WINDOW = 64 * 1024;
   let rng = 0x5eed1234;

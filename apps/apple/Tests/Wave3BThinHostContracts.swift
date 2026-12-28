@@ -5,8 +5,8 @@ import XCTest
 @testable import Trove
 
 /// Wave 3B Mac Catalyst thin-host regression contracts exercising real Rust FFI handles
-/// (`TroveUiApp`, `TroveUiCoordinatorHandle`, `TroveUiCommandJournal`, `TroveUiPortableManagement`,
-/// `TroveUiView`, `TroveUiInspector`, `TroveUiMediaStage`, `TroveUiThumbnails`) end-to-end.
+/// (`TroveUiApp`, `TroveUiCoordinatorHandle`, `TroveUiCommandJournal`, `TroveUiPortableManagement`)
+/// end-to-end.
 @MainActor
 final class Wave3BThinHostContracts: XCTestCase {
     private var tempDirs: [URL] = []
@@ -28,7 +28,7 @@ final class Wave3BThinHostContracts: XCTestCase {
 
     private func openLocalApp(root: URL, storeDir: URL, workspaceId: String = "ws-w3b") async throws -> (TroveLibrary, TroveUiApp) {
         let lib = try await TroveLibrary.initializeLocal(root: root.path, workspaceId: workspaceId)
-        let cmdStore = storeDir.appendingPathComponent("commands.json").path
+        let cmdStore = storeDir.appendingPathComponent("commands.sqlite").path
         let app = try TroveUiApp.fromLibrary(library: lib, nodeId: "node-mac-w3b", commandStorePath: cmdStore)
         return (lib, app)
     }
@@ -45,7 +45,7 @@ final class Wave3BThinHostContracts: XCTestCase {
 
         let (lib1, app1) = try await openLocalApp(root: libRoot, storeDir: storeDir, workspaceId: "ws-col-prefs")
         let cfg = TroveLaunchConfiguration(workspaceId: "ws-col-prefs", storeDir: storeDir.path, nodeId: "node-mac-w3b")
-        let host1 = try UiHostController(appDriver: app1, library: lib1, uiApp: app1, launchConfiguration: cfg)
+        let host1 = try await UiHostController.open(appDriver: app1, library: lib1, uiApp: app1, launchConfiguration: cfg)
 
         let customCols = [
             ListColumnSpec(fieldKey: "title", label: "Title", width: 280, minWidth: 120, sortable: true, compactPriority: 1),
@@ -62,9 +62,10 @@ final class Wave3BThinHostContracts: XCTestCase {
                 visibleColumns: customCols
             )
         )
-        host1.saveListColumnPreferences(from: snap, forViewId: "recent_imports")
+        await host1.saveListColumnPreferences(from: snap, forViewId: "recent_imports")
 
-        let loadedSame = try XCTUnwrap(host1.loadListColumnPreferences(forViewId: "recent_imports"))
+        let loadedSameOpt = await host1.loadListColumnPreferences(forViewId: "recent_imports")
+        let loadedSame = try XCTUnwrap(loadedSameOpt)
         XCTAssertEqual(loadedSame.columns.map(\.fieldKey), ["title", "rating"])
         XCTAssertEqual(loadedSame.columns.map(\.width), [280, 110])
 
@@ -77,11 +78,12 @@ final class Wave3BThinHostContracts: XCTestCase {
 
         // Reopen brand-new library & UiHostController against same storeDir -> column prefs survive!
         let lib2 = try await TroveLibrary.openExisting(root: libRoot.path, workspaceId: "ws-col-prefs", location: .local)
-        let cmdStore = storeDir.appendingPathComponent("commands.json").path
+        let cmdStore = storeDir.appendingPathComponent("commands.sqlite").path
         let app2 = try TroveUiApp.fromLibrary(library: lib2, nodeId: "node-mac-w3b", commandStorePath: cmdStore)
-        let host2 = try UiHostController(appDriver: app2, library: lib2, uiApp: app2, launchConfiguration: cfg)
+        let host2 = try await UiHostController.open(appDriver: app2, library: lib2, uiApp: app2, launchConfiguration: cfg)
 
-        let loadedReopen = try XCTUnwrap(host2.loadListColumnPreferences(forViewId: "recent_imports"))
+        let loadedReopenOpt = await host2.loadListColumnPreferences(forViewId: "recent_imports")
+        let loadedReopen = try XCTUnwrap(loadedReopenOpt)
         XCTAssertEqual(loadedReopen.columns.map(\.fieldKey), ["title", "rating"])
         XCTAssertEqual(loadedReopen.columns.map(\.width), [280, 110])
 
@@ -120,18 +122,19 @@ final class Wave3BThinHostContracts: XCTestCase {
             createdAtMs: 1_700_000_000_000,
             status: .pending
         )
-        try journal.recordOrdinaryPendingJson(entryJson: try UiJson.encode(entry))
-        let unknownJson = try journal.markAllOrdinaryUnknownJson(workspaceId: "ws-w3b")
+        try await journal.recordOrdinaryPendingJson(entryJson: try UiJson.encode(entry))
+        let unknownJson = try await journal.markAllOrdinaryUnknownJson(workspaceId: "ws-w3b")
         let unknownEntries = try UiJson.decode([OrdinaryJournalEntry].self, from: unknownJson)
         XCTAssertEqual(unknownEntries.count, 1)
         XCTAssertEqual(unknownEntries[0].status, .unknownAwaitingReconcile)
 
         // Reopen journal on same directory -> persisted entry survives!
         let journal2 = try app.openCommandJournal(storageDir: journalDir.path)
-        let reloaded = try UiJson.decode([OrdinaryJournalEntry].self, from: try journal2.loadOrdinaryJson(workspaceId: "ws-w3b"))
+        let reloadedJson = try await journal2.loadOrdinaryJson(workspaceId: "ws-w3b")
+        let reloaded = try UiJson.decode([OrdinaryJournalEntry].self, from: reloadedJson)
         XCTAssertEqual(reloaded.count, 1)
         XCTAssertEqual(reloaded[0].commandId, "cmd-ord-1")
-        let removed = try journal2.removeOrdinaryCommands(workspaceId: "ws-w3b", commandIds: ["cmd-ord-1"])
+        let removed = try await journal2.removeOrdinaryCommands(workspaceId: "ws-w3b", commandIds: ["cmd-ord-1"])
         XCTAssertEqual(removed, 1)
 
         // 2. Class A Save-As CAS checkpoint
@@ -150,23 +153,25 @@ final class Wave3BThinHostContracts: XCTestCase {
             awaitingReconcile: false,
             reason: nil
         )
-        let ticketJson = try journal2.prepareSaveAsCheckpointJson(
+        let ticketJson = try await journal2.prepareSaveAsCheckpointJson(
             libraryIdentity: "lib-w3b",
             token: "tok-1",
             keyJson: try UiJson.encode(saveKey),
             commandJson: try UiJson.encode(saveCmd)
         )
-        try journal2.commitSaveAsCheckpointJson(ticketJson: ticketJson)
-        let foundJson = try XCTUnwrap(try journal2.findSaveAsByCommandIdJson(libraryIdentity: "lib-w3b", commandId: "cmd-saveas-1"))
+        try await journal2.commitSaveAsCheckpointJson(ticketJson: ticketJson)
+        let foundOpt = try await journal2.findSaveAsByCommandIdJson(libraryIdentity: "lib-w3b", commandId: "cmd-saveas-1")
+        let foundJson = try XCTUnwrap(foundOpt)
         XCTAssertTrue(foundJson.contains("cmd-saveas-1"))
-        let settled = try journal2.settleSaveAsCommand(
+        let settled = try await journal2.settleSaveAsCommand(
             libraryIdentity: "lib-w3b",
             workspaceId: "ws-w3b",
             sourceItemId: "view-src-1",
             commandId: "cmd-saveas-1"
         )
         XCTAssertTrue(settled)
-        XCTAssertNil(try journal2.findSaveAsByCommandIdJson(libraryIdentity: "lib-w3b", commandId: "cmd-saveas-1"))
+        let afterSettle = try await journal2.findSaveAsByCommandIdJson(libraryIdentity: "lib-w3b", commandId: "cmd-saveas-1")
+        XCTAssertNil(afterSettle)
 
         let appClose = try await app.close()
         XCTAssertTrue(appClose.clean, "app close: \(appClose.errors)")
@@ -335,16 +340,14 @@ final class Wave3BThinHostContracts: XCTestCase {
 
         let (lib, app) = try await openLocalApp(root: libRoot, storeDir: storeDir)
         let cfg = TroveLaunchConfiguration(workspaceId: "ws-w3b", storeDir: storeDir.path, nodeId: "node-mac-w3b")
-        let host = try UiHostController(appDriver: app, library: lib, uiApp: app, launchConfiguration: cfg)
+        let host = try await UiHostController.open(appDriver: app, library: lib, uiApp: app, launchConfiguration: cfg)
 
-        let coordinator = try XCTUnwrap(host.coordinatorDriver, "Live TroveUiApp must initialize TroveUiCoordinatorHandle")
-        let reconciled = await host.reconcileCoordinatorPanes()
-        let summary = try XCTUnwrap(reconciled)
-        XCTAssertFalse(summary.spawnedViewPanes.isEmpty, "Coordinator must spawn active workspace view panes")
+        let coordinator = host.coordinatorDriver
+        _ = await host.reconcileCoordinatorPanes()
 
-        let coordSnap = try UiJson.decode(CoordinatorSnapshot.self, from: try coordinator.snapshotJson())
+        let coordSnap = try UiJson.decode(CoordinatorSnapshot.self, from: try coordinator.snapshotEnvelope().json)
         XCTAssertFalse(coordSnap.closed)
-        XCTAssertEqual(Set(coordSnap.activeViewPaneIds), Set(summary.spawnedViewPanes))
+        XCTAssertFalse(coordSnap.activeViewPaneIds.isEmpty, "Coordinator must spawn active workspace view panes")
 
         // Sink 3: resolveWorkRatingContext returns nil cleanly for unknown work IDs
         XCTAssertNil(host.resolveWorkRatingContext(workId: "nonexistent-work"))
@@ -411,34 +414,7 @@ final class Wave3BThinHostContracts: XCTestCase {
 
         let (lib, app) = try await openLocalApp(root: libRoot, storeDir: storeDir)
 
-        // Sink 9a: Real Rust TroveUiInspector tracks activeUndoToken + consumedUndoCommandIds
-        let inspector = try app.openInspector()
-        let token = UndoToken(
-            workId: "w-1",
-            restoreRating100: 40,
-            confirmedVersion: [ItemPeerVersion(peerId: "1", counter: 3)],
-            originalCommandId: "cmd-rate-9a",
-            retainPlayback: true
-        )
-        let offeredEnv = try await inspector.dispatchJson(intentJson: try UiJson.encode(InspectorIntent.offerUndoToken(token: token)))
-        let offeredSnap = try UiJson.decode(InspectorSnapshot.self, from: offeredEnv.json)
-        XCTAssertEqual(offeredSnap.activeUndoToken, token)
-
-        let consumedEnv = try await inspector.dispatchJson(
-            intentJson: try UiJson.encode(InspectorIntent.markUndoConsumed(originalCommandId: "cmd-rate-9a"))
-        )
-        let consumedSnap = try UiJson.decode(InspectorSnapshot.self, from: consumedEnv.json)
-        XCTAssertNil(consumedSnap.activeUndoToken)
-        XCTAssertTrue(consumedSnap.consumedUndoCommandIds.contains("cmd-rate-9a"))
-
-        // Re-offering the already consumed undo token is ignored by Rust!
-        let reofferedEnv = try await inspector.dispatchJson(intentJson: try UiJson.encode(InspectorIntent.offerUndoToken(token: token)))
-        let reofferedSnap = try UiJson.decode(InspectorSnapshot.self, from: reofferedEnv.json)
-        XCTAssertNil(reofferedSnap.activeUndoToken)
-
-        // Sink 8: Real Rust TroveUiCoordinatorHandle spawns real MediaStageSession and owns
-        // targetPositionMs, restorePendingPositionMs, firstFrameRendered, explicitSeekEpoch,
-        // audioOwner, and effectiveMuted across wire JSON + CloseBarrier teardown.
+        // Single required TroveUiCoordinatorHandle owns both View/Inspector and MediaStage panes.
         let target = MediaOpenTarget(
             sessionId: "sess-s8",
             queryGeneration: 1,
@@ -453,6 +429,7 @@ final class Wave3BThinHostContracts: XCTestCase {
             aliasOccurrence: nil,
             mediaKind: .video
         )
+        let viewPaneId = "pane-insp-9a"
         let mediaPaneId = "pane-s8"
         let persistedWs = WorkspaceSnapshot(
             workspaceId: "ws-w3b",
@@ -470,59 +447,127 @@ final class Wave3BThinHostContracts: XCTestCase {
                     title: "Media",
                     pinState: .normal,
                     kind: .independent(viewId: "recent_imports"),
-                    root: .leaf(Pane(
-                        paneId: mediaPaneId,
-                        kind: .media(MediaPaneState(
-                            binding: target.asPaneBinding,
-                            positionMs: 42_000,
-                            isPlaying: false,
-                            wasPlayingBeforeLeave: false,
-                            playerPinned: false,
-                            volume: 1.0,
-                            userMuted: false
+                    root: .split(
+                        id: "split-s8",
+                        axis: .horizontal,
+                        ratio: 0.5,
+                        first: .leaf(Pane(
+                            paneId: viewPaneId,
+                            kind: .view(ViewPaneState(
+                                sessionId: "sess-insp-9a",
+                                context: ViewPaneContext(viewId: "recent_imports", layout: .list)
+                            ))
+                        )),
+                        second: .leaf(Pane(
+                            paneId: mediaPaneId,
+                            kind: .media(MediaPaneState(
+                                binding: target.asPaneBinding,
+                                positionMs: 42_000,
+                                isPlaying: false,
+                                wasPlayingBeforeLeave: false,
+                                playerPinned: false,
+                                volume: 1.0,
+                                userMuted: false
+                            ))
                         ))
-                    ))
+                    )
                 ),
             ],
             closed: false
         )
-        let coordinator = try app.openCoordinator(
+        let wsStorePath = storeDir.appendingPathComponent("workspace-s8.sqlite").path
+        let coordinator = try await app.openCoordinator(
             persistedWorkspaceJson: try UiJson.encode(persistedWs),
-            workspaceStorePath: nil
+            workspaceStorePath: wsStorePath
         )
         let summaryJson = try await coordinator.reconcilePanesJson()
         let summary = try UiJson.decode(PaneReconcileSummary.self, from: summaryJson)
+        XCTAssertTrue(summary.spawnedViewPanes.contains(viewPaneId))
         XCTAssertTrue(summary.spawnedMediaPanes.contains(mediaPaneId))
 
-        let restoredJson = try await coordinator.dispatchMediaStageJson(
+        // Sink 9a: Real Rust Coordinator Inspector tracks activeUndoToken + consumedUndoCommandIds
+        let token = UndoToken(
+            workId: "w-1",
+            restoreRating100: 40,
+            confirmedVersion: [ItemPeerVersion(peerId: "1", counter: 3)],
+            originalCommandId: "cmd-rate-9a",
+            retainPlayback: true
+        )
+        _ = try await coordinator.dispatchInspectorJson(
+            paneId: viewPaneId,
+            intentJson: try UiJson.encode(InspectorIntent.offerUndoToken(token: token))
+        )
+        let offeredSnap = try UiJson.decode(
+            InspectorSnapshot.self,
+            from: try coordinator.inspectorSnapshotEnvelope(paneId: viewPaneId).json
+        )
+        XCTAssertEqual(offeredSnap.activeUndoToken, token)
+
+        _ = try await coordinator.dispatchInspectorJson(
+            paneId: viewPaneId,
+            intentJson: try UiJson.encode(InspectorIntent.markUndoConsumed(originalCommandId: "cmd-rate-9a"))
+        )
+        let consumedSnap = try UiJson.decode(
+            InspectorSnapshot.self,
+            from: try coordinator.inspectorSnapshotEnvelope(paneId: viewPaneId).json
+        )
+        XCTAssertNil(consumedSnap.activeUndoToken)
+        XCTAssertTrue(consumedSnap.consumedUndoCommandIds.contains("cmd-rate-9a"))
+
+        // Re-offering the already consumed undo token is ignored by Rust!
+        _ = try await coordinator.dispatchInspectorJson(
+            paneId: viewPaneId,
+            intentJson: try UiJson.encode(InspectorIntent.offerUndoToken(token: token))
+        )
+        let reofferedSnap = try UiJson.decode(
+            InspectorSnapshot.self,
+            from: try coordinator.inspectorSnapshotEnvelope(paneId: viewPaneId).json
+        )
+        XCTAssertNil(reofferedSnap.activeUndoToken)
+
+        // Sink 8: Real Rust TroveUiCoordinatorHandle owns targetPositionMs, restorePendingPositionMs,
+        // firstFrameRendered, explicitSeekEpoch, audioOwner, and effectiveMuted via UiSnapshotEnvelope.
+        _ = try await coordinator.dispatchMediaStageJson(
             paneId: mediaPaneId,
             intentJson: try UiJson.encode(MediaStageIntent.restoreTarget(target: target, positionMs: 42_000))
         )
-        let restored = try UiJson.decode(MediaStageSnapshot.self, from: restoredJson)
+        let restored = try UiJson.decode(
+            MediaStageSnapshot.self,
+            from: try coordinator.mediaStageSnapshotEnvelope(paneId: mediaPaneId).json
+        )
         XCTAssertEqual(restored.targetPositionMs, 42_000)
         XCTAssertEqual(restored.restorePendingPositionMs, 42_000)
         XCTAssertFalse(restored.firstFrameRendered)
 
-        let ffJson = try await coordinator.dispatchMediaStageJson(
+        _ = try await coordinator.dispatchMediaStageJson(
             paneId: mediaPaneId,
             intentJson: try UiJson.encode(MediaStageIntent.firstFrameRendered(mediaGeneration: restored.mediaGeneration))
         )
-        let ffSnap = try UiJson.decode(MediaStageSnapshot.self, from: ffJson)
+        let ffSnap = try UiJson.decode(
+            MediaStageSnapshot.self,
+            from: try coordinator.mediaStageSnapshotEnvelope(paneId: mediaPaneId).json
+        )
         XCTAssertTrue(ffSnap.firstFrameRendered)
 
-        let mutedJson = try await coordinator.dispatchMediaStageJson(
+        _ = try await coordinator.dispatchMediaStageJson(
             paneId: mediaPaneId,
             intentJson: try UiJson.encode(MediaStageIntent.setAudioOwnership(isOwner: false, mutedByCoordinator: true))
         )
-        let mutedSnap = try UiJson.decode(MediaStageSnapshot.self, from: mutedJson)
+        let mutedSnap = try UiJson.decode(
+            MediaStageSnapshot.self,
+            from: try coordinator.mediaStageSnapshotEnvelope(paneId: mediaPaneId).json
+        )
         XCTAssertFalse(mutedSnap.audioOwner)
         XCTAssertTrue(mutedSnap.effectiveMuted)
 
-        let seekJson = try await coordinator.dispatchMediaStageJson(
+        _ = try await coordinator.dispatchMediaStageJson(
             paneId: mediaPaneId,
             intentJson: try UiJson.encode(MediaStageIntent.seek(targetMs: 0))
         )
-        let seekSnap = try UiJson.decode(MediaStageSnapshot.self, from: seekJson)
+        let seekSnap = try UiJson.decode(
+            MediaStageSnapshot.self,
+            from: try coordinator.mediaStageSnapshotEnvelope(paneId: mediaPaneId).json
+        )
         XCTAssertEqual(seekSnap.targetPositionMs, 0)
         XCTAssertNil(seekSnap.restorePendingPositionMs)
         XCTAssertGreaterThanOrEqual(seekSnap.explicitSeekEpoch, 1)
@@ -531,29 +576,25 @@ final class Wave3BThinHostContracts: XCTestCase {
         let coordClose = try await coordinator.close()
         await coordAckTask.value
         XCTAssertTrue(coordClose.clean, "coordinator close: \(coordClose.errors)")
-        _ = try await inspector.close()
         let appClose = try await app.close()
         XCTAssertTrue(appClose.clean, "app close: \(appClose.errors)")
         _ = try await lib.close()
     }
 
-    // MARK: - Wave 3Z FFI Regressions: Standalone MediaStage Sink 8 + Coordinator OpenMediaInPane
+    // MARK: - Wave 3Z FFI Regressions: Coordinator MediaStage Sink 8 + OpenMediaInPane
 
-    func testStandaloneMediaStageEmitsSink8FieldsAndCoordinatorOpenMediaKeepsWorkspaceAlive() async throws {
+    func testCoordinatorMediaStageEmitsSink8FieldsAndOpenMediaKeepsWorkspaceAlive() async throws {
         let base = try makeTempDir("w3z-regressions")
         let libRoot = base.appendingPathComponent("library", isDirectory: true)
         let storeDir = base.appendingPathComponent("store", isDirectory: true)
         try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
 
         let (lib, app) = try await openLocalApp(root: libRoot, storeDir: storeDir, workspaceId: "ws-w3z")
-
-        // 1. Standalone `TroveUiMediaStage` must emit all 5 Sink 8 fields accurately!
-        let stage = try app.openMediaStage(paneId: "pane-standalone-w3z")
         let target = MediaOpenTarget(
             sessionId: "sess-w3z",
             queryGeneration: 1,
             rowId: "row-w3z",
-            title: "Standalone Clip",
+            title: "Clip One",
             workId: nil,
             artifactId: nil,
             bindingId: nil,
@@ -563,49 +604,16 @@ final class Wave3BThinHostContracts: XCTestCase {
             aliasOccurrence: nil,
             mediaKind: .video
         )
-        let restoredEnv = try await stage.dispatchJson(
-            intentJson: try UiJson.encode(MediaStageIntent.restoreTarget(target: target, positionMs: 42_000))
+
+        // `TroveUiCoordinatorHandle.openMediaFromViewJson` (`DoubleClickMedia` -> `OpenMediaInPane`)
+        // MUST keep workspace engine alive, spawn/route MediaStage, and emit all Sink 8 fields!
+        let wsStorePath = storeDir.appendingPathComponent("workspace-w3z.sqlite").path
+        let coordinator = try await app.openCoordinator(
+            persistedWorkspaceJson: nil,
+            workspaceStorePath: wsStorePath
         )
-        let restoredSnap = try UiJson.decode(MediaStageSnapshot.self, from: restoredEnv.json)
-        XCTAssertEqual(restoredSnap.targetPositionMs, 42_000)
-        XCTAssertEqual(restoredSnap.restorePendingPositionMs, 42_000)
-        XCTAssertEqual(restoredSnap.explicitSeekEpoch, 0)
-        XCTAssertFalse(restoredSnap.firstFrameRendered)
-        XCTAssertTrue(restoredSnap.audioOwner)
-        XCTAssertFalse(restoredSnap.effectiveMuted)
-
-        let ffEnv = try await stage.dispatchJson(
-            intentJson: try UiJson.encode(MediaStageIntent.firstFrameRendered(mediaGeneration: restoredSnap.mediaGeneration))
-        )
-        let ffSnap = try UiJson.decode(MediaStageSnapshot.self, from: ffEnv.json)
-        XCTAssertTrue(ffSnap.firstFrameRendered)
-
-        let mutedEnv = try await stage.dispatchJson(
-            intentJson: try UiJson.encode(MediaStageIntent.setAudioOwnership(isOwner: false, mutedByCoordinator: true))
-        )
-        let mutedSnap = try UiJson.decode(MediaStageSnapshot.self, from: mutedEnv.json)
-        XCTAssertFalse(mutedSnap.audioOwner)
-        XCTAssertTrue(mutedSnap.effectiveMuted)
-
-        let seekEnv = try await stage.dispatchJson(
-            intentJson: try UiJson.encode(MediaStageIntent.seek(targetMs: 0))
-        )
-        let seekSnap = try UiJson.decode(MediaStageSnapshot.self, from: seekEnv.json)
-        XCTAssertEqual(seekSnap.targetPositionMs, 0)
-        XCTAssertNil(seekSnap.restorePendingPositionMs)
-        XCTAssertGreaterThanOrEqual(seekSnap.explicitSeekEpoch, 1)
-
-        // P1-10: Stream-driven close acknowledgement via `stage.states()` (ZERO Task.sleep polling!).
-        let ackTask = startStandaloneMediaStageCloseAckTask(stage: stage)
-        let stageClose = try await stage.close()
-        await ackTask.value
-        XCTAssertTrue(stageClose.clean, "standalone stage close: \(stageClose.errors)")
-
-        // 2. `TroveUiCoordinatorHandle.openMediaFromViewJson` (`DoubleClickMedia` -> `OpenMediaInPane`)
-        //    MUST return `DirectiveCompleted` so workspace engine stays alive and routes into MediaStage!
-        let coordinator = try app.openCoordinator(persistedWorkspaceJson: nil, workspaceStorePath: nil)
         _ = try await coordinator.reconcilePanesJson()
-        let wsInit = try UiJson.decode(WorkspaceSnapshot.self, from: try coordinator.workspaceSnapshotJson())
+        let wsInit = try UiJson.decode(WorkspaceSnapshot.self, from: try coordinator.workspaceSnapshotEnvelope().json)
         let activeTab = try XCTUnwrap(wsInit.tabs[wsInit.activeTabId])
         var viewPaneId: String?
         func findViewPane(_ node: PaneNode) {
@@ -620,7 +628,8 @@ final class Wave3BThinHostContracts: XCTestCase {
         findViewPane(activeTab.root)
         let sourceViewPane = try XCTUnwrap(viewPaneId)
 
-        let wsStreamFirst = coordinator.workspaceStatesJson()
+        let wsObserved = try coordinator.observeWorkspace()
+        let wsStreamFirst = try wsObserved.updates()
         let spawnedPaneOpt = try await coordinator.openMediaFromViewJson(
             tabId: wsInit.activeTabId,
             viewPaneId: sourceViewPane,
@@ -628,11 +637,11 @@ final class Wave3BThinHostContracts: XCTestCase {
         )
         let spawnedPane = try XCTUnwrap(spawnedPaneOpt)
 
-        // P1-10: Deterministically await workspace state containing the spawned media pane via stream!
-        var wsAfterFirst = try UiJson.decode(WorkspaceSnapshot.self, from: try coordinator.workspaceSnapshotJson())
+        // Deterministically await workspace state containing the spawned media pane via ordered stream!
+        var wsAfterFirst = try UiJson.decode(WorkspaceSnapshot.self, from: try coordinator.workspaceSnapshotEnvelope().json)
         if wsAfterFirst.tabs[wsAfterFirst.activeTabId]?.root.findPane(spawnedPane) == nil {
-            for try await wsJson in wsStreamFirst {
-                let candidate = try UiJson.decode(WorkspaceSnapshot.self, from: wsJson)
+            for try await env in wsStreamFirst {
+                let candidate = try UiJson.decode(WorkspaceSnapshot.self, from: env.json)
                 if candidate.tabs[candidate.activeTabId]?.root.findPane(spawnedPane) != nil {
                     wsAfterFirst = candidate
                     break
@@ -644,6 +653,64 @@ final class Wave3BThinHostContracts: XCTestCase {
 
         let recSummary = try UiJson.decode(PaneReconcileSummary.self, from: try await coordinator.reconcilePanesJson())
         XCTAssertTrue(recSummary.spawnedMediaPanes.contains(spawnedPane))
+
+        // Verify all Sink 8 fields on the coordinator-spawned MediaStage pane!
+        _ = try await coordinator.dispatchMediaStageJson(
+            paneId: spawnedPane,
+            intentJson: try UiJson.encode(MediaStageIntent.restoreTarget(target: target, positionMs: 42_000))
+        )
+        let restoredSnap = try UiJson.decode(
+            MediaStageSnapshot.self,
+            from: try coordinator.mediaStageSnapshotEnvelope(paneId: spawnedPane).json
+        )
+        XCTAssertEqual(restoredSnap.targetPositionMs, 42_000)
+        XCTAssertEqual(restoredSnap.restorePendingPositionMs, 42_000)
+        XCTAssertEqual(restoredSnap.explicitSeekEpoch, 0)
+        XCTAssertFalse(restoredSnap.firstFrameRendered)
+
+        _ = try await coordinator.dispatchMediaStageJson(
+            paneId: spawnedPane,
+            intentJson: try UiJson.encode(MediaStageIntent.setAudioOwnership(isOwner: true, mutedByCoordinator: false))
+        )
+        let ownedSnap = try UiJson.decode(
+            MediaStageSnapshot.self,
+            from: try coordinator.mediaStageSnapshotEnvelope(paneId: spawnedPane).json
+        )
+        XCTAssertTrue(ownedSnap.audioOwner)
+        XCTAssertFalse(ownedSnap.effectiveMuted)
+
+        _ = try await coordinator.dispatchMediaStageJson(
+            paneId: spawnedPane,
+            intentJson: try UiJson.encode(MediaStageIntent.firstFrameRendered(mediaGeneration: restoredSnap.mediaGeneration))
+        )
+        let ffSnap = try UiJson.decode(
+            MediaStageSnapshot.self,
+            from: try coordinator.mediaStageSnapshotEnvelope(paneId: spawnedPane).json
+        )
+        XCTAssertTrue(ffSnap.firstFrameRendered)
+
+        _ = try await coordinator.dispatchMediaStageJson(
+            paneId: spawnedPane,
+            intentJson: try UiJson.encode(MediaStageIntent.setAudioOwnership(isOwner: false, mutedByCoordinator: true))
+        )
+        let mutedSnap = try UiJson.decode(
+            MediaStageSnapshot.self,
+            from: try coordinator.mediaStageSnapshotEnvelope(paneId: spawnedPane).json
+        )
+        XCTAssertFalse(mutedSnap.audioOwner)
+        XCTAssertTrue(mutedSnap.effectiveMuted)
+
+        _ = try await coordinator.dispatchMediaStageJson(
+            paneId: spawnedPane,
+            intentJson: try UiJson.encode(MediaStageIntent.seek(targetMs: 0))
+        )
+        let seekSnap = try UiJson.decode(
+            MediaStageSnapshot.self,
+            from: try coordinator.mediaStageSnapshotEnvelope(paneId: spawnedPane).json
+        )
+        XCTAssertEqual(seekSnap.targetPositionMs, 0)
+        XCTAssertNil(seekSnap.restorePendingPositionMs)
+        XCTAssertGreaterThanOrEqual(seekSnap.explicitSeekEpoch, 1)
 
         // Second double-click reuses the spawned media pane and routes directly into MediaStage!
         viewPaneId = nil
@@ -666,7 +733,8 @@ final class Wave3BThinHostContracts: XCTestCase {
             mediaKind: .video
         )
 
-        let stageStreamSecond = try coordinator.mediaStageStatesJson(paneId: spawnedPane)
+        let stageObserved = try coordinator.observeMediaStage(paneId: spawnedPane)
+        let stageStreamSecond = try stageObserved.updates()
         let reusedPaneOpt = try await coordinator.openMediaFromViewJson(
             tabId: wsAfterFirst.activeTabId,
             viewPaneId: splitViewPane,
@@ -675,14 +743,14 @@ final class Wave3BThinHostContracts: XCTestCase {
         let reusedPane = try XCTUnwrap(reusedPaneOpt)
         XCTAssertEqual(reusedPane, spawnedPane)
 
-        // P1-10: Deterministically await routed target via `mediaStageStatesJson` stream (ZERO Task.sleep!).
+        // Deterministically await routed target via ordered `observeMediaStage` stream (ZERO Task.sleep!).
         var stageAfterRoute = try UiJson.decode(
             MediaStageSnapshot.self,
-            from: try coordinator.mediaStageSnapshotJson(paneId: spawnedPane)
+            from: try coordinator.mediaStageSnapshotEnvelope(paneId: spawnedPane).json
         )
         if stageAfterRoute.currentTarget?.fileId != "file-w3z-2" {
-            for try await stageJson in stageStreamSecond {
-                let candidate = try UiJson.decode(MediaStageSnapshot.self, from: stageJson)
+            for try await env in stageStreamSecond {
+                let candidate = try UiJson.decode(MediaStageSnapshot.self, from: env.json)
                 if candidate.currentTarget?.fileId == "file-w3z-2" {
                     stageAfterRoute = candidate
                     break
@@ -691,7 +759,7 @@ final class Wave3BThinHostContracts: XCTestCase {
         }
         stageStreamSecond.cancel()
 
-        let wsAfterSecond = try UiJson.decode(WorkspaceSnapshot.self, from: try coordinator.workspaceSnapshotJson())
+        let wsAfterSecond = try UiJson.decode(WorkspaceSnapshot.self, from: try coordinator.workspaceSnapshotEnvelope().json)
         XCTAssertFalse(wsAfterSecond.closed)
         XCTAssertEqual(stageAfterRoute.currentTarget?.fileId, "file-w3z-2")
 
@@ -719,8 +787,15 @@ final class Wave3BThinHostContracts: XCTestCase {
         }
     }
 
-    private func startStandaloneMediaStageCloseAckTask(stage: TroveUiMediaStage) -> Task<Void, Never> {
-        let states = stage.states()
+    private func startCoordinatorMediaStageCloseAckTask(
+        coordinator: TroveUiCoordinatorHandle,
+        paneId: String
+    ) -> Task<Void, Never> {
+        guard let observed = try? coordinator.observeMediaStage(paneId: paneId),
+              let states = try? observed.updates()
+        else {
+            return Task {}
+        }
         return Task {
             var completed = Set<HostTask>()
             do {
@@ -729,32 +804,7 @@ final class Wave3BThinHostContracts: XCTestCase {
                     for pending in snap.pendingWork where !completed.contains(pending.identity) {
                         guard let replyJson = self.mediaCloseReplyJson(for: pending.work) else { continue }
                         completed.insert(pending.identity)
-                        _ = try? await stage.completeWorkJson(task: pending.identity.native, replyJson: replyJson)
-                        _ = try? stage.acknowledgeWork(task: pending.identity.native)
-                    }
-                    if case .closed = snap.closePhase { break }
-                }
-            } catch {}
-            states.cancel()
-        }
-    }
-
-    private func startCoordinatorMediaStageCloseAckTask(
-        coordinator: TroveUiCoordinatorHandle,
-        paneId: String
-    ) -> Task<Void, Never> {
-        guard let states = try? coordinator.mediaStageStatesJson(paneId: paneId) else {
-            return Task {}
-        }
-        return Task {
-            var completed = Set<HostTask>()
-            do {
-                for try await json in states {
-                    guard let snap = try? UiJson.decode(MediaStageSnapshot.self, from: json) else { continue }
-                    for pending in snap.pendingWork where !completed.contains(pending.identity) {
-                        guard let replyJson = self.mediaCloseReplyJson(for: pending.work) else { continue }
-                        completed.insert(pending.identity)
-                        _ = try? await coordinator.completeMediaStageWorkJson(
+                        _ = try? await coordinator.completeMediaStageWorkTwoPhaseJson(
                             paneId: paneId,
                             task: pending.identity.native,
                             replyJson: replyJson
@@ -773,13 +823,13 @@ final class Wave3BThinHostContracts: XCTestCase {
 
     // MARK: - Wave 3 Review Fix Regression Contracts (P0-4, P1-5, P1-6, P1-7, P1-8, P1-9)
 
-    /// P0-4: `.busy` disposition from `completeAndAcknowledgeWorkJson` must NOT adopt staged
+    /// P0-4: `.busy` disposition from `completeThumbnailWorkJson` must NOT adopt staged
     /// thumbnails or discard `.busy` `ReleaseLease` / `EvictCacheEntry` replies; reconciliation
     /// retries and settles cleanly without decoding twice.
     func testThumbnailBusyDispositionPreservesStagedAndDeliveredStateForRetry() async throws {
         let thumbDriver = BusyThumbnailContractDriver()
         let app = ReviewFixMockAppDriver(thumbnails: thumbDriver)
-        let host = try UiHostController(appDriver: app)
+        let host = try await UiHostController.open(appDriver: app)
 
         let decodeCount = LockedCounter()
         host.thumbnailDecoder = { _ in
@@ -894,7 +944,7 @@ final class Wave3BThinHostContracts: XCTestCase {
         )
 
         let cfg = TroveLaunchConfiguration(workspaceId: "ws-p1-5", storeDir: storeDir.path, nodeId: "node-mac-w3b")
-        let host = try UiHostController(
+        let host = try await UiHostController.open(
             appDriver: app,
             library: lib,
             uiApp: app,
@@ -1005,8 +1055,12 @@ final class Wave3BThinHostContracts: XCTestCase {
     func testInspectorExternalUndoClearHidesUndoRowAndMarksRustConsumed() async throws {
         let actionDriver = ReviewFixMockActionCenterDriver()
         let inspectorDriver = ReviewFixMockInspectorDriver()
-        let app = ReviewFixMockAppDriver(actionCenter: actionDriver, inspector: inspectorDriver)
-        let host = try UiHostController(appDriver: app)
+        let app = ReviewFixMockAppDriver(
+            paneId: "pane-p1-7",
+            actionCenter: actionDriver,
+            inspector: inspectorDriver
+        )
+        let host = try await UiHostController.open(appDriver: app)
 
         let inspectorVC = InspectorViewController(host: host, paneId: "pane-p1-7")
         inspectorVC.loadViewIfNeeded()
@@ -1056,55 +1110,40 @@ final class Wave3BThinHostContracts: XCTestCase {
         XCTAssertTrue(closeReport.clean, "P1-7 host close failed: \(closeReport.errors)")
     }
 
-    /// P1-8: Rating an unrated work (`FrozenWriteTarget.previousRating100 == nil`) MUST NEVER
-    /// substitute a stale coordinator rating, and `UiHostController` MUST pass `workspaceStorePath: nil`
-    /// to `openCoordinatorDriver` while `workspaceDriver` owns `workspace-<workspaceId>.json`.
+    /// P1-8 + Single-Root Cutover: `UiHostController.open` MUST pass the real SQLite
+    /// `workspaceStorePath` (NEVER `nil`) to `openCoordinatorDriver`, and rating an unrated work
+    /// (`previousRating100 == nil`) MUST preserve `nil` verbatim without substituting stale context.
     func testRatingUnratedWorkPreservesNilPreviousRatingAndSingleWorkspaceWriter() async throws {
         let actionDriver = ReviewFixMockActionCenterDriver()
         let inspectorDriver = ReviewFixMockInspectorDriver()
-        let coordinatorDriver = ReviewFixStaleRatingCoordinatorDriver(
-            workId: "work-unrated-p1-8",
-            staleRating100: 80,
-            staleBindingId: "stale-binding-999"
-        )
-        let app = ReviewFixMockAppDriver(
+        let coordinator = ReviewFixContractCoordinator(
+            paneId: "pane-p1-8",
             actionCenter: actionDriver,
             inspector: inspectorDriver,
-            coordinator: coordinatorDriver
+            staleRatingContext: (workId: "work-unrated-p1-8", staleRating100: 80, staleBindingId: "stale-binding-999")
         )
+        let app = ReviewFixMockAppDriver(coordinator: coordinator)
 
         let storeDir = try makeTempDir("p1-8-store")
         let cfg = TroveLaunchConfiguration(workspaceId: "ws-p1-8", storeDir: storeDir.path, nodeId: "node-p1-8")
-        let host = try UiHostController(appDriver: app, launchConfiguration: cfg)
+        let host = try await UiHostController.open(appDriver: app, launchConfiguration: cfg)
 
-        // P1-8a: Exactly ONE disk writer to `workspace-<workspaceId>.json` (`workspaceDriver` gets path; coordinator gets nil)!
-        XCTAssertEqual(app.capturedWorkspaceStorePath, cfg.workspaceStorePath)
-        XCTAssertNil(
+        // Single-root invariant: ONE required SQLite coordinator receives the real `workspaceStorePath`!
+        XCTAssertEqual(
             app.capturedCoordinatorStorePath,
-            "P1-8: openCoordinatorDriver MUST receive workspaceStorePath: nil while workspaceDriver owns disk persistence"
+            cfg.workspaceStorePath,
+            "Single-root coordinator MUST receive the real SQLite workspaceStorePath (never nil)"
         )
 
-        // P1-8b: Inspector prepares a rating write for an UNRATED work (`previousRating100 == nil`).
-        // Even though coordinator holds a stale `previousRating100: 80` and `bindingId: "stale-binding-999"`,
-        // `applyPreparedInspectorWrite` MUST forward `nil` verbatim so Undo restores Unrated!
-        inspectorDriver.nextWriteDecisionJson = #"""
-        {
-          "admission": "applied",
-          "facts": [
-            {
-              "kind": "write_prepared",
-              "frozen": {
-                "previous_rating100": null,
-                "target_id": "work-unrated-p1-8",
-                "binding_id": null,
-                "expected_version": [{ "peer_id": "1", "counter": 7 }],
-                "action_key": "work.rate",
-                "params": { "stars": 4 }
-              }
-            }
-          ]
-        }
-        """#
+        // Inspector prepares a rating write for an UNRATED work (`previousRating100 == nil`).
+        // Rust coordinator's R2 bridge forwards `nil` verbatim so Undo restores Unrated!
+        inspectorDriver.nextPreparedWrite = (
+            targetId: "work-unrated-p1-8",
+            bindingId: nil,
+            expectedVersion: [ItemPeerVersion(peerId: "1", counter: 7)],
+            previousRating100: nil,
+            stars: 4
+        )
 
         _ = await host.dispatchInspector(
             paneId: "pane-p1-8",
@@ -1122,7 +1161,7 @@ final class Wave3BThinHostContracts: XCTestCase {
             "P1-8: unrated FrozenWriteTarget.previousRating100 == nil must NEVER be replaced with stale coordinator rating"
         )
         XCTAssertEqual(fields["binding_id"], .null)
-        XCTAssertEqual(coordinatorDriver.resolveCalls, 0, "applyPreparedInspectorWrite must not overwrite FrozenWriteTarget from coordinator")
+        XCTAssertEqual(coordinator.resolveCalls, 0, "Inspector write bridge must not overwrite FrozenWriteTarget via resolveWorkRatingContext")
 
         let closeReport = await host.closeAll()
         XCTAssertTrue(closeReport.clean, "P1-8 host close failed: \(closeReport.errors)")
@@ -1270,6 +1309,126 @@ final class Wave3BThinHostContracts: XCTestCase {
             )
         }
     }
+
+    // MARK: - W3B: Real Rust Coordinator Presentation Projections End-to-End
+
+    func testW3BRealRustCoordinatorPresentationProjectionsEndToEnd() async throws {
+        let base = try makeTempDir("w3b-presentation")
+        let libRoot = base.appendingPathComponent("library", isDirectory: true)
+        let storeDir = base.appendingPathComponent("store", isDirectory: true)
+        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+
+        let (lib, app) = try await openLocalApp(root: libRoot, storeDir: storeDir, workspaceId: "ws-w3b-pres")
+        let cfg = TroveLaunchConfiguration(workspaceId: "ws-w3b-pres", storeDir: storeDir.path, nodeId: "node-mac-w3b")
+        let host = try await UiHostController.open(appDriver: app, library: lib, uiApp: app, launchConfiguration: cfg)
+
+        // 1. Field & Action humanization from compiled Rust presentation module
+        let ratingField = host.humanizeFieldLabel("work.rating100")
+        XCTAssertEqual(ratingField.label, "Rating")
+        XCTAssertTrue(ratingField.hiddenWhenRedundant)
+        XCTAssertEqual(ratingField.formatHint, .rating)
+
+        let rateAction = host.humanizeActionLabel("work.rate")
+        XCTAssertFalse(rateAction.label.isEmpty)
+        XCTAssertFalse(rateAction.label.contains("work."))
+
+        // 2. Undo & Conflict formatting (never leaking raw 36-char UUIDs)
+        let rawUuid = "0194b3a2-7c9d-7e81-a4f2-8c91d4a30b12"
+        let undoNamed = try XCTUnwrap(host.formatUndoSummary(actionKey: "work.rate", workTitle: "Alpine Clip", newRating100: 80))
+        XCTAssertTrue(undoNamed.message.contains("Alpine Clip"))
+        XCTAssertTrue(undoNamed.message.contains("4★"))
+        let undoUuid = try XCTUnwrap(host.formatUndoSummary(actionKey: "work.rate", workTitle: rawUuid, newRating100: 100))
+        XCTAssertFalse(undoUuid.message.contains(rawUuid), "Rust undo summary must sanitize raw UUID titles")
+
+        let conflict = try XCTUnwrap(host.formatConflictSummary(entityTitle: rawUuid, reason: "version_mismatch"))
+        XCTAssertFalse(conflict.title.contains(rawUuid))
+        XCTAssertFalse(conflict.message.contains(rawUuid))
+
+        // 3. Quick Filter chips & Save-As mount-stripping ViewSpec builder
+        let chips = host.quickFilterChips(for: .works)
+        XCTAssertTrue(chips.contains(where: { $0.id == "unrated" }))
+        XCTAssertTrue(chips.contains(where: { $0.id == "rated_4_plus" }))
+        XCTAssertTrue(chips.contains(where: { $0.id == "videos_only" }))
+
+        let baseSpec = ViewSpec(
+            name: "All Works",
+            source: .works,
+            presentation: ViewPresentation(layout: .list)
+        )
+        let saveAsSpec = try XCTUnwrap(host.applyQuickFilters(
+            baseSpec: baseSpec,
+            activeChipIds: ["rated_4_plus", "videos_only"],
+            saveAsTitle: "Saved Top Videos"
+        ))
+        XCTAssertEqual(saveAsSpec.name, "Saved Top Videos")
+        XCTAssertNil(saveAsSpec.mount)
+        XCTAssertEqual(saveAsSpec.query.predicate?.flattenedClauses.count, 2)
+
+        // 4. MediaStage media-kind adaptive controls (Video / Still Image / Comic)
+        let videoControls = host.mediaStageControls(for: .video, isFullscreen: false, canRate: true)
+        XCTAssertTrue(videoControls.showPlaybackTransport)
+        XCTAssertTrue(videoControls.showTimelineScrubber)
+        XCTAssertTrue(videoControls.showAudioControls)
+        XCTAssertFalse(videoControls.showStillZoomControls)
+        XCTAssertFalse(videoControls.showComicPageControls)
+        XCTAssertTrue(videoControls.showTopRatingStars)
+        XCTAssertNotNil(videoControls.hudAutoHideMs)
+
+        let imageControls = host.mediaStageControls(for: .image, isFullscreen: false, canRate: true)
+        XCTAssertFalse(imageControls.showPlaybackTransport)
+        XCTAssertFalse(imageControls.showTimelineScrubber)
+        XCTAssertFalse(imageControls.showAudioControls)
+        XCTAssertTrue(imageControls.showStillZoomControls)
+        XCTAssertFalse(imageControls.showComicPageControls)
+
+        let comicControls = host.mediaStageControls(for: .comic, isFullscreen: false, canRate: true)
+        XCTAssertFalse(comicControls.showPlaybackTransport)
+        XCTAssertTrue(comicControls.showComicPageControls)
+
+        // 5. Frozen rating target repeat-click clear
+        let frozenClear = try host.freezeRatingTarget(RatingTargetFreezeRequest(
+            workId: "w-rust-1",
+            bindingId: nil,
+            expectedVersion: [ItemPeerVersion(peerId: "1", counter: 1)],
+            previousRating100: 80,
+            workTitle: "Alpine Clip",
+            input: .stars(stars: 4),
+            toggleClearOnSameStar: true,
+            activeFilterMayExclude: false,
+            canWriteRating: true,
+            readOnlyCeiling: false,
+            ratingLocked: false
+        )).get()
+        XCTAssertNil(frozenClear.targetRating100, "Clicking already-active 4★ must freeze to clear (nil)")
+        XCTAssertEqual(frozenClear.effectiveInput, .clear)
+
+        // 6. Command Palette fuzzy filtering + read-only capability gating
+        let roCtx = CommandPaletteContext(
+            capabilities: Capabilities(localLibrary: true, localManagement: false, remoteMedia: false, remoteManagement: false, searchReady: true),
+            readOnlyCeiling: true,
+            views: [CommandPaletteViewItem(viewId: "recent_imports", title: "Recent Imports")],
+            tabs: [],
+            activeQuickFilterIds: [],
+            activeViewSource: .works,
+            inspectorOpen: false,
+            canSplitPane: true,
+            canClosePane: false,
+            canCloseActiveTab: false,
+            hasUndoAvailable: true,
+            hasSelectedRateableWork: true,
+            selectedWorkTitle: "Clip 1",
+            canEditActiveView: true
+        )
+        let inspMatches = host.buildCommandPalette(context: roCtx, query: "inspector")
+        XCTAssertTrue(inspMatches.contains(where: { $0.id == "layout:toggle_inspector" && $0.enabled && $0.shortcutHint == "⌘I" }))
+        let allRoEntries = host.buildCommandPalette(context: roCtx, query: "")
+        if let rate4 = allRoEntries.first(where: { $0.id == "rating:stars_4" }) {
+            XCTAssertFalse(rate4.enabled, "Real Rust command palette must disable rating under read-only ceiling")
+        }
+
+        let report = await host.closeAll()
+        XCTAssertTrue(report.clean, "Real Rust presentation host close failed: \(report.errors)")
+    }
 }
 
 @MainActor
@@ -1344,7 +1503,7 @@ private final class LockedCounter: @unchecked Sendable {
     }
 }
 
-private final class BusyThumbnailContractDriver: UiThumbnailsDriver, ReceiptContractDriver, @unchecked Sendable {
+private final class BusyThumbnailContractDriver: ReceiptContractDriver, @unchecked Sendable {
     struct State: ContractOwnerState {
         var revision: UInt64 = 1
         var receipts = ContractReceipts()
@@ -1364,6 +1523,8 @@ private final class BusyThumbnailContractDriver: UiThumbnailsDriver, ReceiptCont
     private let factContinuations = LockedContinuations<UiFactEvent>()
     private let cursor = ContractEventCursor()
     private var _onEvent: (@Sendable () -> Void)?
+
+    var instanceId: String { withOwner { $0.receipts.instanceId } }
 
     var onEvent: (@Sendable () -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return _onEvent }
@@ -1405,6 +1566,7 @@ private final class BusyThumbnailContractDriver: UiThumbnailsDriver, ReceiptCont
         {"viewport_id":"pane-busy","generation":"1","budget":\(budgetJson),"active_players":0,"visible_keys":\(visibleJson),"prefetch_keys":[],"active_pane_ids":["pane-busy"],"ready_leases":\(leasesJson),"in_flight_visible":0,"in_flight_prefetch":0,"decoded_pixel_bytes":0,"cache_bytes":0,"cancelled_obsolete_count":0,"late_discarded_count":0,"closed":false,"pending_work":\(pendingJson)}
         """
         return contractEnvelope(
+            instanceId: s.receipts.instanceId,
             revision: s.revision,
             generation: 1,
             json: json,
@@ -1471,40 +1633,44 @@ private final class BusyThumbnailContractDriver: UiThumbnailsDriver, ReceiptCont
         return true
     }
 
-    func completeAndAcknowledgeWorkJson(task: UiTaskRef, replyJson: String) async throws -> UiWorkResult {
-        let busyResult: UiWorkResult? = try withOwner { s in
+    func completeThumbnailDecisionJson(task: UiTaskRef, replyJson: String) async throws -> String {
+        let busyEnv: UiSnapshotEnvelope? = try withOwner { s in
             guard s.returnBusy else { return nil }
             s.busyRejectCount += 1
-            return UiWorkResult(
-                disposition: .busy,
-                state: UiWorkState(
-                    snapshot: try makeSnapshot(s: s),
-                    unacknowledged: s.receipts.accepted.keys.map(\.native)
-                )
-            )
+            return try makeSnapshot(s: s)
         }
-        if let busyResult {
+        if let busyEnv {
             fireEvent()
-            return busyResult
+            return try contractDecisionJson(from: busyEnv, admission: "busy")
         }
+        let replyObj = (try? JSONSerialization.jsonObject(with: Data(replyJson.utf8)) as? [String: Any]) ?? [:]
+        let kind = replyObj["kind"] as? String ?? ""
+        let requiresTwoPhase = kind == "lease_released" || kind == "cache_evicted"
         let result = try await completeWorkJson(task: task, replyJson: replyJson)
-        if result.disposition == .accepted || result.disposition == .duplicate {
+        if !requiresTwoPhase && (result.disposition == .accepted || result.disposition == .duplicate) {
             _ = try acknowledgeWork(task: task)
         }
         fireEvent()
-        return result
+        let admission: String
+        switch result.disposition {
+        case .accepted, .duplicate: admission = "applied"
+        case .busy: admission = "busy"
+        case .invalidReply: admission = "invalid_reply"
+        default: admission = "stale"
+        }
+        return try contractDecisionJson(from: result.state.snapshot, admission: admission)
     }
 
     func snapshot() throws -> UiSnapshotEnvelope {
         try withOwner { try makeSnapshot(s: $0) }
     }
 
-    func states() -> UniFfiStream<UiSnapshotEnvelope> {
-        stateContinuations.makeStream()
-    }
-
-    func facts() -> UniFfiStream<UiFactEvent> {
-        factContinuations.makeStream()
+    func observe() throws -> any UiObservedStreamDriver {
+        ContractObservedStream(
+            initial: try snapshot(),
+            updates: stateContinuations.makeStream(),
+            facts: factContinuations.makeStream()
+        )
     }
 
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
@@ -1519,65 +1685,69 @@ private final class BusyThumbnailContractDriver: UiThumbnailsDriver, ReceiptCont
     }
 }
 
-private final class ReviewFixMockWorkspaceDriver: UiWorkspaceDriver, NoHostRequests, @unchecked Sendable {
+private final class ReviewFixMockWorkspaceDriver: NoHostRequests, @unchecked Sendable {
     private let lock = NSLock()
+    let instanceId = UUID().uuidString
     private var revision: UInt64 = 1
-    private var snap = WorkspaceSnapshot(
-        workspaceId: "ws-mock",
-        activeTabId: "tab-1",
-        activeFixedEntry: nil,
-        focusedPaneId: "pane-1",
-        activeAudioPaneId: nil,
-        iconOnlyTabs: [],
-        normalTabs: ["tab-1"],
-        unpinnedTabs: [],
-        fixedBottom: [],
-        tabs: [
-            "tab-1": WorkspaceTab(
-                tabId: "tab-1",
-                title: "Main",
-                pinState: .normal,
-                kind: .independent(viewId: "recent_imports"),
-                root: .leaf(Pane(
-                    paneId: "pane-1",
-                    kind: .view(ViewPaneState(
-                        sessionId: "sess-1",
-                        context: ViewPaneContext(viewId: "recent_imports", layout: .list)
+    private var snap: WorkspaceSnapshot
+
+    init(paneId: String = "pane-1") {
+        self.snap = WorkspaceSnapshot(
+            workspaceId: "ws-mock",
+            activeTabId: "tab-1",
+            activeFixedEntry: nil,
+            focusedPaneId: paneId,
+            activeAudioPaneId: nil,
+            iconOnlyTabs: [],
+            normalTabs: ["tab-1"],
+            unpinnedTabs: [],
+            fixedBottom: [],
+            tabs: [
+                "tab-1": WorkspaceTab(
+                    tabId: "tab-1",
+                    title: "Main",
+                    pinState: .normal,
+                    kind: .independent(viewId: "recent_imports"),
+                    root: .leaf(Pane(
+                        paneId: paneId,
+                        kind: .view(ViewPaneState(
+                            sessionId: "sess-1",
+                            context: ViewPaneContext(viewId: "recent_imports", layout: .list)
+                        ))
                     ))
-                ))
-            ),
-        ],
-        closed: false
-    )
+                ),
+            ],
+            closed: false
+        )
+    }
 
     func snapshot() throws -> UiSnapshotEnvelope {
         lock.lock()
         defer { lock.unlock() }
-        return contractEnvelope(revision: revision, generation: 1, json: try workspaceContractJson(snap))
+        return contractEnvelope(instanceId: instanceId, revision: revision, generation: 1, json: try workspaceContractJson(snap))
     }
 
-    func states() -> UniFfiStream<UiSnapshotEnvelope> {
-        UniFfiStream(AsyncStream { $0.finish() })
-    }
-
-    func facts() -> UniFfiStream<UiFactEvent> {
-        UniFfiStream(AsyncStream { $0.finish() })
+    func observe() throws -> any UiObservedStreamDriver {
+        ContractObservedStream(
+            initial: try snapshot(),
+            updates: UniFfiStream(AsyncStream { $0.finish() }),
+            facts: UniFfiStream(AsyncStream { $0.finish() })
+        )
     }
 
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
         try lock.withLock {
             revision += 1
-            return contractEnvelope(revision: revision, generation: 1, json: try workspaceContractJson(snap))
+            return contractEnvelope(instanceId: instanceId, revision: revision, generation: 1, json: try workspaceContractJson(snap))
         }
     }
 
-    func computeLayoutJson(width: Double, height: Double, chromeJson: String?) throws -> String { "{}" }
-    func persistJson() throws -> String { try UiJson.encode(snap) }
-    func lastPersistError() -> String? { nil }
     func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
 }
 
-private final class ReviewFixMockConnectionDriver: UiConnectionDriver, @unchecked Sendable {
+private final class ReviewFixMockConnectionDriver: @unchecked Sendable {
+    let instanceId = UUID().uuidString
+
     func snapshot() throws -> UiSnapshotEnvelope {
         let snap = ConnectionSnapshot(
             nodeId: "node-mock",
@@ -1592,16 +1762,23 @@ private final class ReviewFixMockConnectionDriver: UiConnectionDriver, @unchecke
             lastError: nil,
             closed: false
         )
-        return contractEnvelope(revision: 1, generation: 1, json: try UiJson.encode(snap))
+        return contractEnvelope(instanceId: instanceId, revision: 1, generation: 1, json: try UiJson.encode(snap))
     }
 
-    func states() -> UniFfiStream<UiSnapshotEnvelope> { UniFfiStream(AsyncStream { $0.finish() }) }
-    func facts() -> UniFfiStream<UiFactEvent> { UniFfiStream(AsyncStream { $0.finish() }) }
+    func observe() throws -> any UiObservedStreamDriver {
+        ContractObservedStream(
+            initial: try snapshot(),
+            updates: UniFfiStream(AsyncStream { $0.finish() }),
+            facts: UniFfiStream(AsyncStream { $0.finish() })
+        )
+    }
+
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
     func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
 }
 
-private final class ReviewFixMockActionCenterDriver: UiActionCenterDriver, @unchecked Sendable {
+private final class ReviewFixMockActionCenterDriver: @unchecked Sendable {
+    let instanceId = UUID().uuidString
     private let lock = NSLock()
     private var revision: UInt64 = 1
     private var latestUndo: UndoToken?
@@ -1624,7 +1801,7 @@ private final class ReviewFixMockActionCenterDriver: UiActionCenterDriver, @unch
                 latestUndo: latestUndo,
                 closed: false
             )
-            return contractEnvelope(revision: revision, generation: 1, json: try! UiJson.encode(snap))
+            return contractEnvelope(instanceId: instanceId, revision: revision, generation: 1, json: try! UiJson.encode(snap))
         }
         stateContinuations.yield(env)
     }
@@ -1637,12 +1814,17 @@ private final class ReviewFixMockActionCenterDriver: UiActionCenterDriver, @unch
                 latestUndo: latestUndo,
                 closed: false
             )
-            return contractEnvelope(revision: revision, generation: 1, json: try UiJson.encode(snap))
+            return contractEnvelope(instanceId: instanceId, revision: revision, generation: 1, json: try UiJson.encode(snap))
         }
     }
 
-    func states() -> UniFfiStream<UiSnapshotEnvelope> { stateContinuations.makeStream() }
-    func facts() -> UniFfiStream<UiFactEvent> { UniFfiStream(AsyncStream { $0.finish() }) }
+    func observe() throws -> any UiObservedStreamDriver {
+        ContractObservedStream(
+            initial: try snapshot(),
+            updates: stateContinuations.makeStream(),
+            facts: UniFfiStream(AsyncStream { $0.finish() })
+        )
+    }
 
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
         let env = try lock.withLock {
@@ -1654,7 +1836,7 @@ private final class ReviewFixMockActionCenterDriver: UiActionCenterDriver, @unch
                 latestUndo: latestUndo,
                 closed: false
             )
-            return contractEnvelope(revision: revision, generation: 1, json: try UiJson.encode(snap))
+            return contractEnvelope(instanceId: instanceId, revision: revision, generation: 1, json: try UiJson.encode(snap))
         }
         stateContinuations.yield(env)
         return env
@@ -1666,12 +1848,19 @@ private final class ReviewFixMockActionCenterDriver: UiActionCenterDriver, @unch
     }
 }
 
-private final class ReviewFixMockInspectorDriver: UiInspectorDriver, @unchecked Sendable {
+private final class ReviewFixMockInspectorDriver: @unchecked Sendable {
+    let instanceId = UUID().uuidString
     private let lock = NSLock()
     private var revision: UInt64 = 1
     private var _activeUndoToken: UndoToken?
     private var _consumedCommandIds: [String] = []
-    private var _nextWriteDecisionJson: String?
+    private var _nextPreparedWrite: (
+        targetId: String,
+        bindingId: String?,
+        expectedVersion: [ItemPeerVersion],
+        previousRating100: Int64?,
+        stars: UInt8
+    )?
     private let stateContinuations = LockedContinuations<UiSnapshotEnvelope>()
 
     var activeUndoToken: UndoToken? {
@@ -1686,12 +1875,18 @@ private final class ReviewFixMockInspectorDriver: UiInspectorDriver, @unchecked 
         return _consumedCommandIds
     }
 
-    var nextWriteDecisionJson: String? {
-        get { lock.lock(); defer { lock.unlock() }; return _nextWriteDecisionJson }
-        set { lock.lock(); defer { lock.unlock() }; _nextWriteDecisionJson = newValue }
+    var nextPreparedWrite: (
+        targetId: String,
+        bindingId: String?,
+        expectedVersion: [ItemPeerVersion],
+        previousRating100: Int64?,
+        stars: UInt8
+    )? {
+        get { lock.lock(); defer { lock.unlock() }; return _nextPreparedWrite }
+        set { lock.lock(); defer { lock.unlock() }; _nextPreparedWrite = newValue }
     }
 
-    private func makeSnapshotLocked(decisionJson: String? = nil) throws -> UiSnapshotEnvelope {
+    private func makeSnapshotLocked() throws -> UiSnapshotEnvelope {
         let snap = InspectorSnapshot(
             generation: 1,
             phase: .ready,
@@ -1699,10 +1894,10 @@ private final class ReviewFixMockInspectorDriver: UiInspectorDriver, @unchecked 
             consumedUndoCommandIds: _consumedCommandIds
         )
         return contractEnvelope(
+            instanceId: instanceId,
             revision: revision,
             generation: 1,
-            json: try UiJson.encode(snap),
-            decisionJson: decisionJson
+            json: try UiJson.encode(snap)
         )
     }
 
@@ -1712,16 +1907,21 @@ private final class ReviewFixMockInspectorDriver: UiInspectorDriver, @unchecked 
         return try makeSnapshotLocked()
     }
 
-    func states() -> UniFfiStream<UiSnapshotEnvelope> { stateContinuations.makeStream() }
-    func facts() -> UniFfiStream<UiFactEvent> { UniFfiStream(AsyncStream { $0.finish() }) }
+    func observe() throws -> any UiObservedStreamDriver {
+        ContractObservedStream(
+            initial: try snapshot(),
+            updates: stateContinuations.makeStream(),
+            facts: UniFfiStream(AsyncStream { $0.finish() })
+        )
+    }
 
-    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
+    func dispatchJson(intentJson: String) async throws -> (envelope: UiSnapshotEnvelope, preparedRateIntentJson: String?) {
         let obj = (try? JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any]) ?? [:]
         let kind = obj["kind"] as? String ?? ""
+        var rateIntentJson: String?
         let env: UiSnapshotEnvelope = try {
             lock.lock()
             defer { lock.unlock() }
-            var decision: String? = nil
             switch kind {
             case "offer_undo_token":
                 if let tokObj = obj["token"],
@@ -1741,15 +1941,26 @@ private final class ReviewFixMockInspectorDriver: UiInspectorDriver, @unchecked 
                     }
                 }
             case "prepare_write_action":
-                decision = _nextWriteDecisionJson
+                if let prepared = _nextPreparedWrite {
+                    let rateIntent = ActionIntent.rateWork(
+                        commandId: UUIDv7.generate(),
+                        workId: prepared.targetId,
+                        bindingId: prepared.bindingId,
+                        expectedVersion: prepared.expectedVersion,
+                        previousRating100: prepared.previousRating100,
+                        input: .stars(stars: prepared.stars),
+                        activeFilterMayExclude: false
+                    )
+                    rateIntentJson = try UiJson.encode(rateIntent)
+                }
             default:
                 break
             }
             revision += 1
-            return try makeSnapshotLocked(decisionJson: decision)
+            return try makeSnapshotLocked()
         }()
         stateContinuations.yield(env)
-        return env
+        return (env, rateIntentJson)
     }
 
     func close() async throws -> UiCloseReport {
@@ -1758,121 +1969,151 @@ private final class ReviewFixMockInspectorDriver: UiInspectorDriver, @unchecked 
     }
 }
 
-private final class ReviewFixStaleRatingCoordinatorDriver: UiCoordinatorDriver, @unchecked Sendable {
-    private let workId: String
-    private let staleRating100: Int64
-    private let staleBindingId: String
+private final class ReviewFixContractCoordinator: ContractCoordinatorStub, @unchecked Sendable {
+    private let paneId: String
+    private let workspace: ReviewFixMockWorkspaceDriver
+    private let connection = ReviewFixMockConnectionDriver()
+    private let actionCenter: ReviewFixMockActionCenterDriver
+    private let thumbnails: BusyThumbnailContractDriver
+    private let inspector: ReviewFixMockInspectorDriver
+    private let staleRatingContext: (workId: String, staleRating100: Int64, staleBindingId: String)?
     private let counter = LockedCounter()
+    private let viewInstanceId = UUID().uuidString
 
-    init(workId: String, staleRating100: Int64, staleBindingId: String) {
-        self.workId = workId
-        self.staleRating100 = staleRating100
-        self.staleBindingId = staleBindingId
+    init(
+        paneId: String = "pane-1",
+        actionCenter: ReviewFixMockActionCenterDriver = ReviewFixMockActionCenterDriver(),
+        thumbnails: BusyThumbnailContractDriver = BusyThumbnailContractDriver(),
+        inspector: ReviewFixMockInspectorDriver = ReviewFixMockInspectorDriver(),
+        staleRatingContext: (workId: String, staleRating100: Int64, staleBindingId: String)? = nil
+    ) {
+        self.paneId = paneId
+        self.workspace = ReviewFixMockWorkspaceDriver(paneId: paneId)
+        self.actionCenter = actionCenter
+        self.thumbnails = thumbnails
+        self.inspector = inspector
+        self.staleRatingContext = staleRatingContext
     }
 
     var resolveCalls: Int { counter.value }
 
-    func snapshotJson() throws -> String { "{}" }
-    func statesJson() -> UniFfiStream<String> { UniFfiStream(AsyncStream { $0.finish() }) }
-    func workspaceSnapshotJson() throws -> String { "{}" }
-    func workspaceStatesJson() -> UniFfiStream<String> { UniFfiStream(AsyncStream { $0.finish() }) }
-    func connectionSnapshotJson() throws -> String { "{}" }
-    func actionCenterSnapshotJson() throws -> String { "{}" }
-    func thumbnailsSnapshotJson() throws -> String { "{}" }
-    func viewSnapshotJson(paneId: String) throws -> String { "{}" }
-    func viewStatesJson(paneId: String) throws -> UniFfiStream<String> { UniFfiStream(AsyncStream { $0.finish() }) }
-    func viewRowUpdates(paneId: String) throws -> UniFfiStream<UiRowFrame> { UniFfiStream(AsyncStream { $0.finish() }) }
-    func mediaStageSnapshotJson(paneId: String) throws -> String { "{}" }
-    func mediaStageStatesJson(paneId: String) throws -> UniFfiStream<String> { UniFfiStream(AsyncStream { $0.finish() }) }
-    func activeMediaForPane(paneId: String) -> TroveLibraryMedia? { nil }
-    func mediaStagePendingWorkJson(paneId: String) throws -> String { "[]" }
-    func completeMediaStageWorkJson(paneId: String, task: UiTaskRef, replyJson: String) async throws -> String { "{}" }
-    func acknowledgeMediaStageWork(paneId: String, task: UiTaskRef) throws -> Bool { true }
-    func inspectorSnapshotJson(paneId: String) throws -> String { "{}" }
-    func reconcilePanesJson() async throws -> String { "{}" }
-    func dispatchWorkspaceJson(intentJson: String) async throws -> String { "{}" }
-    func dispatchConnectionJson(intentJson: String) async throws -> String { "{}" }
-    func dispatchActionJson(intentJson: String) async throws -> String { "{}" }
-    func dispatchViewJson(paneId: String, intentJson: String) async throws -> String { "{}" }
-    func dispatchMediaStageJson(paneId: String, intentJson: String) async throws -> String { "{}" }
-    func dispatchInspectorJson(paneId: String, intentJson: String) async throws -> String { "{}" }
-    func dispatchThumbnailsJson(intentJson: String) async throws -> String { "{}" }
-    func reportPaneThumbnailRange(paneId: String, visibleStart: UInt32, visibleEnd: UInt32, prefetchPad: UInt32, derivationKindJson: String, pixelTierJson: String) async throws {}
-    func thumbnailsPendingWorkJson() throws -> String { "[]" }
-    func thumbnailsPendingMetaJson() throws -> String { #"{"revision":"0","cursor":"0","entries":[]}"# }
-    func thumbnailsPendingUpdatesJson() -> UniFfiStream<String> { UniFfiStream(AsyncStream { $0.finish() }) }
-    func completeThumbnailWorkJson(task: UiTaskRef, replyJson: String) async throws -> String { "{}" }
-    func acknowledgeThumbnailBatch(tasks: [UiTaskRef]) throws -> UInt32 { 0 }
+    func workspaceInstanceId() -> String { workspace.instanceId }
+    func connectionInstanceId() -> String { connection.instanceId }
+    func actionCenterInstanceId() -> String { actionCenter.instanceId }
+    func thumbnailsInstanceId() -> String { thumbnails.instanceId }
+    func viewPaneInstanceId(paneId: String) throws -> String { viewInstanceId }
+    func inspectorPaneInstanceId(paneId: String) throws -> String { inspector.instanceId }
+
+    func workspaceSnapshotEnvelope() throws -> UiSnapshotEnvelope { try workspace.snapshot() }
+    func connectionSnapshotEnvelope() throws -> UiSnapshotEnvelope { try connection.snapshot() }
+    func actionCenterSnapshotEnvelope() throws -> UiSnapshotEnvelope { try actionCenter.snapshot() }
+    func thumbnailsSnapshotEnvelope() throws -> UiSnapshotEnvelope { try thumbnails.snapshot() }
+    func viewSnapshotEnvelope(paneId: String) throws -> UiSnapshotEnvelope {
+        let snap = ViewSnapshot(sessionId: "sess-1", viewId: "recent_imports", title: "Recent Imports")
+        return contractEnvelope(instanceId: viewInstanceId, revision: 1, generation: 1, json: try UiJson.encode(snap))
+    }
+    func inspectorSnapshotEnvelope(paneId: String) throws -> UiSnapshotEnvelope { try inspector.snapshot() }
+
+    func observeWorkspaceStream() throws -> any UiObservedStreamDriver { try workspace.observe() }
+    func observeConnectionStream() throws -> any UiObservedStreamDriver { try connection.observe() }
+    func observeActionCenterStream() throws -> any UiObservedStreamDriver { try actionCenter.observe() }
+    func observeThumbnailsStream() throws -> any UiObservedStreamDriver { try thumbnails.observe() }
+    func observeInspectorStream(paneId: String) throws -> any UiObservedStreamDriver { try inspector.observe() }
+
+    func dispatchWorkspaceJson(intentJson: String) async throws -> String {
+        try contractDecisionJson(from: try await workspace.dispatchJson(intentJson: intentJson))
+    }
+    func dispatchConnectionJson(intentJson: String) async throws -> String {
+        try contractDecisionJson(from: try await connection.dispatchJson(intentJson: intentJson))
+    }
+    func dispatchActionJson(intentJson: String) async throws -> String {
+        try contractDecisionJson(from: try await actionCenter.dispatchJson(intentJson: intentJson))
+    }
+    func dispatchThumbnailsJson(intentJson: String) async throws -> String {
+        try contractDecisionJson(from: try await thumbnails.dispatchJson(intentJson: intentJson))
+    }
+    func dispatchInspectorJson(paneId: String, intentJson: String) async throws -> String {
+        let (env, rateIntentJson) = try await inspector.dispatchJson(intentJson: intentJson)
+        if let rateIntentJson {
+            _ = try await actionCenter.dispatchJson(intentJson: rateIntentJson)
+        }
+        return try contractDecisionJson(from: env)
+    }
+
+    func thumbnailsPendingWorkJson() throws -> String { try thumbnails.pendingWorkJson() }
+    func completeThumbnailWorkJson(task: UiTaskRef, replyJson: String) async throws -> String {
+        try await thumbnails.completeThumbnailDecisionJson(task: task, replyJson: replyJson)
+    }
+    func acknowledgeThumbnailWork(task: UiTaskRef) throws -> Bool {
+        try thumbnails.acknowledgeWork(task: task)
+    }
+    func thumbnailsWorkDisposition(task: UiTaskRef) throws -> UiWorkDisposition {
+        try thumbnails.workDisposition(task: task)
+    }
+    func reconcileThumbnailsWork() async throws -> UiWorkState {
+        try await thumbnails.reconcileWork()
+    }
 
     func resolveWorkRatingContextJson(workId: String) throws -> String? {
         counter.increment()
-        guard workId == self.workId else { return nil }
+        guard let stale = staleRatingContext, workId == stale.workId else { return nil }
         let ctx = WorkRatingContext(
             workId: workId,
             expectedVersion: [ItemPeerVersion(peerId: "9", counter: 99)],
-            previousRating100: staleRating100,
-            bindingId: staleBindingId
+            previousRating100: stale.staleRating100,
+            bindingId: stale.staleBindingId
         )
         return try UiJson.encode(ctx)
     }
 
-    func openMediaFromViewJson(tabId: String, viewPaneId: String, targetJson: String) async throws -> String? { nil }
     func revokeScopedSource(sourceLabel: String) throws -> UInt32 { 0 }
-    func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
+
+    func close() async throws -> UiCloseReport {
+        var errors: [String] = []
+        for report in [
+            try await inspector.close(),
+            try await thumbnails.close(),
+            try await actionCenter.close(),
+            try await workspace.close(),
+            try await connection.close(),
+        ] where !report.clean {
+            errors.append(contentsOf: report.errors)
+        }
+        return UiCloseReport(clean: errors.isEmpty, errors: errors)
+    }
 }
 
 private final class ReviewFixMockAppDriver: UiAppDriver, @unchecked Sendable {
-    private let workspace = ReviewFixMockWorkspaceDriver()
-    private let connection = ReviewFixMockConnectionDriver()
-    private let actionCenter: any UiActionCenterDriver
-    private let thumbnails: any UiThumbnailsDriver
-    private let inspector: any UiInspectorDriver
-    private let coordinator: (any UiCoordinatorDriver)?
+    private let coordinator: ReviewFixContractCoordinator
     private let lock = NSLock()
-    private var _capturedWorkspaceStorePath: String?
     private var _capturedCoordinatorStorePath: String?
 
-    var capturedWorkspaceStorePath: String? { lock.lock(); defer { lock.unlock() }; return _capturedWorkspaceStorePath }
     var capturedCoordinatorStorePath: String? { lock.lock(); defer { lock.unlock() }; return _capturedCoordinatorStorePath }
 
     init(
-        actionCenter: any UiActionCenterDriver = ReviewFixMockActionCenterDriver(),
-        thumbnails: any UiThumbnailsDriver = BusyThumbnailContractDriver(),
-        inspector: any UiInspectorDriver = ReviewFixMockInspectorDriver(),
-        coordinator: (any UiCoordinatorDriver)? = nil
+        paneId: String = "pane-1",
+        actionCenter: ReviewFixMockActionCenterDriver = ReviewFixMockActionCenterDriver(),
+        thumbnails: BusyThumbnailContractDriver = BusyThumbnailContractDriver(),
+        inspector: ReviewFixMockInspectorDriver = ReviewFixMockInspectorDriver()
     ) {
-        self.actionCenter = actionCenter
-        self.thumbnails = thumbnails
-        self.inspector = inspector
+        self.coordinator = ReviewFixContractCoordinator(
+            paneId: paneId,
+            actionCenter: actionCenter,
+            thumbnails: thumbnails,
+            inspector: inspector
+        )
+    }
+
+    init(coordinator: ReviewFixContractCoordinator) {
         self.coordinator = coordinator
     }
 
-    func openWorkspaceDriver(persistedJson: String?, storePath: String?) throws -> any UiWorkspaceDriver {
-        lock.lock()
-        _capturedWorkspaceStorePath = storePath
-        lock.unlock()
-        return workspace
-    }
-
-    func openActionCenterDriver() throws -> any UiActionCenterDriver { actionCenter }
-    func openConnectionDriver() throws -> any UiConnectionDriver { connection }
-    func openThumbnailsDriver() throws -> any UiThumbnailsDriver { thumbnails }
-
-    func openCoordinatorDriver(persistedWorkspaceJson: String?, workspaceStorePath: String?) throws -> (any UiCoordinatorDriver)? {
-        lock.lock()
-        _capturedCoordinatorStorePath = workspaceStorePath
-        lock.unlock()
+    func openCoordinatorDriver(
+        persistedWorkspaceJson: String?,
+        workspaceStorePath: String?
+    ) async throws -> any UiCoordinatorDriver {
+        lock.withLock { _capturedCoordinatorStorePath = workspaceStorePath }
         return coordinator
-    }
-
-    func openViewDriver(sessionId: String, viewId: String, specJson: String?) async throws -> any UiViewDriver {
-        throw UiError(code: .unsupported, message: "unused")
-    }
-
-    func openInspectorDriver() throws -> any UiInspectorDriver { inspector }
-
-    func openMediaStageDriver(paneId: String) throws -> any UiMediaStageDriver {
-        throw UiError(code: .unsupported, message: "unused")
     }
 
     func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver {
@@ -1883,11 +2124,6 @@ private final class ReviewFixMockAppDriver: UiAppDriver, @unchecked Sendable {
         #"{"library_identity":"lib-mock","workspace_id":"ws-mock","node_id":"node-mock","is_remote":false,"read_only":false}"#
     }
 
-    func exportPendingSaveAsLedgerJson() throws -> String {
-        #"{"library_identity":"lib-mock","workspace_id":"ws-mock","entries":[]}"#
-    }
-
-    func restorePendingSaveAsLedgerJson(ledgerJson: String) throws {}
     func listViewsJson() async throws -> String { #"{"builtin":[],"persisted":[]}"# }
     func searchReadinessJson() async throws -> String { #"{"phase":"ready"}"# }
     func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }

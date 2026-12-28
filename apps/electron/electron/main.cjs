@@ -330,12 +330,6 @@ function registerIpcHandlers() {
     rustHost.getSnapshot(payload?.domain, payload?.handleId),
   );
   handleTrusted(IPC_CHANNELS.DISPATCH, (_event, request) => rustHost.dispatch(request));
-  handleTrusted(IPC_CHANNELS.OPEN_PANE_SESSION, (_event, request) =>
-    rustHost.openPaneSession(request),
-  );
-  handleTrusted(IPC_CHANNELS.CLOSE_PANE_SESSION, (_event, request) =>
-    rustHost.closePaneSession(request),
-  );
   handleTrusted(IPC_CHANNELS.COMPUTE_WORKSPACE_LAYOUT, (_event, request) =>
     rustHost.computeWorkspaceLayout(request),
   );
@@ -377,13 +371,6 @@ function registerIpcHandlers() {
   );
   handleTrusted(IPC_CHANNELS.REQUEST_THUMBNAIL, (_event, request) =>
     rustHost.requestThumbnail(request),
-  );
-  handleTrusted(IPC_CHANNELS.LIST_PENDING_SAVE_AS, () => rustHost.listPendingSaveAs());
-  handleTrusted(IPC_CHANNELS.RECORD_PENDING_SAVE_AS, (_event, entry) =>
-    rustHost.recordPendingSaveAs(entry),
-  );
-  handleTrusted(IPC_CHANNELS.CLEAR_PENDING_SAVE_AS, (_event, token) =>
-    rustHost.clearPendingSaveAs(token),
   );
 
   ipcMain.on(IPC_CHANNELS.ACKNOWLEDGE_CLOSE, (event, error) => {

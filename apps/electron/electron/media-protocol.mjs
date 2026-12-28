@@ -552,7 +552,7 @@ export function createMediaProtocolController({
       contentType: entry.contentType,
       sizeBytes: entry.sizeBytes,
       etag: entry.etag,
-      sessionGeneration: Number(entry.sessionGeneration),
+      sessionGeneration: entry.sessionGeneration.toString(10),
     };
   }
 

@@ -1498,13 +1498,15 @@ async fn live_action_center_persists_reconciles_applied_not_applied_and_conflict
         .await
         .unwrap();
 
-    // Persist 2 unresolved commands to disk via `JsonFileCommandStore`:
+    // Persist 2 unresolved commands via `DualClassCommandJournal`:
     //   1. `cmd_applied` (actually applied in SQLite)
     //   2. `cmd_absent` (never reached SQLite)
     let cmd_absent = new_id();
     let patch_60 = RatingPatch::Set { value: 60 };
-    let store_path = dir.path().join("pending_commands.json");
-    let file_store = Arc::new(JsonFileCommandStore::new(&store_path));
+    let journal = trove_ui::DualClassCommandJournal::new(Arc::new(
+        trove_ui::InMemoryJournalStoragePort::new(),
+    ));
+    let file_store = Arc::new(journal.workspace_command_store("ws-live-reconcile"));
     file_store
         .save_unresolved(&[
             PersistedPendingCommand {
@@ -1613,7 +1615,10 @@ async fn live_action_center_persists_reconciles_applied_not_applied_and_conflict
     center2.close().await.unwrap();
 
     // Verify conflicting intent on an existing `command_id` resolves as `UiErrorCode::Conflict`!
-    let conflict_store = Arc::new(JsonFileCommandStore::new(dir.path().join("conflict.json")));
+    let conflict_journal = trove_ui::DualClassCommandJournal::new(Arc::new(
+        trove_ui::InMemoryJournalStoragePort::new(),
+    ));
+    let conflict_store = Arc::new(conflict_journal.workspace_command_store("ws-live-conflict"));
     conflict_store
         .save_unresolved(&[PersistedPendingCommand {
             command_id: cmd_applied.clone(),

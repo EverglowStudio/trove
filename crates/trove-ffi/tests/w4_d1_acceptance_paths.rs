@@ -2,8 +2,7 @@
 //!
 //! Runs against a REAL isolated `TroveHost::listen()` UDS daemon (`platform.sock` +
 //! `management.sock`), isolated SQLite database + CAS, real `TroveLibrary::connect_daemon`,
-//! `TroveUiApp`, `TroveUiWorkspace`, `TroveUiView`, `TroveUiInspector`, `TroveUiActionCenter`,
-//! `TroveUiViewEditor`, and `TroveUiMediaStage`:
+//! `TroveUiApp`, `TroveUiCoordinatorHandle`, and `TroveUiViewEditor`:
 //! 1. Controlled mixed-media Work A (`"星河旅人 / Starlight Voyager"`: image yesterday +
 //!    video today -> merged onto today in date-grouped `recent_imports`), plus Work B
 //!    (video with historical rating 79), Work C (image-only with rating 100), and orphan file.
@@ -32,7 +31,8 @@ use std::{
     time::Duration,
 };
 use trove_core::library::{
-    ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemProperties, ItemRef, Library,
+    ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemProperties, ItemQueryScope,
+    ItemRef, Library,
     catalog::{
         self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CONFIRMED_PROPERTY, FILE_TYPE,
         WORK_ARTIFACT_RELATION, WORK_TYPE,
@@ -48,8 +48,9 @@ use trove_ffi::*;
 use trove_host::{Config, TroveHost};
 use trove_ui::{
     ActionCenterSnapshot, ActionIntent, InspectorIntent, InspectorPhase, InspectorSnapshot,
-    InspectorTarget, MediaItemKind, MediaPaneBinding, MediaStageIntent, MediaStageReply,
-    MediaStageSnapshot, PageRequestDirection, Pane, PaneKind, PaneNode, ViewEditorIntent,
+    InspectorTarget, MediaItemKind, MediaPaneBinding, MediaSequenceSource, MediaStageIntent,
+    MediaStageReply, MediaStageSnapshot, PageRequestDirection, Pane, PaneKind, PaneNode,
+    ViewEditorIntent,
     ViewEditorPhase, ViewEditorSnapshot, ViewIntent, ViewPhase, ViewSnapshot, WorkRatingInput,
     WorkspaceIntent, WorkspaceReply, WorkspaceSnapshot, WorkspaceWork,
 };
@@ -163,53 +164,56 @@ async fn wait_envelope<T: serde::de::DeserializeOwned>(
     .unwrap_or_else(|_| panic!("timed out waiting for envelope; last={last}"))
 }
 
-async fn close_workspace_with_acks(ws: &TroveUiWorkspace) -> UiCloseReport {
-    let close = ws.close();
-    tokio::pin!(close);
-    let mut states = ws.states();
-    loop {
-        tokio::select! {
-            report = &mut close => return report,
-            frame = states.next() => {
-                let Some(frame) = frame else { return close.await };
-                let _ = frame.unwrap();
-                let tasks: Vec<serde_json::Value> =
-                    serde_json::from_str(&ws.pending_work_json().unwrap()).unwrap();
-                for item in tasks {
-                    let task: UiTaskRef = serde_json::from_value(item.clone()).unwrap();
-                    let work: WorkspaceWork = serde_json::from_value(item["work"].clone()).unwrap();
-                    if let Some((kind, target)) = work.directive() {
-                        let reply = WorkspaceReply::DirectiveCompleted {
-                            kind,
-                            target: target.to_owned(),
-                            error: None,
-                        };
-                        if let Ok(res) = ws
-                            .complete_work_json(task.clone(), serde_json::to_string(&reply).unwrap())
-                            .await
-                            && res.disposition == UiWorkDisposition::Accepted
-                        {
-                            let _ = ws.acknowledge_work(task);
-                        }
-                    }
-                }
+async fn wait_json_envelope<T: serde::de::DeserializeOwned>(
+    stream: &mut (impl futures::Stream<Item = Result<String, UiFfiError>> + Unpin),
+    mut pred: impl FnMut(&T) -> bool,
+) -> T {
+    let mut last = String::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(item) = stream.next().await {
+            let env_raw = item.expect("stream json envelope ok");
+            let env: UiSnapshotEnvelope =
+                serde_json::from_str(&env_raw).expect("valid UiSnapshotEnvelope json");
+            last = env.json.clone();
+            let mut val: serde_json::Value = match serde_json::from_str(&env.json) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if let Some(obj) = val.as_object_mut() {
+                obj.remove("pending_work");
+            }
+            if let Ok(parsed) = serde_json::from_value::<T>(val)
+                && pred(&parsed)
+            {
+                return parsed;
             }
         }
-    }
+        panic!("stream ended before predicate matched; last={last}");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for json envelope; last={last}"))
 }
 
-async fn ack_stage_pending_work(stage: &TroveUiMediaStage) {
-    let tasks: Vec<serde_json::Value> =
-        serde_json::from_str(&stage.pending_work_json().unwrap()).unwrap();
+async fn ack_coordinator_media_pending_work(coord: &TroveUiCoordinatorHandle, pane_id: &str) {
+    let Ok(raw) = coord.media_stage_pending_work_json(pane_id.to_owned()) else {
+        return;
+    };
+    let tasks: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap_or_default();
     for item in tasks {
-        let task: UiTaskRef = serde_json::from_value(item.clone()).unwrap();
+        let Ok(task) = serde_json::from_value::<UiTaskRef>(item.clone()) else {
+            continue;
+        };
         let kind = item["work"]["kind"].as_str().unwrap_or("");
         let reply = match kind {
             "drain_reads" => Some(MediaStageReply::ReadsDrained { error: None }),
             "stop_audio" => Some(MediaStageReply::AudioStopped { error: None }),
             "release_surfaces" => Some(MediaStageReply::SurfacesReleased { error: None }),
             "retire_native_media" => {
-                let generation = item["work"]["generation"].as_u64().unwrap_or(0);
+                let generation = item["work"]["generation"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| item["work"]["generation"].as_u64())
+                    .unwrap_or(0);
                 Some(MediaStageReply::NativeMediaRetired {
                     generation,
                     error: None,
@@ -222,28 +226,59 @@ async fn ack_stage_pending_work(stage: &TroveUiMediaStage) {
             "close_rust_reader" => Some(MediaStageReply::RustReaderClosed { error: None }),
             _ => None,
         };
-        if let Some(reply) = reply
-            && let Ok(res) = stage
-                .complete_work_json(task.clone(), serde_json::to_string(&reply).unwrap())
-                .await
-            && res.disposition == UiWorkDisposition::Accepted
-        {
-            let _ = stage.acknowledge_work(task);
+        if let Some(reply) = reply {
+            let _ = coord
+                .complete_media_stage_work_json(
+                    pane_id.to_owned(),
+                    task.clone(),
+                    serde_json::to_string(&reply).unwrap(),
+                )
+                .await;
+            let _ = coord.acknowledge_media_stage_work(pane_id.to_owned(), task);
         }
     }
 }
 
-async fn close_media_stage_with_acks(stage: &TroveUiMediaStage) -> UiCloseReport {
-    let close = stage.close();
+async fn ack_coordinator_workspace_pending_work(coord: &TroveUiCoordinatorHandle) {
+    let Ok(raw) = coord.workspace_pending_work_json() else {
+        return;
+    };
+    let tasks: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap_or_default();
+    for item in tasks {
+        let Ok(task) = serde_json::from_value::<UiTaskRef>(item.clone()) else {
+            continue;
+        };
+        if let Ok(work) = serde_json::from_value::<WorkspaceWork>(item["work"].clone())
+            && let Some((kind, target)) = work.directive()
+        {
+            let reply = WorkspaceReply::DirectiveCompleted {
+                kind,
+                target: target.to_owned(),
+                error: None,
+            };
+            let _ = coord
+                .complete_workspace_work_json(task.clone(), serde_json::to_string(&reply).unwrap())
+                .await;
+            let _ = coord.acknowledge_workspace_work(task);
+        }
+    }
+}
+
+async fn close_coordinator_with_acks(
+    coord: &TroveUiCoordinatorHandle,
+    media_panes: &[String],
+) -> UiCloseReport {
+    let close = coord.close();
     tokio::pin!(close);
-    let mut states = stage.states();
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
     loop {
         tokio::select! {
             report = &mut close => return report,
-            frame = states.next() => {
-                let Some(frame) = frame else { return close.await };
-                let _ = frame.unwrap();
-                ack_stage_pending_work(stage).await;
+            _ = tick.tick() => {
+                ack_coordinator_workspace_pending_work(coord).await;
+                for pane_id in media_panes {
+                    ack_coordinator_media_pending_work(coord, pane_id).await;
+                }
             }
         }
     }
@@ -285,8 +320,8 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     let staging_dir = dir.path().join("staging");
     let cache1 = dir.path().join("cache-run1");
     let cache2 = dir.path().join("cache-run2");
-    let ws_store_path = dir.path().join("workspace-bp1.json");
-    let cmd_store_path = dir.path().join("commands-bp1.json");
+    let ws_store_path = dir.path().join("workspace-bp1.sqlite");
+    let cmd_store_path = dir.path().join("commands-bp1.sqlite");
     std::fs::create_dir_all(&staging_dir).unwrap();
     std::fs::create_dir_all(&cache1).unwrap();
     std::fs::create_dir_all(&cache2).unwrap();
@@ -732,10 +767,15 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     )
     .expect("TroveUiApp run 1");
 
-    let ws1 = app1
-        .open_workspace_with_store(None, Some(ws_store_path.to_str().unwrap().into()))
-        .expect("open workspace 1");
-    let ws1_init: WorkspaceSnapshot = parse_snapshot(&ws1.snapshot().unwrap().json);
+    let coord1 = app1
+        .open_coordinator(None, Some(ws_store_path.to_str().unwrap().into()))
+        .await
+        .expect("open coordinator 1");
+    let _ = coord1
+        .reconcile_panes_json()
+        .await
+        .expect("reconcile initial panes");
+    let ws1_init: WorkspaceSnapshot = parse_snapshot(&coord1.workspace_snapshot_json().unwrap());
     let recent_tab = &ws1_init.tabs["recent_imports"];
     let PaneNode::Leaf(Pane {
         pane_id: recent_pane_id,
@@ -746,17 +786,12 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     };
 
     // Step 1: Date-grouped Recent Imports shows Work A ONCE (merged onto today!) with 2 members.
-    let recent_view = app1
-        .open_view(
-            recent_view_state.session_id.clone(),
-            "recent_imports".into(),
-            None,
-        )
-        .await
-        .expect("open recent_imports");
-    let mut recent_states = recent_view.states();
-    recent_view
-        .dispatch_json(
+    let mut recent_states = coord1
+        .view_states_json(recent_pane_id.clone())
+        .expect("recent_imports view states");
+    coord1
+        .dispatch_view_json(
+            recent_pane_id.clone(),
             serde_json::to_string(&ViewIntent::RequestPage {
                 direction: PageRequestDirection::Initial,
             })
@@ -764,7 +799,7 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         )
         .await
         .unwrap();
-    let recent_snap: ViewSnapshot = wait_envelope(&mut recent_states, |s: &ViewSnapshot| {
+    let recent_snap: ViewSnapshot = wait_json_envelope(&mut recent_states, |s: &ViewSnapshot| {
         s.phase == ViewPhase::Ready
     })
     .await;
@@ -780,12 +815,16 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     );
 
     // Step 2: Enter inline search with Pinyin (`"xinghe"`) -> finds Work A & video hit!
-    recent_view
-        .dispatch_json(serde_json::to_string(&ViewIntent::EnterSearch).unwrap())
+    coord1
+        .dispatch_view_json(
+            recent_pane_id.clone(),
+            serde_json::to_string(&ViewIntent::EnterSearch).unwrap(),
+        )
         .await
         .unwrap();
-    recent_view
-        .dispatch_json(
+    coord1
+        .dispatch_view_json(
+            recent_pane_id.clone(),
             serde_json::to_string(&ViewIntent::UpdateSearchText {
                 text: "xinghe".into(),
             })
@@ -793,7 +832,7 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         )
         .await
         .unwrap();
-    let search_snap: ViewSnapshot = wait_envelope(&mut recent_states, |s: &ViewSnapshot| {
+    let search_snap: ViewSnapshot = wait_json_envelope(&mut recent_states, |s: &ViewSnapshot| {
         s.search.is_active
             && s.search.query_text == "xinghe"
             && s.phase == ViewPhase::Ready
@@ -815,11 +854,13 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         .expect("video hit row");
 
     // Step 3: Single-click loads Inspector (NO media split created yet!).
-    let inspector1 = app1.open_inspector().expect("open inspector");
-    let mut insp_states = inspector1.states();
+    let mut insp_states = coord1
+        .inspector_states_json(recent_pane_id.clone())
+        .expect("inspector states");
     let vid_binding = vid_hit_row.binding.as_ref().expect("video binding");
-    inspector1
-        .dispatch_json(
+    coord1
+        .dispatch_inspector_json(
+            recent_pane_id.clone(),
             serde_json::to_string(&InspectorIntent::Select {
                 target: InspectorTarget {
                     row_id: vid_hit_row.row_id.clone(),
@@ -836,13 +877,15 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         )
         .await
         .unwrap();
-    let insp_snap: InspectorSnapshot = wait_envelope(&mut insp_states, |s: &InspectorSnapshot| {
-        s.phase == InspectorPhase::Ready && s.detail.is_some()
-    })
-    .await;
+    let insp_snap: InspectorSnapshot =
+        wait_json_envelope(&mut insp_states, |s: &InspectorSnapshot| {
+            s.phase == InspectorPhase::Ready && s.detail.is_some()
+        })
+        .await;
     let work_a_version = insp_snap.detail.as_ref().unwrap().expected_version.clone();
     assert_eq!(insp_snap.detail.as_ref().unwrap().rating100, None);
-    let ws_before_split: WorkspaceSnapshot = parse_snapshot(&ws1.snapshot().unwrap().json);
+    let ws_before_split: WorkspaceSnapshot =
+        parse_snapshot(&coord1.workspace_snapshot_json().unwrap());
     assert_eq!(
         ws_before_split.tabs.len(),
         ws1_init.tabs.len(),
@@ -850,8 +893,8 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     );
 
     // Step 4: Double-click video hit -> spawns ONE split tab & opens MediaStage anchored on video!
-    let split_env = ws1
-        .dispatch_json(
+    let _ = coord1
+        .dispatch_workspace_json(
             serde_json::to_string(&WorkspaceIntent::DoubleClickMedia {
                 tab_id: "recent_imports".into(),
                 pane_id: recent_pane_id.clone(),
@@ -872,7 +915,11 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         )
         .await
         .expect("double click video hit");
-    let split_ws: WorkspaceSnapshot = parse_snapshot(&split_env.json);
+    let _ = coord1
+        .reconcile_panes_json()
+        .await
+        .expect("reconcile split media pane");
+    let split_ws: WorkspaceSnapshot = parse_snapshot(&coord1.workspace_snapshot_json().unwrap());
     let split_tab_id = split_ws.active_tab_id.clone();
     assert_ne!(split_tab_id, "recent_imports");
     let mut split_media_pane_id = String::new();
@@ -884,14 +931,20 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
             }
         });
 
-    let stage1 = app1
-        .open_media_stage(split_media_pane_id.clone())
-        .expect("open media stage 1");
-    let mut stage1_states = stage1.states();
-    let _open_env = app1
-        .open_media_sequence_from_view(
-            stage1.clone(),
-            recent_view.clone(),
+    let mut stage1_states = coord1
+        .media_stage_states_json(split_media_pane_id.clone())
+        .expect("media stage states");
+    let search_source_json = serde_json::to_string(&MediaSequenceSource::Search {
+        query_text: "xinghe".into(),
+        scope: ItemQueryScope::All,
+    })
+    .unwrap();
+    let _ = coord1
+        .media_stage_open_sequence_json(
+            split_media_pane_id.clone(),
+            recent_view_state.session_id.clone(),
+            search_snap.generation,
+            search_source_json,
             Some(vid_hit_row.row_id.clone()),
             None,
             Some(work_a_vid_file_id.clone()),
@@ -900,7 +953,7 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         .await
         .expect("open media sequence anchored at video hit");
     let stage_vid_snap: MediaStageSnapshot =
-        wait_envelope(&mut stage1_states, |s: &MediaStageSnapshot| {
+        wait_json_envelope(&mut stage1_states, |s: &MediaStageSnapshot| {
             s.current_target
                 .as_ref()
                 .is_some_and(|t| t.file_id == work_a_vid_file_id)
@@ -911,7 +964,9 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         stage_vid_snap.current_target.as_ref().unwrap().file_id,
         work_a_vid_file_id
     );
-    let vid_media = stage1.active_media().expect("active video media handle");
+    let vid_media = coord1
+        .active_media_for_pane(split_media_pane_id.clone())
+        .expect("active video media handle");
     let read_vid = read_all_media_bytes(&vid_media, m_a_vid.size).await;
     assert_eq!(
         read_vid, work_a_vid_bytes,
@@ -921,13 +976,16 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
 
     // Step 5: Switch to the SAME work's image member (`NavigatePrevItem`), ack host native
     // retirement (`stop_audio` + `retire_native_media`), and verify byte-exact image!
-    stage1
-        .dispatch_json(serde_json::to_string(&MediaStageIntent::NavigatePrevItem).unwrap())
+    coord1
+        .dispatch_media_stage_json(
+            split_media_pane_id.clone(),
+            serde_json::to_string(&MediaStageIntent::NavigatePrevItem).unwrap(),
+        )
         .await
         .unwrap();
-    ack_stage_pending_work(&stage1).await;
+    ack_coordinator_media_pending_work(&coord1, &split_media_pane_id).await;
     let stage_img_snap: MediaStageSnapshot =
-        wait_envelope(&mut stage1_states, |s: &MediaStageSnapshot| {
+        wait_json_envelope(&mut stage1_states, |s: &MediaStageSnapshot| {
             s.current_target
                 .as_ref()
                 .is_some_and(|t| t.file_id == work_a_img_file_id)
@@ -943,7 +1001,9 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
             .as_deref(),
         Some(work_a_id.as_str())
     );
-    let img_media = stage1.active_media().expect("active image media handle");
+    let img_media = coord1
+        .active_media_for_pane(split_media_pane_id.clone())
+        .expect("active image media handle");
     let read_img = read_all_media_bytes(&img_media, m_a_img.size).await;
     assert_eq!(
         read_img, work_a_img_bytes,
@@ -951,15 +1011,11 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     );
     drop(img_media);
 
-    // Step 6: Rate Work A 4 stars (80/100) via ActionCenter -> verify persisted 80/100!
-    let actions1 = app1
-        .open_action_center()
-        .await
-        .expect("open action center 1");
-    let mut action1_states = actions1.states();
+    // Step 6: Rate Work A 4 stars (80/100) via coordinator ActionCenter -> verify persisted 80/100!
+    let mut action1_states = coord1.action_center_states_json();
     let rate_cmd_id = uuid::Uuid::now_v7().to_string();
-    actions1
-        .dispatch_json(
+    coord1
+        .dispatch_action_json(
             serde_json::to_string(&ActionIntent::RateWork {
                 command_id: rate_cmd_id.clone(),
                 work_id: work_a_id.clone(),
@@ -974,7 +1030,7 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         .await
         .unwrap();
     let rated_snap: ActionCenterSnapshot =
-        wait_envelope(&mut action1_states, |s: &ActionCenterSnapshot| {
+        wait_json_envelope(&mut action1_states, |s: &ActionCenterSnapshot| {
             s.commands
                 .get(&rate_cmd_id)
                 .is_some_and(|c| matches!(c.status, trove_ui::CommandStatus::Succeeded { .. }))
@@ -1066,13 +1122,35 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     assert!(editor1.close().await.clean);
 
     // Open `"含视频且至少四星"` -> Work A (80 + video) MUST appear; Work B (79 + video) & Work C (100 image-only) MUST NOT!
-    let filtered_view1 = app1
-        .open_view("vs-bp1-4star".into(), saved_view_id.clone(), None)
+    let _ = coord1
+        .dispatch_workspace_json(
+            serde_json::to_string(&WorkspaceIntent::AddViewTab {
+                tab_id: "tab-bp1-4star".into(),
+                view_id: saved_view_id.clone(),
+                title: "含视频且至少四星".into(),
+                layout: None,
+                select: true,
+            })
+            .unwrap(),
+        )
         .await
-        .expect("open 4star view");
-    let mut filtered1_states = filtered_view1.states();
-    filtered_view1
-        .dispatch_json(
+        .unwrap();
+    let _ = coord1.reconcile_panes_json().await.unwrap();
+    let ws1_after_add: WorkspaceSnapshot =
+        parse_snapshot(&coord1.workspace_snapshot_json().unwrap());
+    let PaneNode::Leaf(Pane {
+        pane_id: filtered1_pane_id,
+        ..
+    }) = &ws1_after_add.tabs["tab-bp1-4star"].root
+    else {
+        panic!("expected filtered view leaf");
+    };
+    let mut filtered1_states = coord1
+        .view_states_json(filtered1_pane_id.clone())
+        .expect("filtered view states");
+    coord1
+        .dispatch_view_json(
+            filtered1_pane_id.clone(),
             serde_json::to_string(&ViewIntent::RequestPage {
                 direction: PageRequestDirection::Initial,
             })
@@ -1080,10 +1158,11 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         )
         .await
         .unwrap();
-    let filtered1_snap: ViewSnapshot = wait_envelope(&mut filtered1_states, |s: &ViewSnapshot| {
-        s.phase == ViewPhase::Ready
-    })
-    .await;
+    let filtered1_snap: ViewSnapshot =
+        wait_json_envelope(&mut filtered1_states, |s: &ViewSnapshot| {
+            s.phase == ViewPhase::Ready
+        })
+        .await;
     let filtered_work_ids: Vec<&str> = filtered1_snap
         .rows
         .iter()
@@ -1097,54 +1176,62 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     assert!(!filtered_work_ids.contains(&work_b_id.as_str()));
 
     // Step 8: Return to original split tab, switch back to video, advance & pause at 83_000 ms (01:23).
-    stage1
-        .dispatch_json(serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap())
+    coord1
+        .dispatch_media_stage_json(
+            split_media_pane_id.clone(),
+            serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap(),
+        )
         .await
         .unwrap();
-    ack_stage_pending_work(&stage1).await;
+    ack_coordinator_media_pending_work(&coord1, &split_media_pane_id).await;
     let _back_to_vid: MediaStageSnapshot =
-        wait_envelope(&mut stage1_states, |s: &MediaStageSnapshot| {
+        wait_json_envelope(&mut stage1_states, |s: &MediaStageSnapshot| {
             s.current_target
                 .as_ref()
                 .is_some_and(|t| t.file_id == work_a_vid_file_id)
                 && s.active_media_generation == Some(s.media_generation)
         })
         .await;
-    ws1.dispatch_json(
-        serde_json::to_string(&WorkspaceIntent::UpdateMediaStageState {
-            tab_id: split_tab_id.clone(),
-            pane_id: split_media_pane_id.clone(),
-            binding: Some(MediaPaneBinding {
-                title: "xinghe_clip.mp4".into(),
-                row_id: vid_hit_row.row_id.clone(),
-                work_id: Some(work_a_id.clone()),
-                artifact_id: vid_binding.artifact_id.clone(),
-                binding_id: vid_binding.binding_id.clone(),
-                file_id: work_a_vid_file_id.clone(),
-                expected_hash: m_a_vid.hash.clone(),
-                expected_size: m_a_vid.size,
-                alias_occurrence: None,
+    coord1
+        .dispatch_workspace_json(
+            serde_json::to_string(&WorkspaceIntent::UpdateMediaStageState {
+                tab_id: split_tab_id.clone(),
+                pane_id: split_media_pane_id.clone(),
+                binding: Some(MediaPaneBinding {
+                    title: "xinghe_clip.mp4".into(),
+                    row_id: vid_hit_row.row_id.clone(),
+                    work_id: Some(work_a_id.clone()),
+                    artifact_id: vid_binding.artifact_id.clone(),
+                    binding_id: vid_binding.binding_id.clone(),
+                    file_id: work_a_vid_file_id.clone(),
+                    expected_hash: m_a_vid.hash.clone(),
+                    expected_size: m_a_vid.size,
+                    alias_occurrence: None,
+                    media_kind: MediaItemKind::Video,
+                }),
                 media_kind: MediaItemKind::Video,
-            }),
-            media_kind: MediaItemKind::Video,
-            position_ms: 83_000,
-            is_playing: true,
-            activate_audio: true,
-            position_is_explicit: true,
-            restore_pending: false,
-        })
-        .unwrap(),
-    )
-    .await
-    .unwrap();
+                position_ms: 83_000,
+                is_playing: true,
+                activate_audio: true,
+                position_is_explicit: true,
+                restore_pending: false,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
 
     // Clean full close of Run 1 (simulates app quit).
-    assert!(filtered_view1.close().await.clean);
-    assert!(recent_view.close().await.clean);
-    assert!(inspector1.close().await.clean);
-    assert!(actions1.close().await.clean);
-    assert!(close_media_stage_with_acks(&stage1).await.clean);
-    assert!(close_workspace_with_acks(&ws1).await.clean);
+    drop(filtered1_states);
+    drop(recent_states);
+    drop(insp_states);
+    drop(action1_states);
+    drop(stage1_states);
+    assert!(
+        close_coordinator_with_acks(&coord1, std::slice::from_ref(&split_media_pane_id))
+            .await
+            .clean
+    );
     assert!(app1.close().await.clean);
     assert!(client_lib1.close().await.first_error.is_none());
 
@@ -1167,24 +1254,23 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     )
     .expect("TroveUiApp run 2");
 
-    // Reopen persisted workspace -> verifies split tab, media binding, position 83_000ms, AND paused state!
-    let persisted_ws_json =
-        std::fs::read_to_string(&ws_store_path).expect("persisted workspace file");
-    let ws2 = app2
-        .open_workspace_with_store(
-            Some(persisted_ws_json),
-            Some(ws_store_path.to_str().unwrap().into()),
-        )
-        .expect("reopen workspace 2");
-    let ws2_snap: WorkspaceSnapshot = parse_snapshot(&ws2.snapshot().unwrap().json);
+    // Reopen persisted SQLite workspace via coordinator -> verifies split tab, media binding, position 83_000ms, AND paused state!
+    let coord2 = app2
+        .open_coordinator(None, Some(ws_store_path.to_str().unwrap().into()))
+        .await
+        .expect("reopen coordinator 2");
+    let _ = coord2.reconcile_panes_json().await.unwrap();
+    let ws2_snap: WorkspaceSnapshot = parse_snapshot(&coord2.workspace_snapshot_json().unwrap());
     let restored_tab = ws2_snap
         .tabs
         .get(&split_tab_id)
         .expect("split tab restored across restart");
     let mut restored_media_state = None;
+    let mut restored_media_panes = Vec::new();
     restored_tab.root.for_each_pane(&mut |pane| {
         if let PaneKind::Media(ms) = &pane.kind {
             restored_media_state = Some(ms.clone());
+            restored_media_panes.push(pane.pane_id.clone());
         }
     });
     let ms = restored_media_state.expect("restored media pane state");
@@ -1203,13 +1289,19 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     );
 
     // Reopen persisted saved view `"含视频且至少四星"` -> rating 80 persisted and 79 still excluded!
-    let filtered_view2 = app2
-        .open_view("vs-bp1-4star-r2".into(), saved_view_id.clone(), None)
-        .await
-        .expect("reopen 4star view");
-    let mut filtered2_states = filtered_view2.states();
-    filtered_view2
-        .dispatch_json(
+    let PaneNode::Leaf(Pane {
+        pane_id: filtered2_pane_id,
+        ..
+    }) = &ws2_snap.tabs["tab-bp1-4star"].root
+    else {
+        panic!("expected restored 4star tab");
+    };
+    let mut filtered2_states = coord2
+        .view_states_json(filtered2_pane_id.clone())
+        .expect("reopened 4star view states");
+    coord2
+        .dispatch_view_json(
+            filtered2_pane_id.clone(),
             serde_json::to_string(&ViewIntent::RequestPage {
                 direction: PageRequestDirection::Initial,
             })
@@ -1217,10 +1309,11 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         )
         .await
         .unwrap();
-    let filtered2_snap: ViewSnapshot = wait_envelope(&mut filtered2_states, |s: &ViewSnapshot| {
-        s.phase == ViewPhase::Ready
-    })
-    .await;
+    let filtered2_snap: ViewSnapshot =
+        wait_json_envelope(&mut filtered2_states, |s: &ViewSnapshot| {
+            s.phase == ViewPhase::Ready
+        })
+        .await;
     assert_eq!(filtered2_snap.rows.len(), 1);
     assert_eq!(
         filtered2_snap.rows[0].work_id.as_deref(),
@@ -1229,15 +1322,11 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     assert_eq!(filtered2_snap.rows[0].current_rating100, Some(80));
 
     // Verify Undo: rate Work A to 5★ (100) then undo back to 4★ (80), then clear (0) -> unrated -> drops out of view!
-    let actions2 = app2
-        .open_action_center()
-        .await
-        .expect("open action center 2");
-    let mut action2_states = actions2.states();
+    let mut action2_states = coord2.action_center_states_json();
     let v_after_80 = filtered2_snap.rows[0].work_version.clone();
     let rate5_cmd = uuid::Uuid::now_v7().to_string();
-    actions2
-        .dispatch_json(
+    coord2
+        .dispatch_action_json(
             serde_json::to_string(&ActionIntent::RateWork {
                 command_id: rate5_cmd.clone(),
                 work_id: work_a_id.clone(),
@@ -1252,7 +1341,7 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         .await
         .unwrap();
     let after_5: ActionCenterSnapshot =
-        wait_envelope(&mut action2_states, |s: &ActionCenterSnapshot| {
+        wait_json_envelope(&mut action2_states, |s: &ActionCenterSnapshot| {
             s.commands
                 .get(&rate5_cmd)
                 .is_some_and(|c| matches!(c.status, trove_ui::CommandStatus::Succeeded { .. }))
@@ -1260,8 +1349,8 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         .await;
     let undo_token = after_5.latest_undo.expect("undo token for 5★ -> 4★");
     let undo_cmd = uuid::Uuid::now_v7().to_string();
-    actions2
-        .dispatch_json(
+    coord2
+        .dispatch_action_json(
             serde_json::to_string(&ActionIntent::DispatchUndo {
                 new_command_id: undo_cmd.clone(),
                 undo_token,
@@ -1271,7 +1360,7 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         .await
         .unwrap();
     let undone: ActionCenterSnapshot =
-        wait_envelope(&mut action2_states, |s: &ActionCenterSnapshot| {
+        wait_json_envelope(&mut action2_states, |s: &ActionCenterSnapshot| {
             s.commands
                 .get(&undo_cmd)
                 .is_some_and(|c| matches!(c.status, trove_ui::CommandStatus::Succeeded { .. }))
@@ -1295,8 +1384,8 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
 
     // Clear rating (0) -> removes property (unrated) -> Work A drops out of `"含视频且至少四星"`!
     let clear_cmd = uuid::Uuid::now_v7().to_string();
-    actions2
-        .dispatch_json(
+    coord2
+        .dispatch_action_json(
             serde_json::to_string(&ActionIntent::RateWork {
                 command_id: clear_cmd.clone(),
                 work_id: work_a_id.clone(),
@@ -1311,7 +1400,7 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         .await
         .unwrap();
     let _cleared: ActionCenterSnapshot =
-        wait_envelope(&mut action2_states, |s: &ActionCenterSnapshot| {
+        wait_json_envelope(&mut action2_states, |s: &ActionCenterSnapshot| {
             s.commands
                 .get(&clear_cmd)
                 .is_some_and(|c| matches!(c.status, trove_ui::CommandStatus::Succeeded { .. }))
@@ -1322,13 +1411,9 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         !item_cleared.properties.contains_key(RATING100),
         "Path 1 / A06: Clear (0) must delete rating100 property (unrated)"
     );
-    let filtered_view3 = app2
-        .open_view("vs-bp1-4star-empty".into(), saved_view_id, None)
-        .await
-        .expect("recheck 4star view after clear");
-    let mut filtered3_states = filtered_view3.states();
-    filtered_view3
-        .dispatch_json(
+    coord2
+        .dispatch_view_json(
+            filtered2_pane_id.clone(),
             serde_json::to_string(&ViewIntent::RequestPage {
                 direction: PageRequestDirection::Initial,
             })
@@ -1336,19 +1421,23 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         )
         .await
         .unwrap();
-    let filtered3_snap: ViewSnapshot = wait_envelope(&mut filtered3_states, |s: &ViewSnapshot| {
-        matches!(s.phase, ViewPhase::Ready | ViewPhase::Empty)
-    })
-    .await;
+    let filtered3_snap: ViewSnapshot =
+        wait_json_envelope(&mut filtered2_states, |s: &ViewSnapshot| {
+            matches!(s.phase, ViewPhase::Ready | ViewPhase::Empty) && s.rows.is_empty()
+        })
+        .await;
     assert!(
         filtered3_snap.rows.is_empty(),
         "Path 1 / A06: after clearing Work A rating, 79-rated Work B still excluded so view is empty"
     );
 
-    assert!(filtered_view3.close().await.clean);
-    assert!(filtered_view2.close().await.clean);
-    assert!(actions2.close().await.clean);
-    assert!(close_workspace_with_acks(&ws2).await.clean);
+    drop(filtered2_states);
+    drop(action2_states);
+    assert!(
+        close_coordinator_with_acks(&coord2, &restored_media_panes)
+            .await
+            .clean
+    );
     assert!(app2.close().await.clean);
     assert!(client_lib2.close().await.first_error.is_none());
     host.close().await.expect("close daemon cleanly");

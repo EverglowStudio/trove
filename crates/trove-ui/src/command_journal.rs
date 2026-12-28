@@ -146,227 +146,6 @@ impl CommandJournalStoragePort for InMemoryJournalStoragePort {
     }
 }
 
-/// Transitional native filesystem-backed [`CommandJournalStoragePort`] using hashed filenames,
-/// atomic temp-file + `sync_all` + `rename`, cross-instance OS file locking (`File::lock`),
-/// and linearizable CAS.
-///
-/// Scheduled for atomic deletion in Barrier B2; production paths use `SqliteJournalStoragePort`.
-#[cfg(not(target_arch = "wasm32"))]
-#[deprecated(
-    note = "Transitional JSON directory storage shim — scheduled for atomic deletion in Barrier B2; use SqliteJournalStoragePort instead"
-)]
-#[derive(Debug)]
-pub struct JsonDirJournalStoragePort {
-    root: std::path::PathBuf,
-    ordinary_file_override: Option<std::path::PathBuf>,
-    io_lock: Mutex<()>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(deprecated)]
-impl JsonDirJournalStoragePort {
-    pub fn new(root: impl Into<std::path::PathBuf>) -> Self {
-        Self {
-            root: root.into(),
-            ordinary_file_override: None,
-            io_lock: Mutex::new(()),
-        }
-    }
-
-    /// Construct a directory-backed journal port whose `JOURNAL_NS_ORDINARY` slot maps to
-    /// an explicit file path (unifying `TroveUiApp`'s `command_store_path` with its
-    /// `DualClassCommandJournal` under one cross-instance OS lock).
-    pub fn with_ordinary_file(
-        root: impl Into<std::path::PathBuf>,
-        ordinary_file: impl Into<std::path::PathBuf>,
-    ) -> Self {
-        Self {
-            root: root.into(),
-            ordinary_file_override: Some(ordinary_file.into()),
-            io_lock: Mutex::new(()),
-        }
-    }
-
-    fn lock_storage(&self) -> Result<std::fs::File, UiError> {
-        std::fs::create_dir_all(&self.root).map_err(|err| {
-            UiError::new(
-                UiErrorCode::Internal,
-                format!("failed to create command journal directory: {err}"),
-            )
-        })?;
-        let lock_path = self.root.join(".journal.lock");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|err| {
-                UiError::new(
-                    UiErrorCode::Internal,
-                    format!("failed to open command journal lockfile: {err}"),
-                )
-            })?;
-        file.lock().map_err(|err| {
-            UiError::new(
-                UiErrorCode::Internal,
-                format!("failed to lock command journal storage: {err}"),
-            )
-        })?;
-        Ok(file)
-    }
-
-    fn file_path(&self, namespace: &str, key: &str) -> std::path::PathBuf {
-        if namespace == JOURNAL_NS_ORDINARY
-            && let Some(override_path) = &self.ordinary_file_override
-        {
-            return override_path.clone();
-        }
-        let digest = blake3::hash(format!("{namespace}\0{key}").as_bytes()).to_hex();
-        let safe_ns: String = namespace
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .take(32)
-            .collect();
-        let prefix = if safe_ns.is_empty() { "slot" } else { &safe_ns };
-        self.root.join(format!("{prefix}-{digest}.json"))
-    }
-
-    fn read_unlocked(&self, path: &std::path::Path) -> Result<Option<String>, UiError> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let text = std::fs::read_to_string(path).map_err(|err| {
-            UiError::new(
-                UiErrorCode::Internal,
-                format!("failed to read command journal slot: {err}"),
-            )
-        })?;
-        if text.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(text))
-        }
-    }
-
-    fn write_unlocked(&self, path: &std::path::Path, payload: Option<&str>) -> Result<(), UiError> {
-        use std::io::Write;
-        match payload.filter(|s| !s.is_empty()) {
-            None => {
-                if path.exists() {
-                    std::fs::remove_file(path).map_err(|err| {
-                        UiError::new(
-                            UiErrorCode::Internal,
-                            format!("failed to remove empty command journal slot: {err}"),
-                        )
-                    })?;
-                }
-                Ok(())
-            }
-            Some(text) => {
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent).map_err(|err| {
-                        UiError::new(
-                            UiErrorCode::Internal,
-                            format!("failed to create command journal directory: {err}"),
-                        )
-                    })?;
-                }
-                let file_name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("journal.json");
-                let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::now_v7()));
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp)
-                    .map_err(|err| {
-                        UiError::new(
-                            UiErrorCode::Internal,
-                            format!("failed to create temporary journal file: {err}"),
-                        )
-                    })?;
-                let write_res = file
-                    .write_all(text.as_bytes())
-                    .and_then(|_| file.sync_all());
-                drop(file);
-                if let Err(err) = write_res {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(UiError::new(
-                        UiErrorCode::Internal,
-                        format!("failed to sync temporary journal file: {err}"),
-                    ));
-                }
-                std::fs::rename(&tmp, path).map_err(|err| {
-                    let _ = std::fs::remove_file(&tmp);
-                    UiError::new(
-                        UiErrorCode::Internal,
-                        format!("failed to atomically replace command journal file: {err}"),
-                    )
-                })
-            }
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(deprecated)]
-impl CommandJournalStoragePort for JsonDirJournalStoragePort {
-    fn load<'a>(
-        &'a self,
-        namespace: &'a str,
-        key: &'a str,
-    ) -> rust_runtime::BoxFuture<'a, Result<Option<String>, UiError>> {
-        Box::pin(async move {
-            let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let path = self.file_path(namespace, key);
-            if !self.root.exists() && !path.exists() {
-                return Ok(None);
-            }
-            let _file_lock = self.lock_storage()?;
-            self.read_unlocked(&path)
-        })
-    }
-
-    fn save<'a>(
-        &'a self,
-        namespace: &'a str,
-        key: &'a str,
-        payload: Option<&'a str>,
-    ) -> rust_runtime::BoxFuture<'a, Result<(), UiError>> {
-        Box::pin(async move {
-            let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _file_lock = self.lock_storage()?;
-            let path = self.file_path(namespace, key);
-            self.write_unlocked(&path, payload)
-        })
-    }
-
-    fn compare_and_swap<'a>(
-        &'a self,
-        namespace: &'a str,
-        key: &'a str,
-        expected: Option<&'a str>,
-        next: Option<&'a str>,
-    ) -> rust_runtime::BoxFuture<'a, Result<bool, UiError>> {
-        Box::pin(async move {
-            let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _file_lock = self.lock_storage()?;
-            let path = self.file_path(namespace, key);
-            let current = self.read_unlocked(&path)?;
-            let expected_norm = expected.filter(|s| !s.is_empty());
-            if current.as_deref() != expected_norm {
-                return Ok(false);
-            }
-            self.write_unlocked(&path, next)?;
-            Ok(true)
-        })
-    }
-}
-
 /// Lifecycle state stored for an ordinary command in [`DualClassCommandJournal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1815,21 +1594,17 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].command_id, "cmd-unrelated-other-handle");
 
-        // Cross-instance JsonDirJournalStoragePort OS flock CAS!
-        #[cfg(not(target_arch = "wasm32"))]
-        #[allow(deprecated)]
+        // Cross-instance DualClassCommandJournal shared storage port CAS.
         {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let port_a = Arc::new(JsonDirJournalStoragePort::new(dir.path()));
-            let port_b = Arc::new(JsonDirJournalStoragePort::new(dir.path()));
-            let j_a = DualClassCommandJournal::new(port_a);
-            let j_b = DualClassCommandJournal::new(port_b);
+            let shared = Arc::new(InMemoryJournalStoragePort::new());
+            let j_a = DualClassCommandJournal::new(shared.clone());
+            let j_b = DualClassCommandJournal::new(shared);
             let t_a = j_a
-                .prepare_save_as_checkpoint("lib-disk", "t1", key.clone(), cmd1.clone())
+                .prepare_save_as_checkpoint("lib-cas-shared", "t1", key.clone(), cmd1.clone())
                 .await
                 .expect("prepare a");
             let t_b = j_b
-                .prepare_save_as_checkpoint("lib-disk", "t2", key.clone(), cmd2)
+                .prepare_save_as_checkpoint("lib-cas-shared", "t2", key.clone(), cmd2)
                 .await
                 .expect("prepare b");
             j_a.commit_save_as_checkpoint(&t_a)
@@ -1841,7 +1616,7 @@ mod tests {
                 .expect_err("cross-instance stale CAS must fail");
             assert_eq!(err_b.code, UiErrorCode::Conflict);
             let recovered = j_b
-                .find_save_as_by_command_id("lib-disk", "cmd-sa-1")
+                .find_save_as_by_command_id("lib-cas-shared", "cmd-sa-1")
                 .await
                 .expect("lookup")
                 .expect("persisted across instances");

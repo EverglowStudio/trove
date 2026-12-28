@@ -74,7 +74,13 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
     let hasImageFilterButton = UIButton(type: .system)
     let clearFiltersButton = UIButton(type: .system)
     let customFilterFieldInput = UITextField()
-    let customFilterOpControl = UISegmentedControl(items: ["eq", "gte", "contains", "present", "missing"])
+    let customFilterOpControl = UISegmentedControl(items: [
+        FieldOp.eq.naturalLanguageLabel,
+        FieldOp.gte.naturalLanguageLabel,
+        FieldOp.contains.naturalLanguageLabel,
+        FieldOp.present.naturalLanguageLabel,
+        FieldOp.missing.naturalLanguageLabel,
+    ])
     let customFilterValueInput = UITextField()
     let addCustomFilterButton = UIButton(type: .system)
 
@@ -187,7 +193,9 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
                 } else {
                     envelope = try await driver.dispatchJson(intentJson: UiJson.encode(intent))
                 }
-                if let command = try host.confirmPreparedSaveAs(driver) {
+                if let snap = try? UiJson.decode(ViewEditorSnapshot.self, from: envelope.json),
+                   let command = snap.pendingSaveAs?.commandId ?? snap.savedAsReceipt?.commandId
+                {
                     expectedSaveAsCommand = command
                 }
             default:
@@ -306,7 +314,6 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
             host.unregisterActiveViewEditorInvalidator(invToken)
         }
         _ = try? await driver.close()
-        host.persistPendingSaveAsLedger()
         // 3B-P1-19: Invoke and clear callbacks to guarantee zero retained references after close.
         let dismissed = onDismissed
         onDismissed = nil
@@ -361,7 +368,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
     }
 
     private func applyEnvelope(_ envelope: UiSnapshotEnvelope) {
-        guard watermark.shouldAccept(revision: envelope.revision, generation: envelope.generation) else {
+        guard watermark.shouldAccept(envelope) else {
             return
         }
         guard let decoded = try? UiJson.decode(ViewEditorSnapshot.self, from: envelope.json) else {
@@ -395,7 +402,6 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
     private func finishSaveAs(_ receipt: SavedAsReceipt, openUnpinnedTab: Bool) async {
         guard !isClosed, receipt.commandId == expectedSaveAsCommand else { return }
         expectedSaveAsCommand = nil
-        host.persistPendingSaveAsLedger()
         await host.reloadViewsCatalog()
         guard !isClosed, !host.isAuthorizationRevoked else { return }
         let record = receipt.record
@@ -661,6 +667,81 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         renderPreview(snap)
     }
 
+    private func humanizedFieldLabel(_ key: String) -> String {
+        host.humanizeFieldLabel(key).label
+    }
+
+    private func humanizedActionLabel(_ key: String) -> String {
+        host.humanizeActionLabel(key).label
+    }
+
+    private func naturalLanguageFilterSummary(for clause: AppPredicate) -> String {
+        switch clause {
+        case let .all(children):
+            return children.map { naturalLanguageFilterSummary(for: $0) }.joined(separator: " and ")
+        case let .any(children):
+            return children.map { naturalLanguageFilterSummary(for: $0) }.joined(separator: " or ")
+        case let .not(child):
+            return "Not (\(naturalLanguageFilterSummary(for: child)))"
+        case let .timeRange(range):
+            let fieldName = humanizedFieldLabel(range.field)
+            let startText = range.start.map { bound -> String in
+                switch bound {
+                case let .instantMs(ms):
+                    return Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
+                        .formatted(date: .abbreviated, time: .omitted)
+                case let .civilDay(y, m, d):
+                    return String(format: "%04d-%02d-%02d", y, m, d)
+                }
+            }
+            let endText = range.end.map { bound -> String in
+                switch bound {
+                case let .instantMs(ms):
+                    return Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
+                        .formatted(date: .abbreviated, time: .omitted)
+                case let .civilDay(y, m, d):
+                    return String(format: "%04d-%02d-%02d", y, m, d)
+                }
+            }
+            switch (startText, endText) {
+            case let (s?, e?): return "\(fieldName) is between \(s) and \(e)"
+            case let (s?, nil): return "\(fieldName) is on or after \(s)"
+            case let (nil, e?): return "\(fieldName) is before \(e)"
+            case (nil, nil): return "\(fieldName) is any date"
+            }
+        case let .field(fp):
+            let fieldName = humanizedFieldLabel(fp.field)
+            let opLabel = fp.op.naturalLanguageLabel
+            switch fp.op {
+            case .missing, .present:
+                return "\(fieldName) \(opLabel)"
+            default:
+                let formattedValue: String
+                if let val = fp.value {
+                    switch val {
+                    case let .bool(b):
+                        formattedValue = b ? "Yes" : "No"
+                    case let .int(i):
+                        if fp.field.lowercased().contains("rating") {
+                            formattedValue = host.formatRating100Label(i)
+                        } else {
+                            formattedValue = "\(i)"
+                        }
+                    case let .double(d):
+                        formattedValue = "\(d)"
+                    case let .string(s):
+                        formattedValue = "\"\(s)\""
+                    default:
+                        formattedValue = (try? UiJson.encode(val)) ?? ""
+                    }
+                } else {
+                    formattedValue = "None"
+                }
+                return "\(fieldName) \(opLabel) \(formattedValue)"
+            }
+        }
+    }
+
     private func renderFilters(_ predicate: AppPredicate?) {
         filtersListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let clauses = predicate?.flattenedClauses ?? []
@@ -668,7 +749,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
             let empty = UILabel()
             empty.font = .systemFont(ofSize: 12)
             empty.textColor = .secondaryLabel
-            empty.text = "No active filters (matches all rows from source)."
+            empty.text = "No active filters (matches all items from this source)."
             filtersListStack.addArrangedSubview(empty)
             clearFiltersButton.isEnabled = false
             return
@@ -681,8 +762,9 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
             row.alignment = .center
 
             let label = UILabel()
-            label.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-            label.text = clause.displaySummary
+            label.font = .systemFont(ofSize: 13, weight: .regular)
+            label.textColor = .label
+            label.text = naturalLanguageFilterSummary(for: clause)
             label.numberOfLines = 0
             label.accessibilityIdentifier = "trove.editor.filter.\(idx)"
 
@@ -723,7 +805,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
 
                 let label = UILabel()
                 label.font = .systemFont(ofSize: 13, weight: .medium)
-                label.text = "Level \(idx + 1): \(group)"
+                label.text = "Group \(idx + 1): \(humanizedFieldLabel(group))"
                 label.accessibilityIdentifier = "trove.editor.group.\(idx)"
 
                 let upBtn = UIButton(type: .system)
@@ -769,7 +851,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         addGroupButton.menu = UIMenu(
             title: "Add Group Level",
             children: groupable.map { opt in
-                UIAction(title: "\(opt.label) (\(opt.key))") { [weak self] _ in
+                UIAction(title: humanizedFieldLabel(opt.key)) { [weak self] _ in
                     var next = groups
                     next.append(opt.key)
                     Task { @MainActor in
@@ -782,10 +864,10 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         let sortable = ViewEditorCatalog.fields(for: source)
         addFieldOrderButton.showsMenuAsPrimaryAction = true
         addFieldOrderButton.menu = UIMenu(
-            title: "Add Field Order Rule",
+            title: "Sort by Field",
             children: sortable.map { opt in
-                let suffix = opt.isLive ? " [Live — Unsortable]" : ""
-                return UIAction(title: "\(opt.label) (\(opt.key))\(suffix)") { [weak self] _ in
+                let suffix = opt.isLive ? " (Live — Unsortable)" : ""
+                return UIAction(title: "\(humanizedFieldLabel(opt.key))\(suffix)") { [weak self] _ in
                     let order = ScopedOrder(scope: groups, kind: .field(field: opt.key, direction: .desc))
                     Task { @MainActor in
                         _ = await self?.dispatch(.addOrder(order: order))
@@ -804,7 +886,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
             let isSelected = selectedKeys.contains(opt.key)
             let isDenied = snap.permissions.deniedFieldKeys.contains(opt.key)
             let btn = makeChecklistButton(
-                title: "\(opt.label) (\(opt.key))" + (isDenied ? " [Denied]" : ""),
+                title: humanizedFieldLabel(opt.key) + (isDenied ? " (Restricted)" : ""),
                 checked: isSelected,
                 id: "trove.editor.field.\(opt.key)"
             ) { [weak self] in
@@ -834,7 +916,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         let options = ViewEditorCatalog.fields(for: snap.draft.source.kind)
         for opt in options {
             let btn = makeChecklistButton(
-                title: "\(opt.label) (\(opt.key))",
+                title: humanizedFieldLabel(opt.key),
                 checked: selected.contains(opt.key),
                 id: "trove.editor.inspector.\(opt.key)"
             ) { [weak self] in
@@ -864,7 +946,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         let options = ViewEditorCatalog.actions(for: snap.draft.source.kind)
         for opt in options {
             let btn = makeChecklistButton(
-                title: "\(opt.label) (\(opt.key))",
+                title: humanizedActionLabel(opt.key),
                 checked: selectedKeys.contains(opt.key),
                 id: "trove.editor.action.\(opt.key)"
             ) { [weak self] in
@@ -949,7 +1031,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
 
         formScrollView.translatesAutoresizingMaskIntoConstraints = false
         formStack.axis = .vertical
-        formStack.spacing = 14
+        formStack.spacing = 16
         formStack.translatesAutoresizingMaskIntoConstraints = false
         formScrollView.addSubview(formStack)
 
@@ -1112,7 +1194,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         sourceSegmentedControl.accessibilityIdentifier = "trove.editor.source-segment"
         sourceSegmentedControl.addTarget(self, action: #selector(handleSourceChanged), for: .valueChanged)
 
-        formStack.addArrangedSubview(makeCard(title: "Identity & Data Source", views: [
+        formStack.addArrangedSubview(makeCard(title: "View Details & Source", views: [
             nameTextField,
             sourceSegmentedControl,
         ]))
@@ -1162,7 +1244,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         quickRow.alignment = .center
 
         customFilterFieldInput.borderStyle = .roundedRect
-        customFilterFieldInput.placeholder = "Field key (e.g. work.sourceProvider)"
+        customFilterFieldInput.placeholder = "Field (e.g. Source)"
         customFilterFieldInput.accessibilityIdentifier = "trove.editor.filter.custom-field"
         customFilterOpControl.selectedSegmentIndex = 0
         customFilterValueInput.borderStyle = .roundedRect
@@ -1170,7 +1252,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         customFilterValueInput.accessibilityIdentifier = "trove.editor.filter.custom-value"
 
         var addCustomCfg = UIButton.Configuration.bordered()
-        addCustomCfg.title = "Add Predicate"
+        addCustomCfg.title = "Add Rule"
         addCustomFilterButton.configuration = addCustomCfg
         addCustomFilterButton.accessibilityIdentifier = "trove.editor.filter.add-custom"
         addCustomFilterButton.addTarget(self, action: #selector(handleAddCustomFilter), for: .touchUpInside)
@@ -1179,7 +1261,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         customRow.axis = .horizontal
         customRow.spacing = 6
 
-        formStack.addArrangedSubview(makeCard(title: "Typed Filters", views: [
+        formStack.addArrangedSubview(makeCard(title: "Filter Rules", views: [
             filtersListStack,
             quickRow,
             customRow,
@@ -1195,7 +1277,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         addGroupButton.configuration = addGroupCfg
         addGroupButton.accessibilityIdentifier = "trove.editor.group.add"
 
-        formStack.addArrangedSubview(makeCard(title: "Multi-Level Grouping", views: [
+        formStack.addArrangedSubview(makeCard(title: "Grouping", views: [
             groupsListStack,
             addGroupButton,
         ]))
@@ -1237,7 +1319,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         orderButtons.axis = .horizontal
         orderButtons.spacing = 8
 
-        formStack.addArrangedSubview(makeCard(title: "Scoped Ordering (Drag to Reorder)", views: [
+        formStack.addArrangedSubview(makeCard(title: "Sort Order (Drag to Reorder)", views: [
             ordersTableView,
             orderButtons,
             rerandomizeNoticeLabel,
@@ -1256,11 +1338,11 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         actionsListStack.axis = .vertical
         actionsListStack.spacing = 4
 
-        let fieldsHeader = makeSubheader("Visible Presentation Fields")
-        let inspectorHeader = makeSubheader("Inspector Fields")
-        let actionsHeader = makeSubheader("Registered Actions")
+        let fieldsHeader = makeSubheader("Visible Columns")
+        let inspectorHeader = makeSubheader("Inspector Details")
+        let actionsHeader = makeSubheader("Available Actions")
 
-        formStack.addArrangedSubview(makeCard(title: "Presentation, Fields & Actions", views: [
+        formStack.addArrangedSubview(makeCard(title: "Display & Actions", views: [
             layoutSegmentedControl,
             fieldsHeader,
             presentationFieldsStack,
@@ -1348,24 +1430,27 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
     private func makeCard(title: String, views: [UIView]) -> UIView {
         let card = UIView()
         card.backgroundColor = .secondarySystemBackground
-        card.layer.cornerRadius = 10
+        card.layer.cornerRadius = 12
+        card.layer.cornerCurve = .continuous
+        card.layer.borderWidth = 0.5
+        card.layer.borderColor = UIColor.separator.withAlphaComponent(0.55).cgColor
 
         let titleLabel = UILabel()
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
         titleLabel.textColor = .label
         titleLabel.text = title
 
         let stack = UIStackView(arrangedSubviews: [titleLabel] + views)
         stack.axis = .vertical
-        stack.spacing = 8
+        stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
         ])
         return card
     }
@@ -1716,6 +1801,9 @@ extension ViewEditorViewController: UITableViewDataSource, UITableViewDelegate, 
                 order: order,
                 targetDescription: targetDesc,
                 validScopes: validScopes,
+                humanizeField: { [weak self] key in
+                    self?.humanizedFieldLabel(key) ?? key
+                },
                 onSelectScope: { [weak self] newScope in
                     Task { @MainActor in
                         _ = await self?.dispatch(.setOrderScope(index: idx, scope: newScope))
@@ -1844,6 +1932,7 @@ private final class ScopedOrderCell: UITableViewCell {
         order: ScopedOrder,
         targetDescription: OrderTargetDescription?,
         validScopes: [[String]],
+        humanizeField: (String) -> String,
         onSelectScope: @escaping ([String]) -> Void,
         onToggleDirection: @escaping (OrderDirection) -> Void,
         onRerandomize: @escaping () -> Void,
@@ -1854,12 +1943,14 @@ private final class ScopedOrderCell: UITableViewCell {
         self.onRerandomize = onRerandomize
         self.onRemove = onRemove
 
-        let scopeText = order.scope.isEmpty ? "[]" : "[\(order.scope.joined(separator: ", "))]"
-        scopeButton.setTitle("Scope \(scopeText)", for: .normal)
+        let humanScope = order.scope.map(humanizeField)
+        let scopeText = humanScope.isEmpty ? "All Items" : "Within \(humanScope.joined(separator: " › "))"
+        scopeButton.setTitle(scopeText, for: .normal)
         scopeButton.menu = UIMenu(
-            title: "Select Order Scope",
+            title: "Sort Scope",
             children: validScopes.map { candidate in
-                let label = candidate.isEmpty ? "Root []" : "[\(candidate.joined(separator: " › "))]"
+                let humanCandidate = candidate.map(humanizeField)
+                let label = humanCandidate.isEmpty ? "All Items" : "Within \(humanCandidate.joined(separator: " › "))"
                 return UIAction(title: label, state: candidate == order.scope ? .on : .off) { _ in
                     onSelectScope(candidate)
                 }
@@ -1870,18 +1961,19 @@ private final class ScopedOrderCell: UITableViewCell {
             targetLabel.text = desc.humanLabel
             targetLabel.textColor = desc.scopeValid ? .secondaryLabel : .systemRed
         } else {
-            targetLabel.text = "Scope \(scopeText)"
+            targetLabel.text = scopeText
             targetLabel.textColor = .secondaryLabel
         }
 
         switch order.kind {
         case let .field(field, direction):
-            titleLabel.text = "#\(index + 1) \(field) (\(direction.rawValue.uppercased()))"
-            actionButton.setTitle(direction == .asc ? "ASC ↑" : "DESC ↓", for: .normal)
+            let dirText = direction == .asc ? "Ascending" : "Descending"
+            titleLabel.text = "#\(index + 1) \(humanizeField(field)) (\(dirText))"
+            actionButton.setTitle(direction == .asc ? "Ascending ↑" : "Descending ↓", for: .normal)
             actionButton.accessibilityIdentifier = "trove.editor.order.direction.\(index)"
-        case let .random(seed):
-            titleLabel.text = "#\(index + 1) Random (seed: \(seed))"
-            actionButton.setTitle("Re-randomize", for: .normal)
+        case .random:
+            titleLabel.text = "#\(index + 1) Shuffled Order"
+            actionButton.setTitle("Shuffle", for: .normal)
             actionButton.accessibilityIdentifier = "trove.editor.order.rerandomize.\(index)"
         }
         removeButton.accessibilityIdentifier = "trove.editor.order.remove.\(index)"
