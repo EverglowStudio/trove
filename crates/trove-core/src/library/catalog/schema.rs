@@ -63,12 +63,6 @@ pub(super) struct SchemaCheckReport {
     pub(super) complete: bool,
 }
 
-async fn definitions(library: &Library) -> Result<Definitions, ConnectError> {
-    definitions_with_version(library)
-        .await
-        .map(|verified| verified.definitions)
-}
-
 async fn definitions_with_version(library: &Library) -> Result<VerifiedDefinitions, ConnectError> {
     // A page is a snapshot. Restart once if a write split the declaration set.
     let mut total_pages = 0u32;
@@ -238,13 +232,13 @@ fn group_installed(
 
 async fn similarity_ready(
     library: &Library,
-    existing: &Definitions,
+    verified: &VerifiedDefinitions,
     allow_resume: bool,
 ) -> Result<bool, ConnectError> {
     let mut present = 0;
     let groups = similarity_sets();
     for (index, set) in groups.iter().enumerate() {
-        if group_installed(library, existing, set, INCOMPATIBLE_SIMILARITY)? {
+        if group_installed(library, &verified.definitions, set, INCOMPATIBLE_SIMILARITY)? {
             if index != present {
                 return Err(ConnectError::failed_precondition(INCOMPATIBLE_SIMILARITY));
             }
@@ -266,7 +260,14 @@ async fn similarity_ready(
         MEDIA_SIMILARITY_SCHEMA_V3_ID,
     ];
     let mut expected = commands[..present].iter().copied();
+    // Another initializer may extend the prefix before or during the journal scan.
+    // The raw journal head bounds paging, but only the publication version binds
+    // the commands to the definitions we checked.
+    let drift = || ConnectError::aborted("catalog changed while reading schema journal");
     let state = library.state().await?;
+    if ItemReadVersion::from(&state) != verified.version {
+        return Err(drift());
+    }
     let mut after = 0;
     while after < state.head {
         let page = library
@@ -278,6 +279,9 @@ async fn similarity_ready(
                 limit: 128,
             })
             .await?;
+        if page.state.head != state.head || ItemReadVersion::from(&page.state) != verified.version {
+            return Err(drift());
+        }
         for batch in page.entries {
             let id = batch.manifest.command_id.as_str();
             if commands.contains(&id) && expected.next() != Some(id) {
@@ -338,7 +342,7 @@ async fn check_v4_definitions(
             complete = false;
         }
     }
-    let similarity_complete = similarity_ready(library, existing, !require_complete).await?;
+    let similarity_complete = similarity_ready(library, &verified, !require_complete).await?;
     if !similarity_complete {
         if require_complete {
             return Err(ConnectError::failed_precondition(INCOMPATIBLE_SIMILARITY));
@@ -413,13 +417,13 @@ pub async fn check_definitions_unchanged_in_store(
 
 /// Check the complete current similarity contract without mutating the workspace.
 pub async fn similarity_schema_installed(library: &Library) -> Result<bool, ConnectError> {
-    similarity_ready(library, &definitions(library).await?, false).await
+    similarity_ready(library, &definitions_with_version(library).await?, false).await
 }
 
 /// Install or resume the current contract. A replay receipt alone
 /// cannot prove that the original definitions are still live and unchanged.
 pub async fn ensure_similarity_schema(library: &Library) -> Result<bool, ConnectError> {
-    if similarity_ready(library, &definitions(library).await?, true).await? {
+    if similarity_ready(library, &definitions_with_version(library).await?, true).await? {
         return Ok(false);
     }
     let mut changed = false;
@@ -766,7 +770,13 @@ async fn declaration_scan_keeps_each_kind_and_every_property_page() {
 
     let owner = Owner::open("sqlite::memory:").await.unwrap();
     let library = Library::local(owner.clone(), "definition-pages");
-    assert!(definitions(&library).await.unwrap().is_empty());
+    assert!(
+        definitions_with_version(&library)
+            .await
+            .unwrap()
+            .definitions
+            .is_empty()
+    );
     let mut set = SchemaSet::new("schema:fixture");
     set.item_type("fixture:item").relation(
         "fixture:link",
@@ -786,7 +796,10 @@ async fn declaration_scan_keeps_each_kind_and_every_property_page() {
         .apply("schema:fixture".into(), None, set.mutations().unwrap())
         .await
         .unwrap();
-    let current = definitions(&library).await.unwrap();
+    let current = definitions_with_version(&library)
+        .await
+        .unwrap()
+        .definitions;
     assert_eq!(current.len(), 131);
     let installed =
         installed_items(&current, set.mutations().unwrap(), "unexpected schema").unwrap();
@@ -798,6 +811,49 @@ async fn declaration_scan_keeps_each_kind_and_every_property_page() {
     existing.push(existing[0].clone());
     let err = installed_items(&duplicate, set.mutations().unwrap(), "duplicate").unwrap_err();
     assert_eq!(err.code, weft_core::ErrorCode::FailedPrecondition);
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn similarity_prefix_requires_a_matching_journal_snapshot() {
+    use weft_core::service::Owner;
+
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let library = Library::local(owner.clone(), "similarity-prefix");
+    let writer = Library::local(owner.clone(), "similarity-prefix");
+    for set in similarity_sets() {
+        let command = set.command(writer.space()).unwrap();
+        let prefix = definitions_with_version(&library).await.unwrap();
+        assert!(!similarity_ready(&library, &prefix, true).await.unwrap());
+        writer.client.item_apply(command).await.unwrap();
+        if !prefix.definitions.is_empty() {
+            let err = similarity_ready(&library, &prefix, true).await.unwrap_err();
+            assert_eq!(err.code, weft_core::ErrorCode::Aborted);
+        }
+    }
+    assert!(similarity_schema_installed(&library).await.unwrap());
+    drop(writer);
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn similarity_prefix_rejects_reversed_journal() {
+    use weft_core::service::Owner;
+
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let library = Library::local(owner.clone(), "reversed-prefix");
+    for set in [media_similarity_v2(), media_similarity()] {
+        let command = set.command(library.space()).unwrap();
+        library.client.item_apply(command).await.unwrap();
+    }
+    let before = library.state().await.unwrap();
+    let err = ensure_similarity_schema(&library).await.unwrap_err();
+    assert_eq!(err.code, weft_core::ErrorCode::FailedPrecondition);
+    assert_eq!(library.state().await.unwrap(), before);
     drop(library);
     owner.close().await.unwrap();
 }
