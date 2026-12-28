@@ -162,19 +162,11 @@ impl TaggedBinding {
         let valid = if binding.changes_tags() {
             binding.changed_tag_summary(summary)
         } else {
-            // A title edit is covered only on the retained Artifact. The
-            // caller excludes title filters and revisits all Work siblings.
-            let titles_match = if summary.title_item_ids.is_empty() {
-                tag_count == 1 && summary.title_types.is_empty()
-            } else {
-                summary.title_item_ids.len() == 1
-                    && summary.title_item_ids.contains(&binding.artifact)
-                    && summary.title_types.len() == 2
-                    && summary.title_types.contains(CATALOG_TYPE)
-                    && summary.title_types.contains(ARTIFACT_TYPE)
-            };
             !summary.untyped_titles
-                && titles_match
+                && ((tag_count == 1
+                    && summary.title_item_ids.is_empty()
+                    && summary.title_types.is_empty())
+                    || binding.only_artifact_renamed(summary))
                 && summary.properties.iter().all(|key| {
                     matches!(
                         key.as_str(),
@@ -187,6 +179,16 @@ impl TaggedBinding {
                 })
         };
         valid.then_some(binding)
+    }
+
+    // Without new Tags, a rename must identify the retained Artifact
+    // exactly. The caller excludes title filters and revisits all siblings.
+    fn only_artifact_renamed(&self, summary: &ItemChangeSummary) -> bool {
+        summary.title_item_ids.len() == 1
+            && summary.title_item_ids.contains(&self.artifact)
+            && summary.title_types.len() == 2
+            && summary.title_types.contains(CATALOG_TYPE)
+            && summary.title_types.contains(ARTIFACT_TYPE)
     }
 
     fn changes_tags(&self) -> bool {
@@ -231,31 +233,31 @@ impl TaggedBinding {
                 && !summary.lifecycle_membership
                 && summary.membership_item_ids.is_empty()
                 && summary.membership_types.is_empty()
-                && summary.title_item_ids.is_empty()
-                && summary.title_types.is_empty()
+                && ((summary.title_item_ids.is_empty() && summary.title_types.is_empty())
+                    || self.only_artifact_renamed(summary))
                 && summary.properties.len() == required.len() + usize::from(provider_changed)
                 && required.iter().all(|key| summary.properties.contains(*key));
         }
         let created = &summary.created_item_ids;
         let titles = &summary.title_item_ids;
-        // A mixed resync may rename the one retained Work. All of its
-        // siblings are revisited, including their non-video subtrees.
-        let valid_titles = if self.tags.len() != created.len() {
+        // A reused link adds no title of its own. All its assertions
+        // and the Tag role still need verification at the final pin.
+        let valid_titles = if titles == created {
+            exactly(&summary.title_types, &[CATALOG_TYPE, TAG_TYPE])
+                && self
+                    .tags
+                    .values()
+                    .all(|change| *change != TagChange::Updated)
+        } else {
+            let (renamed, role) = if self.tags.len() == created.len() {
+                (&self.artifact, ARTIFACT_TYPE)
+            } else {
+                (&self.work, WORK_TYPE)
+            };
             titles.len() == created.len() + 1
                 && created.is_subset(titles)
-                && titles.contains(&self.work)
-                && exactly(&summary.title_types, &[CATALOG_TYPE, TAG_TYPE, WORK_TYPE])
-        } else {
-            (titles == created && exactly(&summary.title_types, &[CATALOG_TYPE, TAG_TYPE]))
-                // Every new Tag is verified separately. The only extra title
-                // allowed here belongs to the same retained Artifact.
-                || (titles.len() == created.len() + 1
-                    && created.is_subset(titles)
-                    && titles.contains(&self.artifact)
-                    && exactly(
-                        &summary.title_types,
-                        &[CATALOG_TYPE, TAG_TYPE, ARTIFACT_TYPE],
-                    ))
+                && titles.contains(renamed)
+                && exactly(&summary.title_types, &[CATALOG_TYPE, TAG_TYPE, role])
         };
         valid_titles
             && summary.lifecycle_membership

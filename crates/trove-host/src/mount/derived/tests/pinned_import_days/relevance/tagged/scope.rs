@@ -1,5 +1,6 @@
 use super::*;
 
+mod browser;
 mod existing;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -120,10 +121,10 @@ async fn check_refresh(
     let mount = &f.config.mount_id;
     let mut window = observation::ChangeWindow::new(previous, &snapshot.input);
     let (refresh, reason) = f.namespace.refresh_plan(&mut window, None).await.unwrap();
-    assert!(
-        matches!(refresh, DerivedRefresh::Partial { .. }),
-        "{reason}"
-    );
+    if matches!(refresh, DerivedRefresh::Full(_)) {
+        panic!("unexpected Full({reason})");
+    }
+    assert_eq!(reason, "root_append");
     assert_dirty_days(&refresh, days, other);
     let count = f.namespace.materialization_count();
     let pinned = partial_plan(snapshot, previous, days, other, true).await;

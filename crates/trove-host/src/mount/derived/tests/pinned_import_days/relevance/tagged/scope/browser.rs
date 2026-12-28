@@ -1,0 +1,216 @@
+use super::*;
+use trove_core::library::catalog::{EXTERNAL_ID_PROPERTY, projection::PUBLICATION_PROVIDER};
+use weft_storage::items::AddedItemRelation;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn updated_tag_and_artifact_rename_refresh_both_days() {
+    Box::pin(check_batch(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_tag_and_reused_link_without_rename_refresh_both_days() {
+    Box::pin(check_batch(true)).await;
+}
+
+async fn check_batch(create: bool) {
+    let floor = now_ns();
+    let f = album_fixture().await;
+    let first = f.stage_file("first.jpg", JULY_02).await;
+    let second = f.stage_file("second.jpg", JULY_02 + DAY_MS).await;
+    project_page(&f, &first, JULY_02, "first.jpg", 1, "Album").await;
+    project_page(&f, &second, JULY_02 + DAY_MS, "second.jpg", 2, "Album").await;
+    let (work, artifact, binding) = f.representation(&first.0).await;
+    let mut changes = if create {
+        let mut changes = created::create_tag_and_resync(&work, &artifact, &binding);
+        changes.retain(|m| !matches!(m, ItemMutation::SetTitle { .. }));
+        changes.push(updated::other_assertion(&work, &f.tag, 0));
+        changes
+    } else {
+        let mut changes = updated::retag(&work, &artifact, &binding, &f.tag);
+        changes.push(ItemMutation::SetTitle {
+            item: ItemRef::Id(artifact.clone()),
+            title: "Revised attachment".into(),
+        });
+        changes
+    };
+
+    // Reproduce the provenance edits without moving the indexed import day.
+    let item = f.library.get(artifact.clone()).await.unwrap();
+    let mut dates = item.properties[DATE_FACTS].clone();
+    for name in ["binding_imported", "published"] {
+        dates[name] = dates["first_import"].clone();
+        dates[name]["field"] = name.into();
+    }
+    f.library
+        .apply(
+            id(),
+            None,
+            vec![
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(artifact.clone()),
+                    key: DATE_FACTS.into(),
+                    value: Some(dates.clone()),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(work.clone()),
+                    key: PRESENTATION_FACTS.into(),
+                    value: Some(serde_json::json!({"mime_observations": []})),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    for name in [
+        "binding_imported",
+        "first_import",
+        "latest_import",
+        "published",
+    ] {
+        dates[name]["source_record"]["field"] = "/publication/import_ns".into();
+    }
+    dates["binding_imported"]["source_record"]["source_key"] = "updated".into();
+    for change in &mut changes {
+        if let ItemMutation::SetProperty {
+            key,
+            value: Some(facts),
+            ..
+        } = change
+        {
+            match key.as_str() {
+                DATE_FACTS => *facts = dates.clone(),
+                PRESENTATION_FACTS => {
+                    facts["artifact_ref"] = "attachment".into();
+                    facts["work_ref"] = "album".into();
+                    if !create {
+                        facts["original_name"] = "revised.jpg".into();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let catalog = &f.catalog;
+    let mount = &f.config.mount_id;
+    let baseline = generation::install_generation(
+        catalog,
+        f.mount.prepare_derived(f.request.clone()).await.unwrap(),
+        Some(f.root.stamp()),
+    )
+    .await;
+    let before = all_files(catalog, mount, baseline.occurrence_id).await;
+    let previous = current(catalog, mount).await;
+    let result = f.library.apply(id(), None, changes).await.unwrap();
+    let snapshot = f.pin().await;
+    let summary = resync_summary(&f, &previous, &snapshot.input).await;
+    let touched_tag = if create {
+        &result.created_items["fresh"]
+    } else {
+        &f.tag
+    };
+    let link = |tag: &String| AddedItemRelation {
+        relation: WORK_TAG_RELATION.into(),
+        parent: work.clone(),
+        child: tag.clone(),
+    };
+    let mut expected = ItemChangeSummary {
+        existing_edges_changed: true,
+        touched_item_ids: [work.clone(), artifact.clone(), touched_tag.clone()].into(),
+        touched_types: [WORK_TYPE, CATALOG_TYPE, ARTIFACT_TYPE, TAG_TYPE]
+            .map(String::from)
+            .into(),
+        properties: [
+            CONFIRMED_PROPERTY,
+            DATE_FACTS,
+            PRESENTATION_FACTS,
+            PUBLICATION_PROVIDER,
+            SOURCE_PROPERTY,
+            SOURCE_KEY,
+        ]
+        .map(String::from)
+        .into(),
+        relations: [ARTIFACT_FILE_RELATION, WORK_TAG_RELATION]
+            .map(String::from)
+            .into(),
+        edge_endpoint_ids: [work.clone(), artifact.clone(), first.0, f.tag.clone()].into(),
+        added_edges: [link(&f.tag)].into(),
+        ..Default::default()
+    };
+    if create {
+        expected.lifecycle_membership = true;
+        expected.created_item_ids.insert(touched_tag.clone());
+        expected.membership_item_ids = expected.created_item_ids.clone();
+        expected.membership_types = [CATALOG_TYPE, TAG_TYPE].map(String::from).into();
+        expected.title_item_ids = expected.created_item_ids.clone();
+        expected.title_types = expected.membership_types.clone();
+        expected
+            .properties
+            .extend([EXTERNAL_ID_PROPERTY, SOURCE_PROVIDER].map(String::from));
+        expected.edge_endpoint_ids.insert(touched_tag.clone());
+        expected.added_edges.insert(link(touched_tag));
+    } else {
+        expected.title_item_ids.insert(artifact);
+        expected.title_types = [CATALOG_TYPE, ARTIFACT_TYPE].map(String::from).into();
+    }
+    let paths = &mut expected.property_paths;
+    paths.extend(expected.properties.iter().map(|key| vec![key.clone()]));
+    for name in [
+        "binding_imported",
+        "first_import",
+        "latest_import",
+        "published",
+    ] {
+        let path = [DATE_FACTS, name, "source_record", "field"].map(String::from);
+        paths.extend((2..=4).map(|depth| path[..depth].to_vec()));
+    }
+    paths.insert(
+        [
+            DATE_FACTS,
+            "binding_imported",
+            "source_record",
+            "source_key",
+        ]
+        .map(String::from)
+        .into(),
+    );
+    for key in ["collection", "artifact_ref", "work_ref"] {
+        paths.insert([PRESENTATION_FACTS, key].map(String::from).into());
+    }
+    if !create {
+        paths.insert(
+            [PRESENTATION_FACTS, "original_name"]
+                .map(String::from)
+                .into(),
+        );
+    }
+    assert_eq!(*summary, expected);
+
+    // An incomplete title witness cannot establish the retained scope.
+    let mut missing_type = (*summary).clone();
+    assert!(missing_type.title_types.remove(CATALOG_TYPE));
+    let mut missing_id = *summary;
+    missing_id.title_item_ids.clear();
+    for mismatch in [missing_type, missing_id] {
+        assert!(
+            f.namespace
+                .summary_requires_full_for_test(
+                    decode_plan(&previous.plan).unwrap(),
+                    snapshot.input.clone(),
+                    mismatch
+                )
+                .await
+        );
+    }
+    check_refresh(
+        &f,
+        &baseline,
+        &previous,
+        &snapshot,
+        &before,
+        floor,
+        (&[2, 3], &[2, 3]),
+    )
+    .await;
+    drop(snapshot);
+    f.close().await;
+}

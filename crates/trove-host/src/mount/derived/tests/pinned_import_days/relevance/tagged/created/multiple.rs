@@ -20,17 +20,17 @@ pub(super) fn second_tag(work: &str) -> [ItemMutation; 2] {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_new_tags_reject_ambiguous_or_mixed_edges_and_titles() {
+async fn two_tags_reject_ambiguous_roles_edges_and_titles() {
     enum Edit {
         DifferentParent,
         Parallel,
-        ExistingTag,
+        ExistingAuthorTag,
         WorkAndArtifactTitles,
     }
     for edit in [
         Edit::DifferentParent,
         Edit::Parallel,
-        Edit::ExistingTag,
+        Edit::ExistingAuthorTag,
         Edit::WorkAndArtifactTitles,
     ] {
         let f = DateFixture::new().await;
@@ -40,7 +40,7 @@ async fn two_new_tags_reject_ambiguous_or_mixed_edges_and_titles() {
             changes.retain(|m| !matches!(m, ItemMutation::SetTitle { .. }));
         }
         let [tag, mut link] = second_tag(&work);
-        if !matches!(edit, Edit::ExistingTag) {
+        if !matches!(edit, Edit::ExistingAuthorTag) {
             changes.push(tag);
         }
         if matches!(edit, Edit::Parallel) {
@@ -57,7 +57,28 @@ async fn two_new_tags_reject_ambiguous_or_mixed_edges_and_titles() {
         };
         match edit {
             Edit::DifferentParent => *parent = ItemRef::Id(artifact),
-            Edit::ExistingTag => *child = ItemRef::Id(f.tag.clone()),
+            Edit::ExistingAuthorTag => {
+                // The summary only adds a link to this Tag. Its other role
+                // must be detected at the pin, outside the change window.
+                f.library
+                    .apply(
+                        id(),
+                        None,
+                        vec![ItemMutation::AddType {
+                            item: ItemRef::Id(f.tag.clone()),
+                            type_id: AUTHOR_TYPE.into(),
+                        }],
+                    )
+                    .await
+                    .unwrap();
+                generation::install_generation(
+                    &f.catalog,
+                    f.mount.prepare_derived(f.request.clone()).await.unwrap(),
+                    Some(f.root.stamp()),
+                )
+                .await;
+                *child = ItemRef::Id(f.tag.clone());
+            }
             Edit::Parallel => *temp_id = "parallel".into(),
             Edit::WorkAndArtifactTitles => changes.push(ItemMutation::SetTitle {
                 item: ItemRef::Id(work),
