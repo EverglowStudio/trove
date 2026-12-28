@@ -18,23 +18,23 @@ async fn direct_permit(caller: &CancellationToken) -> (Arc<Owner>, Arc<RouteRunt
     let routes = weft_route::attach_routes(&owner, None, Default::default())
         .await
         .unwrap();
-    let permit = routes
-        .acquire(
-            AcquireRoute {
-                plugin_id: "trove.browser".into(),
-                request_id: uuid::Uuid::now_v7().to_string(),
-                attempt: 1,
-                selection: RouteSelection::Direct,
-            },
-            caller.clone(),
-        )
-        .await
-        .unwrap();
+    let permit = acquire_capture_route(
+        &routes,
+        AcquireRoute {
+            plugin_id: "trove.browser".into(),
+            request_id: uuid::Uuid::now_v7().to_string(),
+            attempt: 1,
+            selection: RouteSelection::Direct,
+        },
+        caller,
+    )
+    .await
+    .unwrap();
     (owner, routes, permit)
 }
 
 #[tokio::test]
-async fn shutdown_wins_when_linked_route_and_owner_stop_are_both_ready() {
+async fn shutdown_wins_when_route_and_owner_stop_are_both_ready() {
     // Cover both the first poll and a previously suspended execution. The
     // arbitration future is deliberately not spawned, so it cannot run until
     // BOTH the owner token and the actual permit token are ready.
@@ -68,10 +68,10 @@ async fn shutdown_wins_when_linked_route_and_owner_stop_are_both_ready() {
         if poll_before_shutdown {
             assert!(futures::poll!(selected.as_mut()).is_pending());
         }
-        // This is the fixed Management -> Ingest -> Route causal order. Route
-        // performs the real caller-to-permit propagation before the next poll.
+        // Shutdown and a real route disable can both be ready at the next poll.
         control.shutdown.cancel();
         writer_stop.cancel();
+        routes.set_enabled("direct".into(), false).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), revoked.cancelled())
             .await
             .unwrap();
@@ -119,12 +119,16 @@ async fn independent_route_disable_stays_an_error_after_later_shutdown() {
     let (_tx, mut rx) = watch::channel(Some(revoked.clone()));
     let mut selected = Box::pin(stopping(&control, &mut rx));
     assert!(futures::poll!(selected.as_mut()).is_pending());
+    // The route is independently disabled after pause admission. Even
+    // if ingest stops before the next poll, the revocation must survive.
+    control.pause.cancel();
     routes.set_enabled("direct".into(), false).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), revoked.cancelled())
         .await
         .unwrap();
     assert!(!writer_stop.is_cancelled());
     assert!(!control.shutdown.is_cancelled());
+    writer_stop.cancel();
     let reason = tokio::time::timeout(Duration::from_secs(5), selected)
         .await
         .unwrap();

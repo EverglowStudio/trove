@@ -256,25 +256,17 @@ impl Preparation {
         if !valid_attempt || invocation.request_id != self.binding.request.key.request_id()? {
             return Err(Error::Conflict);
         }
-        let permit = self
-            .routes
-            .acquire(
-                AcquireRoute {
-                    plugin_id: self.binding.request.plugin_id.clone(),
-                    request_id: invocation.request_id,
-                    attempt: invocation.attempt,
-                    selection: self.input.selection.clone(),
-                },
-                stopped.clone(),
-            )
-            .await
-            .map_err(|error| {
-                if matches!(error, RouteError::Cancelled) && stopped.is_cancelled() {
-                    Error::Ingest(weft_ingest::Error::Cancelled)
-                } else {
-                    error.into()
-                }
-            })?;
+        let permit = acquire_capture_route(
+            &self.routes,
+            AcquireRoute {
+                plugin_id: self.binding.request.plugin_id.clone(),
+                request_id: invocation.request_id,
+                attempt: invocation.attempt,
+                selection: self.input.selection.clone(),
+            },
+            stopped,
+        )
+        .await?;
         let lease = permit.lease().clone();
         let cancellation = permit.cancellation();
         // Store BEFORE Source/account/clock/encoding checks: even a post-acquire
@@ -656,6 +648,20 @@ fn restore_cause(error: Error, cause: &Error) -> Error {
     }
 }
 
+async fn acquire_capture_route(
+    routes: &RouteRuntime,
+    request: AcquireRoute,
+    stopped: &CancellationToken,
+) -> Result<RoutePermit> {
+    // Dropping a pending acquisition cancels its request. Once granted, keep
+    // the permit until the original attempt joins. Linking it to writer stop
+    // would turn a handoff pause into an independent route withdrawal.
+    tokio::select! { biased;
+        _ = stopped.cancelled() => Err(Error::Ingest(weft_ingest::Error::Cancelled)),
+        permit = routes.acquire(request, CancellationToken::new()) => Ok(permit?),
+    }
+}
+
 async fn revocation(receiver: &mut watch::Receiver<Option<CancellationToken>>) {
     loop {
         let token = receiver.borrow().clone();
@@ -694,7 +700,6 @@ async fn stopping(
         _ = control.cancel.cancelled() => Stop::Cancel,
         _ = control.shutdown.cancelled() => Stop::Shutdown,
         _ = revocation(receiver) => {
-            // Ingest close cancels writer_stop, which also cancels the permit.
             // Recheck after polling revocation: shutdown can arrive between
             // the two polls. Select the original close/join path before issuing
             // any withdrawal; do not relabel an already selected revocation.
