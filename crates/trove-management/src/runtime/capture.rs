@@ -87,6 +87,22 @@ impl Input {
         Some(candidate)
     }
 
+    // A route wait can consume the remaining lifetime. A stripped selector
+    // requires the exact account bound to this attempt and rechecked after acquire.
+    fn after_route(
+        &self,
+        replay: Option<&store::CaptureReplaySpec>,
+        bound: Option<&AccountRevision>,
+        now_ms: u64,
+    ) -> Result<Option<Capture>> {
+        if store::jobs::capture_has_non_allowlisted_headers(&self.capture)
+            && (bound.is_none() || bound != self.replay_account.as_ref())
+        {
+            return Ok(None);
+        }
+        queued_capture(&self.capture, replay, now_ms)
+    }
+
     pub(super) fn take(request: &mut Start) -> Result<Option<Self>> {
         let Some(input) = std::mem::take(&mut request.captured_file).into_option() else {
             return Ok(None);
@@ -338,13 +354,11 @@ impl Preparation {
             current(attempt, stopped)?;
         }
         let now_ms = now()?;
-        // The route can itself queue. Once the invocation is bound, only
-        // secret-free input can be reissued without changing its authority.
-        let fresh = if store::jobs::capture_has_non_allowlisted_headers(capture) {
-            None
-        } else {
-            queued_capture(capture, replay, now_ms)?
-        };
+        let fresh = self.input.after_route(
+            replay,
+            fallback.as_ref().map(|account| &account.revision),
+            now_ms,
+        )?;
         let bytes = encode_capture_context(
             fresh.as_ref().unwrap_or(capture),
             &lease,

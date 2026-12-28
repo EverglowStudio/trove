@@ -176,6 +176,52 @@ fn delayed_dispatch_uses_only_the_committed_public_selector() {
 }
 
 #[test]
+fn media_only_headers_expiring_in_route_queue_require_the_same_bound_account() {
+    let mut cap = capture("site-variants");
+    cap.media[0]
+        .headers
+        .values
+        .push(trove_browser_contract::CapturedHeader {
+            name: "cookie".into(),
+            value: "synthetic=1".into(),
+        });
+    assert!(can_attach_node_account(&cap));
+    let mut admitted = input(&cap);
+    let spec =
+        store::CaptureReplaySpec::from_capture(&cap, &admitted.media_id, &admitted.selection, true)
+            .unwrap();
+    let revision = |credential_revision| AccountRevision {
+        account_id: "origin-account".into(),
+        account_revision: 1,
+        credential_revision,
+    };
+    admitted.replay_account = Some(revision(1));
+    let before = cap.captured_at_ms + 140_000;
+    assert!(queued_capture(&cap, Some(&spec), before).unwrap().is_none());
+    let after = before + 161_000;
+    assert!(matches!(
+        cap.validate(after),
+        Err(trove_browser_contract::Error::Expired)
+    ));
+    for other in [None, Some(revision(2))] {
+        assert!(
+            admitted
+                .after_route(Some(&spec), other.as_ref(), after)
+                .unwrap()
+                .is_none()
+        );
+    }
+    let issued = admitted
+        .after_route(Some(&spec), Some(&revision(1)), after)
+        .unwrap()
+        .unwrap();
+    issued.validate(after).unwrap();
+    assert!(issued.media[0].headers.values.is_empty());
+    assert_ne!(issued.capture_id, cap.capture_id);
+    assert_eq!(issued.media[0].source_key, cap.media[0].source_key);
+}
+
+#[test]
 fn validated_providers_keep_one_media_and_the_selected_route() {
     for provider in ["browser", "site-variants", "gamma", "Adapter_01.future"] {
         let capture = capture(provider);
