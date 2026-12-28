@@ -125,8 +125,12 @@ impl Management {
         binding: Option<Binding>,
         dispatched: Option<DispatchedJob>,
     ) -> Result<Execution> {
-        self.start_file_with_capture(request, None, None, processor, binding, dispatched, None)
-            .await
+        // Keep capture admission state off callers' stacks, including the
+        // nested workspace and operation scopes of ResumeJob.
+        Box::pin(
+            self.start_file_with_capture(request, None, None, processor, binding, dispatched, None),
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
