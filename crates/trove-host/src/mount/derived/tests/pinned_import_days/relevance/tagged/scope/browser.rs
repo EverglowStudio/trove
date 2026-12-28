@@ -4,15 +4,26 @@ use weft_storage::items::AddedItemRelation;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn updated_tag_and_artifact_rename_refresh_both_days() {
-    Box::pin(check_batch(false)).await;
+    Box::pin(check_batch(Batch::Rename)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_tag_and_reused_link_without_rename_refresh_both_days() {
-    Box::pin(check_batch(true)).await;
+    Box::pin(check_batch(Batch::Create)).await;
 }
 
-async fn check_batch(create: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_reused_links_without_a_rename_refresh_both_days() {
+    Box::pin(check_batch(Batch::Links)).await;
+}
+
+enum Batch {
+    Rename,
+    Create,
+    Links,
+}
+
+async fn check_batch(batch: Batch) {
     let floor = now_ns();
     let f = album_fixture().await;
     let first = f.stage_file("first.jpg", JULY_02).await;
@@ -20,7 +31,30 @@ async fn check_batch(create: bool) {
     project_page(&f, &first, JULY_02, "first.jpg", 1, "Album").await;
     project_page(&f, &second, JULY_02 + DAY_MS, "second.jpg", 2, "Album").await;
     let (work, artifact, binding) = f.representation(&first.0).await;
-    let mut changes = if create {
+    let other = if matches!(batch, Batch::Links) {
+        let tag = f
+            .library
+            .catalog()
+            .create(
+                id(),
+                Record {
+                    type_id: TAG_TYPE.into(),
+                    title: "Second label".into(),
+                    external_id: None,
+                    properties: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        Some(tag.created_items["record"].clone())
+    } else {
+        None
+    };
+    let mut changes = if let Some(tag) = &other {
+        let mut changes = resync(&work, &artifact, &binding, &f.tag);
+        changes.push(updated::other_assertion(&work, tag, 0));
+        changes
+    } else if matches!(batch, Batch::Create) {
         let mut changes = created::create_tag_and_resync(&work, &artifact, &binding);
         changes.retain(|m| !matches!(m, ItemMutation::SetTitle { .. }));
         changes.push(updated::other_assertion(&work, &f.tag, 0));
@@ -81,7 +115,7 @@ async fn check_batch(create: bool) {
                 PRESENTATION_FACTS => {
                     facts["artifact_ref"] = "attachment".into();
                     facts["work_ref"] = "album".into();
-                    if !create {
+                    if matches!(batch, Batch::Rename) {
                         facts["original_name"] = "revised.jpg".into();
                     }
                 }
@@ -103,11 +137,6 @@ async fn check_batch(create: bool) {
     let result = f.library.apply(id(), None, changes).await.unwrap();
     let snapshot = f.pin().await;
     let summary = resync_summary(&f, &previous, &snapshot.input).await;
-    let touched_tag = if create {
-        &result.created_items["fresh"]
-    } else {
-        &f.tag
-    };
     let link = |tag: &String| AddedItemRelation {
         relation: WORK_TAG_RELATION.into(),
         parent: work.clone(),
@@ -115,15 +144,14 @@ async fn check_batch(create: bool) {
     };
     let mut expected = ItemChangeSummary {
         existing_edges_changed: true,
-        touched_item_ids: [work.clone(), artifact.clone(), touched_tag.clone()].into(),
-        touched_types: [WORK_TYPE, CATALOG_TYPE, ARTIFACT_TYPE, TAG_TYPE]
+        touched_item_ids: [work.clone(), artifact.clone()].into(),
+        touched_types: [WORK_TYPE, CATALOG_TYPE, ARTIFACT_TYPE]
             .map(String::from)
             .into(),
         properties: [
             CONFIRMED_PROPERTY,
             DATE_FACTS,
             PRESENTATION_FACTS,
-            PUBLICATION_PROVIDER,
             SOURCE_PROPERTY,
             SOURCE_KEY,
         ]
@@ -136,21 +164,34 @@ async fn check_batch(create: bool) {
         added_edges: [link(&f.tag)].into(),
         ..Default::default()
     };
-    if create {
-        expected.lifecycle_membership = true;
-        expected.created_item_ids.insert(touched_tag.clone());
-        expected.membership_item_ids = expected.created_item_ids.clone();
-        expected.membership_types = [CATALOG_TYPE, TAG_TYPE].map(String::from).into();
-        expected.title_item_ids = expected.created_item_ids.clone();
-        expected.title_types = expected.membership_types.clone();
-        expected
-            .properties
-            .extend([EXTERNAL_ID_PROPERTY, SOURCE_PROVIDER].map(String::from));
-        expected.edge_endpoint_ids.insert(touched_tag.clone());
-        expected.added_edges.insert(link(touched_tag));
+    if let Some(tag) = &other {
+        expected.edge_endpoint_ids.insert(tag.clone());
+        expected.added_edges.insert(link(tag));
     } else {
-        expected.title_item_ids.insert(artifact);
-        expected.title_types = [CATALOG_TYPE, ARTIFACT_TYPE].map(String::from).into();
+        let touched_tag = if matches!(batch, Batch::Create) {
+            &result.created_items["fresh"]
+        } else {
+            &f.tag
+        };
+        expected.touched_item_ids.insert(touched_tag.clone());
+        expected.touched_types.insert(TAG_TYPE.into());
+        expected.properties.insert(PUBLICATION_PROVIDER.into());
+        if matches!(batch, Batch::Create) {
+            expected.lifecycle_membership = true;
+            expected.created_item_ids.insert(touched_tag.clone());
+            expected.membership_item_ids = expected.created_item_ids.clone();
+            expected.membership_types = [CATALOG_TYPE, TAG_TYPE].map(String::from).into();
+            expected.title_item_ids = expected.created_item_ids.clone();
+            expected.title_types = expected.membership_types.clone();
+            expected
+                .properties
+                .extend([EXTERNAL_ID_PROPERTY, SOURCE_PROVIDER].map(String::from));
+            expected.edge_endpoint_ids.insert(touched_tag.clone());
+            expected.added_edges.insert(link(touched_tag));
+        } else {
+            expected.title_item_ids.insert(artifact.clone());
+            expected.title_types = [CATALOG_TYPE, ARTIFACT_TYPE].map(String::from).into();
+        }
     }
     let paths = &mut expected.property_paths;
     paths.extend(expected.properties.iter().map(|key| vec![key.clone()]));
@@ -176,7 +217,7 @@ async fn check_batch(create: bool) {
     for key in ["collection", "artifact_ref", "work_ref"] {
         paths.insert([PRESENTATION_FACTS, key].map(String::from).into());
     }
-    if !create {
+    if matches!(batch, Batch::Rename) {
         paths.insert(
             [PRESENTATION_FACTS, "original_name"]
                 .map(String::from)
@@ -187,10 +228,19 @@ async fn check_batch(create: bool) {
 
     // An incomplete title witness cannot establish the retained scope.
     let mut missing_type = (*summary).clone();
-    assert!(missing_type.title_types.remove(CATALOG_TYPE));
-    let mut missing_id = *summary;
-    missing_id.title_item_ids.clear();
-    for mismatch in [missing_type, missing_id] {
+    let mut missing_id = (*summary).clone();
+    let mut untyped = *summary;
+    untyped.untyped_titles = true;
+    if matches!(batch, Batch::Links) {
+        missing_type.title_item_ids.insert(artifact.clone());
+        missing_id
+            .title_types
+            .extend([ARTIFACT_TYPE, CATALOG_TYPE].map(String::from));
+    } else {
+        assert!(missing_type.title_types.remove(CATALOG_TYPE));
+        missing_id.title_item_ids.clear();
+    }
+    for mismatch in [missing_type, missing_id, untyped] {
         assert!(
             f.namespace
                 .summary_requires_full_for_test(

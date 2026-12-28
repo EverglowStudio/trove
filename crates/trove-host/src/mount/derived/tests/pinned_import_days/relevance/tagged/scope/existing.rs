@@ -25,7 +25,7 @@ async fn existing_tags_reject_hidden_parallel_edges_mixed_updates_and_work_title
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_link_only_tags_without_a_rename_stay_full() {
+async fn two_link_only_tags_without_a_rename_check_prior_assertions() {
     Box::pin(check_existing(Edit::NoTitle)).await;
 }
 
@@ -92,7 +92,7 @@ async fn check_existing(edit: Edit) {
     .await;
     if matches!(
         edit,
-        Edit::Hidden | Edit::FullPage | Edit::Mixed | Edit::WorkTitle | Edit::NoTitle
+        Edit::Hidden | Edit::FullPage | Edit::Mixed | Edit::WorkTitle
     ) {
         assert_full(&f, changes).await;
         f.close().await;
@@ -105,26 +105,34 @@ async fn check_existing(edit: Edit) {
     assert_eq!(result.created_edges.len(), tags.len());
     let snapshot = f.pin().await;
     let summary = resync_summary(&f, &previous, &snapshot.input).await;
-    let updated = matches!(edit, Edit::Updated);
-    assert_shape(&summary, &work, &artifact, &first.0, &tags, updated);
-    if !updated {
+    assert_shape(&summary, &work, &artifact, &first.0, &tags, &edit);
+    let mismatches = if matches!(edit, Edit::NoTitle) {
+        let mut incomplete = (*summary).clone();
+        assert!(incomplete.properties.remove(SOURCE_KEY));
+        let mut unknown = *summary;
+        unknown.removed_membership_types_unknown = true;
+        vec![incomplete, unknown]
+    } else if !matches!(edit, Edit::Updated) {
         let mut missing_type = (*summary).clone();
         assert!(missing_type.title_types.remove(ARTIFACT_TYPE));
         let mut missing_id = (*summary).clone();
         missing_id.title_item_ids.clear();
         let mut untyped = *summary;
         untyped.untyped_titles = true;
-        for mismatch in [missing_type, missing_id, untyped] {
-            assert!(
-                f.namespace
-                    .summary_requires_full_for_test(
-                        decode_plan(&previous.plan).unwrap(),
-                        snapshot.input.clone(),
-                        mismatch
-                    )
-                    .await
-            );
-        }
+        vec![missing_type, missing_id, untyped]
+    } else {
+        Vec::new()
+    };
+    for mismatch in mismatches {
+        assert!(
+            f.namespace
+                .summary_requires_full_for_test(
+                    decode_plan(&previous.plan).unwrap(),
+                    snapshot.input.clone(),
+                    mismatch
+                )
+                .await
+        );
     }
     check_refresh(
         &f,
@@ -146,8 +154,9 @@ fn assert_shape(
     artifact: &str,
     file: &str,
     tags: &[String],
-    updated: bool,
+    edit: &Edit,
 ) {
+    let updated = matches!(edit, Edit::Updated);
     let mut expected = ItemChangeSummary {
         existing_edges_changed: true,
         touched_item_ids: [work, artifact].map(String::from).into(),
@@ -183,7 +192,7 @@ fn assert_shape(
         expected.touched_item_ids.extend(tags.iter().cloned());
         expected.touched_types.insert(TAG_TYPE.into());
         expected.properties.insert(PUBLICATION_PROVIDER.into());
-    } else {
+    } else if !matches!(edit, Edit::NoTitle) {
         expected.title_item_ids.insert(artifact.into());
         expected
             .title_types

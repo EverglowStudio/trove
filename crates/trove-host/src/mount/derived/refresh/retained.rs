@@ -162,23 +162,49 @@ impl TaggedBinding {
         let valid = if binding.changes_tags() {
             binding.changed_tag_summary(summary)
         } else {
-            !summary.untyped_titles
-                && ((tag_count == 1
-                    && summary.title_item_ids.is_empty()
-                    && summary.title_types.is_empty())
-                    || binding.only_artifact_renamed(summary))
-                && summary.properties.iter().all(|key| {
-                    matches!(
-                        key.as_str(),
-                        CONFIRMED_PROPERTY
-                            | DATE_FACTS
-                            | PRESENTATION_FACTS
-                            | SOURCE_PROPERTY
-                            | SOURCE_KEY
-                    )
-                })
+            binding.link_only_summary(summary)
         };
         valid.then_some(binding)
+    }
+
+    fn link_only_summary(&self, summary: &ItemChangeSummary) -> bool {
+        let allowed = [
+            CONFIRMED_PROPERTY,
+            DATE_FACTS,
+            PRESENTATION_FACTS,
+            SOURCE_PROPERTY,
+            SOURCE_KEY,
+        ];
+        if summary.untyped_titles
+            || !summary
+                .properties
+                .iter()
+                .all(|key| allowed.contains(&key.as_str()))
+        {
+            return false;
+        }
+        // A complete summary records every rename's ID and unions title
+        // evidence across commits. Never infer no rename from one empty set.
+        if !summary.title_item_ids.is_empty() || !summary.title_types.is_empty() {
+            return self.only_artifact_renamed(summary);
+        }
+        if self.tags.len() == 1 {
+            return true;
+        }
+        // Two link-only assertions can accompany a metadata refresh of the
+        // same Work and Artifact. Both Tags and all bindings are verified at
+        // the pin before refreshing the Work's full set of retained days.
+        self.tags.len() == 2
+            && summary.properties.len() == allowed.len()
+            && summary.touched_types.len() == 3
+            && [CATALOG_TYPE, WORK_TYPE, ARTIFACT_TYPE]
+                .iter()
+                .all(|ty| summary.touched_types.contains(*ty))
+            && summary.membership_types.is_empty()
+            && !summary.untyped_membership
+            && !summary.removed_membership_types_unknown
+            && summary.removed_membership_types.is_empty()
+            && summary.file_item_ids.is_empty()
     }
 
     // Without new Tags, a rename must identify the retained Artifact
