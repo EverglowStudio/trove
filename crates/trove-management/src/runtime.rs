@@ -1471,6 +1471,48 @@ impl Management {
         }
     }
 
+    /// A completed ingest can still be publishing its Catalog acknowledgement.
+    /// Join only those local executions while the old writer can still mark
+    /// projections. Live transfers must remain available for handoff.
+    pub async fn drain_completed_projections(&self, deadline: tokio::time::Instant) -> Result<()> {
+        if !self.store.has_catalog() {
+            return Ok(());
+        }
+        let active = self
+            .admission
+            .lock()
+            .expect("management admission")
+            .executions
+            .iter()
+            .filter(|(_, execution)| execution.done.completed().is_none())
+            .map(|(id, execution)| (id.clone(), execution.clone()))
+            .collect::<Vec<_>>();
+        let jobs = self.ingest.jobs();
+        tokio::time::timeout_at(deadline, async {
+            for (id, execution) in active {
+                let key = store::job_key(&id)?;
+                let job = match jobs.query(&key).await {
+                    Ok(JobRecord::Full(job)) => job,
+                    // A newly admitted intent may not yet have an ingest row.
+                    Ok(_) | Err(weft_ingest::jobs::JobError::NotFound) => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                if job.state == JobState::Completed
+                    && job.request.incremental.is_none()
+                    && !jobs.pending_projections(&key, "", 1).await?.is_empty()
+                {
+                    execution.wait().await.map_err(|failure| failure.cause)?;
+                    if !jobs.pending_projections(&key, "", 1).await?.is_empty() {
+                        return Err(Error::Conflict);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::Conflict)?
+    }
+
     async fn prepare_handoff_inner(
         &self,
         timeout_ms: u64,
@@ -1499,8 +1541,9 @@ impl Management {
                     .expect("management last scheduler workspace")
                     .clone()
             });
-        let (epoch, draining_gen) = self.owner_gate.begin_preparing_handoff()?;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        self.drain_completed_projections(deadline).await?;
+        let (epoch, draining_gen) = self.owner_gate.begin_preparing_handoff()?;
         let in_flight_executions: Vec<(String, Execution)> = {
             let mut admission = self.admission.lock().expect("management admission");
             if admission.closed {

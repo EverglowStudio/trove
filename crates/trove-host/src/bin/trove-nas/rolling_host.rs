@@ -4322,11 +4322,20 @@ impl HostRolloutController for RollingController {
         })
     }
 
-    fn demote(&self, _timeout_ms: u64) -> HostRolloutFuture<'_, HostStatus> {
+    fn demote(&self, timeout_ms: u64) -> HostRolloutFuture<'_, HostStatus> {
         Box::pin(async move {
             let _guard = self.lifecycle.lock().await;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
             self.drain_media_for_handoff().await?;
-            self.finish_demotion(true).await?;
+            let projections = self
+                .current_management()
+                .drain_completed_projections(deadline)
+                .await;
+            // Revoke ownership even if the projection join failed or timed out.
+            self.finish_demotion(projections.is_ok()).await?;
+            projections.map_err(|error| {
+                ConnectError::new(error.code(), format!("projection drain failed: {error}"))
+            })?;
             Ok(self.status_snapshot().await)
         })
     }

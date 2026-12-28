@@ -6778,11 +6778,38 @@ async fn p1_5_failed_prepare_handoff_reclaims_and_redispatches_detached_job() {
         .unwrap();
     let _ = reader.wait_for_handoff_target("unwind-file").await;
 
+    let projection = node.mgmt.projection_lock(SPACE).lock_owned().await;
     // Inject a non-fenced failure into `prepare_handoff` AFTER detaching the running job.
     node.mgmt
         .inject_prepare_handoff_failure_for_test(Error::Invalid("injected prepare fault"));
     let err = node.mgmt.prepare_handoff(5_000).await.unwrap_err();
     assert!(!err.is_fenced());
+
+    // The NAS can observe the durable file before the execution projects it.
+    // Start the next handoff in this window, then let the admitted tail finish.
+    let key = store::job_key(&cmd_id).unwrap();
+    let terminal = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_job_terminal(&node.ingest, &node.job_completed, &key),
+    )
+    .await
+    .unwrap();
+    assert_eq!(terminal.state(), JobState::Completed);
+    let jobs = node.ingest.jobs();
+    assert_eq!(
+        jobs.pending_projections(&key, "", 1).await.unwrap().len(),
+        1
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+    assert!(matches!(
+        node.mgmt.drain_completed_projections(deadline).await,
+        Err(Error::Conflict)
+    ));
+    assert!(!node.mgmt.owner_epoch_token().is_cancelled());
+    let mut handoff = Box::pin(node.mgmt.prepare_handoff(5_000));
+    assert!(futures::poll!(&mut handoff).is_pending());
+    drop(projection);
+    assert!(handoff.await.unwrap().drained_cleanly);
 
     // Unwind MUST reclaim and redispatch the detached job so it completes cleanly instead
     // of remaining stranded in `Running`.
@@ -6793,6 +6820,12 @@ async fn p1_5_failed_prepare_handoff_reclaims_and_redispatches_detached_job() {
     assert_eq!(finished.state, "completed");
     assert_eq!(finished.published_files, 1);
 
+    assert!(
+        jobs.pending_projections(&key, "", 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     node.close().await;
     plugin_stop.cancel();
     for task in plugin_tasks {
