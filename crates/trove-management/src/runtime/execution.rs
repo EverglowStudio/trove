@@ -162,7 +162,7 @@ impl Management {
             }
             _ => return Err(Error::Invalid("invalid route choice")),
         }
-        let captured = match captured_override {
+        let mut captured = match captured_override {
             Some(input) => Some(input),
             None => super::capture::Input::take(&mut request)?,
         };
@@ -181,7 +181,7 @@ impl Management {
         }
         // The RPC owner chooses when to return. This flag is not an execution selector.
         request.return_on_admission = false;
-        let binding = match binding {
+        let mut binding = match binding {
             Some(binding) => binding,
             None => self.store.binding(&request.command_id).await?,
         };
@@ -295,7 +295,7 @@ impl Management {
         {
             match replay_spec_override {
                 Some(spec) => Some(spec),
-                None => match captured.as_ref() {
+                None => match captured.as_mut() {
                     Some(input) => {
                         input
                             .build_replay_spec(&self.store, &self.registry, &binding)
@@ -459,6 +459,10 @@ impl Management {
                                         .await;
                                     let _ = saved.send(result.clone());
                                     result?;
+                                    if captured.is_some() {
+                                        // Use only the selector committed for this Start.
+                                        binding.capture_replay = replay_spec_to_persist;
+                                    }
                                 } else if let Some(view) = frozen_view {
                                     store
                                         .freeze_binding_view(&binding.request.key.command_id, view)

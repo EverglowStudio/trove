@@ -1515,6 +1515,51 @@ async fn snapshotless_cookieless_capture_attaches_origin_bound_node_account_and_
         assert!(ctx.get("site").is_none());
     }
 
+    // A near-expired first start has a durable, account-backed selector. Give the
+    // plugin a new bounded admission after waiting, without reusing browser secrets.
+    seen.lock().unwrap().clear();
+    let mut queued = make_capture(
+        "https://origin-a.invalid",
+        "queued",
+        cap_cookie.page.headers.clone(),
+        None,
+    );
+    queued.media[0].headers.values = cap_cookie.page.headers.as_ref().unwrap().values.clone();
+    queued.selected_asset_ids = vec!["page-2".into(), "page-7".into()];
+    queued.captured_at_ms -= 290_000;
+    queued.expires_at_ms -= 290_000;
+    let (_, cmd) = submit(&h, &queued, "v1").await;
+    let job = h
+        .management
+        .start(start(&cmd, &queued))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        (job.state.as_str(), job.attempt, job.published_files),
+        ("completed", Some(1), 1)
+    );
+    {
+        let calls = seen.lock().unwrap();
+        let (account_ref, ctx) = &calls[0];
+        assert_ne!(ctx["capture"]["capture_id"], queued.capture_id);
+        assert_eq!(account_ref.as_deref(), Some(account.id.as_str()));
+        assert_eq!(ctx["credentials"]["cookie"], VAULT_SECRET);
+        assert!(!ctx.to_string().contains("page-session=live"));
+        let actual: trove_browser_contract::Capture =
+            serde_json::from_value(ctx["capture"].clone()).unwrap();
+        actual.validate(unix_ms().unwrap()).unwrap();
+        assert_eq!(
+            actual.expires_at_ms - actual.captured_at_ms,
+            trove_browser_contract::MAX_LIFETIME_MS
+        );
+        assert_eq!(actual.selected_asset_ids, queued.selected_asset_ids);
+        assert_eq!(actual.page.url, queued.page.url);
+        assert_eq!(actual.media[0].url, queued.media[0].url);
+    }
+
     // 5. Second matching ready account on `origin-a.invalid` triggers ambiguity fail-closed.
     let second_account = Account {
         id: id(),
@@ -1848,7 +1893,12 @@ async fn capture_fallback_node_account_rechecks_eligibility_after_route_acquisit
         }
     }
 
-    for mutation_case in ["disable", "rotate_credential", "add_ambiguous"] {
+    for mutation_case in [
+        "disable",
+        "rotate_credential",
+        "rotate_queued",
+        "add_ambiguous",
+    ] {
         let h = Harness::open().await;
         let provider = "trove.provider-recheck";
         let sock_path = h.root.path().join(format!("{}.sock", id()));
@@ -1943,6 +1993,18 @@ async fn capture_fallback_node_account_rechecks_eligibility_after_route_acquisit
             selected_asset_ids: Vec::new(),
             observed_snapshot: None,
         };
+        let mut cap = cap;
+        if mutation_case == "rotate_queued" {
+            cap.captured_at_ms -= 290_000;
+            cap.expires_at_ms -= 290_000;
+            cap.page.headers = Some(ScopedHeaders {
+                origin: "https://origin-a.invalid".into(),
+                values: vec![CapturedHeader {
+                    name: "cookie".into(),
+                    value: "synthetic=1".into(),
+                }],
+            });
+        }
         let (_, command) = submit(&h, &cap, "v1").await;
 
         // Fill all direct route slots for this provider so the capture resolves the fallback account and waits in the route queue.
@@ -1987,7 +2049,7 @@ async fn capture_fallback_node_account_rechecks_eligibility_after_route_acquisit
                     .await
                     .unwrap();
             }
-            "rotate_credential" => {
+            "rotate_credential" | "rotate_queued" => {
                 h.management
                     .store
                     .put_credential(

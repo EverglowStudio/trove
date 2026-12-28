@@ -18,6 +18,9 @@ pub(super) struct Input {
     media_id: String,
     selection: RouteSelection,
     pub(super) replay_retry: bool,
+    // A browser-authenticated first start may switch to its stripped selector
+    // only with the same eligible node account observed at admission.
+    replay_account: Option<AccountRevision>,
 }
 
 impl Input {
@@ -38,13 +41,14 @@ impl Input {
                 media_id: spec.media_id.clone(),
                 selection: route.to_route_selection(),
                 replay_retry: true,
+                replay_account: None,
             },
             route,
         ))
     }
 
     pub(super) async fn build_replay_spec(
-        &self,
+        &mut self,
         store: &ManagementStore,
         registry: &PluginRegistry,
         binding: &Binding,
@@ -78,8 +82,9 @@ impl Input {
             account_policy.as_deref(),
         )
         .await
-        .ok()?;
-        fallback.is_some().then_some(candidate)
+        .ok()??;
+        self.replay_account = Some(fallback.revision);
+        Some(candidate)
     }
 
     pub(super) fn take(request: &mut Start) -> Result<Option<Self>> {
@@ -126,6 +131,7 @@ impl Input {
             media_id: input.media_id,
             selection,
             replay_retry: false,
+            replay_account: None,
         }))
     }
 
@@ -166,6 +172,26 @@ impl Input {
         }
         Ok(())
     }
+}
+
+// Leave the plugin at least half of its admission window for initial discovery.
+// Only an accepted, secret-free selector can issue a new envelope. In particular,
+// a generic browser handoff and a passive snapshot keep their original deadline.
+fn queued_capture(
+    capture: &Capture,
+    replay: Option<&store::CaptureReplaySpec>,
+    now_ms: u64,
+) -> Result<Option<Capture>> {
+    if capture.provider == "browser"
+        || capture.observed_snapshot.is_some()
+        || capture.expires_at_ms.saturating_sub(now_ms)
+            > trove_browser_contract::MAX_LIFETIME_MS / 2
+    {
+        return Ok(None);
+    }
+    replay
+        .map(|spec| spec.materialize_capture(now_ms))
+        .transpose()
 }
 
 fn now() -> Result<u64> {
@@ -232,18 +258,36 @@ impl Preparation {
 
     async fn prepare(&self, attempt: &Attempt, stopped: &CancellationToken) -> Result<Vec<u8>> {
         current(attempt, stopped)?;
+        let replay = self.binding.capture_replay.as_ref();
+        // Choose the account before binding the invocation. Never mix the
+        // original browser headers with a node account or change it under lease.
+        let stripped = if self.input.replay_account.is_some() {
+            queued_capture(&self.input.capture, replay, now()?)?
+        } else {
+            None
+        };
+        let capture = stripped.as_ref().unwrap_or(&self.input.capture);
         let fallback = tokio::select! { biased;
             _ = stopped.cancelled() => return Err(Error::Ingest(weft_ingest::Error::Cancelled)),
             result = resolve_fallback_node_account(
                 &self.store,
                 &self.binding.request.plugin_id,
-                &self.input.capture,
+                capture,
                 self.account_policy.as_deref(),
             ) => result?,
         };
         current(attempt, stopped)?;
+        if stripped.is_some()
+            && fallback.as_ref().map(|a| &a.revision) != self.input.replay_account.as_ref()
+        {
+            return Err(Error::Conflict);
+        }
         attempt
-            .bind_account_ref(fallback.as_ref().map(|account| account.account_id.as_str()))
+            .bind_account_ref(
+                fallback
+                    .as_ref()
+                    .map(|account| account.revision.account_id.as_str()),
+            )
             .map_err(|e| Error::Ingest(weft_ingest::Error::Provider(e)))?;
         let invocation = attempt.invocation();
         // External capture starts accept only attempt 1; internal replay retries
@@ -281,24 +325,30 @@ impl Preparation {
                 result = resolve_fallback_node_account(
                     &self.store,
                     &self.binding.request.plugin_id,
-                    &self.input.capture,
+                    capture,
                     self.account_policy.as_deref(),
                 ) => result?,
             };
             match rechecked {
                 Some(current_account)
-                    if current_account.account_id == selected.account_id
-                        && current_account.account_revision == selected.account_revision
-                        && current_account.credential_revision == selected.credential_revision
+                    if current_account.revision == selected.revision
                         && current_account.context == selected.context => {}
                 _ => return Err(Error::Conflict),
             }
             current(attempt, stopped)?;
         }
+        let now_ms = now()?;
+        // The route can itself queue. Once the invocation is bound, only
+        // secret-free input can be reissued without changing its authority.
+        let fresh = if store::jobs::capture_has_non_allowlisted_headers(capture) {
+            None
+        } else {
+            queued_capture(capture, replay, now_ms)?
+        };
         let bytes = encode_capture_context(
-            &self.input.capture,
+            fresh.as_ref().unwrap_or(capture),
             &lease,
-            now()?,
+            now_ms,
             fallback.as_ref().map(|account| &account.context),
         )?;
         // Enroll the validated attempt before the provider receives any input.
@@ -427,11 +477,16 @@ const RESERVED_CAPTURE_ACCOUNT_KEYS: &[&str] = &[
     "retry_keys",
 ];
 
-// Secret-bearing fallback node account material; deliberately omits Debug/Serialize.
-struct FallbackAccount {
+#[derive(PartialEq, Eq)]
+struct AccountRevision {
     account_id: String,
     account_revision: u64,
     credential_revision: u64,
+}
+
+// Secret-bearing fallback node account material; deliberately omits Debug/Serialize.
+struct FallbackAccount {
+    revision: AccountRevision,
     context: serde_json::Map<String, serde_json::Value>,
 }
 
@@ -584,9 +639,11 @@ async fn resolve_fallback_node_account(
                 return Ok(None);
             }
             matched = Some(FallbackAccount {
-                account_id: account.id,
-                account_revision: snapshot.account_revision,
-                credential_revision: snapshot.credential_revision,
+                revision: AccountRevision {
+                    account_id: account.id,
+                    account_revision: snapshot.account_revision,
+                    credential_revision: snapshot.credential_revision,
+                },
                 context: filtered,
             });
         }

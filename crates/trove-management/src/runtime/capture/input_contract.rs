@@ -121,6 +121,61 @@ async fn bind(store: &ManagementStore, source: &Source) -> Binding {
 }
 
 #[test]
+fn delayed_dispatch_uses_only_the_committed_public_selector() {
+    let mut cap = capture("site-variants");
+    cap.selected_asset_ids = vec!["page-3".into(), "page-8".into()];
+    let admitted = input(&cap);
+    let spec = store::CaptureReplaySpec::from_capture(
+        &cap,
+        &admitted.media_id,
+        &admitted.selection,
+        false,
+    )
+    .unwrap();
+    assert!(
+        queued_capture(&cap, Some(&spec), cap.captured_at_ms)
+            .unwrap()
+            .is_none()
+    );
+    let after_wait = cap.expires_at_ms + 420_000;
+    assert!(matches!(
+        cap.validate(after_wait),
+        Err(trove_browser_contract::Error::Expired)
+    ));
+    assert!(queued_capture(&cap, None, after_wait).unwrap().is_none());
+    let issued = queued_capture(&cap, Some(&spec), after_wait)
+        .unwrap()
+        .unwrap();
+    issued.validate(after_wait).unwrap();
+    assert_ne!(cap.capture_id, issued.capture_id);
+    assert_eq!(issued.captured_at_ms, after_wait);
+    assert_eq!(issued.selected_asset_ids, cap.selected_asset_ids);
+    assert_eq!(
+        media_id(&issued, &issued.media[0]).unwrap(),
+        admitted.media_id
+    );
+    assert!(matches!(
+        cap.validate(after_wait),
+        Err(trove_browser_contract::Error::Expired)
+    ));
+
+    let generic = capture("browser");
+    let admitted = input(&generic);
+    let public = store::CaptureReplaySpec::from_capture(
+        &generic,
+        &admitted.media_id,
+        &admitted.selection,
+        false,
+    )
+    .unwrap();
+    assert!(
+        queued_capture(&generic, Some(&public), after_wait)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn validated_providers_keep_one_media_and_the_selected_route() {
     for provider in ["browser", "site-variants", "gamma", "Adapter_01.future"] {
         let capture = capture(provider);
@@ -1100,9 +1155,9 @@ async fn fallback_node_account_resolution_enforces_origin_ambiguity_snapshot_and
         .await
         .unwrap()
         .expect("sole matching origin-bound account should attach");
-    assert_eq!(resolved.account_id, origin_a_acc.id);
-    assert_eq!(resolved.account_revision, 1);
-    assert_eq!(resolved.credential_revision, 1);
+    assert_eq!(resolved.revision.account_id, origin_a_acc.id);
+    assert_eq!(resolved.revision.account_revision, 1);
+    assert_eq!(resolved.revision.credential_revision, 1);
     assert_eq!(resolved.context["credentials"]["cookie"], "vault-a=secret");
     assert_eq!(resolved.context["site"], "https://origin-a.invalid/");
     assert!(resolved.context.get("filters").is_none());
@@ -1230,6 +1285,7 @@ async fn fallback_node_account_resolution_enforces_origin_ambiguity_snapshot_and
             .await
             .unwrap()
             .unwrap()
+            .revision
             .account_id,
         origin_a_acc.id
     );
@@ -1240,6 +1296,7 @@ async fn fallback_node_account_resolution_enforces_origin_ambiguity_snapshot_and
             .await
             .unwrap()
             .unwrap()
+            .revision
             .account_id,
         origin_b_acc.id
     );
@@ -1404,7 +1461,7 @@ async fn fallback_node_account_enforces_64_account_cutoff_before_reading_credent
             .await
             .unwrap()
             .expect("64 accounts must remain within cutoff");
-    assert_eq!(at_limit.account_id, ready.id);
+    assert_eq!(at_limit.revision.account_id, ready.id);
 
     // 65th account for the same provider (even disabled without credentials) -> suppresses fallback immediately.
     put_account(&store, "trove.provider-limit", "acct-64", false, None).await;
