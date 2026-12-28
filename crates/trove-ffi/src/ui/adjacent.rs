@@ -264,7 +264,10 @@ pub(super) fn image_input_target_for_stage(
         .lock()
         .map_err(|_| MediaError::Worker)?
         .as_ref()
-        .filter(|(generation, _)| *generation == view.media_generation)
+        .filter(|(generation, _)| {
+            *generation == view.media_generation
+                && view.active_media_generation == Some(*generation)
+        })
         .map(|(_, media)| media.clone())
         .ok_or(MediaError::Stale)?;
     let state = image.snapshot();

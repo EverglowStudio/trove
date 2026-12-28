@@ -282,10 +282,16 @@ async fn three_crash_interrupt_points_reconcile_strictly_by_original_command_id_
     }
 
     // ---- Crash Point 2: Post-persist BEFORE remote/library execution ----
-    // Checkpoint `cmd_post_persist` durably in SQLite, then simulate crash before executing on Library.
+    // Checkpoint `cmd_post_persist` durably in SQLite (using the library's canonical scope),
+    // then simulate crash before executing on Library.
+    let lib_scope = lib.canonical_client_state_scope();
     let cmd_post_persist = uuid::Uuid::now_v7().to_string();
     {
-        let port = Arc::new(SqliteJournalStoragePort::open_native(&db_path).await.unwrap());
+        let port = Arc::new(
+            SqliteJournalStoragePort::open_native_scoped_file(&db_path, &lib_scope)
+                .await
+                .unwrap(),
+        );
         let journal = DualClassCommandJournal::new(port.clone());
         let mut center = rust_state::Store::new(ActionCenter::new());
         let tx = center.send(ActionIntent::RateWork {
@@ -364,7 +370,11 @@ async fn three_crash_interrupt_points_reconcile_strictly_by_original_command_id_
     // ---- Crash Point 3: Library/service succeeded WITHOUT receipt reaching UI ----
     let cmd_lost_receipt = uuid::Uuid::now_v7().to_string();
     let committed_version = {
-        let port = Arc::new(SqliteJournalStoragePort::open_native(&db_path).await.unwrap());
+        let port = Arc::new(
+            SqliteJournalStoragePort::open_native_scoped_file(&db_path, &lib_scope)
+                .await
+                .unwrap(),
+        );
         let journal = DualClassCommandJournal::new(port.clone());
         let mut center = rust_state::Store::new(ActionCenter::new());
         let tx = center.send(ActionIntent::RateWork {
@@ -571,7 +581,16 @@ async fn atomic_cas_conflict_detection_on_concurrent_save_as_tickets_and_view_ed
     drop(states);
     assert!(editor.close().await.clean);
 
-    // Pre-seed an uncertain Save-As in SQLite, reopen editor, verify it rehydrates and reconciles once!
+    // Pre-seed an UNAPPLIED Save-As in SQLite (simulating crash after checkpoint and BEFORE
+    // transmission to Library!), reopen editor, and prove receipt-only `reconcile_pending_save_as`
+    // NEVER auto-creates a view, preserving the pending entry until explicit `retry_pending_save_as`!
+    let host_for_count = lib.native_host().expect("native_host");
+    let core_for_count = Library::local(host_for_count.files().owner().clone(), "ws-editor");
+    let views_before_reopen = trove_ui::driver::list_persisted_views(&core_for_count)
+        .await
+        .expect("list views before reopen")
+        .len();
+
     let reconcile_cmd_id = uuid::Uuid::now_v7().to_string();
     let reconcile_key = PendingSaveAsKey::new("ws-editor", None);
     let reconcile_cmd = PendingSaveAsCommand {
@@ -580,7 +599,7 @@ async fn atomic_cas_conflict_detection_on_concurrent_save_as_tickets_and_view_ed
         new_name: "Recovered SQLite View".into(),
         spec: sample_view_spec("Recovered SQLite View"),
         awaiting_reconcile: true,
-        reason: Some("simulated_crash_before_receipt".into()),
+        reason: Some("simulated_crash_before_transmission".into()),
     };
     let journal = app.open_command_journal(None).unwrap();
     let t = journal
@@ -605,10 +624,50 @@ async fn atomic_cas_conflict_detection_on_concurrent_save_as_tickets_and_view_ed
     assert!(pending_json.contains(&reconcile_cmd_id));
 
     let mut states2 = editor2.states();
+    // P1-01: Receipt-only reconciliation MUST NOT create a view on reopen!
     editor2
         .reconcile_pending_save_as()
         .await
         .expect("reconcile_pending_save_as");
+    let after_reconcile = loop {
+        let env = states2.next().await.unwrap().unwrap();
+        let val: serde_json::Value = serde_json::from_str(&env.json).unwrap();
+        if val["pending_save_as"]["reason"].as_str()
+            == Some("confirmed_not_applied_awaiting_retry")
+        {
+            break val;
+        }
+    };
+    assert_eq!(after_reconcile["phase"]["phase"].as_str(), Some("editing"));
+    assert_eq!(
+        after_reconcile["pending_save_as"]["command_id"].as_str(),
+        Some(reconcile_cmd_id.as_str())
+    );
+    assert_eq!(
+        trove_ui::driver::list_persisted_views(&core_for_count)
+            .await
+            .unwrap()
+            .len(),
+        views_before_reopen,
+        "P1-01: receipt-only reconcile after crash-before-transmission MUST NOT auto-create any view!"
+    );
+    assert!(
+        journal
+            .find_save_as_by_command_id_json(
+                app.save_as_library_identity(),
+                reconcile_cmd_id.clone(),
+            )
+            .await
+            .unwrap()
+            .is_some(),
+        "P1-01: unapplied Save-As entry must remain in SQLite journal awaiting explicit retry"
+    );
+
+    // Explicit user-triggered `retry_pending_save_as()` now creates strictly ONE view with the exact preserved command_id!
+    editor2
+        .retry_pending_save_as()
+        .await
+        .expect("explicit retry_pending_save_as");
     let rec_snap = loop {
         let env = states2.next().await.unwrap().unwrap();
         let val: serde_json::Value = serde_json::from_str(&env.json).unwrap();
@@ -620,6 +679,14 @@ async fn atomic_cas_conflict_detection_on_concurrent_save_as_tickets_and_view_ed
         rec_snap["saved_as_receipt"]["command_id"].as_str(),
         Some(reconcile_cmd_id.as_str())
     );
+    assert_eq!(
+        trove_ui::driver::list_persisted_views(&core_for_count)
+            .await
+            .unwrap()
+            .len(),
+        views_before_reopen + 1,
+        "explicit retry_pending_save_as must create strictly ONE view"
+    );
     assert!(
         journal
             .find_save_as_by_command_id_json(
@@ -629,12 +696,186 @@ async fn atomic_cas_conflict_detection_on_concurrent_save_as_tickets_and_view_ed
             .await
             .unwrap()
             .is_none(),
-        "reconciled Save-As must be settled out of SQLite journal"
+        "explicitly retried Save-As must be settled out of SQLite journal"
     );
     drop(states2);
+    drop(core_for_count);
+    drop(host_for_count);
     assert!(editor2.close().await.clean);
     assert!(app.close().await.clean);
     assert_eq!(lib.close().await.first_error, None);
+}
+
+#[tokio::test]
+async fn p0_01_two_libraries_same_workspace_id_cannot_open_or_reconcile_each_others_explicit_sqlite_db() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("client-state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // Two completely independent libraries sharing the EXACT SAME `workspace_id` ("shared-ws")!
+    let lib_a = TroveLibrary::initialize_local(
+        dir.path().join("lib-a").to_string_lossy().into_owned(),
+        "shared-ws".into(),
+    )
+    .await
+    .expect("init lib_a");
+    let lib_b = TroveLibrary::initialize_local(
+        dir.path().join("lib-b").to_string_lossy().into_owned(),
+        "shared-ws".into(),
+    )
+    .await
+    .expect("init lib_b");
+
+    // 1. Canonical scope & default DB paths MUST differ even with identical `workspace_id`!
+    let scope_a = lib_a.canonical_client_state_scope();
+    let scope_b = lib_b.canonical_client_state_scope();
+    assert_ne!(scope_a, scope_b, "distinct libraries must produce distinct canonical scopes");
+
+    let db_a = lib_a
+        .default_client_state_db_path(state_dir.to_string_lossy().into_owned())
+        .expect("default_client_state_db_path A");
+    let db_b = lib_b
+        .default_client_state_db_path(state_dir.to_string_lossy().into_owned())
+        .expect("default_client_state_db_path B");
+    assert_ne!(db_a, db_b);
+
+    let ws_db_a = lib_a
+        .default_workspace_db_path(state_dir.to_string_lossy().into_owned())
+        .expect("default_workspace_db_path A");
+    let ws_db_b = lib_b
+        .default_workspace_db_path(state_dir.to_string_lossy().into_owned())
+        .expect("default_workspace_db_path B");
+    assert_ne!(ws_db_a, ws_db_b);
+
+    // 2. Library A seeds an ordinary pending command AND a workspace snapshot into explicit SQLite DBs.
+    {
+        let app_a = TroveUiApp::from_library(lib_a.clone(), "node-a".into(), Some(db_a.clone()))
+            .expect("app_a");
+        assert_eq!(app_a.canonical_client_state_scope(), scope_a);
+        assert_eq!(
+            app_a
+                .default_client_state_db_path(state_dir.to_string_lossy().into_owned())
+                .unwrap(),
+            db_a
+        );
+        let journal_a = app_a.open_command_journal(None).unwrap();
+        let entry = OrdinaryJournalEntry {
+            command_id: "cmd-lib-a-only".into(),
+            workspace_id: "shared-ws".into(),
+            category: ActionCategory::WorkWrite,
+            action_key: "work.rate".into(),
+            target_entity_id: "work-a-1".into(),
+            frozen: FrozenActionTarget {
+                target_entity_id: "work-a-1".into(),
+                binding_id: None,
+                expected_version: None,
+                params: serde_json::json!({ "Set": { "value": 80 } }),
+                previous_rating100: None,
+                active_filter_may_exclude: false,
+            },
+            idempotent_reconcilable: true,
+            created_at_ms: 1_735_000_000_000,
+            status: JournalCommandStatus::Pending,
+        };
+        journal_a
+            .record_ordinary_pending_json(serde_json::to_string(&entry).unwrap())
+            .await
+            .expect("seed pending command in lib_a explicit DB");
+
+        let coord_a = app_a
+            .open_coordinator(None, Some(ws_db_a.clone()))
+            .await
+            .expect("open coord_a with explicit ws_db_a");
+        let dec = coord_a
+            .dispatch_workspace_json(
+                serde_json::to_string(&WorkspaceIntent::AddViewTab {
+                    tab_id: "tab-lib-a-secret".into(),
+                    view_id: "recent_imports".into(),
+                    title: "Lib A Tab".into(),
+                    layout: Some(trove_core::library::views::ViewLayout::List),
+                    select: true,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let before_close = coord_a.workspace_snapshot_json().unwrap();
+        assert!(
+            before_close.contains("tab-lib-a-secret"),
+            "before close missing tab! dec={dec} snap={before_close}"
+        );
+        assert!(coord_a.close().await.clean);
+        assert!(app_a.close().await.clean);
+    }
+
+    // 3. Library B (same workspace_id!) attempts to open Library A's explicit client-state DB
+    //    AND Library A's explicit workspace DB -> BOTH MUST FAIL CLOSED with PermissionDenied!
+    {
+        let app_b_on_a_db =
+            TroveUiApp::from_library(lib_b.clone(), "node-b".into(), Some(db_a.clone()))
+                .expect("lazy from_library B pointing at A's explicit DB");
+        let open_coord_err = app_b_on_a_db
+            .open_coordinator(None, None)
+            .await
+            .err()
+            .expect("Library B MUST fail closed opening Library A's explicit client-state DB");
+        assert!(
+            matches!(open_coord_err, UiFfiError::PermissionDenied { .. }),
+            "expected PermissionDenied on cross-library explicit DB, got {open_coord_err:?}"
+        );
+
+        let journal_b_on_a = app_b_on_a_db.open_command_journal(None).unwrap();
+        let load_err = journal_b_on_a
+            .load_ordinary_json("shared-ws".into())
+            .await
+            .err()
+            .expect("Library B MUST fail closed reading Library A's explicit journal DB");
+        assert!(matches!(load_err, UiFfiError::PermissionDenied { .. }));
+        let _ = app_b_on_a_db.close().await;
+
+        let app_b_own =
+            TroveUiApp::from_library(lib_b.clone(), "node-b".into(), Some(db_b.clone()))
+                .expect("app_b on own DB");
+        let ws_mismatch_err = app_b_own
+            .open_coordinator(None, Some(ws_db_a.clone()))
+            .await
+            .err()
+            .expect("Library B MUST fail closed hydrating Library A's explicit workspace DB");
+        assert!(
+            matches!(ws_mismatch_err, UiFfiError::PermissionDenied { .. }),
+            "expected PermissionDenied on cross-library explicit workspace DB, got {ws_mismatch_err:?}"
+        );
+        assert!(app_b_own.close().await.clean);
+    }
+
+    // 4. Reopen Library A -> prove Library A's pending command & workspace snapshot are 100% intact!
+    {
+        let app_a2 = TroveUiApp::from_library(lib_a.clone(), "node-a".into(), Some(db_a))
+            .expect("reopen app_a");
+        let journal_a2 = app_a2.open_command_journal(None).unwrap();
+        let entries: Vec<OrdinaryJournalEntry> = serde_json::from_str(
+            &journal_a2.load_ordinary_json("shared-ws".into()).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command_id, "cmd-lib-a-only");
+
+        let coord_a2 = app_a2
+            .open_coordinator(None, Some(ws_db_a))
+            .await
+            .expect("reopen coord_a2");
+        let ws_snap: serde_json::Value =
+            serde_json::from_str(&coord_a2.workspace_snapshot_json().unwrap()).unwrap();
+        assert!(
+            ws_snap["tabs"].get("tab-lib-a-secret").is_some(),
+            "reopened coord_a2 missing tab-lib-a-secret: {ws_snap}"
+        );
+        assert!(coord_a2.close().await.clean);
+        assert!(app_a2.close().await.clean);
+    }
+
+    assert_eq!(lib_a.close().await.first_error, None);
+    assert_eq!(lib_b.close().await.first_error, None);
 }
 
 #[tokio::test]

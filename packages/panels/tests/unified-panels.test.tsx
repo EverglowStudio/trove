@@ -246,7 +246,7 @@ function makeSubscriptionsSnap(
         entries: [
           {
             subscription_id: "sub-1",
-            revision: 4,
+            revision: "4",
             draft: {
               kind: "public_identity",
               title: "Creator One",
@@ -929,7 +929,7 @@ describe("SubscriptionsPanel", () => {
       kind: "withdraw_pending_run_now",
       subscription_id: "sub-1",
       request_id: "req-orig-1",
-      expected_revision: 4,
+      expected_revision: "4",
     });
 
     // Per-group pagination & View this batch
@@ -965,8 +965,8 @@ describe("SubscriptionsPanel", () => {
             entries: [
               {
                 ...curr.groups[0]!.entries[0]!,
-                revision: 5,
-                server_revision: 5,
+                revision: "5",
+                server_revision: "5",
                 draft_conflict: true,
               },
             ],

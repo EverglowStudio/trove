@@ -2190,4 +2190,478 @@ enum TroveGeneratedModels {
         }
     }
 
+    /// One R3 claimed management task pairing its full 4-tuple `PendingWorkTaskRef` with work payload (P1-10).
+    struct ClaimedManagementTask: Sendable, Codable, Equatable, Hashable {
+        let task: PendingWorkTaskRef
+        let work: JSONValue
+
+        enum CodingKeys: String, CodingKey {
+            case task
+            case work
+        }
+    }
+
+    /// Subscription row projection with lossless `U64String` concurrency revisions (P1-12).
+    struct SubscriptionRowState: Sendable, Codable, Equatable, Hashable {
+        let subscriptionId: String
+        let revision: UInt64
+        let draft: JSONValue
+        let draftDirty: Bool
+        let draftBaseRevision: UInt64?
+        let draftConflict: Bool
+        let serverRevision: UInt64?
+        let nextCheckAtMs: Int64?
+        let nextRunAtMs: Int64?
+        let blockedReason: String?
+        let effectiveRoute: JSONValue
+        let activeRunCommandId: String?
+        let activeRouteChoice: JSONValue?
+        let liveProgress: JSONValue?
+        let runNow: JSONValue?
+        let canWithdrawPending: Bool
+        let canCancelActiveJob: Bool
+        let observationKey: JSONValue?
+        let lastSettledRun: JSONValue?
+        let settledQuarantineCount: UInt64
+        let settlementReconciliationPendingRunId: String?
+        let settlementReconciliationLagging: Bool
+        let runHistory: [JSONValue]
+
+        enum CodingKeys: String, CodingKey {
+            case subscriptionId = "subscription_id"
+            case revision
+            case draft
+            case draftDirty = "draft_dirty"
+            case draftBaseRevision = "draft_base_revision"
+            case draftConflict = "draft_conflict"
+            case serverRevision = "server_revision"
+            case nextCheckAtMs = "next_check_at_ms"
+            case nextRunAtMs = "next_run_at_ms"
+            case blockedReason = "blocked_reason"
+            case effectiveRoute = "effective_route"
+            case activeRunCommandId = "active_run_command_id"
+            case activeRouteChoice = "active_route_choice"
+            case liveProgress = "live_progress"
+            case runNow = "run_now"
+            case canWithdrawPending = "can_withdraw_pending"
+            case canCancelActiveJob = "can_cancel_active_job"
+            case observationKey = "observation_key"
+            case lastSettledRun = "last_settled_run"
+            case settledQuarantineCount = "settled_quarantine_count"
+            case settlementReconciliationPendingRunId = "settlement_reconciliation_pending_run_id"
+            case settlementReconciliationLagging = "settlement_reconciliation_lagging"
+            case runHistory = "run_history"
+        }
+
+        init(subscriptionId: String, revision: UInt64, draft: JSONValue, draftDirty: Bool = false, draftBaseRevision: UInt64? = nil, draftConflict: Bool = false, serverRevision: UInt64? = nil, nextCheckAtMs: Int64? = nil, nextRunAtMs: Int64? = nil, blockedReason: String? = nil, effectiveRoute: JSONValue, activeRunCommandId: String? = nil, activeRouteChoice: JSONValue? = nil, liveProgress: JSONValue? = nil, runNow: JSONValue? = nil, canWithdrawPending: Bool = false, canCancelActiveJob: Bool = false, observationKey: JSONValue? = nil, lastSettledRun: JSONValue? = nil, settledQuarantineCount: UInt64, settlementReconciliationPendingRunId: String? = nil, settlementReconciliationLagging: Bool = false, runHistory: [JSONValue] = []) {
+            self.subscriptionId = subscriptionId
+            self.revision = revision
+            self.draft = draft
+            self.draftDirty = draftDirty
+            self.draftBaseRevision = draftBaseRevision
+            self.draftConflict = draftConflict
+            self.serverRevision = serverRevision
+            self.nextCheckAtMs = nextCheckAtMs
+            self.nextRunAtMs = nextRunAtMs
+            self.blockedReason = blockedReason
+            self.effectiveRoute = effectiveRoute
+            self.activeRunCommandId = activeRunCommandId
+            self.activeRouteChoice = activeRouteChoice
+            self.liveProgress = liveProgress
+            self.runNow = runNow
+            self.canWithdrawPending = canWithdrawPending
+            self.canCancelActiveJob = canCancelActiveJob
+            self.observationKey = observationKey
+            self.lastSettledRun = lastSettledRun
+            self.settledQuarantineCount = settledQuarantineCount
+            self.settlementReconciliationPendingRunId = settlementReconciliationPendingRunId
+            self.settlementReconciliationLagging = settlementReconciliationLagging
+            self.runHistory = runHistory
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.subscriptionId = try c.decode(String.self, forKey: .subscriptionId)
+            self.revision = try U64StringCodec.decode(from: c, forKey: .revision)
+            self.draft = try c.decode(JSONValue.self, forKey: .draft)
+            self.draftDirty = try c.decodeIfPresent(Bool.self, forKey: .draftDirty) ?? false
+            self.draftBaseRevision = try U64StringCodec.decodeIfPresent(from: c, forKey: .draftBaseRevision)
+            self.draftConflict = try c.decodeIfPresent(Bool.self, forKey: .draftConflict) ?? false
+            self.serverRevision = try U64StringCodec.decodeIfPresent(from: c, forKey: .serverRevision)
+            self.nextCheckAtMs = try c.decodeIfPresent(Int64.self, forKey: .nextCheckAtMs)
+            self.nextRunAtMs = try c.decodeIfPresent(Int64.self, forKey: .nextRunAtMs)
+            self.blockedReason = try c.decodeIfPresent(String.self, forKey: .blockedReason)
+            self.effectiveRoute = try c.decode(JSONValue.self, forKey: .effectiveRoute)
+            self.activeRunCommandId = try c.decodeIfPresent(String.self, forKey: .activeRunCommandId)
+            self.activeRouteChoice = try c.decodeIfPresent(JSONValue.self, forKey: .activeRouteChoice)
+            self.liveProgress = try c.decodeIfPresent(JSONValue.self, forKey: .liveProgress)
+            self.runNow = try c.decodeIfPresent(JSONValue.self, forKey: .runNow)
+            self.canWithdrawPending = try c.decodeIfPresent(Bool.self, forKey: .canWithdrawPending) ?? false
+            self.canCancelActiveJob = try c.decodeIfPresent(Bool.self, forKey: .canCancelActiveJob) ?? false
+            self.observationKey = try c.decodeIfPresent(JSONValue.self, forKey: .observationKey)
+            self.lastSettledRun = try c.decodeIfPresent(JSONValue.self, forKey: .lastSettledRun)
+            self.settledQuarantineCount = try c.decode(UInt64.self, forKey: .settledQuarantineCount)
+            self.settlementReconciliationPendingRunId = try c.decodeIfPresent(String.self, forKey: .settlementReconciliationPendingRunId)
+            self.settlementReconciliationLagging = try c.decodeIfPresent(Bool.self, forKey: .settlementReconciliationLagging) ?? false
+            self.runHistory = try c.decodeIfPresent([JSONValue].self, forKey: .runHistory) ?? []
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(subscriptionId, forKey: .subscriptionId)
+            try U64StringCodec.encode(revision, to: &c, forKey: .revision)
+            try c.encode(draft, forKey: .draft)
+            try c.encode(draftDirty, forKey: .draftDirty)
+            try U64StringCodec.encodeIfPresent(draftBaseRevision, to: &c, forKey: .draftBaseRevision)
+            try c.encode(draftConflict, forKey: .draftConflict)
+            try U64StringCodec.encodeIfPresent(serverRevision, to: &c, forKey: .serverRevision)
+            try c.encodeIfPresent(nextCheckAtMs, forKey: .nextCheckAtMs)
+            try c.encodeIfPresent(nextRunAtMs, forKey: .nextRunAtMs)
+            try c.encodeIfPresent(blockedReason, forKey: .blockedReason)
+            try c.encode(effectiveRoute, forKey: .effectiveRoute)
+            try c.encodeIfPresent(activeRunCommandId, forKey: .activeRunCommandId)
+            try c.encodeIfPresent(activeRouteChoice, forKey: .activeRouteChoice)
+            try c.encodeIfPresent(liveProgress, forKey: .liveProgress)
+            try c.encodeIfPresent(runNow, forKey: .runNow)
+            try c.encode(canWithdrawPending, forKey: .canWithdrawPending)
+            try c.encode(canCancelActiveJob, forKey: .canCancelActiveJob)
+            try c.encodeIfPresent(observationKey, forKey: .observationKey)
+            try c.encodeIfPresent(lastSettledRun, forKey: .lastSettledRun)
+            try c.encode(settledQuarantineCount, forKey: .settledQuarantineCount)
+            try c.encodeIfPresent(settlementReconciliationPendingRunId, forKey: .settlementReconciliationPendingRunId)
+            try c.encode(settlementReconciliationLagging, forKey: .settlementReconciliationLagging)
+            try c.encode(runHistory, forKey: .runHistory)
+        }
+    }
+
+    /// Intents driving `SubscriptionOps` with lossless `U64String` `expected_revision` fields (P1-12).
+    enum SubscriptionOpsIntent: Sendable, Codable, Equatable, Hashable {
+        case setNodeId(nodeId: String)
+        case loadProviderGroups
+        case loadGroupPage(providerId: String, reset: Bool)
+        case createSubscription(commandId: String, providerId: String, draft: JSONValue)
+        case editSubscriptionDraft(subscriptionId: String, draft: JSONValue)
+        case discardSubscriptionDraft(subscriptionId: String)
+        case updateSubscription(commandId: String, providerId: String, subscriptionId: String, expectedRevision: UInt64, config: JSONValue)
+        case toggleEnabled(commandId: String, subscriptionId: String, enabled: Bool, clearCredentialPause: Bool)
+        case runNow(requestId: String, subscriptionId: String, expectedRevision: UInt64, `defer`: Bool)
+        case withdrawPendingRunNow(subscriptionId: String, requestId: String, expectedRevision: UInt64)
+        case connectionInterrupted(reason: String)
+        case reconcileRunNow
+        case syncLiveProgress(subscriptionId: String, runCommandId: String?, progress: JSONValue?, settled: Bool)
+        case requestPaidSyncPreview(providerId: String, accountId: String, route: JSONValue)
+        case confirmApplyPaidSync(sampledUnixMs: UInt64?, commandId: String, previewId: String, accountId: String, pauseMissing: Bool)
+        case cancelPaidSyncPreview
+        case loadSubscriptionRuns(subscriptionId: String)
+        case close
+
+        enum CodingKeys: String, CodingKey {
+            case kind
+            case nodeId = "node_id"
+            case providerId = "provider_id"
+            case reset
+            case commandId = "command_id"
+            case draft
+            case subscriptionId = "subscription_id"
+            case expectedRevision = "expected_revision"
+            case config
+            case enabled
+            case clearCredentialPause = "clear_credential_pause"
+            case requestId = "request_id"
+            case `defer` = "defer"
+            case reason
+            case runCommandId = "run_command_id"
+            case progress
+            case settled
+            case accountId = "account_id"
+            case route
+            case sampledUnixMs = "sampled_unix_ms"
+            case previewId = "preview_id"
+            case pauseMissing = "pause_missing"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let tag = try c.decode(String.self, forKey: .kind)
+            switch tag {
+            case "set_node_id":
+                let nodeId = try c.decode(String.self, forKey: .nodeId)
+                self = .setNodeId(nodeId: nodeId)
+            case "load_provider_groups":
+                self = .loadProviderGroups
+            case "load_group_page":
+                let providerId = try c.decode(String.self, forKey: .providerId)
+                let reset = try c.decode(Bool.self, forKey: .reset)
+                self = .loadGroupPage(providerId: providerId, reset: reset)
+            case "create_subscription":
+                let commandId = try c.decode(String.self, forKey: .commandId)
+                let providerId = try c.decode(String.self, forKey: .providerId)
+                let draft = try c.decode(JSONValue.self, forKey: .draft)
+                self = .createSubscription(commandId: commandId, providerId: providerId, draft: draft)
+            case "edit_subscription_draft":
+                let subscriptionId = try c.decode(String.self, forKey: .subscriptionId)
+                let draft = try c.decode(JSONValue.self, forKey: .draft)
+                self = .editSubscriptionDraft(subscriptionId: subscriptionId, draft: draft)
+            case "discard_subscription_draft":
+                let subscriptionId = try c.decode(String.self, forKey: .subscriptionId)
+                self = .discardSubscriptionDraft(subscriptionId: subscriptionId)
+            case "update_subscription":
+                let commandId = try c.decode(String.self, forKey: .commandId)
+                let providerId = try c.decode(String.self, forKey: .providerId)
+                let subscriptionId = try c.decode(String.self, forKey: .subscriptionId)
+                let expectedRevision = try U64StringCodec.decode(from: c, forKey: .expectedRevision)
+                let config = try c.decode(JSONValue.self, forKey: .config)
+                self = .updateSubscription(commandId: commandId, providerId: providerId, subscriptionId: subscriptionId, expectedRevision: expectedRevision, config: config)
+            case "toggle_enabled":
+                let commandId = try c.decode(String.self, forKey: .commandId)
+                let subscriptionId = try c.decode(String.self, forKey: .subscriptionId)
+                let enabled = try c.decode(Bool.self, forKey: .enabled)
+                let clearCredentialPause = try c.decode(Bool.self, forKey: .clearCredentialPause)
+                self = .toggleEnabled(commandId: commandId, subscriptionId: subscriptionId, enabled: enabled, clearCredentialPause: clearCredentialPause)
+            case "run_now":
+                let requestId = try c.decode(String.self, forKey: .requestId)
+                let subscriptionId = try c.decode(String.self, forKey: .subscriptionId)
+                let expectedRevision = try U64StringCodec.decode(from: c, forKey: .expectedRevision)
+                let `defer` = try c.decode(Bool.self, forKey: .`defer`)
+                self = .runNow(requestId: requestId, subscriptionId: subscriptionId, expectedRevision: expectedRevision, `defer`: `defer`)
+            case "withdraw_pending_run_now":
+                let subscriptionId = try c.decode(String.self, forKey: .subscriptionId)
+                let requestId = try c.decode(String.self, forKey: .requestId)
+                let expectedRevision = try U64StringCodec.decode(from: c, forKey: .expectedRevision)
+                self = .withdrawPendingRunNow(subscriptionId: subscriptionId, requestId: requestId, expectedRevision: expectedRevision)
+            case "connection_interrupted":
+                let reason = try c.decode(String.self, forKey: .reason)
+                self = .connectionInterrupted(reason: reason)
+            case "reconcile_run_now":
+                self = .reconcileRunNow
+            case "sync_live_progress":
+                let subscriptionId = try c.decode(String.self, forKey: .subscriptionId)
+                let runCommandId = try c.decodeIfPresent(String.self, forKey: .runCommandId)
+                let progress = try c.decodeIfPresent(JSONValue.self, forKey: .progress)
+                let settled = try c.decode(Bool.self, forKey: .settled)
+                self = .syncLiveProgress(subscriptionId: subscriptionId, runCommandId: runCommandId, progress: progress, settled: settled)
+            case "request_paid_sync_preview":
+                let providerId = try c.decode(String.self, forKey: .providerId)
+                let accountId = try c.decode(String.self, forKey: .accountId)
+                let route = try c.decode(JSONValue.self, forKey: .route)
+                self = .requestPaidSyncPreview(providerId: providerId, accountId: accountId, route: route)
+            case "confirm_apply_paid_sync":
+                let sampledUnixMs = try c.decodeIfPresent(UInt64.self, forKey: .sampledUnixMs)
+                let commandId = try c.decode(String.self, forKey: .commandId)
+                let previewId = try c.decode(String.self, forKey: .previewId)
+                let accountId = try c.decode(String.self, forKey: .accountId)
+                let pauseMissing = try c.decode(Bool.self, forKey: .pauseMissing)
+                self = .confirmApplyPaidSync(sampledUnixMs: sampledUnixMs, commandId: commandId, previewId: previewId, accountId: accountId, pauseMissing: pauseMissing)
+            case "cancel_paid_sync_preview":
+                self = .cancelPaidSyncPreview
+            case "load_subscription_runs":
+                let subscriptionId = try c.decode(String.self, forKey: .subscriptionId)
+                self = .loadSubscriptionRuns(subscriptionId: subscriptionId)
+            case "close":
+                self = .close
+            default:
+                throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "Unknown SubscriptionOpsIntent tag \(tag)")
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            switch self {
+            case let .setNodeId(nodeId):
+                try c.encode("set_node_id", forKey: .kind)
+                try c.encode(nodeId, forKey: .nodeId)
+            case .loadProviderGroups:
+                try c.encode("load_provider_groups", forKey: .kind)
+            case let .loadGroupPage(providerId, reset):
+                try c.encode("load_group_page", forKey: .kind)
+                try c.encode(providerId, forKey: .providerId)
+                try c.encode(reset, forKey: .reset)
+            case let .createSubscription(commandId, providerId, draft):
+                try c.encode("create_subscription", forKey: .kind)
+                try c.encode(commandId, forKey: .commandId)
+                try c.encode(providerId, forKey: .providerId)
+                try c.encode(draft, forKey: .draft)
+            case let .editSubscriptionDraft(subscriptionId, draft):
+                try c.encode("edit_subscription_draft", forKey: .kind)
+                try c.encode(subscriptionId, forKey: .subscriptionId)
+                try c.encode(draft, forKey: .draft)
+            case let .discardSubscriptionDraft(subscriptionId):
+                try c.encode("discard_subscription_draft", forKey: .kind)
+                try c.encode(subscriptionId, forKey: .subscriptionId)
+            case let .updateSubscription(commandId, providerId, subscriptionId, expectedRevision, config):
+                try c.encode("update_subscription", forKey: .kind)
+                try c.encode(commandId, forKey: .commandId)
+                try c.encode(providerId, forKey: .providerId)
+                try c.encode(subscriptionId, forKey: .subscriptionId)
+                try U64StringCodec.encode(expectedRevision, to: &c, forKey: .expectedRevision)
+                try c.encode(config, forKey: .config)
+            case let .toggleEnabled(commandId, subscriptionId, enabled, clearCredentialPause):
+                try c.encode("toggle_enabled", forKey: .kind)
+                try c.encode(commandId, forKey: .commandId)
+                try c.encode(subscriptionId, forKey: .subscriptionId)
+                try c.encode(enabled, forKey: .enabled)
+                try c.encode(clearCredentialPause, forKey: .clearCredentialPause)
+            case let .runNow(requestId, subscriptionId, expectedRevision, `defer`):
+                try c.encode("run_now", forKey: .kind)
+                try c.encode(requestId, forKey: .requestId)
+                try c.encode(subscriptionId, forKey: .subscriptionId)
+                try U64StringCodec.encode(expectedRevision, to: &c, forKey: .expectedRevision)
+                try c.encode(`defer`, forKey: .`defer`)
+            case let .withdrawPendingRunNow(subscriptionId, requestId, expectedRevision):
+                try c.encode("withdraw_pending_run_now", forKey: .kind)
+                try c.encode(subscriptionId, forKey: .subscriptionId)
+                try c.encode(requestId, forKey: .requestId)
+                try U64StringCodec.encode(expectedRevision, to: &c, forKey: .expectedRevision)
+            case let .connectionInterrupted(reason):
+                try c.encode("connection_interrupted", forKey: .kind)
+                try c.encode(reason, forKey: .reason)
+            case .reconcileRunNow:
+                try c.encode("reconcile_run_now", forKey: .kind)
+            case let .syncLiveProgress(subscriptionId, runCommandId, progress, settled):
+                try c.encode("sync_live_progress", forKey: .kind)
+                try c.encode(subscriptionId, forKey: .subscriptionId)
+                try c.encodeIfPresent(runCommandId, forKey: .runCommandId)
+                try c.encodeIfPresent(progress, forKey: .progress)
+                try c.encode(settled, forKey: .settled)
+            case let .requestPaidSyncPreview(providerId, accountId, route):
+                try c.encode("request_paid_sync_preview", forKey: .kind)
+                try c.encode(providerId, forKey: .providerId)
+                try c.encode(accountId, forKey: .accountId)
+                try c.encode(route, forKey: .route)
+            case let .confirmApplyPaidSync(sampledUnixMs, commandId, previewId, accountId, pauseMissing):
+                try c.encode("confirm_apply_paid_sync", forKey: .kind)
+                try c.encodeIfPresent(sampledUnixMs, forKey: .sampledUnixMs)
+                try c.encode(commandId, forKey: .commandId)
+                try c.encode(previewId, forKey: .previewId)
+                try c.encode(accountId, forKey: .accountId)
+                try c.encode(pauseMissing, forKey: .pauseMissing)
+            case .cancelPaidSyncPreview:
+                try c.encode("cancel_paid_sync_preview", forKey: .kind)
+            case let .loadSubscriptionRuns(subscriptionId):
+                try c.encode("load_subscription_runs", forKey: .kind)
+                try c.encode(subscriptionId, forKey: .subscriptionId)
+            case .close:
+                try c.encode("close", forKey: .kind)
+            }
+        }
+    }
+
+    /// One job row in `ActivitySession` with lossless `U64String` `durable_revision` (P1-12).
+    struct JobRowState: Sendable, Codable, Equatable, Hashable {
+        let runCommandId: String
+        let namespace: String
+        let workspaceId: String
+        let nodeId: String
+        let name: String
+        let providerId: String
+        let origin: String?
+        let durableRevision: UInt64?
+        let progress: JSONValue
+        let expanded: Bool
+        let targets: [String: JSONValue]
+        let nextTargetCursor: String?
+        let hasMoreTargets: Bool
+        let supportsPause: Bool
+        let supportsResume: Bool
+        let supportsCancel: Bool
+        let supportsRetry: Bool
+        let serverCanPause: Bool?
+        let serverCanResume: Bool?
+        let errorId: String?
+
+        enum CodingKeys: String, CodingKey {
+            case runCommandId = "run_command_id"
+            case namespace
+            case workspaceId = "workspace_id"
+            case nodeId = "node_id"
+            case name
+            case providerId = "provider_id"
+            case origin
+            case durableRevision = "durable_revision"
+            case progress
+            case expanded
+            case targets
+            case nextTargetCursor = "next_target_cursor"
+            case hasMoreTargets = "has_more_targets"
+            case supportsPause = "supports_pause"
+            case supportsResume = "supports_resume"
+            case supportsCancel = "supports_cancel"
+            case supportsRetry = "supports_retry"
+            case serverCanPause = "server_can_pause"
+            case serverCanResume = "server_can_resume"
+            case errorId = "error_id"
+        }
+
+        init(runCommandId: String, namespace: String, workspaceId: String, nodeId: String, name: String, providerId: String, origin: String? = nil, durableRevision: UInt64? = nil, progress: JSONValue, expanded: Bool, targets: [String: JSONValue], nextTargetCursor: String? = nil, hasMoreTargets: Bool, supportsPause: Bool, supportsResume: Bool, supportsCancel: Bool, supportsRetry: Bool, serverCanPause: Bool? = nil, serverCanResume: Bool? = nil, errorId: String? = nil) {
+            self.runCommandId = runCommandId
+            self.namespace = namespace
+            self.workspaceId = workspaceId
+            self.nodeId = nodeId
+            self.name = name
+            self.providerId = providerId
+            self.origin = origin
+            self.durableRevision = durableRevision
+            self.progress = progress
+            self.expanded = expanded
+            self.targets = targets
+            self.nextTargetCursor = nextTargetCursor
+            self.hasMoreTargets = hasMoreTargets
+            self.supportsPause = supportsPause
+            self.supportsResume = supportsResume
+            self.supportsCancel = supportsCancel
+            self.supportsRetry = supportsRetry
+            self.serverCanPause = serverCanPause
+            self.serverCanResume = serverCanResume
+            self.errorId = errorId
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.runCommandId = try c.decode(String.self, forKey: .runCommandId)
+            self.namespace = try c.decode(String.self, forKey: .namespace)
+            self.workspaceId = try c.decode(String.self, forKey: .workspaceId)
+            self.nodeId = try c.decode(String.self, forKey: .nodeId)
+            self.name = try c.decode(String.self, forKey: .name)
+            self.providerId = try c.decode(String.self, forKey: .providerId)
+            self.origin = try c.decodeIfPresent(String.self, forKey: .origin)
+            self.durableRevision = try U64StringCodec.decodeIfPresent(from: c, forKey: .durableRevision)
+            self.progress = try c.decode(JSONValue.self, forKey: .progress)
+            self.expanded = try c.decode(Bool.self, forKey: .expanded)
+            self.targets = try c.decode([String: JSONValue].self, forKey: .targets)
+            self.nextTargetCursor = try c.decodeIfPresent(String.self, forKey: .nextTargetCursor)
+            self.hasMoreTargets = try c.decode(Bool.self, forKey: .hasMoreTargets)
+            self.supportsPause = try c.decode(Bool.self, forKey: .supportsPause)
+            self.supportsResume = try c.decode(Bool.self, forKey: .supportsResume)
+            self.supportsCancel = try c.decode(Bool.self, forKey: .supportsCancel)
+            self.supportsRetry = try c.decode(Bool.self, forKey: .supportsRetry)
+            self.serverCanPause = try c.decodeIfPresent(Bool.self, forKey: .serverCanPause)
+            self.serverCanResume = try c.decodeIfPresent(Bool.self, forKey: .serverCanResume)
+            self.errorId = try c.decodeIfPresent(String.self, forKey: .errorId)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(runCommandId, forKey: .runCommandId)
+            try c.encode(namespace, forKey: .namespace)
+            try c.encode(workspaceId, forKey: .workspaceId)
+            try c.encode(nodeId, forKey: .nodeId)
+            try c.encode(name, forKey: .name)
+            try c.encode(providerId, forKey: .providerId)
+            try c.encodeIfPresent(origin, forKey: .origin)
+            try U64StringCodec.encodeIfPresent(durableRevision, to: &c, forKey: .durableRevision)
+            try c.encode(progress, forKey: .progress)
+            try c.encode(expanded, forKey: .expanded)
+            try c.encode(targets, forKey: .targets)
+            try c.encodeIfPresent(nextTargetCursor, forKey: .nextTargetCursor)
+            try c.encode(hasMoreTargets, forKey: .hasMoreTargets)
+            try c.encode(supportsPause, forKey: .supportsPause)
+            try c.encode(supportsResume, forKey: .supportsResume)
+            try c.encode(supportsCancel, forKey: .supportsCancel)
+            try c.encode(supportsRetry, forKey: .supportsRetry)
+            try c.encodeIfPresent(serverCanPause, forKey: .serverCanPause)
+            try c.encodeIfPresent(serverCanResume, forKey: .serverCanResume)
+            try c.encodeIfPresent(errorId, forKey: .errorId)
+        }
+    }
+
 }

@@ -3,7 +3,7 @@
 
 use super::{
     ClosableSession, TroveUiCoordinatorHandle, TroveUiPortableManagement, TroveUiViewEditor,
-    UiCloseReport, UiFfiError, registry,
+    UiCloseReport, UiFfiError, UiTaskRef, registry,
 };
 use crate::library::TroveLibrary;
 use rust_runtime::BoxFuture;
@@ -54,9 +54,10 @@ pub(super) struct ChildEntry {
 }
 
 pub(super) trait RetainedDrain: ClosableSession {
+    fn instance_id(&self) -> &str;
     fn is_terminal(&self) -> bool;
-    fn acknowledge_cancelled_task(&self, domain: &str, task_id: u64) -> Result<bool, UiFfiError>;
-    fn unsettled_claimed_summary(&self) -> Vec<(String, u64)>;
+    fn acknowledge_cancelled_task(&self, task: &UiTaskRef) -> Result<bool, UiFfiError>;
+    fn unsettled_claimed_tasks(&self) -> Vec<UiTaskRef>;
 }
 
 struct ClosingCoordinatorSession {
@@ -81,7 +82,7 @@ pub(super) struct RegistryState {
     pub(super) pending_factories: usize,
     pub(super) children: Vec<ChildEntry>,
     pub(super) closing_orphans: Vec<Arc<dyn ClosableSession>>,
-    pub(super) retained_drains: Vec<Arc<dyn RetainedDrain>>,
+    pub(super) retained_drains: BTreeMap<String, Arc<dyn RetainedDrain>>,
     pub(super) view_editors: Vec<Weak<TroveUiViewEditor>>,
     pub(super) portable_managements: Vec<Weak<TroveUiPortableManagement>>,
 }
@@ -172,19 +173,22 @@ impl ChildRegistry {
         for orphan in std::mem::take(&mut state.closing_orphans) {
             push_unique_session(&mut out, orphan);
         }
-        // Retain non-terminal drains in ChildRegistry so unsettled claimed host tasks remain
-        // acknowledgeable via `TroveUiApp::acknowledge_retained_management_cancellation` even
-        // after an unclean close timeout (P0-1).
-        state.retained_drains.retain(|d| !d.is_terminal());
-        for drain in &state.retained_drains {
+        // Retain non-terminal drains in ChildRegistry indexed by `instance_id` so unsettled
+        // claimed host tasks remain acknowledgeable via full 4-tuple `UiTaskRef` even after an
+        // unclean close timeout (P0-1 / P1-10).
+        state.retained_drains.retain(|_, d| !d.is_terminal());
+        for drain in state.retained_drains.values() {
             let erased: Arc<dyn ClosableSession> = drain.clone();
             push_unique_session(&mut out, erased);
         }
         drop(state);
-        for (hook, coord) in self
+        let (retained_coord_drains, fallback_coord_hooks) = self
             .coordinator_roots
-            .take_closing_or_active_hooks_for_shutdown()
-        {
+            .take_closing_or_active_drains_for_shutdown();
+        for drain in retained_coord_drains {
+            push_unique_session(&mut out, drain);
+        }
+        for (hook, coord) in fallback_coord_hooks {
             let erased: Arc<dyn ClosableSession> =
                 Arc::new(ClosingCoordinatorSession { coord, hook });
             push_unique_session(&mut out, erased);
@@ -212,13 +216,15 @@ impl ChildRegistry {
             .children
             .retain(|entry| entry.session.strong_count() > 0);
         state.portable_managements.retain(|w| w.strong_count() > 0);
-        state.retained_drains.retain(|d| !d.is_terminal());
+        state.retained_drains.retain(|_, d| !d.is_terminal());
         state.children.push(ChildEntry {
             tag: ChildTag::PortableManagement,
             session: Arc::downgrade(&erased),
         });
         state.portable_managements.push(Arc::downgrade(mgmt));
-        state.retained_drains.push(drain);
+        state
+            .retained_drains
+            .insert(drain.instance_id().to_owned(), drain);
         Ok(())
     }
 
@@ -248,7 +254,10 @@ impl ChildRegistry {
         if state.closing {
             return Err((guard, UiFfiError::Closed));
         }
-        guard.activate(coord)
+        let drain = coord.drain_endpoint();
+        let hook = guard.activate_with_drain(coord, drain)?;
+        coord.attach_close_hook(hook.clone());
+        Ok(hook)
     }
 
     pub(super) fn live_coordinators(&self) -> Vec<Arc<TroveUiCoordinatorHandle>> {
@@ -294,35 +303,39 @@ impl ChildRegistry {
         self.coordinator_roots.active_hook(workspace_key)
     }
 
-    pub(super) fn unsettled_retained_tasks(&self) -> Vec<(String, u64)> {
+    pub(super) fn unsettled_retained_tasks(&self) -> Vec<UiTaskRef> {
         let drains: Vec<Arc<dyn RetainedDrain>> = {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-            state.retained_drains.retain(|d| !d.is_terminal());
-            state.retained_drains.clone()
+            state.retained_drains.retain(|_, d| !d.is_terminal());
+            state.retained_drains.values().cloned().collect()
         };
         let mut out = Vec::new();
         for drain in drains {
-            out.extend(drain.unsettled_claimed_summary());
+            out.extend(drain.unsettled_claimed_tasks());
         }
         out
     }
 
-    pub(super) fn acknowledge_retained_task(
-        &self,
-        domain: &str,
-        task_id: u64,
-    ) -> Result<bool, UiFfiError> {
-        let drains: Vec<Arc<dyn RetainedDrain>> = {
-            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-            state.retained_drains.retain(|d| !d.is_terminal());
-            state.retained_drains.clone()
-        };
-        for drain in drains {
-            if drain.acknowledge_cancelled_task(domain, task_id)? {
-                return Ok(true);
-            }
+    pub(super) fn acknowledge_retained_task(&self, task: &UiTaskRef) -> Result<bool, UiFfiError> {
+        if task.instance_id.trim().is_empty() {
+            return Err(UiFfiError::invalid_input(
+                "task.instance_id must be non-empty",
+            ));
         }
-        Ok(false)
+        let drain: Option<Arc<dyn RetainedDrain>> = {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.retained_drains.retain(|_, d| !d.is_terminal());
+            state.retained_drains.get(&task.instance_id).cloned()
+        };
+        let Some(drain) = drain else {
+            return Err(UiFfiError::NotFound {
+                message: format!(
+                    "no retained management session found for instance_id `{}`",
+                    task.instance_id
+                ),
+            });
+        };
+        drain.acknowledge_cancelled_task(task)
     }
 
     pub(super) async fn register_view_editor_async(

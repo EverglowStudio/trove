@@ -1395,4 +1395,23 @@ async fn negative_verifier_rejects_every_required_failure_mode() {
     assert!(rev_coord.finish_ui_smoke_recording().await.is_err());
     assert!(rev_app.close().await.clean);
     assert_eq!(rev_lib.close().await.first_error, None);
+
+    // P1-14: Fraudulent `verified: true` paired with `skipped` MUST be rejected!
+    let fraudulent_skipped = json!({
+        "sessions": [
+            {"kind": "connection", "result": {"verified": true, "events": 1}},
+            {"kind": "workspace", "result": {"verified": true, "events": 1}},
+            {"kind": "action_center", "result": {"verified": true, "events": 1}},
+            {"kind": "thumbnails", "result": {"verified": true, "events": 0, "skipped": "unsupported"}},
+            {"kind": "view", "result": {"verified": true, "events": 1}},
+        ]
+    });
+    assert!(
+        verify_environment_report(
+            &fraudulent_skipped.to_string(),
+            SmokeScenario::SearchAndRate.required_roles(2),
+        )
+        .is_err(),
+        "P1-14: environment report with `verified: true` + `skipped` MUST be rejected"
+    );
 }

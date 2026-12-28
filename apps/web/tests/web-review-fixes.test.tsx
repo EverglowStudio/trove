@@ -430,6 +430,7 @@ function makeBaseBackend(overrides: {
                 return {
                   ...cur,
                   media_generation: nextGen,
+                  active_media_generation: nextGen,
                   current_target: intent.target,
                   playback_state: { state: "ready" },
                   position_ms: intent.kind === "restore_target" ? intent.position_ms : 0,
@@ -754,7 +755,7 @@ describe("P0-2: Read-only remote blocks Activity job controls in capabilities an
           name: "Feed Sync",
           provider_id: "generic.feed",
           origin: "manual",
-          durable_revision: 1,
+          durable_revision: "1",
           progress: {
             watermark: { attempt: 1, generation: 1, sequence: 1, stage_instance: 0, observation_id: "" },
             observation_status: "live",
@@ -1162,6 +1163,7 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
         snapshot: {
           ...createInitialMediaStageSnapshot("pane"),
           media_generation: generation,
+          active_media_generation: generation,
           current_target: target,
           playback_state: { state: playing ? "playing" : "paused" },
           playback_intent: playing ? "playing" : "paused",
@@ -1260,6 +1262,7 @@ describe("P1-7: Real Worker activeMedia() playback reads bounded bytes, renders 
       snapshot: {
         ...createInitialMediaStageSnapshot("pane"),
         media_generation: "1",
+        active_media_generation: "1",
         current_target: target,
         playback_state: { state: "playing" },
         playback_intent: "playing",
@@ -1538,6 +1541,7 @@ describe("P1-8: Persisted workspace media restore, no false 0ms seeked settle, a
       snapshot: {
         pane_id: "pane-sync",
         media_generation: String(mediaGen),
+        active_media_generation: String(mediaGen),
         current_target: {
           row_id: "row-1",
           file_id: "file-1",

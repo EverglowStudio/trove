@@ -163,6 +163,7 @@ impl RunNowState {
 #[serde(deny_unknown_fields)]
 pub struct SubscriptionRowState {
     pub subscription_id: String,
+    #[serde(with = "crate::u64_decimal_serde")]
     pub revision: u64,
     /// Plane 1: Persisted config (`SubscriptionDraft`), or local unsaved edits while `draft_dirty`.
     pub draft: SubscriptionDraft,
@@ -170,13 +171,21 @@ pub struct SubscriptionRowState {
     #[serde(default)]
     pub draft_dirty: bool,
     /// Original server revision from which a dirty `draft` was forked for OCC.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::opt_u64_decimal_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub draft_base_revision: Option<u64>,
     /// True when a newer server revision was observed while `draft_dirty` is true.
     #[serde(default)]
     pub draft_conflict: bool,
     /// Latest server revision observed on refreshes (may exceed `draft_base_revision` while dirty).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::opt_u64_decimal_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub server_revision: Option<u64>,
     /// Plane 2: Server schedule & next-run effective route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -473,6 +482,7 @@ pub enum SubscriptionOpsIntent {
         command_id: String,
         provider_id: String,
         subscription_id: String,
+        #[serde(with = "crate::u64_decimal_serde")]
         expected_revision: u64,
         config: Box<SubscriptionConfig>,
     },
@@ -487,6 +497,7 @@ pub enum SubscriptionOpsIntent {
     RunNow {
         request_id: String,
         subscription_id: String,
+        #[serde(with = "crate::u64_decimal_serde")]
         expected_revision: u64,
         defer: bool,
     },
@@ -494,6 +505,7 @@ pub enum SubscriptionOpsIntent {
     WithdrawPendingRunNow {
         subscription_id: String,
         request_id: String,
+        #[serde(with = "crate::u64_decimal_serde")]
         expected_revision: u64,
     },
     /// Reconcile any `Pending` / `UnknownAwaitingReconcile` RunNow requests after reconnect.
@@ -567,6 +579,7 @@ pub enum SubscriptionOpsWork {
         command_id: String,
         workspace_id: String,
         subscription_id: String,
+        #[serde(with = "crate::u64_decimal_serde")]
         expected_revision: u64,
         config: Box<SubscriptionConfig>,
     },
@@ -581,6 +594,7 @@ pub enum SubscriptionOpsWork {
         request_id: String,
         workspace_id: String,
         subscription_id: String,
+        #[serde(with = "crate::u64_decimal_serde")]
         expected_revision: u64,
         defer: bool,
         query: bool,
@@ -975,7 +989,11 @@ pub enum SubscriptionOpsReply {
     /// history, and next run schedule in place without touching Plane 1 `draft` config (F04).
     SubscriptionStatsRefreshed {
         subscription_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            with = "crate::opt_u64_decimal_serde",
+            skip_serializing_if = "Option::is_none"
+        )]
         revision: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         draft: Option<Box<SubscriptionDraft>>,

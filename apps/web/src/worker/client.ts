@@ -323,8 +323,12 @@ export class TroveUiWorkerClient {
 
   private readonly cursors = new Map<string, ClientDomainCursor>();
 
-  // P1-9: Decoded thumbnail object URLs + ref-counted full-viewport `SetViewport` coalescer
-  private readonly thumbnailObjectUrls = new Map<string, string>();
+  // P1-9: Decoded thumbnail object URLs bound to their active `leaseId` +
+  // ref-counted full-viewport `SetViewport` coalescer
+  private readonly thumbnailObjectUrls = new Map<
+    string,
+    { readonly url: string; readonly leaseId: string | null }
+  >();
   private readonly visibleThumbnails = new Map<
     string,
     { count: number; request: ThumbnailRequestLike }
@@ -550,10 +554,10 @@ export class TroveUiWorkerClient {
   private handleThumbnailAssetPush(message: ThumbnailAssetPushMessage): void {
     const k = formatThumbnailKey(message.key);
     if (message.action === "ready") {
-      const prevUrl = this.thumbnailObjectUrls.get(k);
-      if (prevUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      const prev = this.thumbnailObjectUrls.get(k);
+      if (prev && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
         try {
-          URL.revokeObjectURL(prevUrl);
+          URL.revokeObjectURL(prev.url);
         } catch {
           // Ignore revoke error
         }
@@ -568,7 +572,7 @@ export class TroveUiWorkerClient {
         const url = URL.createObjectURL(
           new Blob([copy], { type: message.mimeType ?? "image/png" }),
         );
-        this.thumbnailObjectUrls.set(k, url);
+        this.thumbnailObjectUrls.set(k, { url, leaseId: message.leaseId ?? null });
         this.thumbnailUrlsAdapter.setSnapshot({
           ...this.thumbnailUrlsAdapter.getSnapshot(),
           [k]: url,
@@ -577,12 +581,22 @@ export class TroveUiWorkerClient {
       return;
     }
 
-    const prevUrl = this.thumbnailObjectUrls.get(k);
-    if (prevUrl) {
+    const existing = this.thumbnailObjectUrls.get(k);
+    const replacedByNewerLease =
+      existing !== undefined &&
+      message.leaseId !== undefined &&
+      existing.leaseId !== message.leaseId;
+    const shouldRevoke =
+      existing !== undefined &&
+      (message.action === "release"
+        ? message.leaseId !== undefined && existing.leaseId === message.leaseId
+        : !replacedByNewerLease);
+
+    if (shouldRevoke) {
       this.thumbnailObjectUrls.delete(k);
       if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
         try {
-          URL.revokeObjectURL(prevUrl);
+          URL.revokeObjectURL(existing.url);
         } catch {
           // Ignore revoke error
         }
@@ -592,9 +606,15 @@ export class TroveUiWorkerClient {
       this.thumbnailUrlsAdapter.setSnapshot(next);
     }
 
-    // P1-9: If Rust evicted a cache entry that is STILL visible in the viewport,
-    // immediately coalesce a fresh full-viewport `SetViewport` re-request!
-    if (message.action === "evict" && this.visibleThumbnails.has(k)) {
+    // P1-09: Send confirmed ack with full 4-tuple task identity so the Worker
+    // completes and batch-acknowledges Rust ONLY after main-thread validation/revoke.
+    if (message.task && !this.terminated && this.fatalError === null) {
+      void this.ackThumbnailAsset(message.task, message.action, message.leaseId).catch(() => {});
+    }
+
+    // If Rust evicted a cache entry that is STILL visible in the viewport (and not
+    // already superseded by a newer lease), coalesce a fresh full-viewport `SetViewport`.
+    if (message.action === "evict" && !replacedByNewerLease && this.visibleThumbnails.has(k)) {
       this.scheduleThumbnailViewportFlush();
     }
   }
@@ -602,9 +622,9 @@ export class TroveUiWorkerClient {
   private revokeAllThumbnailUrls(): void {
     if (this.thumbnailObjectUrls.size === 0) return;
     if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
-      for (const url of this.thumbnailObjectUrls.values()) {
+      for (const entry of this.thumbnailObjectUrls.values()) {
         try {
-          URL.revokeObjectURL(url);
+          URL.revokeObjectURL(entry.url);
         } catch {
           // Ignore revoke error
         }
@@ -1353,6 +1373,24 @@ export class TroveUiWorkerClient {
   ): Promise<WorkspaceSnapshot | null> {
     return this.sendRequest<WorkspaceSnapshot | null>(
       (id) => ({ type: "request", id, method: "settle_workspace_work", task, reply }),
+      !this.terminated,
+    );
+  }
+
+  ackThumbnailAsset(
+    task: HostTaskRef,
+    action: "release" | "evict",
+    leaseId?: string,
+  ): Promise<boolean> {
+    return this.sendRequest<boolean>(
+      (id) => ({
+        type: "request",
+        id,
+        method: "ack_thumbnail_asset",
+        task,
+        action,
+        ...(leaseId !== undefined ? { leaseId } : {}),
+      }),
       !this.terminated,
     );
   }

@@ -326,6 +326,29 @@ impl TroveLibrary {
         let client = weft_core::client::Client::authenticated_loopback(&url, &token)?;
         web::open_owned(client, workspace_id, range_io).await
     }
+
+    /// Return the canonical opaque client-state scope binding this library's backing identity
+    /// (local owner/root OR remote pairing/origin) together with `workspace_id`.
+    pub fn canonical_client_state_scope(&self) -> String {
+        let backing = self.backing_identity();
+        crate::ui::storage::canonical_scope_key_for_backing(&backing, self.workspace_id())
+    }
+
+    /// Derive the default isolated client-state SQLite DB path under `base_dir` (or OPFS URL
+    /// on `wasm32`) from Rust's canonical `(backing_identity, workspace_id)` scope.
+    pub fn default_client_state_db_path(&self, base_dir: String) -> Result<String, LibraryError> {
+        let scope = self.canonical_client_state_scope();
+        crate::ui::storage::default_client_state_db_path_for_scope(&base_dir, &scope)
+            .map_err(|_| LibraryError::InvalidInput)
+    }
+
+    /// Derive the default isolated workspace-snapshot SQLite DB path under `base_dir` (or OPFS
+    /// URL on `wasm32`) from Rust's canonical `(backing_identity, workspace_id)` scope.
+    pub fn default_workspace_db_path(&self, base_dir: String) -> Result<String, LibraryError> {
+        let scope = self.canonical_client_state_scope();
+        crate::ui::storage::default_workspace_db_path_for_scope(&base_dir, &scope)
+            .map_err(|_| LibraryError::InvalidInput)
+    }
 }
 
 pub(crate) fn valid_scope(value: &str) -> bool {

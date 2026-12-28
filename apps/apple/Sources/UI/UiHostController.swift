@@ -452,15 +452,43 @@ struct TroveLaunchConfiguration: Sendable, Equatable {
         )
     }
 
-    var workspaceStorePath: String {
-        URL(fileURLWithPath: storeDir, isDirectory: true)
-            .appendingPathComponent("workspace-\(workspaceId).sqlite")
-            .path
+    /// Derives the isolated workspace SQLite DB path under `storeDir` from Rust's canonical
+    /// `(backing_identity, workspace_id)` scope so distinct libraries sharing a `workspaceId`
+    /// never collide or cross-hydrate (P0-01).
+    func workspaceStorePath(for library: TroveLibrary) throws -> String {
+        try library.defaultWorkspaceDbPath(baseDir: storeDir)
     }
 
-    var commandStorePath: String {
-        URL(fileURLWithPath: storeDir, isDirectory: true)
-            .appendingPathComponent("commands-\(workspaceId).sqlite")
+    /// Derives the isolated workspace SQLite DB path under `storeDir` from Rust's canonical
+    /// `(backing_identity, workspace_id)` scope via `TroveUiApp` (P0-01).
+    func workspaceStorePath(for app: TroveUiApp) throws -> String {
+        try app.defaultWorkspaceDbPath(baseDir: storeDir)
+    }
+
+    /// Derives the isolated client-state (command-journal) SQLite DB path under `storeDir`
+    /// from Rust's canonical `(backing_identity, workspace_id)` scope (P0-01).
+    func clientStateStorePath(for library: TroveLibrary) throws -> String {
+        try library.defaultClientStateDbPath(baseDir: storeDir)
+    }
+
+    /// Derives the isolated client-state (command-journal) SQLite DB path under `storeDir`
+    /// from Rust's canonical `(backing_identity, workspace_id)` scope via `TroveUiApp` (P0-01).
+    func clientStateStorePath(for app: TroveUiApp) throws -> String {
+        try app.defaultClientStateDbPath(baseDir: storeDir)
+    }
+
+    /// Scoped fallback workspace SQLite DB path strictly for non-FFI test doubles (never used
+    /// when a real `TroveLibrary` or `TroveUiApp` is present). Binds backing target identity
+    /// together with `workspaceId` so distinct targets never collide on `workspaceId` alone.
+    func fallbackScopedWorkspaceStorePath(scopeDiscriminator: String? = nil) -> String {
+        let backing = scopeDiscriminator
+            ?? libraryRoot
+            ?? platformSock
+            ?? pairingId
+            ?? nodeId
+        let digest = Self.fnv1a64Hex("\(backing)\0\(workspaceId)")
+        return URL(fileURLWithPath: storeDir, isDirectory: true)
+            .appendingPathComponent("workspace-\(Self.sanitizedCachePathSegment(workspaceId))-\(digest).sqlite")
             .path
     }
 
@@ -1144,8 +1172,16 @@ final class UiHostController {
         let effectiveStorePath: String
         if let explicit = workspaceStorePath, !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             effectiveStorePath = explicit
-        } else if let cfgPath = launchConfiguration?.workspaceStorePath {
-            effectiveStorePath = cfgPath
+        } else if let cfg = launchConfiguration {
+            if let library {
+                effectiveStorePath = try cfg.workspaceStorePath(for: library)
+            } else if let uiApp {
+                effectiveStorePath = try cfg.workspaceStorePath(for: uiApp)
+            } else if let derived = try appDriver.resolveDefaultWorkspaceDbPath(baseDir: cfg.storeDir) {
+                effectiveStorePath = derived
+            } else {
+                effectiveStorePath = cfg.fallbackScopedWorkspaceStorePath()
+            }
         } else {
             effectiveStorePath = try isolatedFallbackWorkspaceStorePath(workspaceId: workspaceId)
         }
@@ -1276,17 +1312,19 @@ final class UiHostController {
             root: root,
             workspaceId: configuration.workspaceId
         )
+        let commandStorePath = try configuration.clientStateStorePath(for: library)
+        let workspaceStorePath = try configuration.workspaceStorePath(for: library)
         let uiApp = try TroveUiApp.fromLibrary(
             library: library,
             nodeId: configuration.nodeId,
-            commandStorePath: configuration.commandStorePath
+            commandStorePath: commandStorePath
         )
         let controller = try await UiHostController.open(
             appDriver: uiApp,
             library: library,
             uiApp: uiApp,
             launchConfiguration: configuration,
-            workspaceStorePath: configuration.workspaceStorePath,
+            workspaceStorePath: workspaceStorePath,
             deferConnectionBootstrap: true
         )
         await controller.completeInitialBootstrap(reloadCatalog: true)
@@ -1334,17 +1372,19 @@ final class UiHostController {
                 location: location
             )
         }
+        let commandStorePath = try configuration.clientStateStorePath(for: library)
+        let workspaceStorePath = try configuration.workspaceStorePath(for: library)
         let uiApp = try TroveUiApp.fromLibrary(
             library: library,
             nodeId: configuration.nodeId,
-            commandStorePath: configuration.commandStorePath
+            commandStorePath: commandStorePath
         )
         let controller = try await UiHostController.open(
             appDriver: uiApp,
             library: library,
             uiApp: uiApp,
             launchConfiguration: configuration,
-            workspaceStorePath: configuration.workspaceStorePath,
+            workspaceStorePath: workspaceStorePath,
             deferConnectionBootstrap: true
         )
         await controller.completeInitialBootstrap(reloadCatalog: true)
@@ -1366,17 +1406,19 @@ final class UiHostController {
             workspaceId: configuration.workspaceId,
             location: location
         )
+        let commandStorePath = try configuration.clientStateStorePath(for: library)
+        let workspaceStorePath = try configuration.workspaceStorePath(for: library)
         let uiApp = try TroveUiApp.fromLibrary(
             library: library,
             nodeId: configuration.nodeId,
-            commandStorePath: configuration.commandStorePath
+            commandStorePath: commandStorePath
         )
         let controller = try await UiHostController.open(
             appDriver: uiApp,
             library: library,
             uiApp: uiApp,
             launchConfiguration: configuration,
-            workspaceStorePath: configuration.workspaceStorePath,
+            workspaceStorePath: workspaceStorePath,
             deferConnectionBootstrap: true
         )
         await controller.completeInitialBootstrap(reloadCatalog: true)
@@ -1834,6 +1876,7 @@ final class UiHostController {
             Task { @MainActor [weak self] in
                 guard let self, self.connectionSnapshot?.phase == .connected else { return }
                 await self.reconcileConnectedActions()
+                // P1-01: Strictly receipt-only reconciliation on reconnect (NEVER auto-creates views).
                 if self.connectionSnapshot?.phase == .connected && self.hasAnyPendingSaveAsSources {
                     await self.reconcileAllPendingSaveAs()
                 }
@@ -3256,23 +3299,46 @@ final class UiHostController {
         return mediaStageSnapshots[paneId]
     }
 
-    func adjacentImageSource(for paneId: String) -> (any AdjacentImageSource)? {
+    func adjacentImageSource(
+        for paneId: String,
+        expectedMediaGeneration: UInt64? = nil
+    ) -> (any AdjacentImageSource)? {
         guard !disableImagePrefetchForTesting, !isAuthorizationRevoked else { return nil }
         let expectedInstanceId = observedMediaPanes[paneId]?.instanceId
-        return coordinatorDriver.adjacentImageSource(paneId: paneId, expectedInstanceId: expectedInstanceId)
+        let generation = expectedMediaGeneration ?? mediaStageSnapshots[paneId]?.activeMediaGeneration
+        return coordinatorDriver.adjacentImageSource(
+            paneId: paneId,
+            expectedInstanceId: expectedInstanceId,
+            expectedMediaGeneration: generation
+        )
     }
 
     private func discardAdjacentImages() {
         coordinatorDriver.mediaStageDiscardAllAdjacentImages()
     }
 
-    func activeMediaHandle(for paneId: String) -> TroveLibraryMedia? {
-        if let instanceId = observedMediaPanes[paneId]?.instanceId,
-           let scoped = try? coordinatorDriver.activeMediaForInstance(paneId: paneId, expectedInstanceId: instanceId)
-        {
-            return scoped
+    func activeMediaHandle(
+        for paneId: String,
+        expectedMediaGeneration: UInt64? = nil
+    ) -> TroveLibraryMedia? {
+        guard let instanceId = observedMediaPanes[paneId]?.instanceId,
+              let generation = expectedMediaGeneration ?? mediaStageSnapshots[paneId]?.activeMediaGeneration
+        else {
+            return nil
         }
-        return coordinatorDriver.activeMediaForPane(paneId: paneId)
+        return try? coordinatorDriver.activeMediaForInstance(
+            paneId: paneId,
+            expectedInstanceId: instanceId,
+            expectedMediaGeneration: generation
+        )
+    }
+
+    func unsettledManagementTasks() throws -> [PendingWorkTaskRef] {
+        try UiJson.decode([PendingWorkTaskRef].self, from: try appDriver.unsettledManagementTasksJson())
+    }
+
+    func acknowledgeRetainedManagementCancellation(task: UiTaskRef) throws -> Bool {
+        try appDriver.acknowledgeRetainedManagementCancellation(task: task)
     }
 
     func hasMediaStageDriver(paneId: String) -> Bool {
@@ -3712,11 +3778,13 @@ final class UiHostController {
         do {
             let driver = try await openViewEditorDriver(existingViewId: openableSourceId, canPublishMounts: false)
             let hasPendingBeforeDispatch = Self.editorHasPendingSaveAs(driver)
+            let mode: SaveAsExecutionMode = hasPendingBeforeDispatch
+                ? .retryPending
+                : .createNew(newName: trimmedName)
             let result = await runSaveAsOrReconcile(
                 driver: driver,
                 sourceViewId: openableSourceId,
-                newName: trimmedName,
-                reconcileExisting: hasPendingBeforeDispatch,
+                mode: mode,
                 preferredLayout: preferredLayout
             )
             return result
@@ -3755,11 +3823,13 @@ final class UiHostController {
                     intentJson: UiJson.encode(ViewEditorIntent.setMount(mount: nil))
                 )
             }
+            let mode: SaveAsExecutionMode = hasPendingBeforeDispatch
+                ? .retryPending
+                : .createNew(newName: trimmedName)
             return await runSaveAsOrReconcile(
                 driver: driver,
                 sourceViewId: openableSourceId,
-                newName: trimmedName,
-                reconcileExisting: hasPendingBeforeDispatch,
+                mode: mode,
                 preferredLayout: preferredLayout ?? filteredSpec.presentation.layout
             )
         } catch {
@@ -3768,8 +3838,9 @@ final class UiHostController {
         }
     }
 
-    /// Reconciles an unresolved Save-As for `sourceViewId` (or `nil` for a new-view editor) using the
-    /// preserved `PendingSaveAsLedger` `command_id` (F03 / P0-1 / P1-3).
+    /// Performs Rust's strictly read-only receipt check for an unresolved Save-As command for
+    /// `sourceViewId` (or `nil` for a new-view editor) using its preserved `command_id` (P1-01).
+    /// NEVER auto-creates a view; unapplied entries remain pending until explicit user retry.
     @discardableResult
     func reconcilePendingSaveAs(
         sourceViewId: String?,
@@ -3778,7 +3849,8 @@ final class UiHostController {
         guard closeTask == nil, !isClosed, !isAuthorizationRevoked else { return nil }
         pendingEditorOperations += 1
         defer { finishEditorOperation() }
-        // P0-1: Never replay any mutating Save-As reconciliation before permissions initialize or while read-only!
+        // P0-1 / P1-01: Receipt reconciliation runs only after permissions initialize; under
+        // read-only ceiling it never mutates or creates views.
         guard permissionsInitialized, !isReadOnlyEnforced else { return nil }
         let openableSourceId = sourceViewId.map { Self.openableViewReference(fromLedgerSourceKey: $0) }
         do {
@@ -3795,8 +3867,41 @@ final class UiHostController {
             return await runSaveAsOrReconcile(
                 driver: driver,
                 sourceViewId: openableSourceId,
-                newName: nil,
-                reconcileExisting: true,
+                mode: .reconcileReceiptOnly,
+                preferredLayout: preferredLayout
+            )
+        } catch {
+            recordError(error)
+            return nil
+        }
+    }
+
+    /// Explicitly retries an unresolved Save-As command reusing its preserved `command_id`
+    /// under live write authorization (P1-01 — ONLY invoked on explicit user retry, NEVER on reopen!).
+    @discardableResult
+    func retryPendingSaveAs(
+        sourceViewId: String?,
+        preferredLayout: ViewLayout? = nil
+    ) async -> ViewRecord? {
+        guard closeTask == nil, !isClosed, !isAuthorizationRevoked else { return nil }
+        pendingEditorOperations += 1
+        defer { finishEditorOperation() }
+        guard permissionsInitialized, !isReadOnlyEnforced else {
+            recordError(UiError(code: .permissionDenied, message: "Cannot retry pending Save As while read-only ceiling is active."))
+            return nil
+        }
+        let openableSourceId = sourceViewId.map { Self.openableViewReference(fromLedgerSourceKey: $0) }
+        do {
+            let driver = try await openViewEditorDriver(existingViewId: openableSourceId, canPublishMounts: false)
+            guard Self.editorHasPendingSaveAs(driver) else {
+                _ = try? await driver.close()
+                clearPendingSaveAsSource(openableSourceId)
+                return nil
+            }
+            return await runSaveAsOrReconcile(
+                driver: driver,
+                sourceViewId: openableSourceId,
+                mode: .retryPending,
                 preferredLayout: preferredLayout
             )
         } catch {
@@ -3838,8 +3943,15 @@ final class UiHostController {
         return false
     }
 
+    private enum SaveAsExecutionMode: Sendable {
+        case createNew(newName: String)
+        case reconcileReceiptOnly
+        case retryPending
+    }
+
     private enum SaveAsWaitOutcome: Sendable {
         case saved(ViewRecord)
+        case unresolvedPending(reason: String?)
         case blocked(String)
         case failed(UiError)
         case cancelled
@@ -3883,28 +3995,46 @@ final class UiHostController {
     private func runSaveAsOrReconcile(
         driver: any UiViewEditorDriver,
         sourceViewId: String?,
-        newName: String?,
-        reconcileExisting: Bool,
+        mode: SaveAsExecutionMode,
         preferredLayout: ViewLayout?
     ) async -> ViewRecord? {
         // Rust's `TroveUiViewEditor` commits the Save-As CAS checkpoint directly into SQLite
-        // `DualClassCommandJournal` inside `dispatchJson(SaveAs)` / `reconcilePendingSaveAs()`.
+        // `DualClassCommandJournal` inside `dispatchJson(SaveAs)` / `retryPendingSaveAs()`;
+        // `reconcilePendingSaveAs()` is strictly read-only receipt lookup (P1-01).
         let factsStream = driver.facts()
         let statesStream = driver.states()
         let commandId: String?
+        let dispatchRevision: UInt64
         do {
             let env: UiSnapshotEnvelope
-            if reconcileExisting {
+            switch mode {
+            case .reconcileReceiptOnly:
                 env = try await driver.reconcilePendingSaveAs()
-            } else {
-                let json = try UiJson.encode(ViewEditorIntent.saveAs(newName: newName ?? "View Copy"))
+            case .retryPending:
+                env = try await driver.retryPendingSaveAs()
+            case let .createNew(newName):
+                let json = try UiJson.encode(ViewEditorIntent.saveAs(newName: newName))
                 env = try await driver.dispatchJson(intentJson: json)
             }
+            dispatchRevision = env.revision
             let snap = try? UiJson.decode(ViewEditorSnapshot.self, from: env.json)
             if case let .error(err) = snap?.phase {
                 throw err
             }
             commandId = snap?.pendingSaveAs?.commandId ?? snap?.savedAsReceipt?.commandId
+            if let receipt = snap?.savedAsReceipt, commandId == nil || receipt.commandId == commandId {
+                _ = try? await driver.close()
+                return await finalizeSavedAsViewRecord(
+                    receipt.record,
+                    sourceViewId: sourceViewId,
+                    preferredLayout: preferredLayout
+                )
+            }
+            if case .reconcileReceiptOnly = mode, snap?.pendingSaveAs == nil {
+                clearPendingSaveAsSource(sourceViewId)
+                _ = try? await driver.close()
+                return nil
+            }
         } catch {
             if Self.editorHasPendingSaveAs(driver) { markPendingSaveAsSource(sourceViewId) }
             _ = try? await driver.close()
@@ -3933,8 +4063,12 @@ final class UiHostController {
             return .cancelled
         }
 
-        // P1-4: Observe `ViewEditorSnapshot.phase == .error` immediately so deterministic `SaveFailed`
-        // NEVER hangs for 5s and gets misclassified as a timeout!
+        // P1-4 / P1-01: Observe `ViewEditorSnapshot` immediately so deterministic `SaveFailed` OR
+        // receipt-only `ConfirmedNotApplied` / `Unknown` settles without hanging for the 5s timeout!
+        let isReceiptOnly: Bool = {
+            if case .reconcileReceiptOnly = mode { return true }
+            return false
+        }()
         let stateErrorTask = Task<SaveAsWaitOutcome?, Never> {
             do {
                 for try await envelope in statesStream {
@@ -3943,6 +4077,15 @@ final class UiHostController {
                         return .saved(receipt.record)
                     }
                     if case let .error(err) = snap.phase { return .failed(err) }
+                    if isReceiptOnly,
+                       envelope.revision > dispatchRevision,
+                       snap.savedAsReceipt == nil,
+                       snap.phase == .editing,
+                       let pending = snap.pendingSaveAs,
+                       commandId == nil || pending.commandId == commandId
+                    {
+                        return .unresolvedPending(reason: pending.reason)
+                    }
                 }
             } catch {}
             return nil
@@ -3988,6 +4131,17 @@ final class UiHostController {
                 sourceViewId: sourceViewId,
                 preferredLayout: preferredLayout
             )
+
+        case .unresolvedPending:
+            // P1-01: Receipt reconciliation confirmed the mutation was not applied (or remains
+            // uncertain). Preserve pending source for explicit user-triggered retry without
+            // auto-creating a view or reporting a false timeout error.
+            if pendingBeforeClose {
+                markPendingSaveAsSource(sourceViewId)
+            } else {
+                clearPendingSaveAsSource(sourceViewId)
+            }
+            return nil
 
         case let .blocked(message):
             clearPendingSaveAsSource(sourceViewId)
@@ -5490,35 +5644,55 @@ final class UiHostController {
                             continue
                         }
                         switch pending.work {
-                        case .cloneViewSession, .drainTabResources:
-                            // Rust `reconcile_panes()` spawns/retires panes AND settles these directives.
+                        case let .cloneViewSession(_, toSessionId, context):
+                            // Rust `reconcile_panes()` spawns cloned view panes AND settles this directive internally.
                             await reconcileAndSyncPanes()
                             let stillOutstanding = (try? coordinatorDriver.workspaceWorkDisposition(task: identity.native)) == .outstanding
                             if !stillOutstanding {
                                 pendingWorkspaceWork.removeAll { $0.identity == identity }
                                 continue
                             }
-                            if case let .cloneViewSession(_, toSessionId, context) = pending.work {
-                                if let searchQuery = context.searchQuery, !searchQuery.isEmpty {
-                                    await restoreSearchContextIfNeeded(
-                                        sessionId: toSessionId,
-                                        searchQuery: searchQuery,
-                                        selection: context.selection,
-                                        anchor: context.anchor
-                                    )
-                                }
+                            if let searchQuery = context.searchQuery, !searchQuery.isEmpty {
+                                await restoreSearchContextIfNeeded(
+                                    sessionId: toSessionId,
+                                    searchQuery: searchQuery,
+                                    selection: context.selection,
+                                    anchor: context.anchor
+                                )
                             }
                             let reply = try WorkspaceCompletion(pending.work, error: nil)
                             submittedWorkspaceReplies[identity] = try UiJson.encode(reply)
 
-                        case .drainAllSessions:
-                            // Rust `TroveUiCoordinator.close()` Stage 4 settles `DrainAllSessions` once child stages drain.
-                            if closeTask != nil {
-                                pendingWorkspaceWork.removeFirst()
-                                continue
+                        case let .drainTabResources(_, paneIds, _, mediaPaneIds):
+                            // P1-05: Coordinator owns `DrainTabResources` settlement exclusively — host MUST
+                            // NEVER construct or submit a `tab_drained` completion. Begin concrete retirement
+                            // for affected media panes and reconcile topology so Rust observes real drain.
+                            for mediaPaneId in Set(mediaPaneIds).union(paneIds) {
+                                if mediaParticipants[mediaPaneId] != nil || retiringMediaParticipants[mediaPaneId] != nil {
+                                    retainMediaParticipantForRetirement(paneId: mediaPaneId)
+                                    retiringMediaParticipants[mediaPaneId]?.beginMediaClose()
+                                }
                             }
-                            let reply = try WorkspaceCompletion(pending.work, error: nil)
-                            submittedWorkspaceReplies[identity] = try UiJson.encode(reply)
+                            await reconcileAndSyncPanes()
+                            pendingWorkspaceWork.removeAll { $0.identity == identity }
+                            continue
+
+                        case let .drainAllSessions(paneIds, _, mediaPaneIds):
+                            // P1-05: Coordinator owns `DrainAllSessions` settlement exclusively (`CloseBarrier`
+                            // Stage 4) — host MUST NEVER construct or submit an `all_sessions_drained` completion.
+                            for mediaPaneId in Set(mediaPaneIds).union(paneIds) {
+                                if mediaParticipants[mediaPaneId] != nil || retiringMediaParticipants[mediaPaneId] != nil {
+                                    retainMediaParticipantForRetirement(paneId: mediaPaneId)
+                                    retiringMediaParticipants[mediaPaneId]?.beginMediaClose()
+                                }
+                            }
+                            pendingWorkspaceWork.removeAll { $0.identity == identity }
+                            continue
+
+                        case .persistWorkspace, .unknown:
+                            // Coordinator-owned / non-host directive: never fabricate a host completion.
+                            pendingWorkspaceWork.removeAll { $0.identity == identity }
+                            continue
 
                         default:
                             var failure: UiError?

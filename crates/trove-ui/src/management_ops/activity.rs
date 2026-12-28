@@ -476,7 +476,11 @@ pub struct JobRowState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     /// Durable store revision tracked strictly SEPARATELY from live observation generation (P1-12).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::opt_u64_decimal_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub durable_revision: Option<u64>,
     pub progress: JobProgressView,
     pub expanded: bool,

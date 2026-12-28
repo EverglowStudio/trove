@@ -577,6 +577,12 @@ export function assertAllowedRendererIntent(intentJson) {
   return parsed;
 }
 
+const SUBSCRIPTION_REVISION_INTENT_KINDS = new Set([
+  "update_subscription",
+  "run_now",
+  "withdraw_pending_run_now",
+]);
+
 export function validateDispatchRequest(request) {
   if (!request || typeof request !== "object") {
     throw new TypeError("dispatch request must be an object");
@@ -587,7 +593,14 @@ export function validateDispatchRequest(request) {
   if (intentJson == null && request.intent !== undefined) {
     intentJson = JSON.stringify(request.intent);
   }
-  assertAllowedRendererIntent(intentJson);
+  const parsed = assertAllowedRendererIntent(intentJson);
+  if (domain === "subscriptions" && SUBSCRIPTION_REVISION_INTENT_KINDS.has(parsed.kind)) {
+    if (!isCanonicalU64String(parsed.expected_revision)) {
+      throw new TypeError(
+        `Subscription intent "${parsed.kind}" requires canonical U64String expected_revision`,
+      );
+    }
+  }
   return {
     domain,
     handleId,

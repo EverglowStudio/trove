@@ -33,7 +33,7 @@ use crate::{
 use futures::StreamExt;
 use rust_state::{
     ActorError, BarrierReport, Bridge, BridgeHandle, CloseBarrier, CloseReport, Engine, RouteTable,
-    SessionCloseOutcome, SessionGroup,
+    SessionCloseOutcome, SessionGroup, TaskId,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -60,6 +60,30 @@ pub struct WorkRatingContext {
     pub previous_rating100: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_id: Option<String>,
+}
+
+/// Persistent failure record for a retired pane whose close/drain did not settle cleanly.
+/// Retained across subsequent `reconcile_panes` calls and final `close()` barriers until
+/// positively settled so `TabDrained` and `AllSessionsDrained` can NEVER bypass a failed drain.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FailedPaneRetirementKey {
+    tab_id: Option<TabId>,
+    pane_id: PaneId,
+    instance_id: String,
+    drain_task_id: Option<TaskId>,
+}
+
+fn has_persisted_retirement_failure(
+    failures: &BTreeMap<FailedPaneRetirementKey, String>,
+    tab_id: &str,
+    pane_id: &str,
+    drain_task_id: TaskId,
+) -> bool {
+    failures.keys().any(|key| {
+        key.pane_id == pane_id
+            && key.tab_id.as_deref().is_none_or(|t| t == tab_id)
+            && key.drain_task_id.is_none_or(|tid| tid == drain_task_id)
+    })
 }
 
 /// Desired child session topology derived purely from `WorkspaceSnapshot` (Sink 1).
@@ -435,6 +459,8 @@ pub struct TroveUiCoordinator {
     next_command_seq: Arc<AtomicU64>,
     pane_viewport_generations: Mutex<BTreeMap<PaneId, u64>>,
     pending_media_opens: Arc<Mutex<BTreeMap<PaneId, MediaOpenTarget>>>,
+    failed_pane_retirements: Arc<Mutex<BTreeMap<FailedPaneRetirementKey, String>>>,
+    app_read_only_ceiling: Arc<AtomicBool>,
     retained_close_errors: Mutex<Vec<String>>,
     thumbnail_ack_notify: Arc<tokio::sync::Notify>,
     workspace_ack_notify: Arc<tokio::sync::Notify>,
@@ -776,15 +802,46 @@ impl TroveUiCoordinator {
             core_bridges.push(handle);
         }
 
+        let app_read_only_ceiling = Arc::new(AtomicBool::new(false));
         // Bridge 3 (Sink 4): Connection capability clamping & revocation -> ActionCenter & ViewGroup + R4 Calls
         if let Ok(builder) = Bridge::from_engine(&connection, 0) {
-            let view_table = Arc::new(connection_to_view_routes());
+            let app_ro_for_action = Arc::clone(&app_read_only_ceiling);
+            let action_table = Arc::new(RouteTable::new().route(
+                "connection.caps->action_center",
+                move |fact: &ConnectionFact| match fact {
+                    ConnectionFact::CapabilitiesChanged { capabilities, .. } => {
+                        let read_only = app_ro_for_action.load(Ordering::Acquire)
+                            || (!capabilities.local_library && !capabilities.remote_media);
+                        Some(ActionIntent::SetReadOnlyCeiling { read_only })
+                    }
+                    ConnectionFact::AuthorizationRevoked { .. } => {
+                        Some(ActionIntent::SetReadOnlyCeiling { read_only: true })
+                    }
+                    _ => None,
+                },
+            ));
+            let app_ro_for_view = Arc::clone(&app_read_only_ceiling);
+            let view_table = Arc::new(RouteTable::new().route(
+                "connection.caps->view",
+                move |fact: &ConnectionFact| match fact {
+                    ConnectionFact::AuthorizationRevoked { .. } => {
+                        Some(ViewIntent::RevokeAuthorization {
+                            reason: "connection authorization revoked".into(),
+                        })
+                    }
+                    ConnectionFact::CapabilitiesChanged { capabilities, .. } => {
+                        let read_only = app_ro_for_view.load(Ordering::Acquire)
+                            || (!capabilities.local_library && !capabilities.remote_media);
+                        Some(ViewIntent::SetReadOnlyCeiling { read_only })
+                    }
+                    _ => None,
+                },
+            ));
             let calls_for_revoke = scoped_calls.clone();
             #[cfg(feature = "flight-recording")]
             let handle = {
                 let action_group = action_route_group.clone();
                 let view_group = view_route_group.clone();
-                let action_table = Arc::new(connection_to_action_center_routes());
                 let tracker = crate::coordinator_recording::BridgeDeliveryTracker::new(Arc::clone(
                     &recording,
                 ));
@@ -852,8 +909,12 @@ impl TroveUiCoordinator {
             #[cfg(not(feature = "flight-recording"))]
             let handle = {
                 let view_group = view_panes.clone();
+                let action_routes = RouteTable::new().route(
+                    "connection.caps->action_center",
+                    move |fact: &ConnectionFact| action_table.evaluate(fact).into_iter().next(),
+                );
                 builder
-                    .route_table_to(action_center.inbox(), connection_to_action_center_routes())
+                    .route_table_to(action_center.inbox(), action_routes)
                     .route_to_group(
                         "connection->views_and_calls",
                         view_group.clone(),
@@ -921,6 +982,8 @@ impl TroveUiCoordinator {
             next_command_seq: Arc::new(AtomicU64::new(1)),
             pane_viewport_generations: Mutex::new(BTreeMap::new()),
             pending_media_opens,
+            failed_pane_retirements: Arc::new(Mutex::new(BTreeMap::new())),
+            app_read_only_ceiling,
             retained_close_errors: Mutex::new(Vec::new()),
             thumbnail_ack_notify: Arc::new(tokio::sync::Notify::new()),
             workspace_ack_notify: Arc::new(tokio::sync::Notify::new()),
@@ -937,6 +1000,11 @@ impl TroveUiCoordinator {
             ),
             closed: AtomicBool::new(false),
         }))
+    }
+
+    pub fn set_app_read_only_ceiling(&self, read_only: bool) {
+        self.app_read_only_ceiling
+            .store(read_only, Ordering::Release);
     }
 
     pub fn connection(&self) -> &Arc<Engine<ConnectionSession>> {
@@ -1858,6 +1926,51 @@ impl TroveUiCoordinator {
         let mut retirement_errors = Vec::new();
         let mut failed_retired_media = BTreeSet::new();
 
+        // Capture pending `DrainTabResources` ownership `(tab_id, drain_task_id)` and live
+        // `instance_id`s BEFORE removing retiring panes so any failed retirement is persisted
+        // under its exact `(tab_id, pane_id, instance_id, drain_task_id)` key.
+        let mut pending_drain_for_pane: BTreeMap<PaneId, (TabId, TaskId)> = BTreeMap::new();
+        {
+            let pending_ws = self.workspace.pending();
+            for (task_id, work) in &pending_ws.work {
+                if let WorkspaceWork::DrainTabResources {
+                    tab_id, pane_ids, ..
+                } = work
+                {
+                    for pid in pane_ids {
+                        pending_drain_for_pane.insert(pid.clone(), (tab_id.clone(), *task_id));
+                    }
+                }
+            }
+        }
+        let instance_labels_snapshot = self
+            .pane_instance_labels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let record_failed_retirement = |pane_id: &PaneId, detail: String| {
+            let (tab_id, drain_task_id) = match pending_drain_for_pane.get(pane_id) {
+                Some((t, tid)) => (Some(t.clone()), Some(*tid)),
+                None => (tab_for_pane.get(pane_id).cloned(), None),
+            };
+            let instance_id = instance_labels_snapshot
+                .get(pane_id)
+                .cloned()
+                .unwrap_or_else(|| pane_id.clone());
+            self.failed_pane_retirements
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    FailedPaneRetirementKey {
+                        tab_id,
+                        pane_id: pane_id.clone(),
+                        instance_id,
+                        drain_task_id,
+                    },
+                    detail,
+                );
+        };
+
         // Drain retiring media panes through their full 5-phase close state machine BEFORE
         // closing their engines or settling `WorkspaceWork::DrainTabResources`.
         let retiring_media_for_drain: Vec<(PaneId, Arc<Engine<MediaStageSession>>)> = self
@@ -1867,10 +1980,7 @@ impl TroveUiCoordinator {
             .filter(|(pid, _)| !topo.media_panes.contains(pid))
             .collect();
         for (pane_id, engine) in retiring_media_for_drain {
-            let instance_id = self
-                .pane_instance_labels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            let instance_id = instance_labels_snapshot
                 .get(&pane_id)
                 .cloned()
                 .unwrap_or_else(|| pane_id.clone());
@@ -1883,6 +1993,7 @@ impl TroveUiCoordinator {
             )
             .await
             {
+                record_failed_retirement(&pane_id, errs.join("; "));
                 failed_retired_media.insert(pane_id);
                 retirement_errors.extend(errs);
             }
@@ -2976,35 +3087,41 @@ impl TroveUiCoordinator {
 
         let view_close_report = view_change.wait_closed().await;
         for entry in view_close_report.failures() {
-            failed_retired_panes.insert(entry.label.clone());
-            retirement_errors.push(format!(
+            let msg = format!(
                 "retired view pane `{}`: {}",
                 entry.label,
                 format_close_report(&entry.report)
-            ));
+            );
+            record_failed_retirement(&entry.label, msg.clone());
+            failed_retired_panes.insert(entry.label.clone());
+            retirement_errors.push(msg);
         }
         let media_close_report = media_change.wait_closed().await;
         for entry in media_close_report.failures() {
-            failed_retired_panes.insert(entry.label.clone());
-            retirement_errors.push(format!(
+            let msg = format!(
                 "retired media pane `{}`: {}",
                 entry.label,
                 format_close_report(&entry.report)
-            ));
+            );
+            record_failed_retirement(&entry.label, msg.clone());
+            failed_retired_panes.insert(entry.label.clone());
+            retirement_errors.push(msg);
         }
         let inspector_close_report = inspector_change.wait_closed().await;
         for entry in inspector_close_report.failures() {
-            failed_retired_panes.insert(entry.label.clone());
-            retirement_errors.push(format!(
+            let msg = format!(
                 "retired inspector pane `{}`: {}",
                 entry.label,
                 format_close_report(&entry.report)
-            ));
+            );
+            record_failed_retirement(&entry.label, msg.clone());
+            failed_retired_panes.insert(entry.label.clone());
+            retirement_errors.push(msg);
         }
 
         // Settle workspace host work whose real backing lifecycle is owned by `reconcile_panes`
         // (`CloneViewSession` after spawning the cloned view, and `DrainTabResources` ONLY after
-        // every pane in that closed tab has been retired with zero drain errors).
+        // every pane in that closed tab has been retired with zero current OR persisted drain errors).
         {
             let live_view_sessions: BTreeSet<ViewSessionId> = self
                 .view_panes
@@ -3017,6 +3134,11 @@ impl TroveUiCoordinator {
                 .snapshot()
                 .map(|p| p.view.tabs.keys().cloned().collect())
                 .unwrap_or_default();
+            let persisted_failures = self
+                .failed_pane_retirements
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let pending = self.workspace.pending();
             let mut to_complete: Vec<(rust_state::TaskRef, WorkspaceReply)> = Vec::new();
             for (task_id, work) in &pending.work {
@@ -3044,6 +3166,12 @@ impl TroveUiCoordinator {
                                 && !self.media_panes.contains(pid)
                                 && !self.inspector_panes.contains(pid)
                                 && !failed_retired_panes.contains(pid)
+                                && !has_persisted_retirement_failure(
+                                    &persisted_failures,
+                                    tab_id,
+                                    pid,
+                                    *task_id,
+                                )
                         }) =>
                     {
                         to_complete.push((
@@ -3277,13 +3405,19 @@ impl TroveUiCoordinator {
         }
 
         // Stage 1: run domain cleanup intents on active child panes, then drain pane SessionGroups.
-        let any_child_failed = Arc::new(AtomicBool::new(false));
+        let has_prior_retirement_failures = !self
+            .failed_pane_retirements
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        let any_child_failed = Arc::new(AtomicBool::new(has_prior_retirement_failures));
         let cleanly_closed_media_panes = Arc::new(Mutex::new(BTreeSet::<PaneId>::new()));
         let media_group = self.media_panes.clone();
         let media_errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let media_errors_stage = Arc::clone(&media_errors);
         let media_ack_notify = Arc::clone(&self.media_ack_notify);
         let pane_labels_stage = Arc::clone(&self.pane_instance_labels);
+        let failed_retirements_stage1 = Arc::clone(&self.failed_pane_retirements);
         let cleanly_closed_stage = Arc::clone(&cleanly_closed_media_panes);
         let any_child_failed_media = Arc::clone(&any_child_failed);
         barrier.add_deferred(1, "media_panes_cleanup", move || {
@@ -3315,6 +3449,18 @@ impl TroveUiCoordinator {
                         Err(errs) => {
                             had_failure = true;
                             any_child_failed_media.store(true, Ordering::Release);
+                            failed_retirements_stage1
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(
+                                    FailedPaneRetirementKey {
+                                        tab_id: None,
+                                        pane_id: pane_id.clone(),
+                                        instance_id: instance_id.clone(),
+                                        drain_task_id: None,
+                                    },
+                                    errs.join("; "),
+                                );
                             media_errors_stage
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -3534,6 +3680,7 @@ impl TroveUiCoordinator {
         let core_labels_ws = Arc::clone(&self.core_instance_labels);
         let cleanly_closed_for_ws = Arc::clone(&cleanly_closed_media_panes);
         let any_child_failed_ws = Arc::clone(&any_child_failed);
+        let failed_retirements_ws = Arc::clone(&self.failed_pane_retirements);
         barrier.add_deferred(4, "workspace", move || {
             Box::pin(async move {
                 let mut persist_error: Option<String> = None;
@@ -3580,9 +3727,14 @@ impl TroveUiCoordinator {
                     }
                 }
                 // Only settle coordinator-owned drain tasks AFTER Stages 1–3 actually drained
-                // with zero child failures. Unsettled host directives (`MuteAudioPane`,
-                // `PauseMediaPane`, etc.) wait for real host settlement and never get fabricated.
-                if !any_child_failed_ws.load(Ordering::Acquire) {
+                // with zero current OR persisted child/retirement failures. Unsettled host
+                // directives (`MuteAudioPane`, `PauseMediaPane`, etc.) wait for real host
+                // settlement and never get fabricated.
+                let persisted_failures = failed_retirements_ws
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if !any_child_failed_ws.load(Ordering::Acquire) && persisted_failures.is_empty() {
                     let closed_media = cleanly_closed_for_ws
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -3597,7 +3749,17 @@ impl TroveUiCoordinator {
                             WorkspaceWork::DrainAllSessions { .. } => {
                                 to_complete.push((task_ref, WorkspaceReply::AllSessionsDrained));
                             }
-                            WorkspaceWork::DrainTabResources { tab_id, .. } => {
+                            WorkspaceWork::DrainTabResources {
+                                tab_id, pane_ids, ..
+                            } if pane_ids.iter().all(|pid| {
+                                !has_persisted_retirement_failure(
+                                    &persisted_failures,
+                                    tab_id,
+                                    pid,
+                                    *task_id,
+                                )
+                            }) =>
+                            {
                                 to_complete.push((
                                     task_ref,
                                     WorkspaceReply::TabDrained {

@@ -551,7 +551,7 @@ describe("Web single-root convergence regressions (all former W0B repros PASS)",
           name: "Pending Sync",
           provider_id: "provider-a",
           origin: "manual",
-          durable_revision: 1,
+          durable_revision: "1",
           progress: {
             watermark: { attempt: 1, generation: 1, sequence: 1, stage_instance: 0, observation_id: "" },
             observation_status: "unobserved",

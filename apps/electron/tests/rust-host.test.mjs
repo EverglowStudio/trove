@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import crypto from "node:crypto";
 import { createRequire } from "node:module";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -9,7 +10,7 @@ import {
   resolveBindingsPaths,
   validateBindingsModule,
 } from "../electron/bindings-loader.mjs";
-import { resolveLibraryPersistencePaths } from "../electron/cache-paths.mjs";
+import { resolveLibraryPersistencePaths, resolveLibraryStateBaseDir } from "../electron/cache-paths.mjs";
 import {
   IPC_CHANNELS,
   formatU64String,
@@ -291,6 +292,9 @@ function createCoordinatorFfiHarness(options = {}) {
   const ackedThumbnailBatches = [];
   const portableMgmtCalls = [];
   const editorOps = [];
+  const activeMediaLookupCalls = [];
+  const retainedMgmtAcks = [];
+  let retainedUnsettledTasks = [...(options.initialRetainedManagementTasks ?? [])];
 
   const streams = {
     workspace: { updates: null, facts: null, pending: null },
@@ -439,13 +443,25 @@ function createCoordinatorFfiHarness(options = {}) {
     return { activeViews, activeMedias, activeInspectors };
   }
 
+  function makeScopedLibraryMethods(kind, backingParts, workspaceId) {
+    const scopeInput = [kind, ...backingParts.map((p) => String(p ?? "")), String(workspaceId)].join("\0");
+    const scopeDigest = crypto.createHash("sha256").update(scopeInput).digest("hex").slice(0, 32);
+    const canonicalScope = `scope:v1:${scopeDigest}`;
+    const dbDigest = crypto.createHash("sha256").update(canonicalScope).digest("hex").slice(0, 32);
+    return {
+      canonicalClientStateScope: () => canonicalScope,
+      defaultClientStateDbPath: (baseDir) => path.join(baseDir, `ui-state-${dbDigest}.sqlite`),
+      defaultWorkspaceDbPath: (baseDir) => path.join(baseDir, `ui-workspace-${dbDigest}.sqlite`),
+    };
+  }
+
   function makePortableManagementHandle(kindLabel, initialSnapshot) {
     const stateStream = createAsyncQueue();
     streams.portable = stateStream;
     let revoked = false;
     let current = initialSnapshot ?? {
       subscriptions: { node_id: "node-1", workspace_id: "ws-1", groups: [], closed: false },
-      routes: { node_id: "node-1", catalog: { generation: 1, nodes: [] }, closed: false },
+      routes: { node_id: "node-1", catalog: { generation: "1", nodes: [] }, closed: false },
       activity: { node_id: "node-1", workspace_id: "ws-1", jobs: [], closed: false },
     };
     const handle = track(`TroveUiPortableManagement(${kindLabel})`, {
@@ -511,10 +527,20 @@ function createCoordinatorFfiHarness(options = {}) {
         Pair: ({ pairingId }) => ({ tag: "Pair", pairingId }),
       },
       TroveLibrary: {
-        async connectDaemon(...args) {
-          connectDaemonCalls.push(args);
+        async connectDaemon(platformSock, managementSock, workspaceId, fileGrantToken, mediaCacheRoot, location) {
+          connectDaemonCalls.push([
+            platformSock,
+            managementSock,
+            workspaceId,
+            fileGrantToken,
+            mediaCacheRoot,
+            location,
+          ]);
           const idx = connectDaemonCalls.length;
+          const locTag = location?.tag === "Pair" ? `pair:${location.pairingId}` : "local";
+          const scoped = makeScopedLibraryMethods("daemon", [platformSock, locTag], workspaceId);
           return track(`TroveLibrary(daemon:${idx})`, {
+            ...scoped,
             async close() {
               if (options.dirtyAuxLibraryClose && idx > 1) {
                 return {
@@ -541,8 +567,11 @@ function createCoordinatorFfiHarness(options = {}) {
             },
           });
         },
-        async openExisting() {
+        async openExisting(root, workspaceId, location) {
+          const locTag = location?.tag === "Pair" ? `pair:${location.pairingId}` : "local";
+          const scoped = makeScopedLibraryMethods("openExisting", [root, locTag], workspaceId);
           return track("TroveLibrary(openExisting)", {
+            ...scoped,
             async close() {
               return (
                 options.primaryCloseReport ?? {
@@ -558,8 +587,10 @@ function createCoordinatorFfiHarness(options = {}) {
             },
           });
         },
-        async initializeLocal() {
+        async initializeLocal(root, workspaceId) {
+          const scoped = makeScopedLibraryMethods("initializeLocal", [root, "local"], workspaceId);
           return track("TroveLibrary(initializeLocal)", {
+            ...scoped,
             async close() {
               return (
                 options.primaryCloseReport ?? {
@@ -654,6 +685,39 @@ function createCoordinatorFfiHarness(options = {}) {
               });
               return makePortableManagementHandle("pairedLibrary");
             },
+            unsettledManagementTasksJson() {
+              return JSON.stringify(
+                retainedUnsettledTasks.map((t) => ({
+                  instance_id: t.instanceId,
+                  session_id: t.sessionId,
+                  generation: t.generation.toString(10),
+                  task_id: t.taskId.toString(10),
+                })),
+              );
+            },
+            acknowledgeRetainedManagementCancellation(taskRef) {
+              if (
+                !taskRef ||
+                typeof taskRef.instanceId !== "string" ||
+                typeof taskRef.sessionId !== "string" ||
+                typeof taskRef.generation !== "bigint" ||
+                typeof taskRef.taskId !== "bigint"
+              ) {
+                throw new TypeError("acknowledgeRetainedManagementCancellation requires full 4-tuple UiTaskRef");
+              }
+              retainedMgmtAcks.push(taskRef);
+              const before = retainedUnsettledTasks.length;
+              retainedUnsettledTasks = retainedUnsettledTasks.filter(
+                (t) =>
+                  !(
+                    t.instanceId === taskRef.instanceId &&
+                    t.sessionId === taskRef.sessionId &&
+                    t.generation === taskRef.generation &&
+                    t.taskId === taskRef.taskId
+                  ),
+              );
+              return retainedUnsettledTasks.length < before;
+            },
             async openViewEditor(existingViewId, canPublishMounts) {
               eventsLog.push(`openViewEditor:${existingViewId}:${canPublishMounts}`);
               let edRev = 1n;
@@ -665,7 +729,7 @@ function createCoordinatorFfiHarness(options = {}) {
                 phase: { phase: "editing" },
                 draft: { version: 1, name: "Draft View", source: { kind: "Works" } },
                 permissions: { can_write_views: canWriteViews, can_publish_mounts: canPublishMounts },
-                pending_save_as: options.editorPendingSaveAs ?? null,
+                pending_save_as: options.editorPendingSaveAs ? { ...options.editorPendingSaveAs } : null,
               };
               return track("TroveUiViewEditor", {
                 snapshot: () => makeEnvelope(edInst, edRev, edSnap),
@@ -681,7 +745,20 @@ function createCoordinatorFfiHarness(options = {}) {
                 async reconcilePendingSaveAs() {
                   editorOps.push({ op: "reconcile" });
                   edRev += 1n;
-                  edSnap = { ...edSnap, pending_save_as: null, reconciled: true };
+                  // Receipt-only reconciliation: only clears pending_save_as if receipt confirmed applied!
+                  if (options.editorSaveAsReceiptApplied !== false) {
+                    edSnap = { ...edSnap, pending_save_as: null, reconciled: true };
+                  } else {
+                    edSnap = { ...edSnap, receipt_checked: true };
+                  }
+                  const env = makeEnvelope(edInst, edRev, edSnap);
+                  edStream.push(env);
+                  return env;
+                },
+                async retryPendingSaveAs() {
+                  editorOps.push({ op: "retry" });
+                  edRev += 1n;
+                  edSnap = { ...edSnap, pending_save_as: null, retried: true };
                   const env = makeEnvelope(edInst, edRev, edSnap);
                   edStream.push(env);
                   return env;
@@ -758,7 +835,14 @@ function createCoordinatorFfiHarness(options = {}) {
                   });
                 },
                 async reconcilePanesJson() {
+                  if (typeof options.onReconcilePanes === "function") {
+                    await options.onReconcilePanes();
+                  }
                   const p = ensurePaneState(wsState);
+                  // Mirror Phase 1 Rust: coordinator internally settles `drain_tab_resources` inside reconcile_panes.
+                  workspacePendingWork = workspacePendingWork.filter(
+                    (it) => it?.work?.kind !== "drain_tab_resources",
+                  );
                   return JSON.stringify({
                     spawned_view_panes: p.activeViews,
                     spawned_media_panes: p.activeMedias,
@@ -801,9 +885,24 @@ function createCoordinatorFfiHarness(options = {}) {
                     entry,
                   );
                 },
-                activeMediaForInstance: (paneId, expectedInstanceId) => {
+                activeMediaForInstance: (paneId, expectedInstanceId, expectedMediaGeneration) => {
+                  activeMediaLookupCalls.push({
+                    paneId,
+                    expectedInstanceId,
+                    expectedMediaGeneration,
+                  });
+                  if (typeof expectedMediaGeneration !== "bigint") {
+                    throw new TypeError("activeMediaForInstance requires bigint expectedMediaGeneration");
+                  }
                   const m = mediaStates.get(paneId);
                   if (!m || m.instanceId !== expectedInstanceId || !m.hasMedia) return null;
+                  if (
+                    m.snap.active_media_generation == null ||
+                    BigInt(m.snap.active_media_generation) !== expectedMediaGeneration ||
+                    BigInt(m.snap.media_generation) !== expectedMediaGeneration
+                  ) {
+                    return null;
+                  }
                   return makeMediaHandle(m.mediaSessionGen);
                 },
                 inspectorPaneInstanceId: (paneId) => inspectorStates.get(paneId).instanceId,
@@ -980,7 +1079,25 @@ function createCoordinatorFfiHarness(options = {}) {
                   thumbnailRangeCalls.push(args);
                 },
                 async completeWorkspaceWorkTwoPhaseJson(taskRef, replyJson) {
-                  completedWorkspaceWork.push({ taskRef, reply: JSON.parse(replyJson) });
+                  const reply = JSON.parse(replyJson);
+                  // Mirror Phase 1 Rust P1-05 exclusivity: strictly reject host drain replies & drain tasks!
+                  if (reply?.kind === "tab_drained" || reply?.kind === "all_sessions_drained") {
+                    const err = new Error("coordinator-owned drain replies cannot be settled by host");
+                    err.variant = "PermissionDenied";
+                    throw err;
+                  }
+                  const targetPending = workspacePendingWork.find(
+                    (it) => BigInt(it.task_id) === taskRef.taskId,
+                  );
+                  if (
+                    targetPending?.work?.kind === "drain_tab_resources" ||
+                    targetPending?.work?.kind === "drain_all_sessions"
+                  ) {
+                    const err = new Error("coordinator-owned drain work cannot be settled by host");
+                    err.variant = "PermissionDenied";
+                    throw err;
+                  }
+                  completedWorkspaceWork.push({ taskRef, reply });
                   if (options.onCompleteWorkspaceWork) {
                     const custom = await options.onCompleteWorkspaceWork(taskRef, replyJson);
                     if (custom !== undefined) return custom;
@@ -995,7 +1112,12 @@ function createCoordinatorFfiHarness(options = {}) {
                 acknowledgeWorkspaceWork(taskRef) {
                   ackedWorkspaceWork.push(taskRef);
                   workspaceUnacked = workspaceUnacked.filter((t) => t.taskId !== taskRef.taskId);
-                  if (workspaceCloseGate && workspaceUnacked.length === 0 && workspacePendingWork.length === 0) {
+                  const remainingHostWork = workspacePendingWork.filter(
+                    (it) =>
+                      it?.work?.kind !== "drain_tab_resources" &&
+                      it?.work?.kind !== "drain_all_sessions",
+                  );
+                  if (workspaceCloseGate && workspaceUnacked.length === 0 && remainingHostWork.length === 0) {
                     workspaceCloseGate.resolve();
                   }
                   return true;
@@ -1107,17 +1229,28 @@ function createCoordinatorFfiHarness(options = {}) {
                   eventsLog.push("coordinator:close:start");
                   if (options.requireWorkspaceCloseWork) {
                     workspaceCloseGate = createSignal();
+                    // Emit BOTH coordinator-owned `drain_all_sessions` (host must NEVER settle!)
+                    // AND a concrete host directive `stop_audio_track` (host MUST execute & ack!).
                     workspacePendingWork = [
                       {
                         instance_id: wsInst,
                         session_id: "workspace",
                         generation: "1",
                         task_id: "9007199254740999",
-                        work: { kind: "drain_all_sessions" },
+                        work: { kind: "drain_all_sessions", pane_ids: [], view_session_ids: [], media_pane_ids: [] },
+                      },
+                      {
+                        instance_id: wsInst,
+                        session_id: "workspace",
+                        generation: "1",
+                        task_id: "9007199254741000",
+                        work: { kind: "stop_audio_track", pane_id: "pane-media-1" },
                       },
                     ];
                     streams.workspace.pending?.push(JSON.stringify({ kind: "update" }));
                     await workspaceCloseGate.promise;
+                    // Coordinator internally settles drain_all_sessions once concrete work drained cleanly.
+                    workspacePendingWork = [];
                   }
                   if (options.requireMediaCloseWork && mediaStates.has("pane-media-1")) {
                     const m = mediaStates.get("pane-media-1");
@@ -1229,6 +1362,11 @@ function createCoordinatorFfiHarness(options = {}) {
     portableMgmtCalls,
     editorOps,
     activeMediaReads,
+    activeMediaLookupCalls,
+    retainedMgmtAcks,
+    setRetainedUnsettledTasks(tasks) {
+      retainedUnsettledTasks = [...tasks];
+    },
     streams,
     viewStates,
     mediaStates,
@@ -1737,9 +1875,10 @@ describe("Security boundaries, single SQLite path, and secret redaction", () => 
 
     const expectedPaths = resolveLibraryPersistencePaths({
       rootDir: tempRoot,
-      libraryKey: "openExisting:ws-1:node-desktop:/tmp/lib",
+      library: harness.fromLibraryCalls[0].library,
     });
     expect(res.coordinatorAttached).toBe(true);
+    expect(res.canonicalScope).toBe(expectedPaths.canonicalScope);
     expect(res.clientStateDbPath).toBe(expectedPaths.clientStateDbPath);
     expect(harness.fromLibraryCalls[0].commandStorePath).toBe(expectedPaths.clientStateDbPath);
     expect(harness.openCoordinatorCalls).toEqual([{ persistedJson: null, workspaceStorePath: null }]);
@@ -1992,9 +2131,10 @@ describe("Real 4-tuple host-work settlement (Workspace, MediaStage, Thumbnails) 
         work: { kind: "drain_tab_resources", tab_id: "tab-1", media_pane_ids: ["pane-media-1"] },
       },
     ]);
-    await waitUntil(() => harness.ackedWorkspaceWork.length >= 5);
+    await waitUntil(() => harness.ackedWorkspaceWork.length >= 4 && observedDirectives.length >= 5);
 
-    // Foreign directive never executed; all 5 valid directives completed with exact 4-tuple & BigInt > 2^53!
+    // Foreign directive never executed; ONLY the 4 concrete host directives are settled & acked;
+    // coordinator-owned `drain_tab_resources` runs host cleanup + reconcilePanes WITHOUT fabricating `tab_drained`!
     expect(observedDirectives.map((d) => d.kind)).toEqual([
       "apply_audio_state",
       "mute_audio_pane",
@@ -2008,25 +2148,34 @@ describe("Real 4-tuple host-work settlement (Workspace, MediaStage, Thumbnails) 
       generation: 9007199254740993n,
       taskId: 9007199254740994n,
     });
-    expect(harness.completedWorkspaceWork[4].reply).toEqual({
-      kind: "tab_drained",
-      tab_id: "tab-1",
-    });
+    expect(
+      harness.completedWorkspaceWork.some(
+        (w) => w.reply.kind === "tab_drained" || w.reply.kind === "all_sessions_drained",
+      ),
+    ).toBe(false);
     expect(harness.ackedWorkspaceWork.map((t) => t.taskId)).toEqual([
       9007199254740994n,
       9007199254740995n,
       9007199254740996n,
       9007199254740997n,
-      9007199254740998n,
     ]);
 
-    // Close triggers `drain_all_sessions` during coordinator.close() and settles cleanly!
+    // Close executes concrete `stop_audio_track` + runs cleanup for `drain_all_sessions`
+    // WITHOUT fabricating `all_sessions_drained`!
     const report = await host.close();
     expect(report.clean).toBe(true);
     expect(
-      harness.completedWorkspaceWork.some((w) => w.reply.kind === "all_sessions_drained"),
+      harness.completedWorkspaceWork.some(
+        (w) => w.reply.kind === "all_sessions_drained" || w.reply.kind === "tab_drained",
+      ),
+    ).toBe(false);
+    expect(
+      harness.completedWorkspaceWork.some(
+        (w) => w.reply.kind === "directive_completed" && w.reply.directive_kind === "stop_audio_track",
+      ),
     ).toBe(true);
-    expect(harness.ackedWorkspaceWork.some((t) => t.taskId === 9007199254740999n)).toBe(true);
+    expect(harness.ackedWorkspaceWork.some((t) => t.taskId === 9007199254741000n)).toBe(true);
+    expect(harness.ackedWorkspaceWork.some((t) => t.taskId === 9007199254740999n)).toBe(false);
     expect(harness.handleStats().liveCount).toBe(0);
     await mediaProtocol.close();
   });
@@ -2535,6 +2684,430 @@ describe("Rust Connect Management ONLY (Unix UDS & Paired HTTPS) + IPC Parity + 
     const report = await host.close();
     expect(report.clean).toBe(false);
     expect(report.errors.some((e) => e.includes("cacheClosed"))).toBe(true);
+    expect(harness.handleStats().liveCount).toBe(0);
+    await mediaProtocol.close();
+  });
+});
+
+describe("Pi-Review RF-Electron fixes: P0-01, P1-01, P1-05, P1-07, P1-10, P1-12", () => {
+  test("P0-01: two paired libraries sharing the same workspace_id, platformSock, and nodeId resolve distinct SQLite DB filenames and never cross-hydrate", async () => {
+    const harness = createCoordinatorFfiHarness();
+    const mediaProtocol = createMediaProtocolController({
+      releaseReference: harness.bindings.releaseReference,
+    });
+    const host = createElectronRustHost({
+      bindings: harness.bindings,
+      mediaProtocol,
+      cacheRoot: tempRoot,
+      coalesceMs: 0,
+    });
+
+    const connA = await host.connect({
+      mode: "daemon",
+      platformSock: "/tmp/shared-platform.sock",
+      workspaceId: "ws-shared",
+      nodeId: "electron-main",
+      location: { tag: "Pair", pairingId: "pair-alpha" },
+    });
+    await host.disconnect();
+
+    const connB = await host.connect({
+      mode: "daemon",
+      platformSock: "/tmp/shared-platform.sock",
+      workspaceId: "ws-shared",
+      nodeId: "electron-main",
+      location: { tag: "Pair", pairingId: "pair-beta" },
+    });
+
+    const stateBase = resolveLibraryStateBaseDir(tempRoot);
+    expect(connA.canonicalScope).toMatch(/^scope:v1:[0-9a-f]{32}$/);
+    expect(connB.canonicalScope).toMatch(/^scope:v1:[0-9a-f]{32}$/);
+    expect(connA.canonicalScope).not.toBe(connB.canonicalScope);
+    expect(connA.clientStateDbPath).not.toBe(connB.clientStateDbPath);
+    expect(path.dirname(connA.clientStateDbPath)).toBe(stateBase);
+    expect(path.dirname(connB.clientStateDbPath)).toBe(stateBase);
+    expect(path.basename(connA.clientStateDbPath)).not.toBe(path.basename(connB.clientStateDbPath));
+    expect(harness.fromLibraryCalls).toHaveLength(2);
+    expect(harness.fromLibraryCalls[0].commandStorePath).toBe(connA.clientStateDbPath);
+    expect(harness.fromLibraryCalls[1].commandStorePath).toBe(connB.clientStateDbPath);
+    expect(harness.fromLibraryCalls[0].commandStorePath).not.toBe(
+      harness.fromLibraryCalls[1].commandStorePath,
+    );
+
+    const report = await host.close();
+    expect(report.clean).toBe(true);
+    expect(harness.handleStats().liveCount).toBe(0);
+    await mediaProtocol.close();
+  });
+
+  test("P1-01: Save-As reopen runs receipt-only reconcilePendingSaveAs (even under readOnlyCeiling) and NEVER auto-retries without explicit user retry", async () => {
+    const pendingCmd = {
+      command_id: "cmd-save-as-unapplied",
+      new_name: "Saved Copy",
+      awaiting_reconcile: true,
+    };
+
+    // 1. Read-only host: reopen still performs read-only receipt check, keeps unapplied pending entry,
+    //    NEVER executes retry/create, and rejects explicit retry_pending_save_as with PERMISSION_DENIED!
+    const roHarness = createCoordinatorFfiHarness({
+      editorPendingSaveAs: pendingCmd,
+      editorSaveAsReceiptApplied: false,
+    });
+    const roMedia = createMediaProtocolController({
+      releaseReference: roHarness.bindings.releaseReference,
+    });
+    const roHost = createElectronRustHost({
+      bindings: roHarness.bindings,
+      mediaProtocol: roMedia,
+      cacheRoot: tempRoot,
+      hostPolicy: { readOnlyCeiling: true, canWriteViews: false },
+      coalesceMs: 0,
+    });
+
+    await roHost.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-sa-ro" });
+    const roCursor = await roHost.openViewEditor({ existingViewId: "recent_imports" });
+    await flushMicrotasks(12);
+    expect(roHarness.editorOps.map((o) => o.op)).toEqual(["reconcile"]);
+    const roSnap = JSON.parse(roHost.getSnapshot("viewEditor", "default").payloadJson);
+    expect(roSnap.pending_save_as?.command_id).toBe("cmd-save-as-unapplied");
+    expect(roSnap.retried).toBeUndefined();
+    expect(roCursor).not.toBeNull();
+
+    await expect(
+      roHost.dispatch({ domain: "viewEditor", intent: { kind: "retry_pending_save_as" } }),
+    ).rejects.toThrow(/Cannot retry pending Save-As/);
+    await expect(roHost.retryPendingSaveAs()).rejects.toThrow(/Cannot retry pending Save-As/);
+    expect(roHarness.editorOps.map((o) => o.op)).toEqual(["reconcile"]);
+
+    const roReport = await roHost.close();
+    expect(roReport.clean).toBe(true);
+    await roMedia.close();
+
+    // 2. Writable host: reopen checks receipt ONLY (leaves unapplied entry pending),
+    //    and ONLY explicit user `{ kind: "retry_pending_save_as" }` triggers retryPendingSaveAs()!
+    const rwHarness = createCoordinatorFfiHarness({
+      editorPendingSaveAs: pendingCmd,
+      editorSaveAsReceiptApplied: false,
+    });
+    const rwMedia = createMediaProtocolController({
+      releaseReference: rwHarness.bindings.releaseReference,
+    });
+    const rwHost = createElectronRustHost({
+      bindings: rwHarness.bindings,
+      mediaProtocol: rwMedia,
+      cacheRoot: tempRoot,
+      coalesceMs: 0,
+    });
+
+    await rwHost.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-sa-rw" });
+    await rwHost.openViewEditor({ existingViewId: "recent_imports" });
+    await flushMicrotasks(12);
+    expect(rwHarness.editorOps.map((o) => o.op)).toEqual(["reconcile"]);
+    expect(
+      JSON.parse(rwHost.getSnapshot("viewEditor", "default").payloadJson).pending_save_as
+        ?.command_id,
+    ).toBe("cmd-save-as-unapplied");
+
+    // Explicit user retry now calls Rust retryPendingSaveAs()!
+    const retryDec = await rwHost.dispatch({
+      domain: "viewEditor",
+      intent: { kind: "retry_pending_save_as" },
+    });
+    expect(retryDec.admission).toBe("applied");
+    await flushMicrotasks(12);
+    expect(rwHarness.editorOps.map((o) => o.op)).toEqual(["reconcile", "retry"]);
+    expect(JSON.parse(rwHost.getSnapshot("viewEditor", "default").payloadJson).pending_save_as).toBeNull();
+
+    const rwReport = await rwHost.close();
+    expect(rwReport.clean).toBe(true);
+    expect(rwHarness.handleStats().liveCount).toBe(0);
+    await rwMedia.close();
+  });
+
+  test("P1-05: never swallows cleanup or reconciliation errors during drain_tab_resources and never fabricates tab_drained", async () => {
+    let failReconcile = false;
+    const harness = createCoordinatorFfiHarness({
+      includeMediaPane: true,
+      onReconcilePanes: async () => {
+        if (failReconcile) {
+          throw new Error("simulated reconcilePanes failure");
+        }
+      },
+    });
+    const baseMediaProtocol = createMediaProtocolController({
+      releaseReference: harness.bindings.releaseReference,
+    });
+    const failingMediaProtocol = {
+      ...baseMediaProtocol,
+      unregisterPane: async (paneId) => {
+        if (paneId === "pane-media-1" && failReconcile) {
+          throw new Error("simulated unregisterPane cleanup failure");
+        }
+        return baseMediaProtocol.unregisterPane(paneId);
+      },
+    };
+    const hostErrors = [];
+    const host = createElectronRustHost({
+      bindings: harness.bindings,
+      mediaProtocol: failingMediaProtocol,
+      cacheRoot: tempRoot,
+      onHostError: (err) => hostErrors.push(err),
+      coalesceMs: 0,
+    });
+
+    await host.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-drain-err" });
+    failReconcile = true;
+
+    harness.setWorkspacePendingWork([
+      {
+        instance_id: harness.getWsInstanceId(),
+        session_id: "workspace",
+        generation: "1",
+        task_id: "7001",
+        work: { kind: "drain_tab_resources", tab_id: "tab-1", media_pane_ids: ["pane-media-1"] },
+      },
+    ]);
+    await waitUntil(() => hostErrors.length >= 1);
+
+    expect(hostErrors[0].code).toBe("WORKSPACE_DRAIN_FAILED");
+    expect(hostErrors[0].message).toContain("simulated unregisterPane cleanup failure");
+    expect(hostErrors[0].message).toContain("simulated reconcilePanes failure");
+    // Host MUST NEVER fabricate tab_drained or call completeWorkspaceWork for drain_tab_resources!
+    expect(harness.completedWorkspaceWork).toHaveLength(0);
+    expect(harness.ackedWorkspaceWork).toHaveLength(0);
+
+    failReconcile = false;
+    const report = await host.close();
+    expect(report.clean).toBe(false);
+    expect(report.errors.some((e) => e.includes("simulated unregisterPane cleanup failure"))).toBe(true);
+    expect(harness.handleStats().liveCount).toBe(0);
+    await baseMediaProtocol.close();
+  });
+
+  test("P1-07: passes lossless BigInt expectedMediaGeneration to activeMediaForInstance and clears stale streams on generation transition", async () => {
+    const harness = createCoordinatorFfiHarness({
+      includeMediaPane: true,
+      mediaPosMs: 0,
+      mediaSessionGeneration: 55n,
+    });
+    const mediaProtocol = createMediaProtocolController({
+      releaseReference: harness.bindings.releaseReference,
+    });
+    const host = createElectronRustHost({
+      bindings: harness.bindings,
+      mediaProtocol,
+      cacheRoot: tempRoot,
+      coalesceMs: 0,
+    });
+
+    await host.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-media-gen" });
+    await flushMicrotasks(16);
+
+    const mState = harness.mediaStates.get("pane-media-1");
+    expect(harness.activeMediaLookupCalls[0]).toEqual({
+      paneId: "pane-media-1",
+      expectedInstanceId: mState.instanceId,
+      expectedMediaGeneration: 1n,
+    });
+    const firstCursor = host.getSnapshot("mediaStage", "pane-media-1");
+    expect(firstCursor.mediaStream?.mediaGeneration).toBe("1");
+    const firstUrl = firstCursor.mediaStream.url;
+
+    // Transition to a > 2^53 UI generation while active_media_generation lags -> stale URL MUST revoke immediately!
+    const BIG_GEN = 9007199254740993n;
+    mState.rev += 1n;
+    mState.snap = {
+      ...mState.snap,
+      media_generation: BIG_GEN.toString(10),
+      active_media_generation: "1",
+    };
+    harness.streams.mediaStages
+      .get("pane-media-1")
+      .updates.push(makeEnvelope(mState.instanceId, mState.rev, mState.snap, { generation: BIG_GEN }));
+    await flushMicrotasks(16);
+
+    expect(host.getSnapshot("mediaStage", "pane-media-1").mediaStream).toBeNull();
+    expect((await mediaProtocol.handleRequest(new Request(firstUrl))).status).toBe(404);
+
+    // Once active_media_generation catches up to BIG_GEN -> activeMediaForInstance called with 9007199254740993n!
+    mState.rev += 1n;
+    mState.snap = {
+      ...mState.snap,
+      media_generation: BIG_GEN.toString(10),
+      active_media_generation: BIG_GEN.toString(10),
+    };
+    harness.streams.mediaStages
+      .get("pane-media-1")
+      .updates.push(makeEnvelope(mState.instanceId, mState.rev, mState.snap, { generation: BIG_GEN }));
+    await flushMicrotasks(16);
+
+    expect(harness.activeMediaLookupCalls.at(-1)).toEqual({
+      paneId: "pane-media-1",
+      expectedInstanceId: mState.instanceId,
+      expectedMediaGeneration: BIG_GEN,
+    });
+    expect(host.getSnapshot("mediaStage", "pane-media-1").mediaStream?.mediaGeneration).toBe(
+      "9007199254740993",
+    );
+
+    const report = await host.close();
+    expect(report.clean).toBe(true);
+    expect(harness.handleStats().liveCount).toBe(0);
+    await mediaProtocol.close();
+  });
+
+  test("P1-10: parses and acknowledges retained management cancellations using full 4-tuple UiTaskRef (> 2^53 safe)", async () => {
+    const taskRefLive = {
+      instanceId: "mgmt-inst-1",
+      sessionId: "routes",
+      generation: 9007199254740993n,
+      taskId: 18446744073709551615n,
+    };
+    const taskRefRetainedOnClose = {
+      instanceId: "mgmt-inst-1",
+      sessionId: "subscriptions",
+      generation: 9007199254740994n,
+      taskId: 9007199254740995n,
+    };
+    const harness = createCoordinatorFfiHarness({
+      initialRetainedManagementTasks: [taskRefLive, taskRefRetainedOnClose],
+    });
+    const mediaProtocol = createMediaProtocolController({
+      releaseReference: harness.bindings.releaseReference,
+    });
+    const host = createElectronRustHost({
+      bindings: harness.bindings,
+      mediaProtocol,
+      cacheRoot: tempRoot,
+      coalesceMs: 0,
+    });
+
+    await host.connect({
+      mode: "daemon",
+      platformSock: "/tmp/platform.sock",
+      managementSock: "/tmp/mgmt.sock",
+      workspaceId: "ws-mgmt-4tuple",
+      nodeId: "node-1",
+    });
+
+    // 1. getUnsettledManagementTasks parses full 4-tuple UiTaskRef losslessly
+    expect(host.getUnsettledManagementTasks()).toEqual([taskRefLive, taskRefRetainedOnClose]);
+
+    // 2. Rejects bare numeric taskId or missing instanceId/sessionId
+    expect(() => host.acknowledgeRetainedManagementCancellation(42)).toThrow();
+    expect(() =>
+      host.acknowledgeRetainedManagementCancellation({ taskId: 42n, generation: 1n }),
+    ).toThrow(/instance_id/);
+
+    // 3. Explicit 4-tuple ack forwards full UiTaskRef to Rust TroveUiApp
+    expect(host.acknowledgeRetainedManagementCancellation(taskRefLive)).toBe(true);
+    expect(harness.retainedMgmtAcks[0]).toEqual(taskRefLive);
+    expect(host.getUnsettledManagementTasks()).toEqual([taskRefRetainedOnClose]);
+
+    // 4. Teardown acknowledges remaining retained task belonging to the closed portable management instance!
+    const report = await host.close();
+    expect(report.clean).toBe(true);
+    expect(report.unsettledTasks).toBe(0);
+    expect(harness.retainedMgmtAcks[1]).toEqual(taskRefRetainedOnClose);
+    expect(harness.handleStats().liveCount).toBe(0);
+    await mediaProtocol.close();
+  });
+
+  test("P1-12: preserves lossless > 2^53 U64String subscription revisions and rejects numeric/non-canonical expected_revision", async () => {
+    const REV_BIG = "9007199254740993";
+    const REV_MAX = "18446744073709551615";
+    const harness = createCoordinatorFfiHarness();
+    const mediaProtocol = createMediaProtocolController({
+      releaseReference: harness.bindings.releaseReference,
+    });
+    const host = createElectronRustHost({
+      bindings: harness.bindings,
+      mediaProtocol,
+      cacheRoot: tempRoot,
+      coalesceMs: 0,
+    });
+
+    await host.connect({
+      mode: "daemon",
+      platformSock: "/tmp/platform.sock",
+      managementSock: "/tmp/mgmt.sock",
+      workspaceId: "ws-subs-u64",
+      nodeId: "node-1",
+    });
+
+    // Push management envelope with > 2^53 subscription revisions & activity durable_revision
+    const mgmtInst = harness.getPortableInstanceId();
+    harness.streams.portable.push(
+      makeWireEnvelopeJson(mgmtInst, 2n, {
+        subscriptions: {
+          node_id: "node-1",
+          workspace_id: "ws-subs-u64",
+          groups: [
+            {
+              provider_id: "p1",
+              entries: [
+                {
+                  subscription_id: "sub-1",
+                  revision: REV_BIG,
+                  draft_base_revision: REV_BIG,
+                  server_revision: REV_MAX,
+                },
+              ],
+            },
+          ],
+          closed: false,
+        },
+        routes: { node_id: "node-1", catalog: { generation: REV_MAX, nodes: [] }, closed: false },
+        activity: {
+          node_id: "node-1",
+          workspace_id: "ws-subs-u64",
+          jobs: [{ run_command_id: "run-1", durable_revision: REV_MAX }],
+          closed: false,
+        },
+      }),
+    );
+    await flushMicrotasks(12);
+
+    const subsSnap = JSON.parse(host.getSnapshot("subscriptions", "default").payloadJson);
+    expect(subsSnap.groups[0].entries[0].revision).toBe(REV_BIG);
+    expect(subsSnap.groups[0].entries[0].draft_base_revision).toBe(REV_BIG);
+    expect(subsSnap.groups[0].entries[0].server_revision).toBe(REV_MAX);
+    const actSnap = JSON.parse(host.getSnapshot("activity", "default").payloadJson);
+    expect(actSnap.jobs[0].durable_revision).toBe(REV_MAX);
+
+    // Valid lossless canonical U64String expected_revision passes verbatim to Rust
+    await host.dispatch({
+      domain: "subscriptions",
+      intent: {
+        kind: "update_subscription",
+        command_id: "cmd-sub-1",
+        provider_id: "p1",
+        subscription_id: "sub-1",
+        expected_revision: REV_MAX,
+        config: {},
+      },
+    });
+    const lastSubIntent = harness.dispatchedIntents.filter((d) => d.domain === "subscriptions").at(-1);
+    expect(lastSubIntent.intent.expected_revision).toBe(REV_MAX);
+
+    // Numeric or non-canonical expected_revision is strictly rejected at IPC boundary!
+    for (const badRev of [123, 9007199254740992, "01", "-1", "18446744073709551616", null]) {
+      await expect(
+        host.dispatch({
+          domain: "subscriptions",
+          intent: {
+            kind: "run_now",
+            request_id: "req-bad",
+            subscription_id: "sub-1",
+            expected_revision: badRev,
+            defer: false,
+          },
+        }),
+      ).rejects.toThrow(/canonical U64String expected_revision/);
+    }
+
+    const report = await host.close();
+    expect(report.clean).toBe(true);
     expect(harness.handleStats().liveCount).toBe(0);
     await mediaProtocol.close();
   });

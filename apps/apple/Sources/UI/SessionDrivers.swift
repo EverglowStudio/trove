@@ -19,6 +19,38 @@ extension UiTaskRef {
     }
 }
 
+extension PendingWorkTaskRef {
+    var native: UiTaskRef {
+        UiTaskRef(instanceId: instanceId, sessionId: sessionId, generation: generation, taskId: taskId)
+    }
+}
+
+/// Generation-checked `AdjacentImageSource` forwarding BOTH `expectedInstanceId` AND
+/// `expectedMediaGeneration` to Rust `TroveUiCoordinatorHandle.mediaStageTakeAdjacentImage` (P1-07).
+struct GenerationScopedAdjacentImageSource: AdjacentImageSource {
+    let coordinator: TroveUiCoordinatorHandle
+    let paneId: String
+    let expectedInstanceId: String?
+    let expectedMediaGeneration: UInt64?
+
+    func takeAdjacentImage(image: TroveImageSession) async throws -> AdjacentImageInput {
+        try await coordinator.mediaStageTakeAdjacentImage(
+            paneId: paneId,
+            expectedInstanceId: expectedInstanceId,
+            expectedMediaGeneration: expectedMediaGeneration,
+            image: image
+        )
+    }
+
+    func discardAdjacentImage() throws {
+        try coordinator.mediaStageDiscardAdjacentImage(paneId: paneId)
+    }
+
+    func adjacentImageReady() throws -> Bool {
+        try coordinator.mediaStageAdjacentImageReady(paneId: paneId)
+    }
+}
+
 // MARK: - Atomic Observation Cut Drivers
 
 protocol UiObservedStreamDriver: AnyObject, Sendable {
@@ -132,8 +164,16 @@ protocol UiCoordinatorDriver: AnyObject, Sendable {
         pageLimit: UInt32?
     ) async throws -> String
     func activeMediaForPane(paneId: String) -> TroveLibraryMedia?
-    func activeMediaForInstance(paneId: String, expectedInstanceId: String) throws -> TroveLibraryMedia?
-    func adjacentImageSource(paneId: String, expectedInstanceId: String?) -> (any AdjacentImageSource)?
+    func activeMediaForInstance(
+        paneId: String,
+        expectedInstanceId: String,
+        expectedMediaGeneration: UInt64
+    ) throws -> TroveLibraryMedia?
+    func adjacentImageSource(
+        paneId: String,
+        expectedInstanceId: String?,
+        expectedMediaGeneration: UInt64?
+    ) -> (any AdjacentImageSource)?
     func mediaStageDiscardAdjacentImage(paneId: String) throws
     func mediaStageDiscardAllAdjacentImages()
     func connectionPollRemoteWatermarks() async throws -> [String]
@@ -210,14 +250,22 @@ protocol UiCoordinatorDriver: AnyObject, Sendable {
 }
 
 extension UiCoordinatorDriver {
-    func adjacentImageSource(paneId: String, expectedInstanceId: String?) -> (any AdjacentImageSource)? {
+    func adjacentImageSource(
+        paneId: String,
+        expectedInstanceId: String?,
+        expectedMediaGeneration: UInt64?
+    ) -> (any AdjacentImageSource)? {
         nil
     }
 
     func mediaStageDiscardAdjacentImage(paneId: String) throws {}
     func mediaStageDiscardAllAdjacentImages() {}
 
-    func activeMediaForInstance(paneId: String, expectedInstanceId: String) throws -> TroveLibraryMedia? {
+    func activeMediaForInstance(
+        paneId: String,
+        expectedInstanceId: String,
+        expectedMediaGeneration: UInt64
+    ) throws -> TroveLibraryMedia? {
         activeMediaForPane(paneId: paneId)
     }
 
@@ -792,6 +840,7 @@ protocol UiViewEditorDriver: AnyObject, Sendable {
     func facts() -> UniFfiStream<UiFactEvent>
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
     func reconcilePendingSaveAs() async throws -> UiSnapshotEnvelope
+    func retryPendingSaveAs() async throws -> UiSnapshotEnvelope
     func pendingSaveAsJson() throws -> String?
     func close() async throws -> UiCloseReport
 }
@@ -799,6 +848,10 @@ protocol UiViewEditorDriver: AnyObject, Sendable {
 extension UiViewEditorDriver {
     func reconcilePendingSaveAs() async throws -> UiSnapshotEnvelope {
         try await dispatchJson(intentJson: try UiJson.encode(ViewEditorIntent.reconcilePendingSaveAs))
+    }
+
+    func retryPendingSaveAs() async throws -> UiSnapshotEnvelope {
+        try await dispatchJson(intentJson: try UiJson.encode(ViewEditorIntent.retryPendingSaveAs))
     }
 
     func pendingSaveAsJson() throws -> String? {
@@ -1011,10 +1064,18 @@ protocol UiAppDriver: AnyObject, Sendable {
     ) async throws -> any UiManagementDriver
     func listViewsJson() async throws -> String
     func searchReadinessJson() async throws -> String
+    func resolveDefaultWorkspaceDbPath(baseDir: String) throws -> String?
+    func resolveDefaultClientStateDbPath(baseDir: String) throws -> String?
+    func unsettledManagementTasksJson() throws -> String
+    func acknowledgeRetainedManagementCancellation(task: UiTaskRef) throws -> Bool
     func close() async throws -> UiCloseReport
 }
 
 extension UiAppDriver {
+    func resolveDefaultWorkspaceDbPath(baseDir: String) throws -> String? { nil }
+    func resolveDefaultClientStateDbPath(baseDir: String) throws -> String? { nil }
+    func unsettledManagementTasksJson() throws -> String { "[]" }
+    func acknowledgeRetainedManagementCancellation(task: UiTaskRef) throws -> Bool { false }
     func resolveViewReferenceJson(viewRef: String) async throws -> String {
         throw UiError(code: .unsupported, message: "resolveViewReferenceJson requires a live TroveUiApp")
     }
@@ -1253,17 +1314,21 @@ final class PortableManagementSessionDriver: UiManagementDriver, @unchecked Send
         try portable.claimReadyJson(domain: domain)
     }
 
-    func completeWorkJson(domain: String, taskId: UInt64, replyJson: String) async throws -> UiSnapshotEnvelope {
-        _ = try await portable.completeWorkJson(domain: domain, taskId: taskId, replyJson: replyJson)
+    func claimReadyTasks(domain: String) throws -> [ClaimedManagementTask] {
+        try UiJson.decode([ClaimedManagementTask].self, from: try portable.claimReadyJson(domain: domain))
+    }
+
+    func completeWorkJson(task: UiTaskRef, replyJson: String) async throws -> UiSnapshotEnvelope {
+        _ = try await portable.completeWorkJson(task: task, replyJson: replyJson)
         return try snapshot()
     }
 
-    func acknowledgeCancelledBatch(domain: String, taskIds: [UInt64]) throws -> UInt32 {
-        try portable.acknowledgeCancelledBatch(domain: domain, taskIds: taskIds)
+    func acknowledgeCancelledBatch(tasks: [UiTaskRef]) throws -> UInt32 {
+        try portable.acknowledgeCancelledBatch(tasks: tasks)
     }
 
-    func acknowledgeActivityBatch(taskIds: [UInt64]) -> UInt32 {
-        portable.acknowledgeActivityBatch(taskIds: taskIds)
+    func acknowledgeActivityBatch(tasks: [UiTaskRef]) throws -> UInt32 {
+        try portable.acknowledgeActivityBatch(tasks: tasks)
     }
 
     func updateCapabilitiesJson(capabilitiesJson: String) throws {
@@ -1491,16 +1556,28 @@ extension TroveUiCoordinatorHandle: UiCoordinatorDriver {
         try recoverInspectorFromGap(paneId: paneId, expectedInstanceId: expectedInstanceId)
     }
 
-    func adjacentImageSource(paneId: String, expectedInstanceId: String?) -> (any AdjacentImageSource)? {
-        CoordinatorAdjacentImageSource(
+    func adjacentImageSource(
+        paneId: String,
+        expectedInstanceId: String?,
+        expectedMediaGeneration: UInt64?
+    ) -> (any AdjacentImageSource)? {
+        GenerationScopedAdjacentImageSource(
             coordinator: self,
             paneId: paneId,
-            expectedInstanceId: expectedInstanceId
+            expectedInstanceId: expectedInstanceId,
+            expectedMediaGeneration: expectedMediaGeneration
         )
     }
 }
 
 extension TroveUiApp: UiAppDriver {
+    func resolveDefaultWorkspaceDbPath(baseDir: String) throws -> String? {
+        try defaultWorkspaceDbPath(baseDir: baseDir)
+    }
+
+    func resolveDefaultClientStateDbPath(baseDir: String) throws -> String? {
+        try defaultClientStateDbPath(baseDir: baseDir)
+    }
     func openCoordinatorDriver(
         persistedWorkspaceJson: String?,
         workspaceStorePath: String?

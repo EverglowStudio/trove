@@ -534,15 +534,24 @@ fn run_negative_self_check() -> Result<String, BoxErr> {
     }
     verified_rejections.push("truncated_bundle_rejected");
 
-    // 4. Reject required-role skipped environment replay report.
-    let skipped_env = json!({
-        "sessions": [
-            {"kind": "connection", "result": {"verified": true, "events": 0}},
-            {"kind": "thumbnails", "result": {"verified": false, "skipped": "unsupported checkpoint"}}
-        ]
-    });
-    if smoke_replay::verify_environment_report(&skipped_env.to_string(), &["connection", "thumbnails"]).is_ok() {
-        return Err("negative check failed: accepted skipped required role".into());
+    // 4. Reject required-role skipped environment replay reports (including fraudulent `verified: true` + `skipped`).
+    for bad_env in [
+        json!({
+            "sessions": [
+                {"kind": "connection", "result": {"verified": true, "events": 0}},
+                {"kind": "thumbnails", "result": {"verified": false, "skipped": "unsupported checkpoint"}}
+            ]
+        }),
+        json!({
+            "sessions": [
+                {"kind": "connection", "result": {"verified": true, "events": 0}},
+                {"kind": "thumbnails", "result": {"verified": true, "skipped": "unsupported checkpoint"}}
+            ]
+        }),
+    ] {
+        if smoke_replay::verify_environment_report(&bad_env.to_string(), &["connection", "thumbnails"]).is_ok() {
+            return Err("negative check failed: accepted skipped required role".into());
+        }
     }
     verified_rejections.push("skipped_required_role_rejected");
 
@@ -696,6 +705,11 @@ async fn main() -> Result<(), BoxErr> {
         [cmd, file] if cmd == "environment" => {
             smoke_replay::verify_environment(&fs::read(file)?).await?
         }
+        [cmd, scenario, launch, file] if cmd == "environment" => {
+            let parsed = SmokeScenario::parse(scenario)?;
+            smoke_replay::verify_scenario_environment(parsed, launch.parse()?, &fs::read(file)?)
+                .await?
+        }
         [cmd] if cmd == "negative-check" => run_negative_self_check()?,
         [cmd, workspace] if cmd == "management-fixture" => {
             run_management_fixture(workspace.clone(), 0).await?;
@@ -711,7 +725,7 @@ async fn main() -> Result<(), BoxErr> {
                  validate DIR | correlate DIR LAUNCH WORKSPACE RECORDING | \
                  correlate-strict CORR REPORT BUNDLE|--no-bundle [PROOF] | \
                  verify-scenario SCENARIO LAUNCH BUNDLE [PROOF] | replay BUNDLE | \
-                 environment RECORDING | negative-check | management-fixture WORKSPACE [--port PORT]"
+                 environment [SCENARIO LAUNCH] RECORDING | negative-check | management-fixture WORKSPACE [--port PORT]"
                     .into(),
             );
         }

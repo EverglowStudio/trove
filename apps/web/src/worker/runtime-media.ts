@@ -4,6 +4,7 @@
  */
 
 import type { MediaStageSnapshot, U64String } from "@trove/panels";
+import type { WorkPriority } from "../bindings.ts";
 import type {
   MediaOpenTargetRequest,
   MediaOpenTargetResult,
@@ -19,7 +20,6 @@ import type {
   WorkerMediaLeaseHandle,
   WorkerMediaReadTaskHandle,
   WorkerMediaSessionHandle,
-  WorkerUiAppHandle,
   WorkerUniFfiMediaOpenTarget,
 } from "./runtime-types.ts";
 
@@ -31,7 +31,7 @@ export interface RetainedMediaHandle {
 export async function readBoundedMediaSessionBytes(
   session: WorkerMediaSessionHandle,
   maxBytes: number,
-  priority: "Visible" | "Prefetch",
+  priority: WorkPriority,
   isClosed: () => boolean,
   releaseReference?: (handle: unknown) => void,
 ): Promise<Uint8Array> {
@@ -92,13 +92,25 @@ function defaultMimeTypeForKind(kind: string): string {
   return "image/png";
 }
 
+function isActiveMediaGenerationReady(
+  snapshot: MediaStageSnapshot,
+  mediaGeneration: U64String,
+): boolean {
+  return (
+    snapshot.active_media_generation != null &&
+    String(snapshot.active_media_generation) === String(mediaGeneration) &&
+    String(snapshot.media_generation) === String(mediaGeneration)
+  );
+}
+
 function resolveCoordinatorMediaHandle(
   coord: WorkerCoordinatorHandle,
   paneId: string,
-  expectedInstanceId?: string | null,
+  expectedInstanceId: string | null | undefined,
+  expectedMediaGeneration: bigint,
 ): WorkerLibraryMediaHandle | null {
   if (expectedInstanceId && typeof coord.activeMediaForInstance === "function") {
-    return coord.activeMediaForInstance(paneId, expectedInstanceId);
+    return coord.activeMediaForInstance(paneId, expectedInstanceId, expectedMediaGeneration);
   }
   return coord.activeMediaForPane(paneId);
 }
@@ -120,7 +132,19 @@ export async function readMediaStageChunkFromCoordinator(opts: {
   if (String(snapshot.media_generation) !== String(mediaGeneration)) {
     throw new HostCapabilityError("cancelled", "MediaStage target generation changed");
   }
-  const activeMedia = resolveCoordinatorMediaHandle(coord, paneId, expectedInstanceId);
+  if (!isActiveMediaGenerationReady(snapshot, mediaGeneration)) {
+    throw new HostCapabilityError(
+      "unavailable",
+      `Active Rust media session for generation ${mediaGeneration} is not ready yet`,
+    );
+  }
+  const expectedMediaGeneration = parseLosslessU64ToBigInt(mediaGeneration, "mediaGeneration");
+  const activeMedia = resolveCoordinatorMediaHandle(
+    coord,
+    paneId,
+    expectedInstanceId,
+    expectedMediaGeneration,
+  );
   if (!activeMedia || typeof activeMedia.media !== "function") {
     throw new HostCapabilityError("unavailable", "Active Rust media session is not ready for byte reads");
   }
@@ -177,7 +201,6 @@ export async function readMediaStageChunkFromCoordinator(opts: {
 
 export async function loadMediaStageAssetFromCoordinator(opts: {
   readonly coord: WorkerCoordinatorHandle;
-  readonly app: WorkerUiAppHandle | null;
   readonly paneId: string;
   readonly expectedInstanceId?: string | null;
   readonly snapshot: MediaStageSnapshot;
@@ -189,7 +212,6 @@ export async function loadMediaStageAssetFromCoordinator(opts: {
 }): Promise<MediaStageAssetResult> {
   const {
     coord,
-    app,
     paneId,
     expectedInstanceId,
     snapshot,
@@ -205,64 +227,51 @@ export async function loadMediaStageAssetFromCoordinator(opts: {
   if (String(snapshot.media_generation) !== String(mediaGeneration)) {
     throw new HostCapabilityError("cancelled", "MediaStage target generation changed");
   }
-
-  let activeMedia = resolveCoordinatorMediaHandle(coord, paneId, expectedInstanceId);
-  let openedTempMedia: WorkerLibraryMediaHandle | null = null;
-  try {
-    if (!activeMedia && app && typeof app.openMediaTarget === "function") {
-      const target = snapshot.current_target;
-      openedTempMedia = (await app.openMediaTarget({
-        itemId: target.file_id,
-        entryId: target.binding_id ?? target.row_id,
-        displayName: target.title,
-        expectedHash: target.expected_hash,
-        expectedSize: parseLosslessU64ToBigInt(normalizeLosslessU64(target.expected_size), "expectedSize"),
-        mediaType: defaultMimeTypeForKind(target.media_kind),
-      })) as WorkerLibraryMediaHandle;
-      activeMedia = openedTempMedia;
-    }
-
-    if (!activeMedia || typeof activeMedia.media !== "function") {
-      throw new HostCapabilityError("unavailable", "Active Rust media session is unavailable for playback");
-    }
-    const info = activeMedia.info?.();
-    const mimeType = info?.mediaType ?? defaultMimeTypeForKind(snapshot.current_target.media_kind);
-    const targetSize = Number(info?.size ?? snapshot.current_target.expected_size ?? 0);
-    if (targetSize > maxBytes) {
-      throw new HostCapabilityError(
-        "invalid_argument",
-        `Media size (${targetSize} bytes) exceeds bounded Worker asset load ceiling (${maxBytes} bytes)`,
-      );
-    }
-
-    const bytes = await readBoundedMediaSessionBytes(
-      activeMedia.media(),
-      targetSize,
-      "Visible",
-      isClosed,
-      releaseReference,
+  if (!isActiveMediaGenerationReady(snapshot, mediaGeneration)) {
+    throw new HostCapabilityError(
+      "unavailable",
+      `Active Rust media session for generation ${mediaGeneration} is not ready yet`,
     );
-    if (!isStillCurrent()) {
-      throw new HostCapabilityError("cancelled", "MediaStage target changed during asset read");
-    }
-    return {
-      bytes,
-      totalBytes: bytes.byteLength,
-      mimeType,
-      fileId: snapshot.current_target.file_id,
-      mediaGeneration,
-    };
-  } finally {
-    if (openedTempMedia) {
-      try {
-        openedTempMedia.beginClose?.();
-      } catch {
-        // Ignore beginClose error
-      }
-      await openedTempMedia.close?.().catch(() => {});
-      releaseReference?.(openedTempMedia);
-    }
   }
+
+  const expectedMediaGeneration = parseLosslessU64ToBigInt(mediaGeneration, "mediaGeneration");
+  const activeMedia = resolveCoordinatorMediaHandle(
+    coord,
+    paneId,
+    expectedInstanceId,
+    expectedMediaGeneration,
+  );
+  if (!activeMedia || typeof activeMedia.media !== "function") {
+    throw new HostCapabilityError("unavailable", "Active Rust media session is unavailable for playback");
+  }
+
+  const info = activeMedia.info?.();
+  const mimeType = info?.mediaType ?? defaultMimeTypeForKind(snapshot.current_target.media_kind);
+  const targetSize = Number(info?.size ?? snapshot.current_target.expected_size ?? 0);
+  if (targetSize > maxBytes) {
+    throw new HostCapabilityError(
+      "invalid_argument",
+      `Media size (${targetSize} bytes) exceeds bounded Worker asset load ceiling (${maxBytes} bytes)`,
+    );
+  }
+
+  const bytes = await readBoundedMediaSessionBytes(
+    activeMedia.media(),
+    targetSize,
+    "Visible",
+    isClosed,
+    releaseReference,
+  );
+  if (!isStillCurrent()) {
+    throw new HostCapabilityError("cancelled", "MediaStage target changed during asset read");
+  }
+  return {
+    bytes,
+    totalBytes: bytes.byteLength,
+    mimeType,
+    fileId: snapshot.current_target.file_id,
+    mediaGeneration,
+  };
 }
 
 export async function closeRetainedMediaHandle(

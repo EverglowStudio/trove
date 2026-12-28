@@ -5,6 +5,7 @@
 use super::{
     TroveUiCommandJournal, TroveUiCoordinatorHandle, TroveUiPortableManagement, TroveUiViewEditor,
     UiCloseReport, UiFfiError, UiManagementTransportCallback, UiSnapshotEnvelope, UiStoragePort,
+    UiTaskRef,
     app_state::{
         AppCoordinator, AppTargetState, ChildRegistry, ManagementScope, RemoteSyncPeer,
         compute_library_identity,
@@ -325,23 +326,62 @@ impl TroveUiApp {
             ));
         }
 
+        let expected_scope = self.canonical_client_state_scope();
+        let expected_ws = self.library.workspace_id();
         let (ws_store, effective_store_path) = match workspace_store_path {
-            Some(path) => (self.workspace_files.open(Some(&path)), Some(path)),
-            None if self.has_durable_journal_path => (
+            Some(path) => (
                 self.workspace_files
-                    .open_in_journal(self.command_store.current_journal(), &workspace_key),
+                    .open(Some(&path), &expected_scope, expected_ws),
+                Some(path),
+            ),
+            None if self.has_durable_journal_path => (
+                self.workspace_files.open_in_journal(
+                    self.command_store.current_journal(),
+                    &workspace_key,
+                    &expected_scope,
+                    expected_ws,
+                ),
                 Some(workspace_key),
             ),
-            None => (self.workspace_files.open(None), None),
+            None => (
+                self.workspace_files
+                    .open(None, &expected_scope, expected_ws),
+                None,
+            ),
         };
 
         let initial_workspace = match persisted_workspace_json {
             Some(json) => {
-                let snap: WorkspaceSnapshot =
-                    serde_json::from_str(&json).map_err(UiFfiError::invalid_json)?;
+                // Accept either a scope-enveloped workspace snapshot or a raw WorkspaceSnapshot,
+                // rejecting mismatched scope_key or workspace_id before hydration!
+                let snap = if let Ok(env) =
+                    serde_json::from_str::<workspace_store::ScopedWorkspaceEnvelope>(&json)
+                {
+                    if env.scope_key != expected_scope
+                        || env.workspace_id != expected_ws
+                        || env.snapshot.workspace_id != expected_ws
+                    {
+                        return Err(UiFfiError::PermissionDenied {
+                            message: "persisted workspace snapshot scope mismatch".into(),
+                        });
+                    }
+                    env.snapshot
+                } else {
+                    let snap: WorkspaceSnapshot =
+                        serde_json::from_str(&json).map_err(UiFfiError::invalid_json)?;
+                    if snap.workspace_id != expected_ws {
+                        return Err(UiFfiError::PermissionDenied {
+                            message: format!(
+                                "persisted workspace snapshot belongs to workspace '{}', expected '{}'",
+                                snap.workspace_id, expected_ws
+                            ),
+                        });
+                    }
+                    snap
+                };
                 WorkspaceSession::from_persisted_snapshot(snap)
             }
-            None => load_workspace_or_new_async(self.library.workspace_id(), &ws_store).await?,
+            None => load_workspace_or_new_async(expected_ws, &ws_store).await?,
         };
 
         let handle = TroveUiCoordinatorHandle::start(
@@ -500,8 +540,7 @@ impl TroveUiApp {
         let journal = match storage_dir {
             Some(dir) => storage::make_sqlite_or_memory_journal(
                 Some(&dir),
-                &self.coordinator.library_identity,
-                &self.coordinator.workspace_id,
+                &self.canonical_client_state_scope(),
             )?,
             None => self
                 .journal
@@ -931,6 +970,25 @@ impl TroveUiApp {
         self.coordinator.library_identity.clone()
     }
 
+    /// Return the canonical opaque client-state scope binding this app's backing library
+    /// identity (local owner/root OR remote pairing/origin) together with `workspace_id`.
+    pub fn canonical_client_state_scope(&self) -> String {
+        self.library.canonical_client_state_scope()
+    }
+
+    /// Derive the default isolated client-state SQLite DB path under `base_dir` (or OPFS URL
+    /// on `wasm32`) from Rust's canonical `(backing_identity, workspace_id)` scope.
+    pub fn default_client_state_db_path(&self, base_dir: String) -> Result<String, UiFfiError> {
+        let scope = self.canonical_client_state_scope();
+        storage::default_client_state_db_path_for_scope(&base_dir, &scope).map_err(UiFfiError::from)
+    }
+
+    /// Derive the default isolated workspace-snapshot SQLite DB path under `base_dir` (or OPFS
+    /// URL on `wasm32`) from Rust's canonical `(backing_identity, workspace_id)` scope.
+    pub fn default_workspace_db_path(&self, base_dir: String) -> Result<String, UiFfiError> {
+        let scope = self.canonical_client_state_scope();
+        storage::default_workspace_db_path_for_scope(&base_dir, &scope).map_err(UiFfiError::from)
+    }
 
     /// Open any fixed-version file Item directly via the underlying `TroveLibrary::open_media_target`.
     pub async fn open_media_target(
@@ -943,30 +1001,21 @@ impl TroveUiApp {
         self.library.open_media_target(target).await
     }
 
-    /// Return any unsettled claimed management tasks retained by `TroveUiApp`.
+    /// Return any unsettled claimed management tasks retained by `TroveUiApp` as full 4-tuple
+    /// `UiTaskRef` JSON (`[{"instance_id", "session_id", "generation", "task_id"}]`).
     pub fn unsettled_management_tasks_json(&self) -> Result<String, UiFfiError> {
-        #[derive(Serialize)]
-        struct UnsettledTaskWire {
-            domain: String,
-            #[serde(with = "trove_ui::u64_decimal_serde")]
-            task_id: u64,
-        }
-        let items: Vec<UnsettledTaskWire> = self
-            .registry
-            .unsettled_retained_tasks()
-            .into_iter()
-            .map(|(domain, task_id)| UnsettledTaskWire { domain, task_id })
-            .collect();
+        let items: Vec<UiTaskRef> = self.registry.unsettled_retained_tasks();
         serde_json::to_string(&items).map_err(UiFfiError::serialization)
     }
 
-    /// Acknowledge host-side cancellation of a claimed management task retained in `ChildRegistry`.
+    /// Acknowledge host-side cancellation of a claimed management task retained in `ChildRegistry`,
+    /// strictly validating ALL 4 fields of `UiTaskRef` (`instance_id`, `session_id`, `generation`,
+    /// `task_id`) against the exact retained session instance.
     pub fn acknowledge_retained_management_cancellation(
         &self,
-        domain: String,
-        task_id: u64,
+        task: UiTaskRef,
     ) -> Result<bool, UiFfiError> {
-        self.registry.acknowledge_retained_task(&domain, task_id)
+        self.registry.acknowledge_retained_task(&task)
     }
 
     /// Gracefully and idempotently drain all active child UI sessions (including watch tasks,
@@ -1094,11 +1143,8 @@ impl TroveUiApp {
     /// Drive the active coordinator root through `Active -> Closing -> CloseBarrier -> Closed`.
     pub async fn close_active_coordinator(&self) -> Option<UiCloseReport> {
         let workspace_key = self.coordinator_workspace_key();
-        let (hook, coord) = self.registry.active_coordinator_hook(&workspace_key)?;
-        let _ = hook.register_closing();
-        let report = coord.close().await;
-        let _ = hook.mark_closed();
-        Some(report)
+        let (_hook, coord) = self.registry.active_coordinator_hook(&workspace_key)?;
+        Some(coord.close().await)
     }
 
     /// Return the underlying SQLite / OPFS-SQLite storage port if active (non-UniFFI helper).

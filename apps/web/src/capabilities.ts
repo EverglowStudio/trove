@@ -844,6 +844,7 @@ export function createRevokedMediaStageSnapshot(
   return {
     pane_id: paneId,
     media_generation: addU64String(prev?.media_generation ?? "0", 1),
+    active_media_generation: null,
     current_target: null,
     group_index: null,
     member_index: null,

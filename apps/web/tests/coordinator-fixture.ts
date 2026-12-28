@@ -1,4 +1,4 @@
-import type { WorkspacePaneNode, WorkspaceSnapshot } from "@trove/panels";
+import type { MediaStageSnapshot, WorkspacePaneNode, WorkspaceSnapshot } from "@trove/panels";
 import type {
   WorkerAsyncStream,
   WorkerCoordinatorHandle,
@@ -371,6 +371,25 @@ export function coordinatorFixture(
       mediaStageStatesJson: (id) => envelopeJsonStream(getStage(id)),
       dispatchMediaStageJson: async (id, intent) => makeDecisionJson(await getStage(id).dispatchJson(intent)),
       activeMediaForPane: (id) => getStage(id).activeMedia?.() ?? null,
+      activeMediaForInstance: (id, expectedInstanceId, expectedMediaGeneration) => {
+        const stage = getStage(id);
+        const snap = stage.snapshot();
+        if (snap.instanceId !== expectedInstanceId) {
+          throw {
+            code: "failed_precondition",
+            message: `stale media pane instance_id ${expectedInstanceId} for pane ${id}`,
+          };
+        }
+        const parsed = JSON.parse(snap.json) as MediaStageSnapshot;
+        if (
+          parsed.active_media_generation == null ||
+          BigInt(parsed.active_media_generation) !== expectedMediaGeneration ||
+          BigInt(parsed.media_generation) !== expectedMediaGeneration
+        ) {
+          return null;
+        }
+        return stage.activeMedia?.() ?? null;
+      },
       mediaStagePendingWorkJson: (id) => getStage(id).pendingWorkJson?.() ?? "[]",
       mediaStagePendingUpdatesJson: empty,
       completeMediaStageWorkJson: async (id, task, json) =>

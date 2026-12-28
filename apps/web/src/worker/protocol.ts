@@ -389,6 +389,14 @@ export type WorkerRequest =
   | {
       readonly type: "request";
       readonly id: number;
+      readonly method: "ack_thumbnail_asset";
+      readonly task: HostTaskRef;
+      readonly action: "release" | "evict";
+      readonly leaseId?: string;
+    }
+  | {
+      readonly type: "request";
+      readonly id: number;
       readonly method: "read_media_stage_chunk";
       readonly paneId: string;
       readonly mediaGeneration: U64String;
@@ -574,6 +582,8 @@ export interface ThumbnailAssetPushMessage {
   readonly type: "thumbnail_asset";
   readonly action: "ready" | "release" | "evict";
   readonly key: ThumbnailKeyLike;
+  /** Full 4-tuple Rust task identity required for two-phase release/evict confirmation. */
+  readonly task?: HostTaskRef;
   readonly leaseId?: string;
   readonly mimeType?: string;
   readonly bytes?: Uint8Array;
@@ -755,6 +765,7 @@ export function createInitialMediaStageSnapshot(paneId = "media-pane-1"): MediaS
   return {
     pane_id: paneId,
     media_generation: "0",
+    active_media_generation: null,
     current_target: null,
     group_index: null,
     member_index: null,

@@ -6,11 +6,13 @@
  * - `primary` -> `<root>/weft-file-cache/primary`
  * - `remote-sync` (`peerId`) -> `<root>/weft-file-cache/remote-sync/<safe-id>`
  * - `paired-management` (`nodeId`) -> `<root>/weft-file-cache/paired-management/<safe-id>`
- * - Per-library client state (`client-state.sqlite`) lives strictly under
- *   `<root>/library-state/<library-hash>/` and is derived solely in the trusted
- *   Main Process from verified library identity. Rust exclusively owns SQLite
- *   persistence for the command journal, Save-As CAS, column preferences, and
- *   workspace state.
+ * - Per-library client state SQLite DB lives strictly under
+ *   `<root>/library-state/` and is derived solely in the trusted Main Process
+ *   from Rust's canonical `(backing_identity, workspace_id)` scope via
+ *   `TroveLibrary.canonicalClientStateScope()` and
+ *   `TroveLibrary.defaultClientStateDbPath(baseDir)`. Rust exclusively owns
+ *   SQLite persistence for the command journal, Save-As CAS, column
+ *   preferences, and workspace state.
  */
 
 import crypto from "node:crypto";
@@ -19,7 +21,6 @@ import path from "node:path";
 
 export const CACHE_ROOT_SUBDIR = "weft-file-cache";
 export const LIBRARY_STATE_ROOT_SUBDIR = "library-state";
-export const CLIENT_STATE_DB_FILENAME = "client-state.sqlite";
 
 export const CACHE_ROLES = Object.freeze({
   PRIMARY: "primary",
@@ -149,26 +150,68 @@ export function hashLibraryKey(libraryKey) {
 }
 
 /**
- * Derive the single trusted main-process SQLite client-state database path for a
- * library strictly under `<rootDir>/library-state/<library-hash>/client-state.sqlite`.
- * Renderer IPC NEVER controls any persistence file path.
+ * Resolve the trusted base directory for per-library SQLite client-state DBs
+ * strictly under `<rootDir>/library-state`.
  */
-export function resolveLibraryPersistencePaths({ rootDir, libraryKey }) {
+export function resolveLibraryStateBaseDir(rootDir) {
   const resolvedRoot = assertRootDir(rootDir);
-  const libraryHash = hashLibraryKey(libraryKey);
   const stateBase = path.resolve(resolvedRoot, LIBRARY_STATE_ROOT_SUBDIR);
-  const stateDir = path.resolve(stateBase, libraryHash);
-  const clientStateDbPath = path.resolve(stateDir, CLIENT_STATE_DB_FILENAME);
+  if (!isStrictlyInside(resolvedRoot, stateBase)) {
+    throw new RangeError(`Resolved library state base escaped "${resolvedRoot}"`);
+  }
+  return stateBase;
+}
+
+/**
+ * Derive the single trusted main-process SQLite client-state database path for
+ * an opened `TroveLibrary` using Rust's canonical `(backing_identity, workspace_id)`
+ * scope (`canonicalClientStateScope()` + `defaultClientStateDbPath(baseDir)`).
+ * Renderer IPC NEVER controls any persistence file path, and pairing/backing
+ * identity is NEVER omitted.
+ */
+export function resolveLibraryPersistencePaths({ rootDir, library }) {
+  const stateBase = resolveLibraryStateBaseDir(rootDir);
+  if (
+    !library ||
+    typeof library.canonicalClientStateScope !== "function" ||
+    typeof library.defaultClientStateDbPath !== "function"
+  ) {
+    throw new TypeError(
+      "resolveLibraryPersistencePaths requires a TroveLibrary exposing canonicalClientStateScope() and defaultClientStateDbPath(baseDir)",
+    );
+  }
+
+  const canonicalScope = library.canonicalClientStateScope();
+  if (
+    typeof canonicalScope !== "string" ||
+    canonicalScope.trim().length === 0 ||
+    CONTROL_CHAR_RE.test(canonicalScope)
+  ) {
+    throw new RangeError("TroveLibrary.canonicalClientStateScope() returned an invalid scope");
+  }
+
+  const rawDbPath = library.defaultClientStateDbPath(stateBase);
+  if (
+    typeof rawDbPath !== "string" ||
+    rawDbPath.trim().length === 0 ||
+    CONTROL_CHAR_RE.test(rawDbPath)
+  ) {
+    throw new RangeError("TroveLibrary.defaultClientStateDbPath() returned an invalid path");
+  }
+
+  const clientStateDbPath = path.resolve(rawDbPath);
+  const stateDir = path.dirname(clientStateDbPath);
 
   if (
-    !isStrictlyInside(stateBase, stateDir) ||
-    !isStrictlyInside(stateDir, clientStateDbPath)
+    !isStrictlyInside(stateBase, clientStateDbPath) ||
+    (stateDir !== stateBase && !isStrictlyInside(stateBase, stateDir))
   ) {
     throw new RangeError(`Resolved library persistence paths escaped "${stateBase}"`);
   }
 
   return {
-    libraryHash,
+    canonicalScope,
+    libraryHash: hashLibraryKey(canonicalScope),
     stateDir,
     clientStateDbPath,
   };

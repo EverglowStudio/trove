@@ -196,6 +196,29 @@ function securityHeaders(extra = {}) {
   };
 }
 
+const MAX_U64_BIGINT = 18446744073709551615n;
+const CANONICAL_U64_RE = /^(0|[1-9][0-9]{0,19})$/;
+
+function normalizeOptionalUiGeneration(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "bigint") {
+    if (value < 0n || value > MAX_U64_BIGINT) {
+      throw new RangeError(`mediaGeneration out of u64 range: ${value.toString()}`);
+    }
+    return value.toString(10);
+  }
+  if (typeof value === "string") {
+    if (!CANONICAL_U64_RE.test(value) || BigInt(value) > MAX_U64_BIGINT) {
+      throw new RangeError(`Expected canonical decimal u64 mediaGeneration, got ${JSON.stringify(value)}`);
+    }
+    return value;
+  }
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    return String(value);
+  }
+  throw new RangeError(`Expected lossless u64 mediaGeneration, got ${String(value)}`);
+}
+
 function toBigIntUint(value, fallback = 1n) {
   if (typeof value === "bigint") return value >= 0n ? value : fallback;
   if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
@@ -455,6 +478,7 @@ export function createMediaProtocolController({
     contentType,
     sizeBytes,
     etag,
+    mediaGeneration = null,
   }) {
     if (closed) {
       safeRelease(releaseReference, mediaSession);
@@ -464,6 +488,7 @@ export function createMediaProtocolController({
     if (!mediaHandle && !mediaSession) {
       throw new TypeError("registerMedia requires mediaHandle or mediaSession");
     }
+    const uiMediaGeneration = normalizeOptionalUiGeneration(mediaGeneration);
 
     let info = null;
     if (mediaHandle && typeof mediaHandle.info === "function") {
@@ -540,6 +565,7 @@ export function createMediaProtocolController({
       sizeBytes: rawSize,
       etag: resolvedEtag,
       sessionGeneration: initialSessionGeneration,
+      uiMediaGeneration,
       activeStreams: new Set(),
       revoked: false,
       handlesReleased: false,
@@ -553,6 +579,7 @@ export function createMediaProtocolController({
       sizeBytes: entry.sizeBytes,
       etag: entry.etag,
       sessionGeneration: entry.sessionGeneration.toString(10),
+      ...(uiMediaGeneration !== null ? { mediaGeneration: uiMediaGeneration } : {}),
     };
   }
 

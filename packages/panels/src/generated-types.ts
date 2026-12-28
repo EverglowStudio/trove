@@ -587,3 +587,81 @@ export type ManagementTransportResponse =
   | { readonly domain: "route"; readonly reply: unknown }
   | { readonly domain: "activity"; readonly reply: unknown };
 
+/** One R3 claimed management task pairing its full 4-tuple `PendingWorkTaskRef` with work payload (P1-10). */
+export interface ClaimedManagementTask {
+  readonly task: PendingWorkTaskRef;
+  readonly work: unknown;
+}
+
+/** Subscription row projection with lossless `U64String` concurrency revisions (P1-12). */
+export interface SubscriptionRowState {
+  readonly subscription_id: string;
+  readonly revision: U64String;
+  readonly draft: unknown;
+  readonly draft_dirty?: boolean;
+  readonly draft_base_revision?: U64String | null;
+  readonly draft_conflict?: boolean;
+  readonly server_revision?: U64String | null;
+  readonly next_check_at_ms?: number | null;
+  readonly next_run_at_ms?: number | null;
+  readonly blocked_reason?: string | null;
+  readonly effective_route: unknown;
+  readonly active_run_command_id?: string | null;
+  readonly active_route_choice?: unknown | null;
+  readonly live_progress?: unknown | null;
+  readonly run_now?: unknown | null;
+  readonly can_withdraw_pending?: boolean;
+  readonly can_cancel_active_job?: boolean;
+  readonly observation_key?: unknown | null;
+  readonly last_settled_run?: unknown | null;
+  readonly settled_quarantine_count: number;
+  readonly settlement_reconciliation_pending_run_id?: string | null;
+  readonly settlement_reconciliation_lagging?: boolean;
+  readonly run_history?: readonly (unknown)[];
+}
+
+/** Intents driving `SubscriptionOps` with lossless `U64String` `expected_revision` fields (P1-12). */
+export type SubscriptionOpsIntent =
+  | { readonly kind: "set_node_id"; readonly node_id: string }
+  | { readonly kind: "load_provider_groups" }
+  | { readonly kind: "load_group_page"; readonly provider_id: string; readonly reset: boolean }
+  | { readonly kind: "create_subscription"; readonly command_id: string; readonly provider_id: string; readonly draft: unknown }
+  | { readonly kind: "edit_subscription_draft"; readonly subscription_id: string; readonly draft: unknown }
+  | { readonly kind: "discard_subscription_draft"; readonly subscription_id: string }
+  | { readonly kind: "update_subscription"; readonly command_id: string; readonly provider_id: string; readonly subscription_id: string; readonly expected_revision: U64String; readonly config: unknown }
+  | { readonly kind: "toggle_enabled"; readonly command_id: string; readonly subscription_id: string; readonly enabled: boolean; readonly clear_credential_pause: boolean }
+  | { readonly kind: "run_now"; readonly request_id: string; readonly subscription_id: string; readonly expected_revision: U64String; readonly defer: boolean }
+  | { readonly kind: "withdraw_pending_run_now"; readonly subscription_id: string; readonly request_id: string; readonly expected_revision: U64String }
+  | { readonly kind: "connection_interrupted"; readonly reason: string }
+  | { readonly kind: "reconcile_run_now" }
+  | { readonly kind: "sync_live_progress"; readonly subscription_id: string; readonly run_command_id?: string | null; readonly progress?: unknown | null; readonly settled?: boolean }
+  | { readonly kind: "request_paid_sync_preview"; readonly provider_id: string; readonly account_id: string; readonly route: unknown }
+  | { readonly kind: "confirm_apply_paid_sync"; readonly sampled_unix_ms?: number | null; readonly command_id: string; readonly preview_id: string; readonly account_id: string; readonly pause_missing: boolean }
+  | { readonly kind: "cancel_paid_sync_preview" }
+  | { readonly kind: "load_subscription_runs"; readonly subscription_id: string }
+  | { readonly kind: "close" };
+
+/** One job row in `ActivitySession` with lossless `U64String` `durable_revision` (P1-12). */
+export interface JobRowState {
+  readonly run_command_id: string;
+  readonly namespace: string;
+  readonly workspace_id: string;
+  readonly node_id: string;
+  readonly name: string;
+  readonly provider_id: string;
+  readonly origin?: string | null;
+  readonly durable_revision?: U64String | null;
+  readonly progress: unknown;
+  readonly expanded: boolean;
+  readonly targets: Readonly<Record<string, unknown>>;
+  readonly next_target_cursor?: string | null;
+  readonly has_more_targets: boolean;
+  readonly supports_pause: boolean;
+  readonly supports_resume: boolean;
+  readonly supports_cancel: boolean;
+  readonly supports_retry: boolean;
+  readonly server_can_pause?: boolean | null;
+  readonly server_can_resume?: boolean | null;
+  readonly error_id?: string | null;
+}
+

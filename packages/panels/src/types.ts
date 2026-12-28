@@ -1038,6 +1038,7 @@ export type ViewEditorIntent =
   | { readonly kind: "set_read_only_ceiling"; readonly read_only: boolean }
   | { readonly kind: "reopen" }
   | { readonly kind: "reconcile_pending_save_as" }
+  | { readonly kind: "retry_pending_save_as" }
   | { readonly kind: "cancel" };
 
 // ---------------------------------------------------------------------------
@@ -1255,12 +1256,12 @@ export interface SubscriptionDraft {
 
 export interface SubscriptionRowState {
   readonly subscription_id: string;
-  readonly revision: number;
+  readonly revision: U64String;
   readonly draft: SubscriptionDraft;
   readonly draft_dirty?: boolean;
-  readonly draft_base_revision?: number | null;
+  readonly draft_base_revision?: U64String | null;
   readonly draft_conflict?: boolean;
-  readonly server_revision?: number | null;
+  readonly server_revision?: U64String | null;
   readonly next_check_at_ms?: number | null;
   readonly next_run_at_ms?: number | null;
   readonly blocked_reason?: string | null;
@@ -1398,7 +1399,7 @@ export type SubscriptionOpsIntent =
       readonly command_id: string;
       readonly provider_id: string;
       readonly subscription_id: string;
-      readonly expected_revision: number;
+      readonly expected_revision: U64String;
       readonly config: SubscriptionConfig;
     }
   | {
@@ -1412,14 +1413,14 @@ export type SubscriptionOpsIntent =
       readonly kind: "run_now";
       readonly request_id: string;
       readonly subscription_id: string;
-      readonly expected_revision: number;
+      readonly expected_revision: U64String;
       readonly defer: boolean;
     }
   | {
       readonly kind: "withdraw_pending_run_now";
       readonly subscription_id: string;
       readonly request_id: string;
-      readonly expected_revision: number;
+      readonly expected_revision: U64String;
     }
   | { readonly kind: "connection_interrupted"; readonly reason: string }
   | { readonly kind: "reconcile_run_now" }
@@ -1579,7 +1580,7 @@ export interface JobRowState {
   readonly name: string;
   readonly provider_id: string;
   readonly origin?: string | null;
-  readonly durable_revision?: number | null;
+  readonly durable_revision?: U64String | null;
   readonly progress: JobProgressView;
   readonly expanded: boolean;
   readonly targets: Readonly<Record<string, JobTargetRowState>>;

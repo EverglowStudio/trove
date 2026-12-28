@@ -34,6 +34,7 @@ typealias PendingWorkMeta = TroveGeneratedModels.PendingWorkMeta
 typealias PendingWorkSnapshot = TroveGeneratedModels.PendingWorkSnapshot
 typealias PendingWorkEvent = TroveGeneratedModels.PendingWorkEvent
 typealias PendingWorkUpdate = TroveGeneratedModels.PendingWorkUpdate
+typealias ClaimedManagementTask = TroveGeneratedModels.ClaimedManagementTask
 typealias PortableManagementSnapshot = TroveGeneratedModels.PortableManagementSnapshot
 typealias ManagementTransportRequest = TroveGeneratedModels.ManagementTransportRequest
 typealias ManagementTransportResponse = TroveGeneratedModels.ManagementTransportResponse
@@ -4386,7 +4387,9 @@ struct WorkspaceCompletion: Encodable {
         case let .stopAudioTrack(paneId):
             directiveKind = "stop_audio_track"
             target = paneId
-        case .drainTabResources, .drainAllSessions, .persistWorkspace, .unknown:
+        case .drainTabResources, .drainAllSessions:
+            throw UiError(code: .permissionDenied, message: "Coordinator-owned drain directives cannot be settled by host")
+        case .persistWorkspace, .unknown:
             throw UiError(code: .invalidArgument, message: "Unexpected workspace directive")
         }
     }
@@ -5611,6 +5614,7 @@ enum ViewEditorIntent: Sendable, Encodable, Equatable {
     case resolveConflictRebaseRetry(commandId: String, resolvedSpec: ViewSpec)
     case saveAs(newName: String)
     case reconcilePendingSaveAs
+    case retryPendingSaveAs
     case cancel
 
     enum CodingKeys: String, CodingKey {
@@ -5724,6 +5728,8 @@ enum ViewEditorIntent: Sendable, Encodable, Equatable {
             try c.encode(newName, forKey: .newName)
         case .reconcilePendingSaveAs:
             try c.encode("reconcile_pending_save_as", forKey: .kind)
+        case .retryPendingSaveAs:
+            try c.encode("retry_pending_save_as", forKey: .kind)
         case .cancel:
             try c.encode("cancel", forKey: .kind)
         }
@@ -7169,12 +7175,12 @@ struct SubscriptionRowState: Sendable, Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         subscriptionId = try c.decode(String.self, forKey: .subscriptionId)
-        revision = try c.decode(UInt64.self, forKey: .revision)
+        revision = try U64StringCodec.decode(from: c, forKey: .revision)
         draft = try c.decode(SubscriptionDraft.self, forKey: .draft)
         draftDirty = try c.decodeIfPresent(Bool.self, forKey: .draftDirty) ?? false
-        draftBaseRevision = try c.decodeIfPresent(UInt64.self, forKey: .draftBaseRevision)
+        draftBaseRevision = try U64StringCodec.decodeIfPresent(from: c, forKey: .draftBaseRevision)
         draftConflict = try c.decodeIfPresent(Bool.self, forKey: .draftConflict) ?? false
-        serverRevision = try c.decodeIfPresent(UInt64.self, forKey: .serverRevision)
+        serverRevision = try U64StringCodec.decodeIfPresent(from: c, forKey: .serverRevision)
         let decodedCheck = try c.decodeIfPresent(Int64.self, forKey: .nextCheckAtMs)
         let decodedRun = try c.decodeIfPresent(Int64.self, forKey: .nextRunAtMs)
         nextCheckAtMs = decodedCheck ?? decodedRun
@@ -7191,6 +7197,31 @@ struct SubscriptionRowState: Sendable, Codable, Equatable {
         lastSettledRun = try c.decodeIfPresent(SettledRunSummary.self, forKey: .lastSettledRun)
         settledQuarantineCount = try c.decodeIfPresent(UInt64.self, forKey: .settledQuarantineCount) ?? 0
         runHistory = try c.decodeIfPresent([SettledRunSummary].self, forKey: .runHistory) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(subscriptionId, forKey: .subscriptionId)
+        try U64StringCodec.encode(revision, to: &c, forKey: .revision)
+        try c.encode(draft, forKey: .draft)
+        try c.encode(draftDirty, forKey: .draftDirty)
+        try U64StringCodec.encodeIfPresent(draftBaseRevision, to: &c, forKey: .draftBaseRevision)
+        try c.encode(draftConflict, forKey: .draftConflict)
+        try U64StringCodec.encodeIfPresent(serverRevision, to: &c, forKey: .serverRevision)
+        try c.encodeIfPresent(nextCheckAtMs, forKey: .nextCheckAtMs)
+        try c.encodeIfPresent(nextRunAtMs, forKey: .nextRunAtMs)
+        try c.encodeIfPresent(blockedReason, forKey: .blockedReason)
+        try c.encode(effectiveRoute, forKey: .effectiveRoute)
+        try c.encodeIfPresent(activeRunCommandId, forKey: .activeRunCommandId)
+        try c.encodeIfPresent(activeRouteChoice, forKey: .activeRouteChoice)
+        try c.encodeIfPresent(liveProgress, forKey: .liveProgress)
+        try c.encodeIfPresent(runNow, forKey: .runNow)
+        try c.encode(canWithdrawPending, forKey: .canWithdrawPending)
+        try c.encode(canCancelActiveJob, forKey: .canCancelActiveJob)
+        try c.encodeIfPresent(observationKey, forKey: .observationKey)
+        try c.encodeIfPresent(lastSettledRun, forKey: .lastSettledRun)
+        try c.encode(settledQuarantineCount, forKey: .settledQuarantineCount)
+        try c.encode(runHistory, forKey: .runHistory)
     }
 }
 
@@ -7679,7 +7710,7 @@ enum SubscriptionOpsIntent: Sendable, Encodable, Equatable {
             try c.encode(commandId, forKey: .commandId)
             try c.encode(providerId, forKey: .providerId)
             try c.encode(subscriptionId, forKey: .subscriptionId)
-            try c.encode(expectedRevision, forKey: .expectedRevision)
+            try U64StringCodec.encode(expectedRevision, to: &c, forKey: .expectedRevision)
             try c.encode(config, forKey: .config)
         case let .toggleEnabled(commandId, subscriptionId, enabled, clearCredentialPause):
             try c.encode("toggle_enabled", forKey: .kind)
@@ -7691,13 +7722,13 @@ enum SubscriptionOpsIntent: Sendable, Encodable, Equatable {
             try c.encode("run_now", forKey: .kind)
             try c.encode(requestId, forKey: .requestId)
             try c.encode(subscriptionId, forKey: .subscriptionId)
-            try c.encode(expectedRevision, forKey: .expectedRevision)
+            try U64StringCodec.encode(expectedRevision, to: &c, forKey: .expectedRevision)
             try c.encode(deferExecution, forKey: .deferExecution)
         case let .withdrawPendingRunNow(subscriptionId, requestId, expectedRevision):
             try c.encode("withdraw_pending_run_now", forKey: .kind)
             try c.encode(subscriptionId, forKey: .subscriptionId)
             try c.encode(requestId, forKey: .requestId)
-            try c.encode(expectedRevision, forKey: .expectedRevision)
+            try U64StringCodec.encode(expectedRevision, to: &c, forKey: .expectedRevision)
         case let .connectionInterrupted(reason):
             try c.encode("connection_interrupted", forKey: .kind)
             try c.encode(reason, forKey: .reason)
@@ -8236,7 +8267,7 @@ struct JobRowState: Sendable, Codable, Equatable {
         nodeId = try c.decode(String.self, forKey: .nodeId)
         name = try c.decode(String.self, forKey: .name)
         providerId = try c.decode(String.self, forKey: .providerId)
-        durableRevision = try c.decodeIfPresent(UInt64.self, forKey: .durableRevision)
+        durableRevision = try U64StringCodec.decodeIfPresent(from: c, forKey: .durableRevision)
         progress = try c.decodeIfPresent(JobProgressView.self, forKey: .progress) ?? .init()
         expanded = try c.decodeIfPresent(Bool.self, forKey: .expanded) ?? false
         targets = try c.decodeIfPresent([String: JobTargetRowState].self, forKey: .targets) ?? [:]
@@ -8247,6 +8278,27 @@ struct JobRowState: Sendable, Codable, Equatable {
         supportsCancel = try c.decodeIfPresent(Bool.self, forKey: .supportsCancel) ?? false
         supportsRetry = try c.decodeIfPresent(Bool.self, forKey: .supportsRetry) ?? false
         errorId = try c.decodeIfPresent(String.self, forKey: .errorId)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(runCommandId, forKey: .runCommandId)
+        try c.encode(namespace, forKey: .namespace)
+        try c.encode(workspaceId, forKey: .workspaceId)
+        try c.encode(nodeId, forKey: .nodeId)
+        try c.encode(name, forKey: .name)
+        try c.encode(providerId, forKey: .providerId)
+        try U64StringCodec.encodeIfPresent(durableRevision, to: &c, forKey: .durableRevision)
+        try c.encode(progress, forKey: .progress)
+        try c.encode(expanded, forKey: .expanded)
+        try c.encode(targets, forKey: .targets)
+        try c.encodeIfPresent(nextTargetCursor, forKey: .nextTargetCursor)
+        try c.encode(hasMoreTargets, forKey: .hasMoreTargets)
+        try c.encode(supportsPause, forKey: .supportsPause)
+        try c.encode(supportsResume, forKey: .supportsResume)
+        try c.encode(supportsCancel, forKey: .supportsCancel)
+        try c.encode(supportsRetry, forKey: .supportsRetry)
+        try c.encodeIfPresent(errorId, forKey: .errorId)
     }
 
     var observationKey: JobObservationKey {

@@ -14,8 +14,9 @@ use std::sync::{
 };
 use trove_core::library::Library;
 use trove_ui::{
-    PendingSaveAsCommand, PendingSaveAsKey, UiError, UiErrorCode, ViewEditorIntent,
-    ViewEditorPhase, ViewEditorReply, ViewEditorSession, ViewEditorSnapshot, ViewEditorWork,
+    PendingSaveAsCommand, PendingSaveAsKey, SaveAsReconcileOutcome, UiError, UiErrorCode,
+    ViewEditorIntent, ViewEditorPhase, ViewEditorReply, ViewEditorSession, ViewEditorSnapshot,
+    ViewEditorWork,
     driver::{execute_view_editor_work, prepare_editor_intent, read_consistent_view_record},
     is_uncertain_save_as_error,
 };
@@ -155,7 +156,10 @@ impl TroveUiViewEditor {
                 let j_errors = drv_journal_errors.clone();
                 let save_cmd_id = match &work {
                     ViewEditorWork::SaveView { command_id, .. }
-                    | ViewEditorWork::SaveAsView { command_id, .. } => Some(command_id.clone()),
+                    | ViewEditorWork::SaveAsView { command_id, .. }
+                    | ViewEditorWork::ReconcileSaveAsReceipt { command_id, .. } => {
+                        Some(command_id.clone())
+                    }
                     ViewEditorWork::RunIsolatedPreview { .. } => None,
                 };
                 async move {
@@ -226,6 +230,31 @@ impl TroveUiViewEditor {
                                     }
                                 }
                                 ViewEditorReply::SaveFailed { error: normalized }
+                            }
+                            ViewEditorWork::ReconcileSaveAsReceipt { command_id, .. } => {
+                                // Receipt check failed before verifying server state: preserve pending entry!
+                                let journal = cmd_store.current_journal();
+                                let reason = error.message;
+                                if let Err(err) = journal
+                                    .mark_save_as_unknown(
+                                        &coord.library_identity,
+                                        &key,
+                                        &command_id,
+                                        reason.clone(),
+                                    )
+                                    .await
+                                {
+                                    record_err(
+                                        format!(
+                                            "failed to retain uncertain save-as `{command_id}`: {err}"
+                                        ),
+                                        err,
+                                    );
+                                }
+                                ViewEditorReply::SaveAsReceiptReconciled {
+                                    command_id,
+                                    outcome: SaveAsReconcileOutcome::Unknown { reason },
+                                }
                             }
                         });
                     }
@@ -303,11 +332,121 @@ impl TroveUiViewEditor {
                             }
                             *cached.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending_cmd);
                         }
-                        ViewEditorWork::RunIsolatedPreview { .. } => {}
+                        ViewEditorWork::RunIsolatedPreview { .. }
+                        | ViewEditorWork::ReconcileSaveAsReceipt { .. } => {}
                     }
 
                     let is_save_as = matches!(work, ViewEditorWork::SaveAsView { .. });
+                    let is_reconcile_receipt =
+                        matches!(work, ViewEditorWork::ReconcileSaveAsReceipt { .. });
                     let reply = execute_view_editor_work(&lib, work).await;
+
+                    if is_reconcile_receipt
+                        && let ViewEditorReply::SaveAsReceiptReconciled {
+                            ref command_id,
+                            ref outcome,
+                        } = reply
+                    {
+                        let journal = cmd_store.current_journal();
+                        match outcome {
+                            SaveAsReconcileOutcome::ConfirmedApplied {
+                                record,
+                                new_version,
+                            } => {
+                                match journal
+                                    .settle_save_as_command(
+                                        &coord.library_identity,
+                                        &key,
+                                        command_id,
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => clear_cached_matching(&cached, command_id),
+                                    Err(err) => {
+                                        record_err(
+                                            format!(
+                                                "failed to settle reconciled save-as `{command_id}` in journal: {err}"
+                                            ),
+                                            err,
+                                        );
+                                    }
+                                }
+                                let commit_id = if !command_id.trim().is_empty() {
+                                    command_id.clone()
+                                } else {
+                                    format!("view:save:{}", record.item_id)
+                                };
+                                coord.on_view_save(commit_id, new_version.clone()).await;
+                            }
+                            SaveAsReconcileOutcome::ConfirmedNotApplied => {
+                                let reason = "confirmed_not_applied_awaiting_retry".to_owned();
+                                if let Err(err) = journal
+                                    .mark_save_as_unknown(
+                                        &coord.library_identity,
+                                        &key,
+                                        command_id,
+                                        reason.clone(),
+                                    )
+                                    .await
+                                {
+                                    record_err(
+                                        format!(
+                                            "failed to preserve unapplied save-as `{command_id}` in journal: {err}"
+                                        ),
+                                        err,
+                                    );
+                                } else {
+                                    let mut slot =
+                                        cached.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(p) = slot.as_mut()
+                                        && p.command_id == *command_id
+                                    {
+                                        p.awaiting_reconcile = true;
+                                        p.reason = Some(reason);
+                                    }
+                                }
+                            }
+                            SaveAsReconcileOutcome::Unknown { reason } => {
+                                if let Err(err) = journal
+                                    .mark_save_as_unknown(
+                                        &coord.library_identity,
+                                        &key,
+                                        command_id,
+                                        reason.clone(),
+                                    )
+                                    .await
+                                {
+                                    record_err(
+                                        format!(
+                                            "failed to retain unknown save-as `{command_id}` in journal: {err}"
+                                        ),
+                                        err,
+                                    );
+                                }
+                            }
+                            SaveAsReconcileOutcome::Conflict { .. } => {
+                                match journal
+                                    .settle_save_as_command(
+                                        &coord.library_identity,
+                                        &key,
+                                        command_id,
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => clear_cached_matching(&cached, command_id),
+                                    Err(err) => {
+                                        record_err(
+                                            format!(
+                                                "failed to settle conflicting save-as `{command_id}` in journal: {err}"
+                                            ),
+                                            err,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(reply);
+                    }
 
                     if is_save_as && let Some(ref cmd_id) = save_cmd_id {
                         let journal = cmd_store.current_journal();
@@ -512,11 +651,21 @@ impl TroveUiViewEditor {
         self.session.dispatch(intent).await
     }
 
-    /// Reconcile any unresolved Save-As command retained across timeout, cancel, or editor reopen
-    /// using the exact original `command_id`.
+    /// Perform a strictly read-only receipt check for any unresolved Save-As command retained
+    /// across timeout, cancel, or editor reopen using the exact original `command_id`.
+    /// NEVER auto-creates a view; if not applied or uncertain, preserves the pending entry until
+    /// an explicit user-triggered [`Self::retry_pending_save_as`].
     pub async fn reconcile_pending_save_as(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
         self.session
             .dispatch(ViewEditorIntent::ReconcilePendingSaveAs)
+            .await
+    }
+
+    /// Explicitly retry an unresolved pending Save-As command under live Rust write
+    /// authorization, reusing its preserved `command_id`.
+    pub async fn retry_pending_save_as(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        self.session
+            .dispatch(ViewEditorIntent::RetryPendingSaveAs)
             .await
     }
 

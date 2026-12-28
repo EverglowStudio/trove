@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -10,8 +11,25 @@ import {
   isStrictlyInside,
   resolveIsolatedCacheDir,
   resolveLibraryPersistencePaths,
+  resolveLibraryStateBaseDir,
   sanitizeScopedId,
 } from "../electron/cache-paths.mjs";
+
+function makeMockScopedLibrary({ backingIdentity, workspaceId }) {
+  const scopeDigest = crypto
+    .createHash("sha256")
+    .update(`${backingIdentity}\0${workspaceId}`)
+    .digest("hex")
+    .slice(0, 32);
+  const canonicalScope = `scope:v1:${scopeDigest}`;
+  return {
+    canonicalClientStateScope: () => canonicalScope,
+    defaultClientStateDbPath: (baseDir) => {
+      const dbDigest = crypto.createHash("sha256").update(canonicalScope).digest("hex").slice(0, 32);
+      return path.join(baseDir, `ui-state-${dbDigest}.sqlite`);
+    },
+  };
+}
 
 let tempRoot;
 
@@ -69,21 +87,52 @@ describe("cache-paths isolated per-role directories & single SQLite persistence 
     expect(stat.isDirectory()).toBe(true);
   });
 
-  test("derives a single trusted per-library SQLite client-state DB path strictly under library-state", () => {
+  test("P0-01: derives a single trusted per-library SQLite DB path from Rust canonical backing/pairing identity + workspace_id", () => {
+    const libPairAlpha = makeMockScopedLibrary({
+      backingIdentity: "daemon-pair:/tmp/platform.sock:pair-alpha:https://nas-a.example",
+      workspaceId: "ws-shared",
+    });
+    const libPairBeta = makeMockScopedLibrary({
+      backingIdentity: "daemon-pair:/tmp/platform.sock:pair-beta:https://nas-b.example",
+      workspaceId: "ws-shared",
+    });
+
     const pA = resolveLibraryPersistencePaths({
       rootDir: tempRoot,
-      libraryKey: "openExisting:ws-1:node-a:/data/a",
+      library: libPairAlpha,
     });
     const pB = resolveLibraryPersistencePaths({
       rootDir: tempRoot,
-      libraryKey: "openExisting:ws-1:node-a:/data/b",
+      library: libPairBeta,
     });
 
-    expect(isStrictlyInside(path.join(tempRoot, "library-state"), pA.stateDir)).toBe(true);
-    expect(isStrictlyInside(pA.stateDir, pA.clientStateDbPath)).toBe(true);
-    expect(path.basename(pA.clientStateDbPath)).toBe("client-state.sqlite");
+    const stateBase = resolveLibraryStateBaseDir(tempRoot);
+    expect(stateBase).toBe(path.join(tempRoot, "library-state"));
+    expect(isStrictlyInside(stateBase, pA.clientStateDbPath)).toBe(true);
+    expect(isStrictlyInside(stateBase, pB.clientStateDbPath)).toBe(true);
+    expect(path.basename(pA.clientStateDbPath)).toMatch(/^ui-state-[0-9a-f]{32}\.sqlite$/);
+    expect(path.basename(pB.clientStateDbPath)).toMatch(/^ui-state-[0-9a-f]{32}\.sqlite$/);
+    expect(pA.canonicalScope).not.toBe(pB.canonicalScope);
     expect(pA.clientStateDbPath).not.toBe(pB.clientStateDbPath);
     expect(pA.libraryHash).not.toBe(pB.libraryHash);
+
+    // Rejects missing Rust scope helpers or path traversal escapes out of library-state.
+    expect(() =>
+      resolveLibraryPersistencePaths({
+        rootDir: tempRoot,
+        library: {},
+      }),
+    ).toThrow(/canonicalClientStateScope/);
+
+    expect(() =>
+      resolveLibraryPersistencePaths({
+        rootDir: tempRoot,
+        library: {
+          canonicalClientStateScope: () => "scope:v1:escape",
+          defaultClientStateDbPath: () => path.join(tempRoot, "../escaped.sqlite"),
+        },
+      }),
+    ).toThrow(/escaped/i);
 
     // Legacy JS JSON file ledgers and split workspace/command JSON files are permanently deleted.
     expect(pA.workspaceStorePath).toBeUndefined();

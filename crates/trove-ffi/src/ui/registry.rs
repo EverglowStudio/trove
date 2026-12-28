@@ -9,7 +9,7 @@
 //! `Opening` reservation via RAII [`CoordinatorOpenGuard`] after draining any partially
 //! created resources, and a new root cannot open until the prior root reaches `Closed`.
 
-use super::UiFfiError;
+use super::{ClosableSession, UiFfiError};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
@@ -36,10 +36,12 @@ enum RootSlot<H> {
     Active {
         instance_id: Arc<str>,
         handle: Weak<H>,
+        drain: Option<Arc<dyn ClosableSession>>,
     },
     Closing {
         instance_id: Arc<str>,
         handle: Weak<H>,
+        drain: Option<Arc<dyn ClosableSession>>,
     },
     Closed {
         last_instance_id: Option<Arc<str>>,
@@ -165,12 +167,15 @@ impl<H> CoordinatorRootRegistry<H> {
             RootSlot::Active {
                 instance_id: cur,
                 handle,
+                drain,
             } if cur.as_ref() == instance_id => {
                 let id = Arc::clone(cur);
                 let weak = handle.clone();
+                let retained_drain = drain.clone();
                 *slot = RootSlot::Closing {
                     instance_id: id,
                     handle: weak,
+                    drain: retained_drain,
                 };
                 Ok(())
             }
@@ -227,6 +232,7 @@ impl<H> CoordinatorRootRegistry<H> {
             Some(RootSlot::Active {
                 instance_id,
                 handle,
+                ..
             }) => handle.upgrade().map(|h| (Arc::clone(instance_id), h)),
             _ => None,
         }
@@ -242,6 +248,7 @@ impl<H> CoordinatorRootRegistry<H> {
             Some(RootSlot::Active {
                 instance_id,
                 handle,
+                ..
             }) => handle.upgrade().map(|h| {
                 (
                     CoordinatorCloseHook {
@@ -264,6 +271,7 @@ impl<H> CoordinatorRootRegistry<H> {
             if let RootSlot::Active {
                 instance_id,
                 handle,
+                ..
             } = slot
                 && let Some(upgraded) = handle.upgrade()
             {
@@ -283,8 +291,9 @@ impl<H> CoordinatorRootRegistry<H> {
     /// Return close hooks and live handles for every root in `Active` OR `Closing` so app-wide
     /// shutdown awaits every in-flight `CloseBarrier` to completion before returning.
     ///
-    /// Any `Active` or `Closing` slot whose `Weak<H>` has already been dropped (handle already
-    /// torn down) is transitioned directly to `Closed` so app shutdown never leaves a dead slot.
+    /// NEVER transitions a slot with a retained `drain` endpoint directly to `Closed` just
+    /// because `Weak<H>` failed to upgrade — use [`Self::take_closing_or_active_drains_for_shutdown`]
+    /// to join retained drain endpoints when the outer handle was dropped without calling `.close()`.
     pub fn take_closing_or_active_hooks_for_shutdown(
         self: &Arc<Self>,
     ) -> Vec<(CoordinatorCloseHook<H>, Arc<H>)> {
@@ -295,13 +304,60 @@ impl<H> CoordinatorRootRegistry<H> {
                 RootSlot::Active {
                     instance_id,
                     handle,
+                    drain,
                 }
                 | RootSlot::Closing {
                     instance_id,
                     handle,
+                    drain,
                 } => {
                     if let Some(upgraded) = handle.upgrade() {
                         out.push((
+                            CoordinatorCloseHook {
+                                registry: Arc::clone(self),
+                                workspace_key: key.clone(),
+                                instance_id: Arc::clone(instance_id),
+                            },
+                            upgraded,
+                        ));
+                    } else if drain.is_none() {
+                        let id = Arc::clone(instance_id);
+                        *slot = RootSlot::Closed {
+                            last_instance_id: Some(id),
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Collect retained drain endpoints (or live handles if no separate drain endpoint was attached)
+    /// for EVERY `Active` or `Closing` slot so `TroveUiApp::close()` joins every shared
+    /// `close_once` barrier even if the caller dropped `TroveUiCoordinatorHandle` without `.close()`.
+    pub(crate) fn take_closing_or_active_drains_for_shutdown(
+        self: &Arc<Self>,
+    ) -> (Vec<Arc<dyn ClosableSession>>, Vec<(CoordinatorCloseHook<H>, Arc<H>)>) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut drains = Vec::new();
+        let mut hooks_without_drain = Vec::new();
+        for (key, slot) in slots.iter_mut() {
+            match slot {
+                RootSlot::Active {
+                    instance_id,
+                    handle,
+                    drain,
+                }
+                | RootSlot::Closing {
+                    instance_id,
+                    handle,
+                    drain,
+                } => {
+                    if let Some(retained) = drain.as_ref() {
+                        drains.push(Arc::clone(retained));
+                    } else if let Some(upgraded) = handle.upgrade() {
+                        hooks_without_drain.push((
                             CoordinatorCloseHook {
                                 registry: Arc::clone(self),
                                 workspace_key: key.clone(),
@@ -319,7 +375,7 @@ impl<H> CoordinatorRootRegistry<H> {
                 _ => {}
             }
         }
-        out
+        (drains, hooks_without_drain)
     }
 
     fn rollback_opening(&self, workspace_key: &str, expected_instance_id: &str) {
@@ -358,6 +414,7 @@ impl<H> CoordinatorRootRegistry<H> {
         workspace_key: &str,
         expected_instance_id: &str,
         handle: &Arc<H>,
+        drain: Option<Arc<dyn ClosableSession>>,
     ) -> Result<CoordinatorCloseHook<H>, UiFfiError> {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         let Some(slot) = slots.get_mut(workspace_key) else {
@@ -371,6 +428,7 @@ impl<H> CoordinatorRootRegistry<H> {
                 *slot = RootSlot::Active {
                     instance_id: Arc::clone(&id),
                     handle: Arc::downgrade(handle),
+                    drain,
                 };
                 Ok(CoordinatorCloseHook {
                     registry: Arc::clone(self),
@@ -415,10 +473,33 @@ impl<H> CoordinatorOpenGuard<H> {
         mut self,
         handle: &Arc<H>,
     ) -> Result<CoordinatorCloseHook<H>, (Self, UiFfiError)> {
-        match self
-            .registry
-            .activate_opening(&self.workspace_key, &self.instance_id, handle)
-        {
+        match self.registry.activate_opening(
+            &self.workspace_key,
+            &self.instance_id,
+            handle,
+            None,
+        ) {
+            Ok(hook) => {
+                self.armed = false;
+                Ok(hook)
+            }
+            Err(err) => Err((self, err)),
+        }
+    }
+
+    /// Promote `Opening(instance_id) -> Active(instance_id, Weak<H>, Some(drain))` and disarm
+    /// rollback, retaining an independently owned drain endpoint until `mark_closed` completes.
+    pub(crate) fn activate_with_drain(
+        mut self,
+        handle: &Arc<H>,
+        drain: Arc<dyn ClosableSession>,
+    ) -> Result<CoordinatorCloseHook<H>, (Self, UiFfiError)> {
+        match self.registry.activate_opening(
+            &self.workspace_key,
+            &self.instance_id,
+            handle,
+            Some(drain),
+        ) {
             Ok(hook) => {
                 self.armed = false;
                 Ok(hook)

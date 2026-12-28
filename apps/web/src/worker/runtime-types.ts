@@ -4,6 +4,7 @@
  */
 
 import type { ActionCategory } from "@trove/panels";
+import type { ResourceKind, WorkPriority } from "../bindings.ts";
 import type { WorkerConnectConfig } from "./protocol.ts";
 import type { RowFrame } from "./row-frames.ts";
 
@@ -58,6 +59,7 @@ export interface WorkerSessionHandle {
 
 export interface WorkerViewEditorSessionHandle extends WorkerSessionHandle {
   readonly reconcilePendingSaveAs?: () => Promise<WorkerSnapshotEnvelope>;
+  readonly retryPendingSaveAs?: () => Promise<WorkerSnapshotEnvelope>;
   readonly pendingSaveAsJson?: () => string | null;
 }
 
@@ -86,15 +88,15 @@ export interface WorkerMediaSessionHandle {
   readonly snapshot: () => { readonly generation: bigint | number };
   readonly reserveResource?: (
     generation: bigint,
-    kind: "Compressed" | string,
+    kind: ResourceKind,
     bytes: bigint,
-    priority: "Visible" | "Prefetch" | string,
+    priority: WorkPriority,
   ) => WorkerMediaLeaseHandle;
   readonly readAt: (
     generation: bigint,
     offset: bigint,
     length: number,
-    priority: "Visible" | "Prefetch" | string,
+    priority: WorkPriority,
   ) => WorkerMediaReadTaskHandle;
 }
 
@@ -145,6 +147,10 @@ export interface WorkerPortableManagementHandle {
   readonly dispatchActivityJson: (intentJson: string) => Promise<string>;
   readonly refreshSubscriptionClockJson?: () => Promise<string>;
   readonly viewThisBatchContextJson?: () => string | null;
+  readonly claimReadyJson?: (domain: string) => string;
+  readonly completeWorkJson?: (task: WorkerTaskRef, replyJson: string) => Promise<string>;
+  readonly acknowledgeCancelledBatch?: (tasks: WorkerTaskRef[]) => number;
+  readonly acknowledgeActivityBatch?: (tasks: WorkerTaskRef[]) => number;
   readonly revokeAuthorization?: () => void;
   readonly updateCapabilitiesJson?: (capabilitiesJson: string) => void;
   readonly close: () => Promise<WorkerSessionCloseReport>;
@@ -209,6 +215,7 @@ export interface WorkerCoordinatorHandle {
   readonly activeMediaForInstance?: (
     paneId: string,
     expectedInstanceId: string,
+    expectedMediaGeneration: bigint,
   ) => WorkerLibraryMediaHandle | null;
   readonly mediaStagePendingWorkJson: (paneId: string) => string;
   readonly mediaStagePendingUpdatesJson?: (paneId: string) => WorkerAsyncStream<string>;
@@ -284,6 +291,11 @@ export interface WorkerUiAppHandle {
     canPublishMounts: boolean,
   ) => Promise<WorkerViewEditorSessionHandle>;
   readonly saveAsLibraryIdentity?: () => string;
+  readonly canonicalClientStateScope?: () => string;
+  readonly defaultClientStateDbPath?: (baseDir: string) => string;
+  readonly defaultWorkspaceDbPath?: (baseDir: string) => string;
+  readonly unsettledManagementTasksJson?: () => string;
+  readonly acknowledgeRetainedManagementCancellation?: (task: WorkerTaskRef) => boolean;
   readonly resolveViewReferenceJson?: (viewRef: string) => Promise<string>;
   readonly setReadOnlyCeiling?: (readOnly: boolean) => Promise<string>;
   readonly setWriteAuthorization?: (canWriteViews: boolean) => Promise<string>;

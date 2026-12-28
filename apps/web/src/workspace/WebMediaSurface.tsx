@@ -310,7 +310,8 @@ export function WebMediaSurface(props: WebMediaSurfaceProps) {
   const { snapshot, target } = props.ctx;
   const { resolveMediaUrl } = props;
   // A fresh Rust snapshot can describe the same source. Reset both the DOM and
-  // the pending asset together only when the source itself changes.
+  // the pending asset together only when the source itself changes or when the
+  // worker-backed Rust media reader reaches the matching `active_media_generation`.
   const sourceKey = JSON.stringify([
     snapshot.pane_id,
     snapshot.media_generation,
@@ -323,18 +324,34 @@ export function WebMediaSurface(props: WebMediaSurfaceProps) {
     () => resolveMediaUrl?.(target) ?? null,
     [resolveMediaUrl, sourceKey],
   );
-  const key = `${sourceKey}:${directUrl ?? (props.loadMediaAsset ? "worker" : "empty")}`;
-  return <MediaSourceSurface key={key} {...props} directUrl={directUrl} />;
+  const activeMediaReady =
+    snapshot.active_media_generation != null &&
+    String(snapshot.active_media_generation) === String(snapshot.media_generation);
+  const key = `${sourceKey}:${
+    directUrl ?? (props.loadMediaAsset ? (activeMediaReady ? "worker-ready" : "worker-pending") : "empty")
+  }`;
+  return (
+    <MediaSourceSurface
+      key={key}
+      {...props}
+      directUrl={directUrl}
+      activeMediaReady={activeMediaReady}
+    />
+  );
 }
 
 function MediaSourceSurface({
   ctx,
   audioRegistry,
   directUrl,
+  activeMediaReady,
   loadMediaAsset,
   onOpenInStandaloneStage,
   onSurfaceRetired,
-}: WebMediaSurfaceProps & { readonly directUrl: string | null }) {
+}: WebMediaSurfaceProps & {
+  readonly directUrl: string | null;
+  readonly activeMediaReady: boolean;
+}) {
   const {
     snapshot,
     target,
@@ -376,6 +393,7 @@ function MediaSourceSurface({
   // Capture the opening request for this keyed source. Subsequent snapshots
   // still drive playback, observations and standalone-stage input below.
   const request = useRef({ loadMediaAsset, target });
+  request.current = { loadMediaAsset, target };
   const [loadedAssetUrl, setLoadedAssetUrl] = useState<string | null>(null);
   const retireAsset = useRef<() => void>(() => {});
   useEffect(() => {
@@ -391,9 +409,9 @@ function MediaSourceSurface({
       } else if (directUrl?.startsWith("blob:")) URL.revokeObjectURL?.(directUrl);
     };
     retireAsset.current = retire;
-    const { loadMediaAsset, target } = request.current;
-    if (!directUrl && loadMediaAsset) {
-      void loadMediaAsset(paneId, mediaGeneration, target)
+    const { loadMediaAsset: loadAsset, target: activeTarget } = request.current;
+    if (!directUrl && loadAsset && activeMediaReady) {
+      void loadAsset(paneId, mediaGeneration, activeTarget)
         .then((asset) => {
           if (retired) {
             asset?.revoke();
@@ -407,7 +425,7 @@ function MediaSourceSurface({
         });
     }
     return retire;
-  }, [directUrl, mediaGeneration, paneId]);
+  }, [activeMediaReady, directUrl, mediaGeneration, paneId]);
 
   const resolvedUrl = directUrl ?? loadedAssetUrl;
   const isTimeBasedMedia = target.media_kind === "video" || target.media_kind === "audio";
@@ -416,7 +434,7 @@ function MediaSourceSurface({
   useEffect(() => {
     const el = mediaElRef.current;
     if (el) audioRegistry.register(paneId, el);
-    const unregister = audioRegistry.registerAssetCleanup(paneId, retireAsset.current);
+    const unregister = audioRegistry.registerAssetCleanup(paneId, () => retireAsset.current());
     return () => {
       unregister();
       if (el) audioRegistry.unregister(paneId, el);

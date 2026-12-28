@@ -1176,6 +1176,193 @@ pub fn canonical_schema() -> SchemaDocument {
                 },
             ],
         }),
+        Struct(StructDef {
+            name: "ClaimedManagementTask",
+            doc: "One R3 claimed management task pairing its full 4-tuple `PendingWorkTaskRef` with work payload (P1-10).",
+            fields: vec![
+                FieldDef::req("task", T::Named("PendingWorkTaskRef")),
+                FieldDef::req("work", T::JsonValue),
+            ],
+        }),
+        Struct(StructDef {
+            name: "SubscriptionRowState",
+            doc: "Subscription row projection with lossless `U64String` concurrency revisions (P1-12).",
+            fields: vec![
+                FieldDef::req("subscription_id", T::String),
+                FieldDef::req("revision", T::U64String),
+                FieldDef::req("draft", T::JsonValue),
+                FieldDef::opt_default("draft_dirty", T::Bool),
+                FieldDef::opt("draft_base_revision", T::U64String),
+                FieldDef::opt_default("draft_conflict", T::Bool),
+                FieldDef::opt("server_revision", T::U64String),
+                FieldDef::opt("next_check_at_ms", T::I64),
+                FieldDef::opt("next_run_at_ms", T::I64),
+                FieldDef::opt("blocked_reason", T::String),
+                FieldDef::req("effective_route", T::JsonValue),
+                FieldDef::opt("active_run_command_id", T::String),
+                FieldDef::opt("active_route_choice", T::JsonValue),
+                FieldDef::opt("live_progress", T::JsonValue),
+                FieldDef::opt("run_now", T::JsonValue),
+                FieldDef::opt_default("can_withdraw_pending", T::Bool),
+                FieldDef::opt_default("can_cancel_active_job", T::Bool),
+                FieldDef::opt("observation_key", T::JsonValue),
+                FieldDef::opt("last_settled_run", T::JsonValue),
+                FieldDef::req("settled_quarantine_count", T::U64),
+                FieldDef::opt("settlement_reconciliation_pending_run_id", T::String),
+                FieldDef::opt_default("settlement_reconciliation_lagging", T::Bool),
+                FieldDef::opt_default("run_history", T::vec(T::JsonValue)),
+            ],
+        }),
+        TaggedEnum(TaggedEnumDef {
+            name: "SubscriptionOpsIntent",
+            doc: "Intents driving `SubscriptionOps` with lossless `U64String` `expected_revision` fields (P1-12).",
+            tag_field: "kind",
+            variants: vec![
+                TaggedVariantDef {
+                    tag_value: "set_node_id",
+                    fields: vec![FieldDef::req("node_id", T::String)],
+                },
+                TaggedVariantDef {
+                    tag_value: "load_provider_groups",
+                    fields: vec![],
+                },
+                TaggedVariantDef {
+                    tag_value: "load_group_page",
+                    fields: vec![
+                        FieldDef::req("provider_id", T::String),
+                        FieldDef::req("reset", T::Bool),
+                    ],
+                },
+                TaggedVariantDef {
+                    tag_value: "create_subscription",
+                    fields: vec![
+                        FieldDef::req("command_id", T::String),
+                        FieldDef::req("provider_id", T::String),
+                        FieldDef::req("draft", T::JsonValue),
+                    ],
+                },
+                TaggedVariantDef {
+                    tag_value: "edit_subscription_draft",
+                    fields: vec![
+                        FieldDef::req("subscription_id", T::String),
+                        FieldDef::req("draft", T::JsonValue),
+                    ],
+                },
+                TaggedVariantDef {
+                    tag_value: "discard_subscription_draft",
+                    fields: vec![FieldDef::req("subscription_id", T::String)],
+                },
+                TaggedVariantDef {
+                    tag_value: "update_subscription",
+                    fields: vec![
+                        FieldDef::req("command_id", T::String),
+                        FieldDef::req("provider_id", T::String),
+                        FieldDef::req("subscription_id", T::String),
+                        FieldDef::req("expected_revision", T::U64String),
+                        FieldDef::req("config", T::JsonValue),
+                    ],
+                },
+                TaggedVariantDef {
+                    tag_value: "toggle_enabled",
+                    fields: vec![
+                        FieldDef::req("command_id", T::String),
+                        FieldDef::req("subscription_id", T::String),
+                        FieldDef::req("enabled", T::Bool),
+                        FieldDef::req("clear_credential_pause", T::Bool),
+                    ],
+                },
+                TaggedVariantDef {
+                    tag_value: "run_now",
+                    fields: vec![
+                        FieldDef::req("request_id", T::String),
+                        FieldDef::req("subscription_id", T::String),
+                        FieldDef::req("expected_revision", T::U64String),
+                        FieldDef::req("defer", T::Bool),
+                    ],
+                },
+                TaggedVariantDef {
+                    tag_value: "withdraw_pending_run_now",
+                    fields: vec![
+                        FieldDef::req("subscription_id", T::String),
+                        FieldDef::req("request_id", T::String),
+                        FieldDef::req("expected_revision", T::U64String),
+                    ],
+                },
+                TaggedVariantDef {
+                    tag_value: "connection_interrupted",
+                    fields: vec![FieldDef::req("reason", T::String)],
+                },
+                TaggedVariantDef {
+                    tag_value: "reconcile_run_now",
+                    fields: vec![],
+                },
+                TaggedVariantDef {
+                    tag_value: "sync_live_progress",
+                    fields: vec![
+                        FieldDef::req("subscription_id", T::String),
+                        FieldDef::opt("run_command_id", T::String),
+                        FieldDef::opt("progress", T::JsonValue),
+                        FieldDef::opt_default("settled", T::Bool),
+                    ],
+                },
+                TaggedVariantDef {
+                    tag_value: "request_paid_sync_preview",
+                    fields: vec![
+                        FieldDef::req("provider_id", T::String),
+                        FieldDef::req("account_id", T::String),
+                        FieldDef::req("route", T::JsonValue),
+                    ],
+                },
+                TaggedVariantDef {
+                    tag_value: "confirm_apply_paid_sync",
+                    fields: vec![
+                        FieldDef::opt("sampled_unix_ms", T::U64),
+                        FieldDef::req("command_id", T::String),
+                        FieldDef::req("preview_id", T::String),
+                        FieldDef::req("account_id", T::String),
+                        FieldDef::req("pause_missing", T::Bool),
+                    ],
+                },
+                TaggedVariantDef {
+                    tag_value: "cancel_paid_sync_preview",
+                    fields: vec![],
+                },
+                TaggedVariantDef {
+                    tag_value: "load_subscription_runs",
+                    fields: vec![FieldDef::req("subscription_id", T::String)],
+                },
+                TaggedVariantDef {
+                    tag_value: "close",
+                    fields: vec![],
+                },
+            ],
+        }),
+        Struct(StructDef {
+            name: "JobRowState",
+            doc: "One job row in `ActivitySession` with lossless `U64String` `durable_revision` (P1-12).",
+            fields: vec![
+                FieldDef::req("run_command_id", T::String),
+                FieldDef::req("namespace", T::String),
+                FieldDef::req("workspace_id", T::String),
+                FieldDef::req("node_id", T::String),
+                FieldDef::req("name", T::String),
+                FieldDef::req("provider_id", T::String),
+                FieldDef::opt("origin", T::String),
+                FieldDef::opt("durable_revision", T::U64String),
+                FieldDef::req("progress", T::JsonValue),
+                FieldDef::req("expanded", T::Bool),
+                FieldDef::req("targets", T::map(T::JsonValue)),
+                FieldDef::opt("next_target_cursor", T::String),
+                FieldDef::req("has_more_targets", T::Bool),
+                FieldDef::req("supports_pause", T::Bool),
+                FieldDef::req("supports_resume", T::Bool),
+                FieldDef::req("supports_cancel", T::Bool),
+                FieldDef::req("supports_retry", T::Bool),
+                FieldDef::opt("server_can_pause", T::Bool),
+                FieldDef::opt("server_can_resume", T::Bool),
+                FieldDef::opt("error_id", T::String),
+            ],
+        }),
     ];
 
     SchemaDocument { version: 1, items }
@@ -1199,10 +1386,11 @@ fn snake_to_camel(input: &str) -> String {
 
 fn swift_escape_ident(ident: &str) -> String {
     match ident {
-        "internal" | "default" | "switch" | "case" | "class" | "struct" | "enum" | "import"
-        | "protocol" | "where" | "in" | "for" | "operator" | "repeat" | "public" | "private"
-        | "static" | "self" | "Self" | "init" | "associatedtype" | "extension" | "func" | "let"
-        | "var" | "return" | "throw" | "try" | "catch" | "as" | "is" | "nil" | "true" | "false" => {
+        "internal" | "default" | "defer" | "switch" | "case" | "class" | "struct" | "enum"
+        | "import" | "protocol" | "where" | "in" | "for" | "operator" | "repeat" | "public"
+        | "private" | "static" | "self" | "Self" | "init" | "associatedtype" | "extension"
+        | "func" | "let" | "var" | "return" | "throw" | "try" | "catch" | "as" | "is" | "nil"
+        | "true" | "false" => {
             format!("`{ident}`")
         }
         other => other.to_owned(),
@@ -2500,6 +2688,136 @@ mod tests {
             serde_json::to_value(WorkRatingInput::Stars { stars: 4 }).unwrap()["kind"],
             serde_json::json!("stars")
         );
+
+        // P1-12: Lossless `U64String` parity & `9007199254740993` (`2^53 + 1`) round-trip
+        // across SubscriptionRowState, SubscriptionOpsIntent, and JobRowState!
+        const LARGE_REV: u64 = 9_007_199_254_740_993;
+        let sub_row = trove_ui::SubscriptionRowState {
+            subscription_id: "sub-big-rev".into(),
+            revision: LARGE_REV,
+            draft: trove_core::library::catalog::SubscriptionDraft {
+                kind: trove_core::library::catalog::SubscriptionKind::PublicIdentity,
+                title: "Big Rev".into(),
+                external_id: trove_core::library::catalog::ExternalId {
+                    namespace: "example".into(),
+                    value: "creator-1".into(),
+                },
+                source_provider: "example.provider".into(),
+                config: trove_core::library::catalog::SubscriptionConfig {
+                    enabled: true,
+                    manual_only: false,
+                    interval_secs: 3600,
+                    filters: Default::default(),
+                    route_policy: trove_core::library::catalog::SubscriptionRoute::Direct,
+                    execution_node_id: "local".into(),
+                    parent_item_id: None,
+                    account_ref: None,
+                    initial_window: None,
+                },
+            },
+            draft_dirty: true,
+            draft_base_revision: Some(LARGE_REV),
+            draft_conflict: true,
+            server_revision: Some(LARGE_REV + 1),
+            next_check_at_ms: None,
+            next_run_at_ms: None,
+            blocked_reason: None,
+            effective_route: trove_ui::EffectiveRouteDisplay {
+                source: trove_ui::EffectiveRouteSource::SubscriptionConfig,
+                choice: Some(trove_ui::RouteChoiceValue::Direct),
+                ready: true,
+                unavailable_reason: None,
+            },
+            active_run_command_id: None,
+            active_route_choice: None,
+            live_progress: None,
+            run_now: None,
+            can_withdraw_pending: false,
+            can_cancel_active_job: false,
+            observation_key: None,
+            last_settled_run: None,
+            settled_quarantine_count: 0,
+            settlement_reconciliation_pending_run_id: None,
+            settlement_reconciliation_lagging: false,
+            run_history: Vec::new(),
+        };
+        let sub_row_val = serde_json::to_value(&sub_row).unwrap();
+        assert_struct_fields_match_json(&doc, "SubscriptionRowState", &sub_row_val);
+        assert_eq!(sub_row_val["revision"], serde_json::json!("9007199254740993"));
+        assert_eq!(
+            sub_row_val["draft_base_revision"],
+            serde_json::json!("9007199254740993")
+        );
+        assert_eq!(
+            sub_row_val["server_revision"],
+            serde_json::json!("9007199254740994")
+        );
+        let sub_row_rt: trove_ui::SubscriptionRowState =
+            serde_json::from_value(sub_row_val).unwrap();
+        assert_eq!(sub_row_rt.revision, LARGE_REV);
+        assert_eq!(sub_row_rt.draft_base_revision, Some(LARGE_REV));
+        assert_eq!(sub_row_rt.server_revision, Some(LARGE_REV + 1));
+
+        let run_now_intent = trove_ui::SubscriptionOpsIntent::RunNow {
+            request_id: "req-big".into(),
+            subscription_id: "sub-big-rev".into(),
+            expected_revision: LARGE_REV,
+            defer: false,
+        };
+        let run_now_val = serde_json::to_value(&run_now_intent).unwrap();
+        assert_eq!(
+            run_now_val["expected_revision"],
+            serde_json::json!("9007199254740993")
+        );
+        let run_now_rt: trove_ui::SubscriptionOpsIntent =
+            serde_json::from_value(run_now_val).unwrap();
+        assert_eq!(run_now_rt, run_now_intent);
+
+        let withdraw_intent = trove_ui::SubscriptionOpsIntent::WithdrawPendingRunNow {
+            subscription_id: "sub-big-rev".into(),
+            request_id: "req-big".into(),
+            expected_revision: LARGE_REV,
+        };
+        let withdraw_val = serde_json::to_value(&withdraw_intent).unwrap();
+        assert_eq!(
+            withdraw_val["expected_revision"],
+            serde_json::json!("9007199254740993")
+        );
+        assert_eq!(
+            serde_json::from_value::<trove_ui::SubscriptionOpsIntent>(withdraw_val).unwrap(),
+            withdraw_intent
+        );
+
+        let job_row = trove_ui::JobRowState {
+            run_command_id: "run-big".into(),
+            namespace: "trove".into(),
+            workspace_id: "ws-1".into(),
+            node_id: "local".into(),
+            name: "Big Rev Job".into(),
+            provider_id: "example.provider".into(),
+            origin: None,
+            durable_revision: Some(LARGE_REV),
+            progress: trove_ui::JobProgressView::default(),
+            expanded: false,
+            targets: std::collections::BTreeMap::new(),
+            next_target_cursor: None,
+            has_more_targets: false,
+            supports_pause: false,
+            supports_resume: false,
+            supports_cancel: false,
+            supports_retry: false,
+            server_can_pause: None,
+            server_can_resume: None,
+            error_id: None,
+        };
+        let job_row_val = serde_json::to_value(&job_row).unwrap();
+        assert_struct_fields_match_json(&doc, "JobRowState", &job_row_val);
+        assert_eq!(
+            job_row_val["durable_revision"],
+            serde_json::json!("9007199254740993")
+        );
+        let job_row_rt: trove_ui::JobRowState = serde_json::from_value(job_row_val).unwrap();
+        assert_eq!(job_row_rt.durable_revision, Some(LARGE_REV));
     }
 
     #[test]

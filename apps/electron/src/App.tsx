@@ -136,7 +136,15 @@ interface ElectronMediaPaneRendererProps {
 
 function ElectronMediaPaneRenderer({ client, ctx }: ElectronMediaPaneRendererProps) {
   const mediaStreamUrls = useSnapshotStore(client.mediaStreamUrlsStore);
-  const descriptor = mediaStreamUrls[ctx.snapshot.pane_id] ?? null;
+  const rawDescriptor = mediaStreamUrls[ctx.snapshot.pane_id] ?? null;
+  const descriptor =
+    rawDescriptor &&
+    rawDescriptor.mediaGeneration !== undefined &&
+    (rawDescriptor.mediaGeneration !== ctx.snapshot.media_generation ||
+      (ctx.snapshot.active_media_generation != null &&
+        rawDescriptor.mediaGeneration !== ctx.snapshot.active_media_generation))
+      ? null
+      : rawDescriptor;
   return <ElectronMediaSurface ctx={ctx} streamDescriptor={descriptor} />;
 }
 

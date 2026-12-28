@@ -1014,3 +1014,126 @@ async fn r3_portable_management_publishes_out_of_commit_claim_on_unified_states_
     let _ = app.close().await;
     assert!(library.close().await.first_error.is_none());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_02_repeated_close_of_retired_coordinator_never_corrupts_replacement_root() {
+    use trove_ffi::{TroveLibrary, TroveUiApp};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib-p1-02").display().to_string();
+    let library = TroveLibrary::initialize_local(root, "ws-p1-02".into())
+        .await
+        .expect("init local library");
+    let app = TroveUiApp::from_library(library.clone(), "node-p1-02".into(), None)
+        .expect("create TroveUiApp");
+
+    // 1. Open A -> Close A
+    let coord_a = app.open_coordinator(None, None).await.expect("open A");
+    let id_a = match app.coordinator_root_phase() {
+        CoordinatorRootPhase::Active { instance_id } => instance_id,
+        other => panic!("expected Active(A), got {other:?}"),
+    };
+    assert!(coord_a.close().await.clean, "A close must be clean");
+    assert_eq!(
+        app.coordinator_root_phase(),
+        CoordinatorRootPhase::Closed {
+            last_instance_id: Some(id_a)
+        }
+    );
+
+    // 2. Open replacement root B
+    let coord_b = app.open_coordinator(None, None).await.expect("open B");
+    let id_b = match app.coordinator_root_phase() {
+        CoordinatorRootPhase::Active { instance_id } => instance_id,
+        other => panic!("expected Active(B), got {other:?}"),
+    };
+
+    // 3. Call `A.close()` AGAIN -> B MUST remain Active and still receive permission broadcasts!
+    assert!(coord_a.close().await.clean, "repeated A.close() idempotent");
+    assert_eq!(
+        app.coordinator_root_phase(),
+        CoordinatorRootPhase::Active {
+            instance_id: id_b.clone()
+        },
+        "P1-02: repeated close of retired coordinator A MUST NOT corrupt replacement root B!"
+    );
+
+    // 4. Broadcast live permission change -> B MUST receive read-only ceiling update!
+    let mut ac_stream = coord_b.action_center_states_json();
+    let _initial = ac_stream.next().await.unwrap().unwrap();
+    app.set_read_only_ceiling(true)
+        .await
+        .expect("set_read_only_ceiling(true)");
+    let updated_ac = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(env_raw)) = ac_stream.next().await {
+            let env: UiSnapshotEnvelope = serde_json::from_str(&env_raw).unwrap();
+            let val: Value = serde_json::from_str(&env.json).unwrap();
+            if val["read_only_ceiling"].as_bool() == Some(true) {
+                return val;
+            }
+        }
+        panic!("B stream closed before receiving read_only_ceiling broadcast");
+    })
+    .await
+    .expect("P1-02: replacement root B must still receive live permission broadcasts");
+    assert_eq!(updated_ac["read_only_ceiling"].as_bool(), Some(true));
+    drop(ac_stream);
+
+    assert!(coord_b.close().await.clean);
+    assert!(app.close().await.clean);
+    assert!(library.close().await.first_error.is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_03_dropping_coordinator_handle_without_close_still_drains_engines_and_barrier_on_app_close() {
+    use trove_ffi::{TroveLibrary, TroveUiApp};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib-p1-03").display().to_string();
+    let library = TroveLibrary::initialize_local(root, "ws-p1-03".into())
+        .await
+        .expect("init local library");
+    let app = TroveUiApp::from_library(library.clone(), "node-p1-03".into(), None)
+        .expect("create TroveUiApp");
+
+    let coord = app.open_coordinator(None, None).await.expect("open coord");
+    let id = match app.coordinator_root_phase() {
+        CoordinatorRootPhase::Active { instance_id } => instance_id,
+        other => panic!("expected Active, got {other:?}"),
+    };
+    coord.reconcile_panes_json().await.expect("reconcile initial panes");
+
+    // Hold live observation streams to prove underlying engines actually stop on Drop + app.close()!
+    let mut ws_stream = coord.workspace_states_json();
+    let mut ac_stream = coord.action_center_states_json();
+    let _ = ws_stream.next().await.unwrap().unwrap();
+    let _ = ac_stream.next().await.unwrap().unwrap();
+
+    // Drop `TroveUiCoordinatorHandle` WITHOUT calling `.close()`!
+    drop(coord);
+
+    // Call `app.close()` -> MUST join the retained CoordinatorDrainEndpoint, stop engines, and close slot!
+    let app_report = app.close().await;
+    assert!(
+        app_report.clean,
+        "P1-03: app.close() after dropped coordinator handle must drain cleanly: {app_report:?}"
+    );
+    assert_eq!(
+        app.coordinator_root_phase(),
+        CoordinatorRootPhase::Closed {
+            last_instance_id: Some(id)
+        }
+    );
+
+    // Verify underlying engines actually stopped (streams terminate cleanly, not left alive)!
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ws_stream.next().await.is_some() {}
+        while ac_stream.next().await.is_some() {}
+    })
+    .await
+    .expect("P1-03: coordinator engines must be stopped after handle drop + app.close()");
+
+    assert!(library.close().await.first_error.is_none());
+}

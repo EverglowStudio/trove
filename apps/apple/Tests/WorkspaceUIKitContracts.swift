@@ -3720,6 +3720,7 @@ private final class ContractSaveAsLedgerStore: @unchecked Sendable {
         var rejectedCheckpoints = 0
         var useBuiltinKeyPrefix: Bool = false
         var reconcileCallCount: Int = 0
+        var retryCallCount: Int = 0
         var saveAsCallCount: Int = 0
         var recordedCommandIds: [String] = []
     }
@@ -3782,6 +3783,7 @@ private final class ContractSaveAsEditorDriver: UiViewEditorDriver, @unchecked S
     private let localPending = LockedBox<PendingSaveAsCommand?>(nil)
     private let currentPhase = LockedBox<ViewEditorPhase>(.editing)
     private let receipt = LockedBox<SavedAsReceipt?>(nil)
+    private let revision = LockedBox<UInt64>(2)
 
     init(sourceViewId: String, ledger: ContractSaveAsLedgerStore = ContractSaveAsLedgerStore()) {
         self.sourceViewId = sourceViewId
@@ -3793,6 +3795,7 @@ private final class ContractSaveAsEditorDriver: UiViewEditorDriver, @unchecked S
     func snapshot() throws -> UiSnapshotEnvelope {
         let pending = localPending.withLock { $0 }
         let phase = currentPhase.withLock { $0 }
+        let rev = revision.withLock { $0 }
         let snap = ViewEditorSnapshot(
             originalItemId: sourceViewId,
             phase: phase,
@@ -3801,7 +3804,7 @@ private final class ContractSaveAsEditorDriver: UiViewEditorDriver, @unchecked S
             pendingSaveAs: pending,
             savedAsReceipt: receipt.withLock { $0 }
         )
-        return contractEnvelope(revision: 2, generation: 1, json: try UiJson.encode(snap), eventCursor: events.current)
+        return contractEnvelope(revision: rev, generation: 1, json: try UiJson.encode(snap), eventCursor: events.current)
     }
     func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
     func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
@@ -3880,11 +3883,57 @@ private final class ContractSaveAsEditorDriver: UiViewEditorDriver, @unchecked S
         return env
     }
 
+    /// P1-01: Strictly receipt-only reconciliation — NEVER auto-creates a view!
     func reconcilePendingSaveAs() async throws -> UiSnapshotEnvelope {
-        guard let command = ledger.box.withLock({ state in
+        let lookup = ledger.box.withLock { state -> (PendingSaveAsCommand?, ViewRecord?) in
             state.reconcileCallCount += 1
+            guard let command = state.entriesBySource[sourceViewId] else { return (nil, nil) }
+            return (command, state.createdByCommandId[command.commandId])
+        }
+        guard let command = lookup.0 else { return try snapshot() }
+        if let existingRecord = lookup.1 {
+            // ConfirmedApplied: receipt exists on server — settle cleanly without creating a duplicate!
+            localPending.withLock { $0 = nil }
+            _ = ledger.box.withLock { $0.entriesBySource.removeValue(forKey: sourceViewId) }
+            receipt.withLock { $0 = SavedAsReceipt(commandId: command.commandId, record: existingRecord) }
+            currentPhase.withLock { $0 = .saved }
+            revision.withLock { $0 += 1 }
+            let env = try snapshot()
+            stateChannel.yield(env)
+            let recordJson = try UiJson.encode(existingRecord)
+            let factJson = #"{"kind":"saved_as_new_view","command_id":"\#(command.commandId)","item_id":"\#(existingRecord.itemId)","record":\#(recordJson),"open_unpinned_tab":true}"#
+            factChannel.yield(events.next(kind: "saved_as_new_view", json: factJson))
+            return env
+        }
+        // ConfirmedNotApplied: preserve pending command awaiting explicit user retry (ZERO views created!).
+        revision.withLock { $0 += 1 }
+        let dispatchEnv = try snapshot()
+        let updatedPending = PendingSaveAsCommand(
+            commandId: command.commandId,
+            sourceItemId: command.sourceItemId,
+            newName: command.newName,
+            spec: command.spec,
+            awaitingReconcile: true,
+            reason: "confirmed_not_applied_awaiting_retry"
+        )
+        localPending.withLock { $0 = updatedPending }
+        ledger.box.withLock { $0.entriesBySource[sourceViewId] = updatedPending }
+        currentPhase.withLock { $0 = .editing }
+        revision.withLock { $0 += 1 }
+        let settledEnv = try snapshot()
+        Task { [stateChannel] in
+            stateChannel.yield(settledEnv)
+        }
+        return dispatchEnv
+    }
+
+    /// P1-01: Explicit user-triggered retry reusing the preserved `command_id`.
+    func retryPendingSaveAs() async throws -> UiSnapshotEnvelope {
+        guard let command = ledger.box.withLock({ state -> PendingSaveAsCommand? in
+            state.retryCallCount += 1
             return state.entriesBySource[sourceViewId]
         }) else { return try snapshot() }
+        revision.withLock { $0 += 1 }
         return try executeSaveAs(command)
     }
 
@@ -3892,6 +3941,7 @@ private final class ContractSaveAsEditorDriver: UiViewEditorDriver, @unchecked S
         let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
         let kind = obj["kind"] as? String ?? ""
         if kind == "reconcile_pending_save_as" { return try await reconcilePendingSaveAs() }
+        if kind == "retry_pending_save_as" { return try await retryPendingSaveAs() }
         guard kind == "save_as" else { return try snapshot() }
         let name = (obj["new_name"] as? String) ?? "Copy"
         let command = ledger.box.withLock { state in
@@ -8254,19 +8304,54 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertTrue(close1.clean)
         XCTAssertTrue(host1.isClosed)
 
-        // 2. Simulate controller reopen against the same durable journal: retrying Save-As reconciles using the
-        //    EXACT original `command_id` (NOT minting a second view)!
+        // 2. P1-01: Simulate controller reopen against the same durable journal:
+        //    (a) Receipt-only `reconcilePendingSaveAs` NEVER auto-creates an unapplied view and
+        //        keeps the preserved `command_id` pending for explicit user retry!
+        //    (b) Explicit user-triggered `retryPendingSaveAs` reuses the EXACT original `command_id`
+        //        and creates strictly ONE view!
         let app2 = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: journal)
         let host2 = try await UiHostController.open(appDriver: app2)
-        let reconciledRecord = await host2.reconcilePendingSaveAs(sourceViewId: "recent_imports")
-        let created = try XCTUnwrap(reconciledRecord, "F03: retry after restart must reconcile pending Save-As cleanly")
+        let receiptOnlyResult = await host2.reconcilePendingSaveAs(sourceViewId: "recent_imports")
+        XCTAssertNil(receiptOnlyResult, "P1-01: receipt-only reconcile MUST NOT auto-create an unapplied Save-As view")
+        XCTAssertEqual(journal.box.withLock { $0.reconcileCallCount }, 1, "P1-01: receipt-only reconcile must be called")
+        XCTAssertTrue(journal.createdViews.isEmpty, "P1-01: zero views may be created during receipt-only reconcile")
+        XCTAssertTrue(host2.pendingToolbarSaveAsSourceViewIds.contains("recent_imports"), "P1-01: unapplied Save-As must remain pending for explicit user retry")
+
+        let retriedRecord = await host2.retryPendingSaveAs(sourceViewId: "recent_imports")
+        let created = try XCTUnwrap(retriedRecord, "P1-01: explicit user retry after reopen must create the view cleanly")
         XCTAssertEqual(created.spec.name, "My Saved Copy")
-        XCTAssertEqual(journal.box.withLock { $0.reconcileCallCount }, 1, "F03: must invoke reconcilePendingSaveAs instead of fresh Save-As")
+        XCTAssertEqual(journal.box.withLock { $0.retryCallCount }, 1, "P1-01: must invoke explicit retryPendingSaveAs")
         XCTAssertEqual(journal.box.withLock { $0.saveAsCallCount }, 1, "F03: must NOT dispatch a duplicate saveAs intent")
-        XCTAssertEqual(journal.box.withLock { $0.recordedCommandIds }, [originalCmdId, originalCmdId], "F03: reconciled command_id MUST match original preserved command_id")
+        XCTAssertEqual(journal.box.withLock { $0.recordedCommandIds }, [originalCmdId, originalCmdId], "F03: retried command_id MUST match original preserved command_id")
         XCTAssertEqual(journal.createdViews.count, 1, "F03: strictly ONE saved view may be created")
         XCTAssertTrue(journal.box.withLock { $0.entriesBySource.isEmpty }, "F03: settled Save-As must be cleared from journal")
         _ = await host2.closeAll()
+
+        // 2b. P1-01 ConfirmedApplied: if the server ALREADY created the view before reopen,
+        //     receipt-only `reconcilePendingSaveAs` settles and returns the existing receipt without duplicating!
+        let appliedJournal = ContractSaveAsLedgerStore(libraryIdentity: "lib-p101-applied", workspaceId: "default")
+        let appliedSpec = ViewSpec(name: "Already Applied Copy", source: .works, presentation: ViewPresentation(layout: .list))
+        let appliedRecord = ViewRecord(itemId: "view-applied-1", spec: appliedSpec, enabled: true)
+        appliedJournal.box.withLock {
+            $0.createdByCommandId["cmd-already-applied-1"] = appliedRecord
+            $0.entriesBySource["recent_imports"] = PendingSaveAsCommand(
+                commandId: "cmd-already-applied-1",
+                sourceItemId: nil,
+                newName: "Already Applied Copy",
+                spec: appliedSpec,
+                awaitingReconcile: true,
+                reason: "timeout_after_commit"
+            )
+        }
+        let appliedHost = try await UiHostController.open(
+            appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: appliedJournal)
+        )
+        let settledByReceipt = await appliedHost.reconcilePendingSaveAs(sourceViewId: "recent_imports")
+        XCTAssertEqual(settledByReceipt?.itemId, "view-applied-1", "P1-01: receipt-only reconcile settles already-applied views cleanly")
+        XCTAssertEqual(appliedJournal.box.withLock { $0.retryCallCount }, 0)
+        XCTAssertEqual(appliedJournal.createdViews.count, 1)
+        XCTAssertTrue(appliedJournal.box.withLock { $0.entriesBySource.isEmpty })
+        _ = await appliedHost.closeAll()
 
         // 3. P0-1: Restarting with a pending Save-As entry under `readOnlyCeiling = true` MUST NOT
         //    auto-replay or create any view while keeping the pending entry preserved intact!
@@ -8382,12 +8467,14 @@ final class WorkspaceUIKitContracts: XCTestCase {
         _ = try await realApp.close()
         _ = try await realLib.close()
 
-        // Verify `UiHostController.reconcilePendingSaveAs` normalizes `"builtin:recent_imports"` -> `"recent_imports"`
-        // (ContractAppDriver enforces ViewReference::parse rejecting raw `"builtin:"` prefix!)
+        // Verify `UiHostController.reconcilePendingSaveAs` & `retryPendingSaveAs` normalize
+        // `"builtin:recent_imports"` -> `"recent_imports"` cleanly!
         let builtinReconcileApp = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: roJournal)
         let builtinReconcileHost = try await UiHostController.open(appDriver: builtinReconcileApp)
-        let builtinReconciled = await builtinReconcileHost.reconcilePendingSaveAs(sourceViewId: "builtin:recent_imports")
-        XCTAssertEqual(builtinReconciled?.spec.name, "ReadOnly Pending Copy", "P1-3: Reconcile must normalize builtin:recent_imports -> recent_imports cleanly")
+        let builtinReceiptCheck = await builtinReconcileHost.reconcilePendingSaveAs(sourceViewId: "builtin:recent_imports")
+        XCTAssertNil(builtinReceiptCheck, "P1-01: receipt-only reconcile on unapplied builtin entry must not auto-create")
+        let builtinRetried = await builtinReconcileHost.retryPendingSaveAs(sourceViewId: "builtin:recent_imports")
+        XCTAssertEqual(builtinRetried?.spec.name, "ReadOnly Pending Copy", "P1-3 / P1-01: Explicit retry must normalize builtin:recent_imports -> recent_imports cleanly")
         XCTAssertEqual(roJournal.box.withLock { $0.recordedCommandIds }, ["cmd-ro-preserved-1"])
         _ = await builtinReconcileHost.closeAll()
     }

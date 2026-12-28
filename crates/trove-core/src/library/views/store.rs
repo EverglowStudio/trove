@@ -14,11 +14,23 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use weft_core::{
     ConnectError,
-    items::{ItemPropertyMutation, ItemPropertyValue},
+    items::{ItemCommandIntent, ItemPropertyMutation, ItemPropertyValue},
 };
 
 const MAX_REFERENCE_CHAIN_DEPTH: usize = 8;
 const MAX_DIFF_PREVIEW_ENTRIES: usize = 256;
+const VIEW_CREATE_INTENT_OP: &str = "trove:view:create";
+
+fn view_create_intent(spec: &ViewSpec, enabled: bool) -> Result<ItemCommandIntent, ConnectError> {
+    let encoded = codec::encode(spec)?;
+    let mut hasher = blake3::Hasher::new();
+    serde_json::to_writer(&mut hasher, &(&encoded.title, &encoded.value, enabled))
+        .map_err(|_| ConnectError::invalid_argument("invalid view create intent"))?;
+    Ok(ItemCommandIntent {
+        operation: VIEW_CREATE_INTENT_OP.into(),
+        content_digest: *hasher.finalize().as_bytes(),
+    })
+}
 
 /// Result of `ViewStore::save_as`, containing the newly created Item ID, decoded
 /// record (with `mount` stripped), and durable mutation receipt.
@@ -64,7 +76,8 @@ impl<'a> ViewStore<'a> {
     }
 
     /// Validate and persist a new `trove:view` Metadata Item.
-    /// Retrying the same `command_id`, `expected_version`, and payload returns the original UUID.
+    /// Retrying the same `command_id`, `expected_version`, and payload returns the original UUID
+    /// and records an intent-bound durable receipt queryable via [`Self::create_receipt`].
     pub async fn create(
         &self,
         command_id: String,
@@ -75,11 +88,13 @@ impl<'a> ViewStore<'a> {
         Box::pin(async move {
             spec.validate()?;
             Box::pin(self.validate_references(&spec, None)).await?;
+            let intent = view_create_intent(&spec, enabled)?;
             let encoded = codec::encode(&spec)?;
             let properties = codec::properties(&encoded, enabled);
             codec::check_properties_size(&properties)?;
-            self.library
-                .apply(
+            let applied = self
+                .library
+                .apply_intent(
                     command_id,
                     expected_version,
                     vec![
@@ -93,10 +108,46 @@ impl<'a> ViewStore<'a> {
                         },
                         definition_mutation(ItemRef::Temp(CREATED_VIEW.into()), encoded.value),
                     ],
+                    intent,
+                    Vec::new(),
                 )
-                .await
+                .await?;
+            Ok(applied.mutation)
         })
         .await
+    }
+
+    /// Read-only durable receipt lookup for a previously submitted [`Self::create`] command.
+    ///
+    /// NEVER mutates the library or creates a new view:
+    /// - Returns `Ok(Some(receipt))` if `command_id` was durably applied for `(spec, enabled)`.
+    /// - Returns `Ok(None)` if `command_id` has not been applied on the store.
+    /// - Returns `Err(ErrorCode::Aborted)` if `command_id` is bound to a conflicting intent.
+    pub async fn create_receipt(
+        &self,
+        command_id: &str,
+        spec: &ViewSpec,
+        enabled: bool,
+    ) -> Result<Option<ItemMutationResult>, ConnectError> {
+        if command_id.trim().is_empty() {
+            return Err(ConnectError::invalid_argument(
+                "view create receipt requires non-empty command_id",
+            ));
+        }
+        spec.validate()?;
+        let intent = view_create_intent(spec, enabled)?;
+        let Some(replayed) = self
+            .library
+            .command_intent_receipt(command_id.to_owned(), intent)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if replayed.mutation.receipt.applied && replayed.mutation.receipt.durable {
+            Ok(Some(replayed.mutation))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Replace the exact `ViewSpec` and `enabled` flag on an existing `trove:view` Item,

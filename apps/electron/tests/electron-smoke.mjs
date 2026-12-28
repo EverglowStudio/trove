@@ -429,10 +429,14 @@ const initialView = {
 export const trove_ffi = {
   TroveMediaBuffer,
   TroveLibrary: {
-    async connectDaemon(_ps, _ms, wsId) {
+    async connectDaemon(_ps, _ms, wsId, _tok, _cache, loc) {
+      const scope = "scope:v1:smoke-daemon-" + String(loc?.pairingId ?? "local") + "-" + String(wsId);
       return acquire(
         {
           workspaceId: wsId,
+          canonicalClientStateScope: () => scope,
+          defaultClientStateDbPath: (baseDir) => baseDir + "/ui-state-smoke-daemon.sqlite",
+          defaultWorkspaceDbPath: (baseDir) => baseDir + "/ui-workspace-smoke-daemon.sqlite",
           async close() {
             libraryClosed = true;
             return { firstError: null, cleanupErrors: [], mediaDrained: true, cacheClosed: true, hostClosed: true };
@@ -441,10 +445,14 @@ export const trove_ffi = {
         "TroveLibrary(daemon)",
       );
     },
-    async openExisting(_root, wsId) {
+    async openExisting(_root, wsId, loc) {
+      const scope = "scope:v1:smoke-open-" + String(loc?.pairingId ?? "local") + "-" + String(wsId);
       return acquire(
         {
           workspaceId: wsId,
+          canonicalClientStateScope: () => scope,
+          defaultClientStateDbPath: (baseDir) => baseDir + "/ui-state-smoke-open.sqlite",
+          defaultWorkspaceDbPath: (baseDir) => baseDir + "/ui-workspace-smoke-open.sqlite",
           async close() {
             libraryClosed = true;
             return { firstError: null, cleanupErrors: [], mediaDrained: true, cacheClosed: true, hostClosed: true };
@@ -454,9 +462,13 @@ export const trove_ffi = {
       );
     },
     async initializeLocal(_root, wsId) {
+      const scope = "scope:v1:smoke-init-" + String(wsId);
       return acquire(
         {
           workspaceId: wsId,
+          canonicalClientStateScope: () => scope,
+          defaultClientStateDbPath: (baseDir) => baseDir + "/ui-state-smoke-init.sqlite",
+          defaultWorkspaceDbPath: (baseDir) => baseDir + "/ui-workspace-smoke-init.sqlite",
           async close() {
             libraryClosed = true;
             return { firstError: null, cleanupErrors: [], mediaDrained: true, cacheClosed: true, hostClosed: true };
@@ -661,9 +673,20 @@ export const trove_ffi = {
                 viewSnapshotEnvelope: () => makeEnvelope(viewInst, viewRev, viewCurrent),
                 mediaStageInstanceId: () => mediaInst,
                 inspectorPaneInstanceId: () => inspInst,
-                activeMediaForInstance(_paneId, expectedInstanceId) {
+                activeMediaForInstance(_paneId, expectedInstanceId, expectedMediaGeneration) {
                   if (expectedInstanceId !== mediaInst) return null;
-                  return mediaOpen ? makeMediaHandle() : null;
+                  if (typeof expectedMediaGeneration !== "bigint") {
+                    throw new TypeError("expectedMediaGeneration must be bigint");
+                  }
+                  if (
+                    !mediaOpen ||
+                    mediaCurrent.active_media_generation == null ||
+                    BigInt(mediaCurrent.active_media_generation) !== expectedMediaGeneration ||
+                    BigInt(mediaCurrent.media_generation) !== expectedMediaGeneration
+                  ) {
+                    return null;
+                  }
+                  return makeMediaHandle();
                 },
                 computeLayoutJson(width, height) {
                   const half = Math.max(1, width / 2);

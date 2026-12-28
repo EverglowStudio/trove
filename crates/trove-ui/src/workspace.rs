@@ -1558,6 +1558,8 @@ pub struct WorkspaceSession {
     restored_pending_positions: BTreeMap<PaneId, (String, u64)>,
     next_seq: u64,
     children: WorkspaceChildren,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_persist_task: Option<rust_state::TaskId>,
     closed: bool,
 }
 
@@ -1684,6 +1686,7 @@ impl WorkspaceSession {
             restored_pending_positions: BTreeMap::new(),
             next_seq: 1,
             children: WorkspaceChildren::default(),
+            active_persist_task: None,
             closed: false,
         };
 
@@ -1819,6 +1822,7 @@ impl WorkspaceSession {
             restored_pending_positions,
             next_seq,
             children: WorkspaceChildren::default(),
+            active_persist_task: None,
             closed: false,
         }
     }
@@ -2101,10 +2105,14 @@ impl WorkspaceSession {
         }
     }
 
-    fn persist_snapshot(&self, cx: &mut Context<WorkspaceWork, WorkspaceFact>) {
-        cx.run(WorkspaceWork::PersistWorkspace {
+    fn persist_snapshot(&mut self, cx: &mut Context<WorkspaceWork, WorkspaceFact>) {
+        if let Some(prev) = self.active_persist_task.take() {
+            cx.cancel(prev);
+        }
+        let task_id = cx.run(WorkspaceWork::PersistWorkspace {
             snapshot: Box::new(self.committed_snapshot()),
         });
+        self.active_persist_task = Some(task_id);
     }
 
     fn collect_tab_resources(tab: &WorkspaceTab) -> (Vec<PaneId>, Vec<ViewSessionId>, Vec<PaneId>) {
@@ -3591,12 +3599,18 @@ impl Feature for WorkspaceSession {
                     }
                 },
                 WorkspaceReply::Persisted => {
-                    cx.fact(WorkspaceFact::WorkspacePersisted);
+                    if self.active_persist_task == Some(*id) {
+                        self.active_persist_task = None;
+                        cx.fact(WorkspaceFact::WorkspacePersisted);
+                    }
                 }
                 WorkspaceReply::PersistFailed { error } => {
-                    cx.fact(WorkspaceFact::WorkspacePersistFailed {
-                        error: error.clone(),
-                    });
+                    if self.active_persist_task == Some(*id) {
+                        self.active_persist_task = None;
+                        cx.fact(WorkspaceFact::WorkspacePersistFailed {
+                            error: error.clone(),
+                        });
+                    }
                 }
                 WorkspaceReply::TabDrained { .. } | WorkspaceReply::AllSessionsDrained => {}
             },

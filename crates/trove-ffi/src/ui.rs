@@ -989,14 +989,12 @@ mod unit_tests {
             .expect("claim routes");
         assert!(claimed_routes.contains("pm-secret"));
         let claimed_arr: Vec<serde_json::Value> = serde_json::from_str(&claimed_routes).unwrap();
-        let tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
-            claimed_arr[0]["task_id"].as_str().unwrap(),
-        )
-        .unwrap();
+        let claimed_task: UiTaskRef = serde_json::from_value(claimed_arr[0]["task"].clone()).unwrap();
+        assert_eq!(claimed_task.instance_id, pm_claim.management_instance_id());
+        assert_eq!(claimed_task.session_id, "routes");
         pm_claim
             .complete_work_json(
-                "routes".into(),
-                tid,
+                claimed_task,
                 serde_json::to_string(&RouteOpsReply::MutationSucceeded {
                     subscription_id: Some("feed-pm".into()),
                 })
@@ -1779,32 +1777,25 @@ mod unit_tests {
         let claimed: Vec<serde_json::Value> =
             serde_json::from_str(&pm_drop_ack.claim_ready_json("routes".into()).unwrap()).unwrap();
         assert_eq!(claimed.len(), 1);
-        let claimed_tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
-            claimed[0]["task_id"].as_str().unwrap(),
-        )
-        .unwrap();
-        let claimed_tid_str = claimed_tid.to_string();
+        let claimed_task: UiTaskRef = serde_json::from_value(claimed[0]["task"].clone()).unwrap();
+        assert_eq!(claimed_task.instance_id, pm_drop_ack.management_instance_id());
+        assert_eq!(claimed_task.session_id, "routes");
         drop(pm_drop_ack);
-        let unsettled: Vec<serde_json::Value> =
+        let unsettled: Vec<UiTaskRef> =
             serde_json::from_str(&app.unsettled_management_tasks_json().unwrap()).unwrap();
         assert!(
-            unsettled.iter().any(|item| {
-                item["domain"].as_str() == Some("routes")
-                    && item["task_id"].as_str() == Some(claimed_tid_str.as_str())
-            }),
-            "P0-1: ChildRegistry must retain unsettled claimed portable task after drop: {unsettled:?}"
+            unsettled.contains(&claimed_task),
+            "P0-1/P1-10: ChildRegistry must retain unsettled claimed 4-tuple task after drop: {unsettled:?}"
         );
         assert!(
-            app.acknowledge_retained_management_cancellation("routes".into(), claimed_tid)
+            app.acknowledge_retained_management_cancellation(claimed_task.clone())
                 .unwrap(),
-            "P0-1: TroveUiApp retained endpoint must acknowledge dropped portable management task!"
+            "P0-1/P1-10: TroveUiApp retained endpoint must acknowledge dropped portable management task!"
         );
-        let unsettled_after: Vec<serde_json::Value> =
+        let unsettled_after: Vec<UiTaskRef> =
             serde_json::from_str(&app.unsettled_management_tasks_json().unwrap()).unwrap();
         assert!(
-            !unsettled_after
-                .iter()
-                .any(|item| item["task_id"].as_str() == Some(claimed_tid_str.as_str())),
+            !unsettled_after.contains(&claimed_task),
             "task must clear after retained acknowledgement: {unsettled_after:?}"
         );
 

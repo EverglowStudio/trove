@@ -714,10 +714,20 @@ pub fn correlate_strict(
 }
 
 /// Verify the actual launch and rating command before crediting an `RSB1` coordinator bundle.
+/// Also invokes [`verify_scenario_bundle`] for the report's scenario (defaulting to
+/// `search_and_rate`) so required roles (`view` + `inspector` on launch 1, `view` on launch 2,
+/// plus core roles) and user actions cannot be bypassed.
 pub fn correlate(report: &str, launch: u8, workspace: &str, bytes: &[u8]) -> Result<(), String> {
     if bytes.starts_with(b"RST4") {
         return Err("standalone RST4 tapes are retired; expected an RSB1 coordinator bundle".into());
     }
+    let scenario = serde_json::from_str::<serde_json::Value>(report)
+        .ok()
+        .and_then(|v| v.get("scenario").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .map(|raw| SmokeScenario::parse(&raw))
+        .transpose()?
+        .unwrap_or(SmokeScenario::SearchAndRate);
+    let _ = verify_scenario_bundle(scenario, launch, bytes)?;
     let bundle = checked_bundle(bytes)?;
     if bundle_workspace_id(&bundle)? != workspace {
         return Err("recording belongs to a different workspace".into());
@@ -836,6 +846,22 @@ pub async fn verify_environment(bytes: &[u8]) -> Result<String, String> {
         sessions.push(json!({"instance_id": id, "kind": span.kind, "result": status}));
     }
     Ok(json!({"sessions": sessions}).to_string())
+}
+
+/// Strictly verify environment replay for every session in the `RSB1` coordinator bundle
+/// AND require every role mandated by `(scenario, launch)` to be present with `verified: true`
+/// and zero `skipped` markers.
+pub async fn verify_scenario_environment(
+    scenario: SmokeScenario,
+    launch: u8,
+    bytes: &[u8],
+) -> Result<String, String> {
+    if launch == 0 {
+        return Err("launch must be >= 1".into());
+    }
+    let report_json = verify_environment(bytes).await?;
+    verify_environment_report(&report_json, scenario.required_roles(launch))?;
+    Ok(report_json)
 }
 
 /// Validate an environment replay report JSON, rejecting any required role that is missing,
@@ -1015,10 +1041,92 @@ mod tests {
         report.to_string()
     }
 
+    fn example_search_and_rate_launch2() -> RsBundle {
+        let mut view_store = Store::new(ViewSession::new("view-1", "recent_imports"));
+        let mut view_log = FlightLog::new_flight(&view_store, FlightConfig::default(), 5).unwrap();
+        let search_input = Input::Send(crate::ViewIntent::SubmitSearch {
+            query: "sunset".into(),
+        });
+        let search_step = view_store.step_at(1, &search_input);
+        view_log
+            .record_input(
+                &view_store,
+                0,
+                1,
+                1,
+                &search_input,
+                &search_step,
+                &view_store.state().view(),
+                &DispatchMeta::user().with_action("submit_search"),
+            )
+            .unwrap();
+        let view_tape = view_log
+            .export_tape(&view_store, None, TapeMeta::default())
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        let view_session = Arc::new(
+            decode_tape_index::<ViewSession>(
+                5,
+                "view",
+                0,
+                true,
+                false,
+                None,
+                view_tape,
+                &ReplayLimits::default(),
+            )
+            .unwrap(),
+        );
+        let sessions = vec![
+            session(
+                1,
+                "connection",
+                ConnectionSession::new("local", "ui-smoke-test"),
+                Some(ConnectionIntent::UpdateCapabilities {
+                    capabilities: Capabilities::all(),
+                }),
+            ),
+            session(2, "workspace", WorkspaceSession::new("ui-smoke-test"), None),
+            session(3, "action_center", ActionCenter::new(), None),
+            session(
+                4,
+                "thumbnails",
+                ThumbnailWindowSession::new("test", ResourceBudget::default()),
+                None,
+            ),
+            view_session,
+        ];
+        assemble_bundle(
+            TapeMeta::default(),
+            sessions,
+            vec![],
+            CutConditions {
+                topology_unchanged: true,
+                quiescent_in_flight: true,
+                quiescent_global_seq: true,
+                no_retiring_sessions: true,
+                no_archive_failures: true,
+                all_active_recorded: true,
+                causal_edges_evicted: false,
+                retired_sessions_evicted: false,
+            },
+            vec![],
+            &ReplayLimits::default(),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn rejects_an_unrelated_reopen_report_even_with_the_bundles_workspace_argument() {
-        let bytes = example().to_bytes(1).unwrap();
+        let missing_view_bytes = example().to_bytes(1).unwrap();
         let id = "ui-smoke-test";
+        // Launch 2 of search_and_rate MUST reject a bundle missing required `view` role!
+        assert!(
+            correlate(&reopened_report("web", id), 2, id, &missing_view_bytes).is_err(),
+            "correlate MUST invoke verify_scenario_bundle and reject missing `view` role"
+        );
+        let bytes = example_search_and_rate_launch2().to_bytes(1).unwrap();
         for platform in ["web", "electron", "mac"] {
             correlate(&reopened_report(platform, id), 2, id, &bytes).unwrap();
             let other = reopened_report(platform, "ui-smoke-other");

@@ -45,7 +45,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
 };
-use trove_ffi::{TroveLibrary, TroveUiApp, UiFfiError, UiSnapshotEnvelope};
+use trove_ffi::{TroveLibrary, TroveUiApp, UiFfiError, UiSnapshotEnvelope, UiTaskRef};
 use trove_management::api;
 use trove_ui::{
     ActivityIntent, JobObservationKey, ObservedJobState, PortableManagementSnapshot,
@@ -1052,10 +1052,9 @@ async fn published_session_pure_pending_out_of_commit_updates_and_atomic_observe
     let claimed_raw = mgmt.claim_ready_json("routes".into()).expect("claim routes");
     assert!(claimed_raw.contains("SUPER_SECRET_VAULT_TOKEN_321"));
     let claimed: Vec<Value> = serde_json::from_str(&claimed_raw).unwrap();
-    let task_id = trove_ui::u64_decimal_serde::parse_canonical_u64(
-        claimed[0]["task_id"].as_str().unwrap(),
-    )
-    .unwrap();
+    let route_task: UiTaskRef = serde_json::from_value(claimed[0]["task"].clone()).unwrap();
+    assert_eq!(route_task.instance_id, mgmt.management_instance_id());
+    assert_eq!(route_task.session_id, "routes");
 
     let after_claim_env = tokio::time::timeout(Duration::from_millis(500), obs_updates.next())
         .await
@@ -1072,10 +1071,9 @@ async fn published_session_pure_pending_out_of_commit_updates_and_atomic_observe
     assert!(after_claim_env.revision > commit_env.revision);
     assert!(after_claim_env.pending_revision > commit_env.pending_revision);
 
-    // Complete claimed route task cleanly.
+    // Complete claimed route task cleanly via full 4-tuple UiTaskRef.
     mgmt.complete_work_json(
-        "routes".into(),
-        task_id,
+        route_task,
         serde_json::to_string(&RouteOpsReply::MutationSucceeded {
             subscription_id: Some("feed-sec".into()),
         })
@@ -1112,13 +1110,9 @@ async fn published_session_pure_pending_out_of_commit_updates_and_atomic_observe
     let watch_claimed: Vec<Value> =
         serde_json::from_str(&mgmt.claim_ready_json("activity".into()).unwrap()).unwrap();
     assert_eq!(watch_claimed.len(), 1);
-    let watch_task_id = trove_ui::u64_decimal_serde::parse_canonical_u64(
-        watch_claimed[0]["task_id"].as_str().unwrap(),
-    )
-    .unwrap();
+    let watch_task: UiTaskRef = serde_json::from_value(watch_claimed[0]["task"].clone()).unwrap();
     mgmt.complete_work_json(
-        "activity".into(),
-        watch_task_id,
+        watch_task.clone(),
         serde_json::to_string(&trove_ui::ActivityReply::WatchAcknowledged {
             key: JobObservationKey {
                 node_id: "node-local".into(),
@@ -1134,7 +1128,9 @@ async fn published_session_pure_pending_out_of_commit_updates_and_atomic_observe
 
     // Drain frames up to current snapshot before calling `acknowledge_activity_batch`.
     let pre_ack_env = mgmt.snapshot_envelope().unwrap();
-    let acked = mgmt.acknowledge_activity_batch(vec![watch_task_id]);
+    let acked = mgmt
+        .acknowledge_activity_batch(vec![watch_task])
+        .expect("acknowledge_activity_batch");
     assert_eq!(acked, 1);
     let post_ack_env = mgmt.snapshot_envelope().unwrap();
     assert!(post_ack_env.revision > pre_ack_env.revision);
@@ -1158,13 +1154,9 @@ async fn published_session_pure_pending_out_of_commit_updates_and_atomic_observe
     let stop_claimed: Vec<Value> =
         serde_json::from_str(&mgmt.claim_ready_json("activity".into()).unwrap()).unwrap();
     assert_eq!(stop_claimed.len(), 1);
-    let stop_task_id = trove_ui::u64_decimal_serde::parse_canonical_u64(
-        stop_claimed[0]["task_id"].as_str().unwrap(),
-    )
-    .unwrap();
+    let stop_task: UiTaskRef = serde_json::from_value(stop_claimed[0]["task"].clone()).unwrap();
     mgmt.complete_work_json(
-        "activity".into(),
-        stop_task_id,
+        stop_task,
         serde_json::to_string(&trove_ui::ActivityReply::WatchAcknowledged {
             key: JobObservationKey {
                 node_id: "node-local".into(),
@@ -1185,17 +1177,14 @@ async fn published_session_pure_pending_out_of_commit_updates_and_atomic_observe
     let load1_claimed: Vec<Value> =
         serde_json::from_str(&mgmt.claim_ready_json("routes".into()).unwrap()).unwrap();
     assert_eq!(load1_claimed.len(), 1);
-    let load1_tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
-        load1_claimed[0]["task_id"].as_str().unwrap(),
-    )
-    .unwrap();
+    let load1_task: UiTaskRef = serde_json::from_value(load1_claimed[0]["task"].clone()).unwrap();
     // Issuing a second `LoadRoutes` cancels the first claimed task (`CancelRequested`).
     mgmt.dispatch_routes_json(serde_json::to_string(&RouteOpsIntent::LoadRoutes).unwrap())
         .await
         .expect("dispatch second LoadRoutes to supersede first");
     let pre_cancel_ack = mgmt.snapshot_envelope().unwrap();
     let cancel_acked = mgmt
-        .acknowledge_cancelled_batch("routes".into(), vec![load1_tid])
+        .acknowledge_cancelled_batch(vec![load1_task])
         .expect("acknowledge_cancelled_batch");
     assert_eq!(cancel_acked, 1);
     let post_cancel_ack = mgmt.snapshot_envelope().unwrap();
@@ -1207,13 +1196,9 @@ async fn published_session_pure_pending_out_of_commit_updates_and_atomic_observe
     let load2_claimed: Vec<Value> =
         serde_json::from_str(&mgmt.claim_ready_json("routes".into()).unwrap()).unwrap();
     assert_eq!(load2_claimed.len(), 1);
-    let load2_tid = trove_ui::u64_decimal_serde::parse_canonical_u64(
-        load2_claimed[0]["task_id"].as_str().unwrap(),
-    )
-    .unwrap();
+    let load2_task: UiTaskRef = serde_json::from_value(load2_claimed[0]["task"].clone()).unwrap();
     mgmt.complete_work_json(
-        "routes".into(),
-        load2_tid,
+        load2_task,
         serde_json::to_string(&RouteOpsReply::RoutesLoaded {
             catalog: trove_ui::RouteCatalogSnapshot::default(),
             provider_overrides: None,
@@ -1240,6 +1225,128 @@ async fn published_session_pure_pending_out_of_commit_updates_and_atomic_observe
     assert!(proof.zero_eviction);
     assert!(proof.cursor_aligned);
     assert!(proof.terminal_receipts_settled);
+
+    host.close().await;
+}
+
+#[tokio::test]
+async fn p1_10_retained_management_sessions_with_colliding_numeric_task_ids_isolate_by_4_tuple() {
+    let host = LocalHost::open("ws-p1-10-collide").await;
+    host.app
+        .set_management_authorization(true, false, Some("node-local".into()))
+        .await
+        .expect("authorize local management");
+
+    // Open TWO independent portable management sessions A and B -> distinct UUIDv7 instance_ids!
+    let mgmt_a = host
+        .app
+        .open_portable_management(Some("node-local".into()))
+        .expect("open mgmt A");
+    let mgmt_b = host
+        .app
+        .open_portable_management(Some("node-local".into()))
+        .expect("open mgmt B");
+    assert_ne!(
+        mgmt_a.management_instance_id(),
+        mgmt_b.management_instance_id()
+    );
+
+    // Enqueue and claim ONE route task in EACH session -> BOTH get numeric task_id == 1!
+    for mgmt in [&mgmt_a, &mgmt_b] {
+        mgmt.dispatch_routes_json(
+            serde_json::to_string(&RouteOpsIntent::EnableRouteNode {
+                node_id: "edge-collide".into(),
+                enabled: true,
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("dispatch EnableRouteNode");
+    }
+    let claimed_a: Vec<Value> =
+        serde_json::from_str(&mgmt_a.claim_ready_json("routes".into()).unwrap()).unwrap();
+    let claimed_b: Vec<Value> =
+        serde_json::from_str(&mgmt_b.claim_ready_json("routes".into()).unwrap()).unwrap();
+    let task_a: UiTaskRef = serde_json::from_value(claimed_a[0]["task"].clone()).unwrap();
+    let task_b: UiTaskRef = serde_json::from_value(claimed_b[0]["task"].clone()).unwrap();
+    assert_eq!(
+        task_a.task_id, task_b.task_id,
+        "regression setup requires colliding numeric task IDs"
+    );
+    assert_ne!(task_a.instance_id, task_b.instance_id);
+
+    // Cross-instance completion/ack directly on live handle B with A's UiTaskRef MUST be rejected!
+    assert!(
+        mgmt_b
+            .complete_work_json(
+                task_a.clone(),
+                serde_json::to_string(&RouteOpsReply::MutationSucceeded {
+                    subscription_id: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .is_err()
+    );
+    assert!(mgmt_b.acknowledge_cancelled_batch(vec![task_a.clone()]).is_err());
+
+    // Drop BOTH handles without settling so BOTH are retained in ChildRegistry!
+    drop(mgmt_a);
+    drop(mgmt_b);
+
+    let unsettled: Vec<UiTaskRef> =
+        serde_json::from_str(&host.app.unsettled_management_tasks_json().unwrap()).unwrap();
+    assert!(unsettled.contains(&task_a), "task_a must be retained: {unsettled:?}");
+    assert!(unsettled.contains(&task_b), "task_b must be retained: {unsettled:?}");
+
+    // Wrong-instance cancellation ack MUST be rejected!
+    let forged_instance = UiTaskRef {
+        instance_id: "00000000-0000-7000-8000-deadbeefcafe".into(),
+        ..task_a.clone()
+    };
+    assert!(matches!(
+        host.app
+            .acknowledge_retained_management_cancellation(forged_instance),
+        Err(UiFfiError::NotFound { .. })
+    ));
+
+    // Wrong-generation cancellation ack for session B MUST NOT settle session B or session A!
+    let wrong_gen_b = UiTaskRef {
+        generation: task_b.generation + 99,
+        ..task_b.clone()
+    };
+    assert_eq!(
+        host.app
+            .acknowledge_retained_management_cancellation(wrong_gen_b)
+            .unwrap(),
+        false
+    );
+
+    // Acknowledging session B's exact 4-tuple UiTaskRef MUST settle ONLY session B, NEVER session A!
+    assert_eq!(
+        host.app
+            .acknowledge_retained_management_cancellation(task_b.clone())
+            .unwrap(),
+        true
+    );
+    let after_ack_b: Vec<UiTaskRef> =
+        serde_json::from_str(&host.app.unsettled_management_tasks_json().unwrap()).unwrap();
+    assert!(!after_ack_b.contains(&task_b));
+    assert!(
+        after_ack_b.contains(&task_a),
+        "P1-10: acknowledging session B MUST NEVER settle session A's colliding task_id!"
+    );
+
+    // Now acknowledge session A's exact 4-tuple UiTaskRef -> drains cleanly!
+    assert_eq!(
+        host.app
+            .acknowledge_retained_management_cancellation(task_a.clone())
+            .unwrap(),
+        true
+    );
+    let after_ack_a: Vec<UiTaskRef> =
+        serde_json::from_str(&host.app.unsettled_management_tasks_json().unwrap()).unwrap();
+    assert!(after_ack_a.is_empty());
 
     host.close().await;
 }

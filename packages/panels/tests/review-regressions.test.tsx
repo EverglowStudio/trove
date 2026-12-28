@@ -885,7 +885,7 @@ describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
               entries: [
                 {
                   subscription_id: "sub-1",
-                  revision: 1,
+                  revision: "1",
                   draft: {
                     kind: "public_identity",
                     title: "Sub 1",
@@ -1215,7 +1215,7 @@ describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
           entries: [
             {
               subscription_id: "sub-1",
-              revision: 4,
+              revision: "4",
               draft: {
                 kind: "public_identity",
                 title: "Initial Title",
@@ -1265,9 +1265,9 @@ describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
                 ...row,
                 draft: { ...row.draft, title: "Local Dirty Title" },
                 draft_dirty: true,
-                draft_base_revision: 4,
+                draft_base_revision: "4",
                 draft_conflict: true,
-                server_revision: 5,
+                server_revision: "5",
               },
             ],
           },
@@ -1301,8 +1301,8 @@ describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
             entries: [
               {
                 ...row,
-                revision: 5,
-                server_revision: 5,
+                revision: "5",
+                server_revision: "5",
                 draft_dirty: false,
                 draft_base_revision: null,
                 draft_conflict: false,
@@ -1333,12 +1333,111 @@ describe("Review regression suite (P0-1 & P1-1..P1-11)", () => {
         .value,
     ).toBe("7200");
 
-    // Subsequent Save uses the refreshed server revision 5!
+    // Subsequent Save uses the refreshed server revision "5"!
     fireEvent(activeMount.container.querySelector('[data-testid="sub-drawer-save"]')!, "click");
     const updateIntent = intents.find((i) => i.kind === "update_subscription");
     expect(updateIntent).toBeDefined();
     if (updateIntent && updateIntent.kind === "update_subscription") {
-      expect(updateIntent.expected_revision).toBe(5);
+      expect(updateIntent.expected_revision).toBe("5");
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // P1-12: Lossless U64String concurrency revisions above 2^53 (9007199254740993)
+  // -------------------------------------------------------------------------
+  it("P1-12: SubscriptionsPanel round-trips 9007199254740993 (2^53 + 1) revisions losslessly", () => {
+    const LARGE_REV = "9007199254740993";
+    const intents: SubscriptionOpsIntent[] = [];
+    const store = createMemoryStoreAdapter<SubscriptionOpsSnapshot>({
+      node_id: "node-1",
+      workspace_id: "ws-1",
+      groups: [
+        {
+          provider_id: "provider.alpha",
+          label: "Alpha",
+          plugin_available: true,
+          authorized: true,
+          total_subscription_count: 1,
+          supports_paid_sync: false,
+          route_ready: true,
+          accounts: [],
+          entries: [
+            {
+              subscription_id: "sub-large",
+              revision: LARGE_REV,
+              draft: {
+                kind: "public_identity",
+                title: "High Revision Creator",
+                external_id: { namespace: "provider.alpha", value: "c-big" },
+                source_provider: "provider.alpha",
+                config: {
+                  enabled: true,
+                  interval_secs: 3600,
+                  execution_node_id: "node-1",
+                  parent_item_id: null,
+                  account_ref: null,
+                },
+              },
+              effective_route: { source: "subscription_config", ready: true },
+              run_now: { status: "pending", request_id: "req-large-1" },
+              can_withdraw_pending: true,
+              settled_quarantine_count: 0,
+            },
+          ],
+          has_more: false,
+          loading_page: false,
+        },
+      ],
+      loading_groups: false,
+      closed: false,
+    });
+
+    activeMount = mountReact(
+      <SubscriptionsPanel
+        store={store}
+        canManageSubscriptions
+        canControlJobs
+        createCommandId={() => "cmd-large-1"}
+        onIntent={(i) => intents.push(i)}
+      />,
+    );
+
+    // RunNow & Defer & WithdrawPendingRunNow all carry exact "9007199254740993" string without precision loss!
+    fireEvent(activeMount.container.querySelector('[data-testid="sub-run-now-sub-large"]')!, "click");
+    fireEvent(activeMount.container.querySelector('[data-testid="sub-run-defer-sub-large"]')!, "click");
+    fireEvent(
+      activeMount.container.querySelector('[data-testid="sub-withdraw-pending-sub-large"]')!,
+      "click",
+    );
+
+    expect(intents).toContainEqual({
+      kind: "run_now",
+      request_id: "cmd-large-1",
+      subscription_id: "sub-large",
+      expected_revision: LARGE_REV,
+      defer: false,
+    });
+    expect(intents).toContainEqual({
+      kind: "run_now",
+      request_id: "cmd-large-1",
+      subscription_id: "sub-large",
+      expected_revision: LARGE_REV,
+      defer: true,
+    });
+    expect(intents).toContainEqual({
+      kind: "withdraw_pending_run_now",
+      subscription_id: "sub-large",
+      request_id: "req-large-1",
+      expected_revision: LARGE_REV,
+    });
+
+    // Edit drawer save also preserves exact "9007199254740993" expected_revision!
+    fireEvent(activeMount.container.querySelector('[data-testid="sub-edit-sub-large"]')!, "click");
+    fireEvent(activeMount.container.querySelector('[data-testid="sub-drawer-save"]')!, "click");
+    const updateIntent = intents.find((i) => i.kind === "update_subscription");
+    expect(updateIntent).toBeDefined();
+    if (updateIntent && updateIntent.kind === "update_subscription") {
+      expect(updateIntent.expected_revision).toBe(LARGE_REV);
     }
   });
 

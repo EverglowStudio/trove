@@ -1071,3 +1071,111 @@ async fn repro6b_single_root_coordinator_rejects_second_live_root_for_same_app()
          second distinct live TroveUiCoordinatorHandle root while the first root was still active"
     );
 }
+
+/// P1-05: Rust coordinator has exclusive settlement authority for `DrainTabResources`
+/// and `DrainAllSessions`. Host calls to `complete_workspace_work_json` (or two-phase)
+/// attempting to settle `TabDrained` or `AllSessionsDrained` MUST fail closed!
+#[tokio::test]
+async fn p1_05_host_cannot_settle_coordinator_owned_drain_tab_or_drain_all_sessions() {
+    use trove_ffi::UiTaskRef;
+    use trove_ui::{WorkspaceIntent, WorkspaceReply};
+
+    let host = LocalHost::open("ws-p1-05").await;
+    let coord = host
+        .app
+        .open_coordinator(None, None)
+        .await
+        .expect("open coordinator");
+    coord.reconcile_panes_json().await.expect("reconcile");
+
+    // Add a second tab, then close it so `WorkspaceWork::DrainTabResources` is pending.
+    coord
+        .dispatch_workspace_json(
+            serde_json::to_string(&WorkspaceIntent::AddViewTab {
+                tab_id: "tab-p1-05".into(),
+                view_id: "recent_imports".into(),
+                title: "Close Me".into(),
+                layout: None,
+                select: true,
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("AddViewTab");
+    coord.reconcile_panes_json().await.expect("reconcile add");
+    coord
+        .dispatch_workspace_json(
+            serde_json::to_string(&WorkspaceIntent::CloseTab {
+                tab_id: "tab-p1-05".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("CloseTab");
+
+    let pending: Vec<Value> =
+        serde_json::from_str(&coord.workspace_pending_work_json().unwrap()).unwrap();
+    let drain_item = pending
+        .iter()
+        .find(|w| w["work"]["kind"].as_str() == Some("drain_tab_resources"))
+        .expect("expected pending drain_tab_resources work");
+    let drain_task = UiTaskRef {
+        instance_id: drain_item["instance_id"].as_str().unwrap().to_owned(),
+        session_id: drain_item["session_id"].as_str().unwrap().to_owned(),
+        generation: trove_ui::u64_decimal_serde::parse_canonical_u64(
+            drain_item["generation"].as_str().unwrap(),
+        )
+        .unwrap(),
+        task_id: trove_ui::u64_decimal_serde::parse_canonical_u64(
+            drain_item["task_id"].as_str().unwrap(),
+        )
+        .unwrap(),
+    };
+
+    // 1. Host attempting to settle `TabDrained` MUST fail with PermissionDenied!
+    let tab_err = coord
+        .complete_workspace_work_json(
+            drain_task.clone(),
+            serde_json::to_string(&WorkspaceReply::TabDrained {
+                tab_id: "tab-p1-05".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .err()
+        .expect("host MUST NOT settle TabDrained");
+    assert!(matches!(tab_err, trove_ffi::UiFfiError::PermissionDenied { .. }));
+
+    // 2. Host attempting to settle `AllSessionsDrained` MUST fail with PermissionDenied!
+    let all_err = coord
+        .complete_workspace_work_json(
+            drain_task.clone(),
+            serde_json::to_string(&WorkspaceReply::AllSessionsDrained).unwrap(),
+        )
+        .await
+        .err()
+        .expect("host MUST NOT settle AllSessionsDrained");
+    assert!(matches!(all_err, trove_ffi::UiFfiError::PermissionDenied { .. }));
+
+    // 3. Two-phase host endpoint MUST ALSO reject `TabDrained` and `AllSessionsDrained`!
+    let two_phase_err = coord
+        .complete_workspace_work_two_phase_json(
+            drain_task,
+            serde_json::to_string(&WorkspaceReply::TabDrained {
+                tab_id: "tab-p1-05".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .err()
+        .expect("host two-phase MUST NOT settle TabDrained");
+    assert!(matches!(two_phase_err, trove_ffi::UiFfiError::PermissionDenied { .. }));
+
+    // Internal coordinator reconcile cleanly settles the tab drain!
+    coord
+        .reconcile_panes_json()
+        .await
+        .expect("internal coordinator settles tab drain");
+    assert!(coord.close().await.clean);
+    host.close().await;
+}

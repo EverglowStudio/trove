@@ -35,11 +35,12 @@ import type {
   WorkspaceTab,
 } from "@trove/panels";
 import { WEB_CAPABILITY_REASONS } from "../capabilities.ts";
-import type {
-  HostTaskRef,
-  SnapshotDomain,
-  WebViewIntent,
-  WorkerSnapshotMap,
+import {
+  normalizeLosslessU64,
+  type HostTaskRef,
+  type SnapshotDomain,
+  type WebViewIntent,
+  type WorkerSnapshotMap,
 } from "./protocol.ts";
 import {
   AUTHORITATIVE_ACTION_CATEGORIES,
@@ -205,6 +206,40 @@ export function hostTaskRefToWorkerTaskRef(task: HostTaskRef): WorkerTaskRef {
     generation: parseLosslessBigInt(task.generation, "task.generation"),
     taskId: parseLosslessBigInt(task.taskId, "task.taskId"),
   };
+}
+
+export function parseTaskRefsJson(rawJson: string): WorkerTaskRef[] {
+  const raw = JSON.parse(rawJson) as unknown;
+  if (!Array.isArray(raw)) return [];
+  const out: WorkerTaskRef[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const instanceId =
+      typeof rec.instance_id === "string"
+        ? rec.instance_id
+        : typeof rec.instanceId === "string"
+          ? rec.instanceId
+          : "";
+    const sessionId =
+      typeof rec.session_id === "string"
+        ? rec.session_id
+        : typeof rec.sessionId === "string"
+          ? rec.sessionId
+          : "";
+    if (!instanceId) continue;
+    try {
+      out.push({
+        instanceId,
+        sessionId,
+        generation: parseLosslessBigInt(rec.generation ?? "0", "taskRef.generation"),
+        taskId: parseLosslessBigInt(rec.task_id ?? rec.taskId, "taskRef.task_id"),
+      });
+    } catch {
+      // Ignore malformed task refs
+    }
+  }
+  return out;
 }
 
 export function formatTaskKey(task: Pick<HostTaskRef, "instanceId" | "sessionId" | "generation" | "taskId">): string {
@@ -467,10 +502,30 @@ export function normalizeEditorIntentForWire(intent: ViewEditorIntent): ViewEdit
   return intent;
 }
 
+export function normalizeSubscriptionIntentForWire(
+  intent: SubscriptionOpsIntent,
+): SubscriptionOpsIntent {
+  if (
+    intent.kind === "update_subscription" ||
+    intent.kind === "run_now" ||
+    intent.kind === "withdraw_pending_run_now"
+  ) {
+    return {
+      ...intent,
+      expected_revision: normalizeLosslessU64(
+        intent.expected_revision,
+        `${intent.kind}.expected_revision`,
+      ),
+    };
+  }
+  return intent;
+}
+
 export function isWriteEditorIntent(intent: ViewEditorIntent): boolean {
   return (
     intent.kind === "save" ||
     intent.kind === "save_as" ||
+    intent.kind === "retry_pending_save_as" ||
     intent.kind === "resolve_conflict_rebase_retry" ||
     intent.kind === "re_randomize"
   );

@@ -7296,11 +7296,10 @@ async fn p1_management_lifecycle_same_file_workspace_and_activity_close_drain() 
         .expect("AcquireObservation");
     let start_claimed: Vec<serde_json::Value> =
         serde_json::from_str(&pm_clean.claim_ready_json("activity".into()).unwrap()).unwrap();
-    let start_tid = json_u64(&start_claimed[0]["task_id"]).unwrap();
+    let start_task: UiTaskRef = serde_json::from_value(start_claimed[0]["task"].clone()).unwrap();
     pm_clean
         .complete_work_json(
-            "activity".into(),
-            start_tid,
+            start_task.clone(),
             serde_json::to_string(&trove_ui::ActivityReply::WatchAcknowledged {
                 key: watch_key.clone(),
             })
@@ -7308,7 +7307,7 @@ async fn p1_management_lifecycle_same_file_workspace_and_activity_close_drain() 
         )
         .await
         .expect("complete StartWatchJobProgress");
-    assert_eq!(pm_clean.acknowledge_activity_batch(vec![start_tid]), 1);
+    assert_eq!(pm_clean.acknowledge_activity_batch(vec![start_task]).unwrap(), 1);
 
     let _ = pm_clean
         .dispatch_activity_json(serde_json::to_string(&trove_ui::ActivityIntent::Close).unwrap())
@@ -7317,11 +7316,10 @@ async fn p1_management_lifecycle_same_file_workspace_and_activity_close_drain() 
     let stop_claimed: Vec<serde_json::Value> =
         serde_json::from_str(&pm_clean.claim_ready_json("activity".into()).unwrap()).unwrap();
     for item in stop_claimed {
-        if let Some(tid) = json_u64(&item["task_id"]) {
+        if let Ok(task) = serde_json::from_value::<UiTaskRef>(item["task"].clone()) {
             let _ = pm_clean
                 .complete_work_json(
-                    "activity".into(),
-                    tid,
+                    task.clone(),
                     serde_json::to_string(&trove_ui::ActivityReply::WatchAcknowledged {
                         key: watch_key.clone(),
                     })
@@ -7329,7 +7327,7 @@ async fn p1_management_lifecycle_same_file_workspace_and_activity_close_drain() 
                 )
                 .await
                 .expect("complete StopWatchJobProgress");
-            let _ = pm_clean.acknowledge_activity_batch(vec![tid]);
+            let _ = pm_clean.acknowledge_activity_batch(vec![task]);
         }
     }
     let clean_report = pm_clean.close().await;
@@ -7356,14 +7354,14 @@ async fn p1_management_lifecycle_same_file_workspace_and_activity_close_drain() 
         .expect("AcquireObservation stuck");
     let stuck_claimed: Vec<serde_json::Value> =
         serde_json::from_str(&pm_stuck.claim_ready_json("activity".into()).unwrap()).unwrap();
-    let stuck_tid = json_u64(&stuck_claimed[0]["task_id"]).unwrap();
+    let stuck_task: UiTaskRef = serde_json::from_value(stuck_claimed[0]["task"].clone()).unwrap();
     let stuck_report = pm_stuck.close().await;
     assert!(
         !stuck_report.clean,
         "unacknowledged claimed activity task MUST NOT report clean: {stuck_report:?}"
     );
     drop(pm_stuck);
-    let _ = stuck_app.acknowledge_retained_management_cancellation("activity".into(), stuck_tid);
+    let _ = stuck_app.acknowledge_retained_management_cancellation(stuck_task);
     let stuck_app_close = stuck_app.close().await;
     assert!(
         !stuck_app_close.clean,
@@ -11337,7 +11335,7 @@ async fn adjacent_image_sequence(case: AdjacentCase) {
         image.probe().await.unwrap();
         assert!(matches!(
             coord
-                .media_stage_take_adjacent_image(pane_id.clone(), None, image.clone())
+                .media_stage_take_adjacent_image(pane_id.clone(), None, None, image.clone())
                 .await,
             Err(MediaError::InvalidInput)
         ));
@@ -11347,7 +11345,7 @@ async fn adjacent_image_sequence(case: AdjacentCase) {
             assert!(host.revoke_file_grant(grant.as_ref().unwrap()));
             assert_eq!(
                 coord
-                    .media_stage_take_adjacent_image(pane_id.clone(), None, image.clone())
+                    .media_stage_take_adjacent_image(pane_id.clone(), None, None, image.clone())
                     .await
                     .unwrap_err(),
                 MediaError::Io,
@@ -11361,7 +11359,7 @@ async fn adjacent_image_sequence(case: AdjacentCase) {
             receipt,
             bytes: data,
         } = coord
-            .media_stage_take_adjacent_image(pane_id.clone(), None, image.clone())
+            .media_stage_take_adjacent_image(pane_id.clone(), None, None, image.clone())
             .await
             .unwrap();
         assert_eq!(receipt.media_generation, generation);
@@ -11370,7 +11368,7 @@ async fn adjacent_image_sequence(case: AdjacentCase) {
             assert_eq!(&data, bytes);
             assert!(matches!(
                 coord
-                    .media_stage_take_adjacent_image(pane_id.clone(), None, image.clone())
+                    .media_stage_take_adjacent_image(pane_id.clone(), None, None, image.clone())
                     .await,
                 Err(MediaError::InvalidInput)
             ));
@@ -11406,7 +11404,7 @@ async fn adjacent_image_sequence(case: AdjacentCase) {
             .unwrap();
         assert!(matches!(
             coord
-                .media_stage_take_adjacent_image(pane_id.clone(), None, image.clone())
+                .media_stage_take_adjacent_image(pane_id.clone(), None, None, image.clone())
                 .await,
             Err(MediaError::Stale)
         ));
@@ -11522,7 +11520,7 @@ async fn adjacent_concurrent_close_drains_worker_for_all_callers() {
     image.probe().await.unwrap();
     let lease = image.reserve_input().unwrap().unwrap();
     let _ = coord
-        .media_stage_take_adjacent_image(pane_id.clone(), None, image.clone())
+        .media_stage_take_adjacent_image(pane_id.clone(), None, None, image.clone())
         .await
         .unwrap();
     lease.finish().unwrap();

@@ -124,7 +124,7 @@ function makeSampleJob(state: "running" | "paused" | "pending" = "running") {
     name: "Media Sync",
     provider_id: "provider-a",
     origin: "manual" as const,
-    durable_revision: 3,
+    durable_revision: "3",
     progress: {
       watermark: { attempt: 1, generation: 2, sequence: 5, stage_instance: 1, observation_id: "obs-1" },
       observation_status: "live" as const,

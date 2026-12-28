@@ -81,6 +81,7 @@ export interface DesktopMediaStreamDescriptor {
   readonly contentType: string;
   readonly sizeBytes?: number;
   readonly etag?: string;
+  readonly mediaGeneration?: U64String;
 }
 
 export interface DesktopRowPatchRun {
@@ -210,6 +211,7 @@ export interface DesktopConnectResult {
   readonly workspaceId: string;
   readonly nodeId: string;
   readonly primaryCacheDir: string;
+  readonly canonicalScope?: string;
   readonly clientStateDbPath?: string;
   readonly readOnlyCeiling: boolean;
   readonly portableManagementAttached: boolean;

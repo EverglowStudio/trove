@@ -468,13 +468,24 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
     assert_eq!(opened_val["active_media_generation"].as_str(), Some("1"));
     assert!(
         coord
-            .active_media_for_instance(pane_1.clone(), pane_1_instance_id.clone())
-            .expect("active media for exact instance")
+            .active_media_for_instance(pane_1.clone(), pane_1_instance_id.clone(), 1)
+            .expect("active media for exact instance and generation")
             .is_some()
+    );
+    // P1-07: mismatched media_generation MUST return Ok(None), never a wrong-generation reader!
+    assert!(
+        coord
+            .active_media_for_instance(pane_1.clone(), pane_1_instance_id.clone(), 999)
+            .expect("mismatched generation returns Ok(None)")
+            .is_none()
     );
     assert!(
         matches!(
-            coord.active_media_for_instance(pane_1.clone(), "00000000-0000-7000-8000-000000000000".into()),
+            coord.active_media_for_instance(
+                pane_1.clone(),
+                "00000000-0000-7000-8000-000000000000".into(),
+                1
+            ),
             Err(UiFfiError::FailedPrecondition { .. })
         ),
         "wrong instance_id must be rejected"
@@ -714,9 +725,17 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
     assert_eq!(img1_gen, 2);
 
     let active_img1 = coord
-        .active_media_for_instance(pane_1.clone(), pane_1_instance_id.clone())
+        .active_media_for_instance(pane_1.clone(), pane_1_instance_id.clone(), img1_gen)
         .unwrap()
         .expect("active media for img1");
+    // P1-07: old generation (1) MUST NOT return img1's reader (gen 2)!
+    assert!(
+        coord
+            .active_media_for_instance(pane_1.clone(), pane_1_instance_id.clone(), 1)
+            .unwrap()
+            .is_none(),
+        "P1-07: stale generation 1 lookup must return None once generation 2 is active"
+    );
     let image1_sess = TroveImageSession::open(active_img1.media()).expect("open image1 session");
     image1_sess.probe().await.expect("probe image1");
     let lease1 = image1_sess.reserve_input().unwrap().expect("reserve lease1");
@@ -727,6 +746,20 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
             .media_stage_take_adjacent_image(
                 pane_1.clone(),
                 Some("00000000-0000-7000-8000-ffffffffffff".into()),
+                Some(img1_gen),
+                image1_sess.clone(),
+            )
+            .await
+            .unwrap_err(),
+        MediaError::Stale
+    );
+    // P1-07: mismatched media_generation MUST be rejected fail-closed with `MediaError::Stale`!
+    assert_eq!(
+        coord
+            .media_stage_take_adjacent_image(
+                pane_1.clone(),
+                Some(pane_1_instance_id.clone()),
+                Some(img1_gen - 1),
                 image1_sess.clone(),
             )
             .await
@@ -734,11 +767,12 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
         MediaError::Stale
     );
 
-    // Exact instance_id arms background prefetch of `img2`!
+    // Exact (instance_id, media_generation) arms background prefetch of `img2`!
     let first_adj = coord
         .media_stage_take_adjacent_image(
             pane_1.clone(),
             Some(pane_1_instance_id.clone()),
+            Some(img1_gen),
             image1_sess.clone(),
         )
         .await
@@ -761,7 +795,8 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
     .await
     .expect("img2 adjacent prefetch ready");
 
-    // Navigate to `img2` and consume the prefetched bytes strictly bound to `(pane_1, pane_1_instance_id)`.
+    // Navigate to `img2` and verify P1-07 BEFORE retiring gen 2: while gen 3 is pending
+    // retirement of gen 2, NEITHER gen 3 NOR gen 2 lookup may return the old gen 2 reader!
     let _ = coord
         .dispatch_media_stage_json(
             pane_1.clone(),
@@ -769,6 +804,20 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
         )
         .await
         .expect("NavigateNextItem to img2");
+    assert!(
+        coord
+            .active_media_for_instance(pane_1.clone(), pane_1_instance_id.clone(), img1_gen + 1)
+            .unwrap()
+            .is_none(),
+        "P1-07: lookup for new generation while old generation is retiring must return None"
+    );
+    assert!(
+        coord
+            .active_media_for_instance(pane_1.clone(), pane_1_instance_id.clone(), img1_gen)
+            .unwrap()
+            .is_none(),
+        "P1-07: lookup for previous retiring generation must return None"
+    );
     settle_retire_native_media(&coord, &pane_1).await;
 
     let img2_gen = tokio::time::timeout(DEADLINE, async {
@@ -788,7 +837,7 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
     assert_eq!(img2_gen, 3);
 
     let active_img2 = coord
-        .active_media_for_instance(pane_1.clone(), pane_1_instance_id.clone())
+        .active_media_for_instance(pane_1.clone(), pane_1_instance_id.clone(), img2_gen)
         .unwrap()
         .expect("active media for img2");
     let image2_sess = TroveImageSession::open(active_img2.media()).expect("open image2 session");
@@ -798,6 +847,7 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
         .media_stage_take_adjacent_image(
             pane_1.clone(),
             Some(pane_1_instance_id.clone()),
+            Some(img2_gen),
             image2_sess.clone(),
         )
         .await

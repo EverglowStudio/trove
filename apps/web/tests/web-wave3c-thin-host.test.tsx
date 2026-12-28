@@ -598,7 +598,15 @@ describe("Web single-root TroveUiCoordinatorHandle + Rust OPFS SQLite persistenc
     expect(mediaReceipts).toHaveLength(1);
     expect(mediaReceipts[0]!.task.taskId).toBe(42n);
     expect(mediaReceipts[0]!.task.instanceId.length).toBeGreaterThan(0);
-    expect(workspaceReceipts.some((r) => (r.reply as { kind: string }).kind === "all_sessions_drained")).toBe(true);
+    // P1-05: Host MUST NEVER emit or fabricate `all_sessions_drained` or `tab_drained` replies;
+    // Rust settles `DrainAllSessions` / `DrainTabResources` exclusively.
+    expect(
+      workspaceReceipts.some(
+        (r) =>
+          (r.reply as { kind: string }).kind === "all_sessions_drained" ||
+          (r.reply as { kind: string }).kind === "tab_drained",
+      ),
+    ).toBe(false);
     expect(releasedCount).toBe(acquiredCount);
   });
 });

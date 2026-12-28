@@ -609,9 +609,13 @@ pub enum ViewEditorIntent {
     /// Reopen a cancelled editor session while preserving any pending/uncertain Save-As
     /// `command_id` awaiting reconciliation (F03).
     Reopen,
-    /// Re-verify/reconcile an uncertain pending Save-As command using its exact preserved
-    /// original `command_id` so reconnect/reopen creates strictly ONE view (F03).
+    /// Read-only receipt reconciliation for an uncertain pending Save-As command using its exact
+    /// preserved `command_id`. NEVER auto-creates a view; if not applied or uncertain, retains the
+    /// unresolved entry until an explicit user-triggered [`Self::RetryPendingSaveAs`].
     ReconcilePendingSaveAs,
+    /// Explicit user-triggered, Rust-authorized retry of an unresolved pending Save-As command
+    /// using its preserved `command_id` (issues `ViewEditorWork::SaveAsView`).
+    RetryPendingSaveAs,
     /// Discard isolated draft and cancel any in-flight preview cleanly.
     /// Any in-flight or uncertain Save-As `command_id` is preserved for reconciliation (F03).
     Cancel,
@@ -675,6 +679,31 @@ pub enum ViewEditorWork {
         new_name: String,
         spec: Box<ViewSpec>,
     },
+    /// Read-only receipt check for a pending Save-As command; NEVER calls `ViewStore::create`.
+    ReconcileSaveAsReceipt {
+        command_id: String,
+        source_item_id: Option<String>,
+        new_name: String,
+        spec: Box<ViewSpec>,
+    },
+}
+
+/// Authoritative result of a read-only Save-As receipt check (`ViewEditorWork::ReconcileSaveAsReceipt`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SaveAsReconcileOutcome {
+    ConfirmedApplied {
+        record: Box<ViewRecord>,
+        #[serde(with = "crate::item_version_serde")]
+        new_version: ItemVersion,
+    },
+    ConfirmedNotApplied,
+    Unknown {
+        reason: String,
+    },
+    Conflict {
+        error: UiError,
+    },
 }
 
 /// Asynchronous replies returned to `ViewEditorSession`.
@@ -704,6 +733,10 @@ pub enum ViewEditorReply {
         record: Box<ViewRecord>,
         #[serde(with = "crate::item_version_serde")]
         new_version: ItemVersion,
+    },
+    SaveAsReceiptReconciled {
+        command_id: String,
+        outcome: SaveAsReconcileOutcome,
     },
 }
 
@@ -1201,10 +1234,34 @@ impl ViewEditorSession {
     }
 
     fn reconcile_pending_save_as(&mut self, cx: &mut Context<ViewEditorWork, ViewEditorFact>) {
+        let Some(pending) = self.pending_save_as_command.clone() else {
+            return;
+        };
+        let mut errors = Vec::new();
+        if let Err(err) = validate_view_spec(&pending.spec) {
+            errors.push(err.to_string());
+        }
+        if !errors.is_empty() {
+            cx.fact(ViewEditorFact::ValidationBlocked { errors });
+            return;
+        }
+        self.saved_as_receipt = None;
+        cx.run_latest(
+            &mut self.save_slot,
+            ViewEditorWork::ReconcileSaveAsReceipt {
+                command_id: pending.command_id,
+                source_item_id: pending.source_item_id,
+                new_name: pending.new_name,
+                spec: Box::new(pending.spec),
+            },
+        );
+    }
+
+    fn retry_pending_save_as(&mut self, cx: &mut Context<ViewEditorWork, ViewEditorFact>) {
         if !self.writes_allowed() {
             cx.fact(ViewEditorFact::ValidationBlocked {
                 errors: vec![
-                    "permission denied: read-only editor cannot reconcile SaveAs view".into(),
+                    "permission denied: read-only editor cannot retry SaveAs view".into(),
                 ],
             });
             return;
@@ -1331,6 +1388,7 @@ pub enum ViewEditorExpected {
     Preview,
     Save(Option<String>),
     SaveAs(String),
+    ReconcileSaveAs(String),
 }
 impl Feature for ViewEditorSession {
     type ExpectedReply = ViewEditorExpected;
@@ -1342,6 +1400,7 @@ impl Feature for ViewEditorSession {
             W::RunIsolatedPreview { .. } => E::Preview,
             W::SaveView { item_id, .. } => E::Save(item_id.clone()),
             W::SaveAsView { command_id, .. } => E::SaveAs(command_id.clone()),
+            W::ReconcileSaveAsReceipt { command_id, .. } => E::ReconcileSaveAs(command_id.clone()),
         }
     }
     fn accepts(
@@ -1368,6 +1427,14 @@ impl Feature for ViewEditorSession {
             (E::Save(_), R::SaveFailed { .. }) => self.save_slot == Some(id),
             (E::SaveAs(command), R::SavedAs { .. } | R::SaveFailed { .. }) => {
                 self.save_slot == Some(id)
+                    && self
+                        .pending_save_as_command
+                        .as_ref()
+                        .is_some_and(|pending| pending.command_id == *command)
+            }
+            (E::ReconcileSaveAs(command), R::SaveAsReceiptReconciled { command_id, .. }) => {
+                self.save_slot == Some(id)
+                    && command_id == command
                     && self
                         .pending_save_as_command
                         .as_ref()
@@ -1430,7 +1497,12 @@ impl Feature for ViewEditorSession {
                 ..
             } => vec![ViewEditorMetric::Saved],
             Input::Receive {
-                reply: ViewEditorReply::SavedAs { .. },
+                reply:
+                    ViewEditorReply::SavedAs { .. }
+                    | ViewEditorReply::SaveAsReceiptReconciled {
+                        outcome: SaveAsReconcileOutcome::ConfirmedApplied { .. },
+                        ..
+                    },
                 ..
             } => vec![ViewEditorMetric::SavedAs],
             Input::Receive {
@@ -1464,6 +1536,9 @@ impl Feature for ViewEditorSession {
                 }
                 Input::Send(ViewEditorIntent::ReconcilePendingSaveAs) => {
                     self.reconcile_pending_save_as(cx);
+                }
+                Input::Send(ViewEditorIntent::RetryPendingSaveAs) => {
+                    self.retry_pending_save_as(cx);
                 }
                 _ => {}
             }
@@ -1849,6 +1924,9 @@ impl Feature for ViewEditorSession {
                 ViewEditorIntent::ReconcilePendingSaveAs => {
                     self.reconcile_pending_save_as(cx);
                 }
+                ViewEditorIntent::RetryPendingSaveAs => {
+                    self.retry_pending_save_as(cx);
+                }
                 ViewEditorIntent::SetPermissions { permissions } => {
                     self.permissions = permissions.clone();
                     self.recompute_validation();
@@ -2055,6 +2133,65 @@ impl Feature for ViewEditorSession {
                         record: record.clone(),
                         open_unpinned_tab: true,
                     });
+                }
+                ViewEditorReply::SaveAsReceiptReconciled {
+                    command_id,
+                    outcome,
+                } => {
+                    if self.save_slot != Some(*id) {
+                        return;
+                    }
+                    self.save_slot = None;
+                    if !self
+                        .pending_save_as_command
+                        .as_ref()
+                        .is_some_and(|p| p.command_id == *command_id)
+                    {
+                        return;
+                    }
+                    match outcome {
+                        SaveAsReconcileOutcome::ConfirmedApplied { record, .. } => {
+                            let Some(command) = self.pending_save_as_command.take() else {
+                                return;
+                            };
+                            self.phase = ViewEditorPhase::Saved;
+                            self.saved_as_receipt = Some(SaveAsReceipt {
+                                command_id: command.command_id.clone(),
+                                record: record.clone(),
+                            });
+                            cx.fact(ViewEditorFact::SavedAsNewView {
+                                command_id: command.command_id,
+                                item_id: record.item_id.clone(),
+                                record: record.clone(),
+                                open_unpinned_tab: true,
+                            });
+                        }
+                        SaveAsReconcileOutcome::ConfirmedNotApplied => {
+                            if let Some(pending) = &mut self.pending_save_as_command {
+                                pending.awaiting_reconcile = true;
+                                pending.reason =
+                                    Some("confirmed_not_applied_awaiting_retry".into());
+                            }
+                            if matches!(self.phase, ViewEditorPhase::Saving) {
+                                self.phase = ViewEditorPhase::Editing;
+                            }
+                        }
+                        SaveAsReconcileOutcome::Unknown { reason } => {
+                            if let Some(pending) = &mut self.pending_save_as_command {
+                                pending.awaiting_reconcile = true;
+                                pending.reason = Some(reason.clone());
+                            }
+                            if matches!(self.phase, ViewEditorPhase::Saving) {
+                                self.phase = ViewEditorPhase::Editing;
+                            }
+                        }
+                        SaveAsReconcileOutcome::Conflict { error } => {
+                            self.pending_save_as_command = None;
+                            self.phase = ViewEditorPhase::Error {
+                                error: error.clone(),
+                            };
+                        }
+                    }
                 }
             },
         }

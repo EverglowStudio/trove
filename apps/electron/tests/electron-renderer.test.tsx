@@ -2756,4 +2756,257 @@ describe("Review regression suite: P1-1..P1-8 renderer lifecycle, audio ref stab
 
     client.dispose();
   });
+
+  it("P1-07: ElectronMediaPaneRenderer suppresses stale mediaStream descriptors when mediaGeneration mismatches snapshot", async () => {
+    const dom = installMockDom();
+    const { mediaElements } = patchMediaElementsInDom(dom.document);
+    extraDomRestore = dom.restore;
+
+    const mock = createMockDesktopBridge();
+    const client = createElectronTroveHostClient(mock.bridge);
+    await client.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-gen-guard" });
+
+    const wsSnap = makeSplitWorkspaceSnap();
+    mock.emitBatch([
+      makeCursor({
+        domain: "workspace",
+        handleId: "default",
+        sessionInstanceId: 1,
+        generation: "0",
+        revision: "1",
+        payloadJson: JSON.stringify(wsSnap),
+        emittedAtMs: 1,
+      }),
+      makeCursor({
+        domain: "view",
+        handleId: "vs-1",
+        sessionInstanceId: 1,
+        generation: "1",
+        revision: "1",
+        payloadJson: JSON.stringify(makeViewSnap()),
+        emittedAtMs: 1,
+      }),
+      // MediaStage is at generation "2" but descriptor still reports stale generation "1"!
+      makeCursor({
+        domain: "mediaStage",
+        handleId: "pane-media-1",
+        sessionInstanceId: 1,
+        generation: "2",
+        revision: "1",
+        payloadJson: JSON.stringify(
+          makeMediaStageSnap({
+            pane_id: "pane-media-1",
+            media_generation: "2",
+            active_media_generation: "2",
+          }),
+        ),
+        emittedAtMs: 1,
+        mediaStream: {
+          url: "trove-media://media/tok/stale-gen-1",
+          handleId: "h-gen-1",
+          contentType: "video/mp4",
+          sizeBytes: 4096,
+          mediaGeneration: "1",
+        },
+      }),
+    ]);
+
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const { createRoot } = require("react-dom/client") as typeof import("react-dom/client");
+    const root = createRoot(container as unknown as Element);
+
+    await act(async () => {
+      root.render(<App client={client} autoHydrate={false} />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Stale generation-1 stream URL MUST NOT be bound to generation-2 media element!
+    expect(
+      mediaElements.some((el) => el.getAttribute("src") === "trove-media://media/tok/stale-gen-1"),
+    ).toBe(false);
+
+    // Matching generation-2 stream URL arrives -> NOW renders <video src="...">!
+    await act(async () => {
+      mock.emitBatch([
+        makeCursor({
+          domain: "mediaStage",
+          handleId: "pane-media-1",
+          sessionInstanceId: 1,
+          generation: "2",
+          revision: "2",
+          payloadJson: JSON.stringify(
+            makeMediaStageSnap({
+              pane_id: "pane-media-1",
+              media_generation: "2",
+              active_media_generation: "2",
+            }),
+          ),
+          emittedAtMs: 2,
+          mediaStream: {
+            url: "trove-media://media/tok/live-gen-2",
+            handleId: "h-gen-2",
+            contentType: "video/mp4",
+            sizeBytes: 4096,
+            mediaGeneration: "2",
+          },
+        }),
+      ]);
+      await Promise.resolve();
+    });
+
+    expect(
+      mediaElements.some((el) => el.getAttribute("src") === "trove-media://media/tok/live-gen-2"),
+    ).toBe(true);
+
+    act(() => {
+      root.unmount();
+    });
+    client.dispose();
+  });
+
+  it("P1-12: preserves lossless > 2^53 U64String subscription revisions and activity durable_revision across host-client", async () => {
+    const mock = createMockDesktopBridge();
+    const client = createElectronTroveHostClient(mock.bridge);
+    await client.connect({ mode: "openExisting", root: "/tmp/lib", workspaceId: "ws-subs-u64" });
+
+    const REV_BIG = "9007199254740993";
+    const REV_MAX = "18446744073709551615";
+
+    const subsSnap: SubscriptionOpsSnapshot = {
+      node_id: "node-1",
+      workspace_id: "ws-subs-u64",
+      groups: [
+        {
+          provider_id: "provider.alpha",
+          label: "Alpha",
+          plugin_available: true,
+          authorized: true,
+          total_subscription_count: 1,
+          supports_paid_sync: false,
+          route_ready: true,
+          accounts: [],
+          entries: [
+            {
+              subscription_id: "sub-u64",
+              revision: REV_BIG,
+              draft_base_revision: REV_BIG,
+              server_revision: REV_MAX,
+              draft: {
+                kind: "public_identity",
+                title: "Big Rev Sub",
+                external_id: { namespace: "ns", value: "v1" },
+                source_provider: "provider.alpha",
+                config: {},
+              },
+              effective_route: { source: "subscription_config", ready: true },
+              settled_quarantine_count: 0,
+            },
+          ],
+          has_more: false,
+          loading_page: false,
+        },
+      ],
+      loading_groups: false,
+      closed: false,
+    };
+
+    const actSnap: ActivitySnapshot = {
+      node_id: "node-1",
+      workspace_id: "ws-subs-u64",
+      jobs: [
+        {
+          run_command_id: "run-u64",
+          namespace: "sync",
+          workspace_id: "ws-subs-u64",
+          node_id: "node-1",
+          name: "Big Durable Rev Job",
+          provider_id: "provider.alpha",
+          durable_revision: REV_MAX,
+          progress: {
+            watermark: { attempt: 1, generation: 1, sequence: 1, stage_instance: 1, observation_id: "obs-1" },
+            state: "running",
+            phase: "fetch",
+            completed: 1,
+            total_kind: "unknown",
+            bytes_retried: 0,
+            eta_basis: "none",
+            waiting_reason: "none",
+            observation_stale: false,
+            targets_known: 1,
+            targets_done: 0,
+            targets_final: false,
+            last_sample_at_ms: 1000,
+            stage_meters: [],
+          },
+          expanded: false,
+          targets: {},
+          has_more_targets: false,
+          supports_pause: false,
+          supports_resume: false,
+          supports_cancel: false,
+          supports_retry: false,
+        },
+      ],
+      has_more: false,
+      badge: { active_count: 1, has_error: false },
+      active_observation_counts: {},
+      loading: false,
+      closed: false,
+    };
+
+    mock.emitBatch([
+      makeCursor({
+        domain: "subscriptions",
+        handleId: "default",
+        sessionInstanceId: 1,
+        generation: "0",
+        revision: REV_BIG,
+        payloadJson: JSON.stringify(subsSnap),
+        emittedAtMs: 1,
+      }),
+      makeCursor({
+        domain: "activity",
+        handleId: "default",
+        sessionInstanceId: 1,
+        generation: "0",
+        revision: REV_BIG,
+        payloadJson: JSON.stringify(actSnap),
+        emittedAtMs: 1,
+      }),
+    ]);
+
+    const row = client.subscriptionsStore.getSnapshot().groups[0]!.entries[0]!;
+    expect(row.revision).toBe(REV_BIG);
+    expect(row.draft_base_revision).toBe(REV_BIG);
+    expect(row.server_revision).toBe(REV_MAX);
+    expect(client.activityStore.getSnapshot().jobs[0]!.durable_revision).toBe(REV_MAX);
+
+    await client.dispatchSubscriptions({
+      kind: "run_now",
+      request_id: "req-u64",
+      subscription_id: "sub-u64",
+      expected_revision: REV_MAX,
+      defer: false,
+    });
+    const sent = mock.calls.filter((c) => c.method === "dispatch").at(-1)?.arg as {
+      domain: string;
+      intent: { kind: string; expected_revision: string };
+    };
+    expect(sent.domain).toBe("subscriptions");
+    expect(sent.intent.expected_revision).toBe(REV_MAX);
+
+    await expect(
+      client.dispatchSubscriptions({
+        kind: "run_now",
+        request_id: "req-bad",
+        subscription_id: "sub-u64",
+        expected_revision: "01",
+        defer: false,
+      }),
+    ).rejects.toThrow(/canonical decimal u64/);
+
+    client.dispose();
+  });
 });

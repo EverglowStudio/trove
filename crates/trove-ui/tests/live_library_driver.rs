@@ -6361,26 +6361,30 @@ async fn live_view_editor_save_as_timeout_close_reopen_reconciles_strictly_one_v
     );
 
     // Step 3: User closes/cancels editor, then reopens and reconciles upon reconnect!
+    // Reconciliation MUST emit read-only `ReconcileSaveAsReceipt` (NEVER auto-issuing `SaveAsView`).
     let _ = editor.send(ViewEditorIntent::Cancel);
     let _ = editor.send(ViewEditorIntent::Reopen);
     let reconcile = editor.send(ViewEditorIntent::ReconcilePendingSaveAs);
-    let (rec_tid, retry_work) = reconcile
+    let (rec_tid, receipt_work) = reconcile
         .step
         .effects
         .iter()
         .find_map(|e| match e {
             Effect::Run {
                 id,
-                work: w @ ViewEditorWork::SaveAsView { command_id, .. },
+                work: w @ ViewEditorWork::ReconcileSaveAsReceipt { command_id, .. },
             } if command_id == &orig_cmd_id => Some((*id, w.clone())),
             _ => None,
         })
-        .expect("ReconcilePendingSaveAs MUST replay the exact original command_id");
+        .expect("ReconcilePendingSaveAs MUST issue receipt-only ReconcileSaveAsReceipt with exact original command_id");
 
-    let reconciled_reply = execute_view_editor_work(&library, retry_work).await;
+    let reconciled_reply = execute_view_editor_work(&library, receipt_work).await;
     let reconciled_id = match &reconciled_reply {
-        ViewEditorReply::SavedAs { record, .. } => record.item_id.clone(),
-        other => panic!("expected idempotent SavedAs replay, got {other:?}"),
+        ViewEditorReply::SaveAsReceiptReconciled {
+            outcome: trove_ui::SaveAsReconcileOutcome::ConfirmedApplied { record, .. },
+            ..
+        } => record.item_id.clone(),
+        other => panic!("expected confirmed SaveAsReceiptReconciled, got {other:?}"),
     };
     assert_eq!(
         reconciled_id, first_created_id,

@@ -384,7 +384,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
         case .image:
             videoSurfaceView.isHidden = true
-            let adjacentSource = libraryMedia == nil ? nil : host.adjacentImageSource(for: paneId)
+            let adjacentSource = libraryMedia == nil ? nil : host.adjacentImageSource(for: paneId, expectedMediaGeneration: gen)
             let presentation = try ImagePresentation(media: opened, adjacentSource: adjacentSource) { [weak self] error in
                 self?.reportRuntimeError(error)
             }
@@ -1218,7 +1218,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
            activeGen != mountedMediaGeneration,
            case .idle = snapshot.closePhase,
            !host.isAuthorizationRevoked,
-           let liveMedia = host.activeMediaHandle(for: paneId)
+           let liveMedia = host.activeMediaHandle(for: paneId, expectedMediaGeneration: activeGen)
         {
             mountedMediaGeneration = activeGen
             expectedAttachGeneration = activeGen

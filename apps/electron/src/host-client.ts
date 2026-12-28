@@ -298,6 +298,7 @@ function createInitialMediaStageSnapshot(paneId: string): MediaStageSnapshot {
   return {
     pane_id: paneId,
     media_generation: "0",
+    active_media_generation: null,
     current_target: null,
     group_index: null,
     member_index: null,
@@ -541,7 +542,8 @@ function mediaStreamDescriptorEqual(
     a.handleId === b.handleId &&
     a.contentType === b.contentType &&
     a.sizeBytes === b.sizeBytes &&
-    a.etag === b.etag
+    a.etag === b.etag &&
+    a.mediaGeneration === b.mediaGeneration
   );
 }
 
@@ -599,7 +601,7 @@ function makeCursorKey(domain: DesktopUiDomain, handleId: string): string {
 
 function serializeMediaSig(mediaStream: DesktopMediaStreamDescriptor | null | undefined): string {
   if (!mediaStream) return "";
-  return `${mediaStream.handleId}|${mediaStream.url}|${mediaStream.contentType}|${String(mediaStream.sizeBytes ?? "")}|${mediaStream.etag ?? ""}`;
+  return `${mediaStream.handleId}|${mediaStream.url}|${mediaStream.contentType}|${String(mediaStream.sizeBytes ?? "")}|${mediaStream.etag ?? ""}|${mediaStream.mediaGeneration ?? ""}`;
 }
 
 function serializeThumbSig(thumbs: Readonly<Record<string, string>> | undefined): string {
@@ -1740,6 +1742,14 @@ export function createElectronTroveHostClient(
   }
 
   async function dispatchSubscriptions(intent: SubscriptionOpsIntent): Promise<void> {
+    if (
+      intent.kind === "update_subscription" ||
+      intent.kind === "run_now" ||
+      intent.kind === "withdraw_pending_run_now"
+    ) {
+      // Enforce lossless canonical U64String expected_revision (P1-12).
+      parseU64String(intent.expected_revision);
+    }
     await dispatchDomain("subscriptions", intent);
   }
 

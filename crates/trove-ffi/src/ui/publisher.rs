@@ -597,6 +597,10 @@ impl<S: RuntimeFeature> PublicationState<S> {
         }
         let current = self.views_tx.borrow().clone().ok_or(UiFfiError::Closed)?;
         let current_full = current.full_envelope();
+        // NEVER overwrite newer cached pending state with an older captured PendingSnapshot!
+        if fresh_pending.revision < self.engine_pending_revision {
+            return Ok(current_full);
+        }
         let pending_advanced = fresh_pending.revision > self.engine_pending_revision;
         if pending_advanced {
             self.engine_pending_revision = fresh_pending.revision;
@@ -604,8 +608,8 @@ impl<S: RuntimeFeature> PublicationState<S> {
                 .engine_pending_revision
                 .saturating_add(self.ack_pending_bumps);
             self.latest_pending = CachedPending::Redacted(fresh_pending.entries);
-        } else if let CachedPending::Redacted(ref mut existing) = self.latest_pending {
-            *existing = fresh_pending.entries;
+        } else if matches!(self.latest_pending, CachedPending::None) {
+            self.latest_pending = CachedPending::Redacted(fresh_pending.entries);
         }
         let Some(view) = self.latest_view.as_ref() else {
             return Ok(current_full);
@@ -2333,4 +2337,141 @@ pub(super) fn event_stream_with_revocation(
             Some((Ok(item), (inner, revoked)))
         },
     ))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use rust_state::{Context, Feature, HostWorkStatus, Input};
+    use serde::Deserialize;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct P11View {
+        step: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct P11Work {
+        tag: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct P11Feature {
+        step: u64,
+    }
+
+    impl Feature for P11Feature {
+        const SCHEMA: &'static str = "p11-test/v1";
+        type Intent = String;
+        type Work = P11Work;
+        type Reply = ();
+        type ExpectedReply = ();
+        type Fact = ();
+        type View = P11View;
+        type Metric = trove_ui::ViewMetric;
+
+        fn expected(_: &Self::Work) -> Self::ExpectedReply {}
+        fn accepts(&self, _: TaskId, _: &Self::ExpectedReply, _: &Self::Reply) -> bool {
+            true
+        }
+        fn view(&self) -> Self::View {
+            P11View { step: self.step }
+        }
+        fn reduce(
+            &mut self,
+            input: &Input<Self::Intent, Self::Reply>,
+            cx: &mut Context<Self::Work, Self::Fact>,
+        ) {
+            if let Input::Send(tag) = input {
+                self.step += 1;
+                cx.run(P11Work { tag: tag.clone() });
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_11_stale_captured_pending_revision_n_never_overwrites_cached_n_plus_1() {
+        let authority = ClaimAuthority::new();
+        let session = PublishedSession::start_redacted_host(
+            Store::new(P11Feature { step: 0 }),
+            Some("p11".into()),
+            |v| v.step,
+            |w| WorkClassification {
+                sensitive: true,
+                kind: Some(w.tag.clone()),
+                privileged: false,
+                irreversible_once_claimed: false,
+                requires_two_phase_ack: false,
+            },
+            authority,
+            |view, pending| {
+                let ids: Vec<String> = pending
+                    .iter()
+                    .map(|m| format!("{}:{:?}:{}", m.task.id, m.status, m.kind.as_deref().unwrap_or("")))
+                    .collect();
+                serde_json::to_string(&serde_json::json!({
+                    "step": view.step,
+                    "pending": ids,
+                }))
+            },
+        )
+        .expect("start redacted session");
+
+        // Commit 1 -> pending_revision = N (1 entry: task 1)
+        let _ = session
+            .dispatch_decision("first".into())
+            .await
+            .expect("dispatch 1");
+        let captured_n = session.pending_meta_raw();
+        assert_eq!(captured_n.revision, 1);
+        assert_eq!(captured_n.entries.len(), 1);
+
+        // Commit 2 -> pending_revision = N+1 (2 entries: task 1 + task 2)
+        let _ = session
+            .dispatch_decision("second".into())
+            .await
+            .expect("dispatch 2");
+        let live_n_plus_1 = session.pending_meta_raw();
+        assert_eq!(live_n_plus_1.revision, 2);
+        assert_eq!(live_n_plus_1.entries.len(), 2);
+
+        let before = session.snapshot().expect("snapshot at N+1");
+        assert_eq!(before.pending_revision, 2);
+        let before_val: serde_json::Value = serde_json::from_str(&before.json).unwrap();
+        assert_eq!(before_val["pending"].as_array().unwrap().len(), 2);
+
+        // Simulate out-of-order arrival of captured `PendingSnapshot` at revision N (1)
+        // AFTER commit N+1 (2) has already updated `pub_state`!
+        let returned = session
+            .pub_state
+            .lock()
+            .unwrap()
+            .republish_if_changed_redacted(captured_n)
+            .expect("stale republish must ignore older pending snapshot cleanly");
+        assert_eq!(returned.pending_revision, 2);
+        assert_eq!(returned.revision, before.revision);
+
+        let after = session.snapshot().expect("snapshot after stale republish");
+        assert_eq!(after.pending_revision, 2);
+        let after_val: serde_json::Value = serde_json::from_str(&after.json).unwrap();
+        assert_eq!(
+            after_val["pending"].as_array().unwrap().len(),
+            2,
+            "P1-11: stale pending revision N MUST NOT overwrite newer cached pending entries N+1!"
+        );
+
+        // Verify cached pending inside PublicationState itself stayed at N+1 (2 entries, Queued).
+        {
+            let st = session.pub_state.lock().unwrap();
+            assert_eq!(st.engine_pending_revision, 2);
+            match &st.latest_pending {
+                CachedPending::Redacted(entries) => {
+                    assert_eq!(entries.len(), 2);
+                    assert!(entries.iter().all(|e| e.status == HostWorkStatus::Queued));
+                }
+                _ => panic!("expected Redacted cached pending"),
+            }
+        }
+        let _ = session.shutdown().await;
+    }
 }

@@ -111,6 +111,7 @@ import {
   normalizeEditorIntentForWire,
   normalizeEnvelope,
   normalizeInspectorIntentForWire,
+  normalizeSubscriptionIntentForWire,
   normalizeViewIntentForWire,
   parsePendingDirectives,
   parseUiDispatchDecisionJson,
@@ -197,6 +198,7 @@ interface DetachedResources {
   readonly app: WorkerUiAppHandle | null;
   readonly library: WorkerLibraryHandle | null;
   readonly mountedMediaPaneIds: readonly string[];
+  readonly detachedInstanceIds: readonly string[];
   readonly prevWorkspaceId: string | null;
 }
 
@@ -293,7 +295,7 @@ export class TroveWorkerRuntime {
   }
 
   private trackTeardown(work: Promise<void>): void {
-    const tracked = work.finally(() => {
+    const tracked = work.catch(() => {}).finally(() => {
       this.activeTeardowns.delete(tracked);
     });
     this.activeTeardowns.add(tracked);
@@ -420,6 +422,21 @@ export class TroveWorkerRuntime {
     ) {
       try {
         const result = await this.settleWorkspaceWork(request.task, request.reply);
+        this.flushPendingSnapshots();
+        this.emit({ type: "response", id: request.id, ok: true, result });
+      } catch (error) {
+        this.flushPendingSnapshots();
+        this.emit({ type: "response", id: request.id, ok: false, error: classifyError(error) });
+      }
+      return;
+    }
+
+    if (
+      request.method === "ack_thumbnail_asset" &&
+      this.hostWork.hasPendingThumbnailAck(request.task)
+    ) {
+      try {
+        const result = this.hostWork.resolveThumbnailAck(request.task);
         this.flushPendingSnapshots();
         this.emit({ type: "response", id: request.id, ok: true, result });
       } catch (error) {
@@ -569,6 +586,8 @@ export class TroveWorkerRuntime {
         return this.settleMediaStageWork(request.paneId, request.task, request.reply);
       case "settle_workspace_work":
         return this.settleWorkspaceWork(request.task, request.reply);
+      case "ack_thumbnail_asset":
+        return this.hostWork.resolveThumbnailAck(request.task);
       case "read_media_stage_chunk":
         return this.readMediaStageChunk(request.paneId, request.mediaGeneration, request.offset, request.length);
       case "load_media_stage_asset":
@@ -1335,6 +1354,13 @@ export class TroveWorkerRuntime {
     const editorPump = this.viewEditorPump;
     if (editorPump) editorPump.cancelling = true;
 
+    const detachedInstanceIds: string[] = [];
+    for (const p of pumps) {
+      if (p.expectedInstanceId) detachedInstanceIds.push(p.expectedInstanceId);
+      const c = this.cursors.get(cursorKey(p.domain, p.sessionKey));
+      if (c?.rustInstanceId) detachedInstanceIds.push(c.rustInstanceId);
+    }
+
     const detached: DetachedResources = {
       pumps,
       watchers,
@@ -1346,6 +1372,7 @@ export class TroveWorkerRuntime {
       app: this.app,
       library: this.library,
       mountedMediaPaneIds: Array.from(this.mediaStagePumps.keys()),
+      detachedInstanceIds,
       prevWorkspaceId: this.activeWorkspaceId,
     };
 
@@ -1373,7 +1400,6 @@ export class TroveWorkerRuntime {
     this.app = null;
     this.library = null;
     this.activeWorkspaceId = null;
-    this.hostWork.resetForNewConnection();
     return detached;
   }
 
@@ -1413,6 +1439,7 @@ export class TroveWorkerRuntime {
         errors,
         drainedSessions,
       });
+      this.hostWork.clearInstanceTracking(detached.detachedInstanceIds);
       await Promise.all(detached.pumps.map((p) => this.finalizeStoppedPump(p, errors)));
       try {
         this.backend.releaseReference?.(detached.coordinator);
@@ -1645,6 +1672,7 @@ export class TroveWorkerRuntime {
           app: bundle.app,
           library: bundle.library,
           mountedMediaPaneIds: [],
+          detachedInstanceIds: [],
           prevWorkspaceId: null,
         },
         [],
@@ -2010,6 +2038,13 @@ export class TroveWorkerRuntime {
     task: HostTaskRef,
     reply: Readonly<Record<string, unknown>>,
   ): Promise<WorkspaceSnapshot | null> {
+    const replyKind = typeof reply.kind === "string" ? reply.kind : "";
+    if (replyKind === "tab_drained" || replyKind === "all_sessions_drained") {
+      throw new HostCapabilityError(
+        "permission_denied",
+        `Coordinator-owned drain reply "${replyKind}" cannot be settled by host`,
+      );
+    }
     if (this.hostWork.resolveWorkspaceAck(task, reply)) {
       return this.snapshots.workspace;
     }
@@ -2527,16 +2562,22 @@ export class TroveWorkerRuntime {
     }
     return loadMediaStageAssetFromCoordinator({
       coord,
-      app: this.app,
       paneId,
       expectedInstanceId: this.getOrCreateCursor("mediaStage", paneId).rustInstanceId,
       snapshot,
       mediaGeneration,
       maxBytes,
-      isStillCurrent: () =>
-        !this.closed &&
-        this.isActivePump(pump) &&
-        String(this.mediaStageSnapshots.get(paneId)?.media_generation) === String(mediaGeneration),
+      isStillCurrent: () => {
+        const cur = this.mediaStageSnapshots.get(paneId);
+        return (
+          !this.closed &&
+          this.isActivePump(pump) &&
+          cur != null &&
+          String(cur.media_generation) === String(mediaGeneration) &&
+          cur.active_media_generation != null &&
+          String(cur.active_media_generation) === String(mediaGeneration)
+        );
+      },
       isClosed: () => this.closed,
       ...(this.backend.releaseReference ? { releaseReference: this.backend.releaseReference } : {}),
     });
@@ -2838,6 +2879,28 @@ export class TroveWorkerRuntime {
     return this.snapshots.editor;
   }
 
+  private async retryPendingSaveAs(): Promise<ViewEditorSnapshot | null> {
+    const matrix = this.currentCapabilities();
+    if (!matrix.editView.allowed) {
+      throw new HostCapabilityError("permission_denied", matrix.editView.reason ?? WEB_CAPABILITY_REASONS.OFFLINE_WRITE);
+    }
+    const pump = this.viewEditorPump;
+    const handle = this.viewEditorHandle;
+    if (!pump || !handle) {
+      throw { code: "failed_precondition", message: "No active ViewEditorSession in Web Worker" } satisfies UiError;
+    }
+    const env = normalizeEnvelope(
+      typeof handle.retryPendingSaveAs === "function"
+        ? await handle.retryPendingSaveAs()
+        : await handle.dispatchJson(JSON.stringify({ kind: "retry_pending_save_as" })),
+    );
+    if (this.closed || !this.isActivePump(pump)) {
+      throw { code: "cancelled", message: "ViewEditor was replaced or closed during retry" } satisfies UiError;
+    }
+    await this.waitForEnvelopeRevision(pump, env);
+    return this.snapshots.editor;
+  }
+
   private async closeViewEditor(): Promise<null> {
     const myCloseToken = ++this.nextSlotToken;
     this.editorSlotToken = myCloseToken;
@@ -2870,6 +2933,7 @@ export class TroveWorkerRuntime {
     }
     if (intent.kind === "cancel") return this.closeViewEditor();
     if (intent.kind === "reconcile_pending_save_as") return this.reconcilePendingSaveAs();
+    if (intent.kind === "retry_pending_save_as") return this.retryPendingSaveAs();
     const pump = this.viewEditorPump;
     const handle = this.viewEditorHandle;
     if (!pump || !handle) {
@@ -2948,7 +3012,9 @@ export class TroveWorkerRuntime {
       throw new HostCapabilityError("unavailable", matrix.remoteManagement.reason ?? WEB_CAPABILITY_REASONS.OPFS_REMOTE_MANAGEMENT);
     }
     try {
-      await mgmt.handle.dispatchSubscriptionsJson(JSON.stringify(intent));
+      await mgmt.handle.dispatchSubscriptionsJson(
+        JSON.stringify(normalizeSubscriptionIntentForWire(intent)),
+      );
     } catch (error) {
       const classified = classifyError(error);
       throw new HostCapabilityError(classified.code, sanitizeManagementUiError(classified.code).message);
@@ -3107,8 +3173,12 @@ export class TroveWorkerRuntime {
       this.flushPendingSnapshots();
       if (this.inFlightOpenLibrary) await this.inFlightOpenLibrary.catch(() => {});
       await this.teardownDetachedResources(detached, errors, drainedSessions, smoke);
-      while (this.activeTeardowns.size > 0) await Promise.allSettled(Array.from(this.activeTeardowns));
+      while (this.activeTeardowns.size > 0) {
+        this.hostWork.cancelAllPendingAcks();
+        await Promise.allSettled(Array.from(this.activeTeardowns));
+      }
       this.hostWork.cancelAllPendingAcks();
+      this.hostWork.resetForNewConnection();
 
       let wasmClosed = false;
       try {

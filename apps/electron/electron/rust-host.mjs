@@ -16,8 +16,9 @@
  *   `ThumbnailWork`) with full 4-tuple `(instance_id, session_id, generation, task_id)`
  *   validation and two-phase settlement (`acknowledgeWorkspaceWork`,
  *   `acknowledgeMediaStageWork`, `acknowledgeThumbnailBatch`).
- * - Single isolated SQLite client-state DB (`<root>/library-state/<hash>/client-state.sqlite`)
- *   owned exclusively by Rust `TroveUiApp` / `TroveUiCoordinatorHandle` (zero JS
+ * - Single isolated SQLite client-state DB derived under `<root>/library-state/`
+ *   from Rust's canonical `(backing_identity, workspace_id)` scope and owned
+ *   exclusively by Rust `TroveUiApp` / `TroveUiCoordinatorHandle` (zero JS
  *   JSON file ledgers or atomic-file storage ports).
  * - Management wired strictly to Rust Connect (`openPortableManagementUnix`,
  *   `openPortableManagementPaired`, `openPortableManagementPairedLibrary`),
@@ -448,6 +449,7 @@ export function createElectronRustHost({
   // Unified Rust Connect TroveUiPortableManagement handle (UDS / paired HTTPS only).
   let portableManagementSlot = null;
   let portableManagementUnbacked = false;
+  const closedPortableManagementInstanceIds = new Set();
 
   /** @type {Map<string, any>} */
   const singletons = new Map();
@@ -653,7 +655,9 @@ export function createElectronRustHost({
         : slot
           ? slot.sessionInstanceId
           : connectionInstanceId;
-    const mediaSig = mediaStream ? `${mediaStream.handleId}:${mediaStream.url}` : "";
+    const mediaSig = mediaStream
+      ? `${mediaStream.handleId}:${mediaStream.url}:${mediaStream.mediaGeneration ?? ""}`
+      : "";
     const thumbSig = thumbnailUrls ? JSON.stringify(thumbnailUrls) : "";
     const sig = [
       sessionInstanceId,
@@ -752,7 +756,7 @@ export function createElectronRustHost({
   }
 
   /**
-   * Bind `coordinatorHandle.activeMediaForInstance(paneId, instanceId)` to
+   * Bind `coordinatorHandle.activeMediaForInstance(paneId, instanceId, mediaGeneration)` to
    * `trove-media://media/...` using lossless `BigInt` generation comparison.
    */
   function syncMediaStageProtocolBinding(slot, envelope) {
@@ -764,15 +768,20 @@ export function createElectronRustHost({
     const rawMediaGen = parsed?.media_generation ?? null;
     const currentTarget = parsed?.current_target ?? null;
 
-    if (rawActiveGen === null && currentTarget === null) {
+    const clearStaleBinding = () => {
       if (slot.boundMedia) {
         slot.boundMedia = null;
         void mediaProtocol.unregisterPane(slot.handleId);
       }
+    };
+
+    if (rawActiveGen === null && currentTarget === null) {
+      clearStaleBinding();
       return null;
     }
 
     if (rawActiveGen === null || rawMediaGen === null) {
+      clearStaleBinding();
       return null;
     }
 
@@ -782,9 +791,11 @@ export function createElectronRustHost({
       activeUiGen = toU64BigInt(rawActiveGen);
       mediaGen = toU64BigInt(rawMediaGen);
     } catch {
+      clearStaleBinding();
       return null;
     }
     if (activeUiGen !== mediaGen) {
+      clearStaleBinding();
       return null;
     }
 
@@ -794,15 +805,17 @@ export function createElectronRustHost({
 
     let mediaHandle = null;
     try {
-      mediaHandle = coordinatorHandle.activeMediaForInstance(slot.paneId, slot.instanceId);
+      mediaHandle = coordinatorHandle.activeMediaForInstance(
+        slot.paneId,
+        slot.instanceId,
+        activeUiGen,
+      );
     } catch {
+      clearStaleBinding();
       return null;
     }
     if (!mediaHandle) {
-      if (slot.boundMedia) {
-        slot.boundMedia = null;
-        void mediaProtocol.unregisterPane(slot.handleId);
-      }
+      clearStaleBinding();
       return null;
     }
 
@@ -825,6 +838,7 @@ export function createElectronRustHost({
       contentType: mediaType,
       sizeBytes: fileSize,
       etag: fileHash ? `"${fileHash}"` : undefined,
+      mediaGeneration: formatU64String(activeUiGen),
     });
 
     const descriptor = {
@@ -833,6 +847,9 @@ export function createElectronRustHost({
       contentType: registered.contentType,
       sizeBytes: registered.sizeBytes,
       etag: registered.etag,
+      ...(registered.mediaGeneration !== undefined
+        ? { mediaGeneration: registered.mediaGeneration }
+        : {}),
     };
 
     slot.boundMedia = {
@@ -966,6 +983,9 @@ export function createElectronRustHost({
                 });
               } catch (err) {
                 if (!slot.closed && !isUniffiCancelledError(err, UniffiErrorCtor)) {
+                  slot.workErrors.push(
+                    `mediaStage(${slot.paneId}).completeWork: ${err?.message ?? String(err)}`,
+                  );
                   emitHostError(err, { domain: "mediaStage", phase: "completeMediaStageWork" });
                 }
               }
@@ -1125,8 +1145,13 @@ export function createElectronRustHost({
                 if (outcome.needsAck) {
                   batchAckTasks.push(taskRef);
                 }
-              } catch {
-                // Ignore if closing concurrently.
+              } catch (err) {
+                if (!slot.closed && !isUniffiCancelledError(err, UniffiErrorCtor)) {
+                  slot.workErrors.push(
+                    `thumbnails.completeWork(${work.kind}): ${err?.message ?? String(err)}`,
+                  );
+                  emitHostError(err, { domain: "thumbnails", phase: "completeThumbnailWork" });
+                }
               }
             } else if (work.kind === "decode_thumbnail") {
               const workGenStr = formatU64String(toU64BigInt(work.generation));
@@ -1219,8 +1244,13 @@ export function createElectronRustHost({
           if (batchAckTasks.length > 0) {
             try {
               coord.acknowledgeThumbnailBatch(batchAckTasks);
-            } catch {
-              // Ignore batch ack errors if closing concurrently.
+            } catch (err) {
+              if (!slot.closed && !isUniffiCancelledError(err, UniffiErrorCtor)) {
+                slot.workErrors.push(
+                  `thumbnails.acknowledgeBatch: ${err?.message ?? String(err)}`,
+                );
+                emitHostError(err, { domain: "thumbnails", phase: "acknowledgeThumbnailBatch" });
+              }
             }
           }
         } while (
@@ -1399,49 +1429,96 @@ export function createElectronRustHost({
     }
 
     if (kind === "drain_tab_resources") {
+      // Coordinator owns `TabDrained` settlement exclusively inside Rust `reconcile_panes`.
+      // Execute concrete host resource cleanup & pane reconciliation WITHOUT swallowing errors
+      // and NEVER fabricate a `tab_drained` completion back to Rust!
+      const cleanupErrors = [];
       for (const paneId of work.media_pane_ids ?? []) {
         paneAudioStates.delete(paneId);
         const stageSlot = mediaStages.get(paneId);
         if (stageSlot) {
           stageSlot.boundMedia = null;
         }
-        await mediaProtocol.unregisterPane(paneId).catch(() => {});
+        try {
+          await mediaProtocol.unregisterPane(paneId);
+        } catch (err) {
+          cleanupErrors.push(`unregisterPane(${paneId}): ${err?.message ?? String(err)}`);
+        }
         if (stageSlot) {
           triggerMediaStageWorkDrain(stageSlot, { closing: true });
-          await stageSlot.mediaWorkDrainPromise.catch(() => {});
+          try {
+            await stageSlot.mediaWorkDrainPromise;
+          } catch (err) {
+            cleanupErrors.push(`mediaStageWorkDrain(${paneId}): ${err?.message ?? String(err)}`);
+          }
         }
       }
       if (!closing && isHostOpen()) {
-        await syncCoordinatorPanes().catch(() => {});
+        try {
+          await syncCoordinatorPanes();
+        } catch (err) {
+          cleanupErrors.push(`syncCoordinatorPanes: ${err?.message ?? String(err)}`);
+        }
       }
       if (typeof onWorkspaceHostWork === "function") {
-        await onWorkspaceHostWork({ taskRef, work });
+        try {
+          await onWorkspaceHostWork({ taskRef, work });
+        } catch (err) {
+          cleanupErrors.push(`onWorkspaceHostWork(drain_tab_resources): ${err?.message ?? String(err)}`);
+        }
       }
-      return JSON.stringify({
-        kind: "tab_drained",
-        tab_id: work.tab_id,
-      });
+      if (cleanupErrors.length > 0) {
+        throw makeHostError("WORKSPACE_DRAIN_FAILED", cleanupErrors.join("; "));
+      }
+      return null;
     }
 
     if (kind === "drain_all_sessions") {
+      // Coordinator owns `AllSessionsDrained` settlement exclusively inside Rust `close()`.
+      // Execute concrete host resource cleanup WITHOUT swallowing errors and NEVER fabricate
+      // an `all_sessions_drained` completion back to Rust!
+      const cleanupErrors = [];
       paneAudioStates.clear();
-      await mediaProtocol.revokeAll().catch(() => {});
-      await drainInFlightThumbnailTasks();
+      try {
+        await mediaProtocol.revokeAll();
+      } catch (err) {
+        cleanupErrors.push(`mediaProtocol.revokeAll: ${err?.message ?? String(err)}`);
+      }
+      try {
+        await drainInFlightThumbnailTasks();
+      } catch (err) {
+        cleanupErrors.push(`drainInFlightThumbnailTasks: ${err?.message ?? String(err)}`);
+      }
       for (const stageSlot of mediaStages.values()) {
         triggerMediaStageWorkDrain(stageSlot, { closing: true });
-        await stageSlot.mediaWorkDrainPromise.catch(() => {});
+        try {
+          await stageSlot.mediaWorkDrainPromise;
+        } catch (err) {
+          cleanupErrors.push(
+            `mediaStageWorkDrain(${stageSlot.paneId}): ${err?.message ?? String(err)}`,
+          );
+        }
       }
       const thumbSlot = singletons.get("thumbnails");
       if (thumbSlot) {
         triggerThumbnailWorkDrain(thumbSlot, { closing: true });
-        await thumbSlot.thumbWorkDrainPromise.catch(() => {});
+        try {
+          await thumbSlot.thumbWorkDrainPromise;
+        } catch (err) {
+          cleanupErrors.push(`thumbnailWorkDrain: ${err?.message ?? String(err)}`);
+        }
       }
       if (typeof onWorkspaceHostWork === "function") {
-        await onWorkspaceHostWork({ taskRef, work });
+        try {
+          await onWorkspaceHostWork({ taskRef, work });
+        } catch (err) {
+          cleanupErrors.push(`onWorkspaceHostWork(drain_all_sessions): ${err?.message ?? String(err)}`);
+        }
       }
-      return JSON.stringify({
-        kind: "all_sessions_drained",
-      });
+      if (cleanupErrors.length > 0) {
+        throw makeHostError("WORKSPACE_DRAIN_FAILED", cleanupErrors.join("; "));
+      }
+      return null;
     }
 
     return null;
@@ -1503,12 +1580,17 @@ export function createElectronRustHost({
                 closing: closing || slot.closing,
               });
             } catch (err) {
-              if (!slot.closed && !closing) {
+              slot.workErrors.push(
+                `workspace.executeDirective(${work.kind ?? "unknown"}): ${err?.message ?? String(err)}`,
+              );
+              if (!slot.closed) {
                 emitHostError(err, { domain: "workspace", phase: "executeWorkspaceDirective" });
               }
               continue;
             }
-            if (!replyJson) continue;
+            if (!replyJson || work.kind === "drain_tab_resources" || work.kind === "drain_all_sessions") {
+              continue;
+            }
 
             try {
               await settleFourTupleHostWork({
@@ -1522,6 +1604,9 @@ export function createElectronRustHost({
               });
             } catch (err) {
               if (!slot.closed && !isUniffiCancelledError(err, UniffiErrorCtor)) {
+                slot.workErrors.push(
+                  `workspace.completeWork(${work.kind ?? "unknown"}): ${err?.message ?? String(err)}`,
+                );
                 emitHostError(err, { domain: "workspace", phase: "completeWorkspaceWork" });
               }
             }
@@ -1662,6 +1747,9 @@ export function createElectronRustHost({
     if (!slot || slot.closed) return;
     slot.closing = true;
     slot.stopping = true;
+    if (slot.instanceId) {
+      closedPortableManagementInstanceIds.add(slot.instanceId);
+    }
     try {
       slot.handle.revokeAuthorization();
     } catch {
@@ -1713,6 +1801,7 @@ export function createElectronRustHost({
       closed: false,
       boundMedia: null,
       handledWorkTaskKeys: new Set(),
+      workErrors: [],
       workConsumerStopped: false,
       mediaWorkDraining: false,
       mediaWorkQueued: false,
@@ -1918,7 +2007,7 @@ export function createElectronRustHost({
     return slot;
   }
 
-  async function closeCoordinatorSlot(slot) {
+  async function closeCoordinatorSlot(slot, errors = null) {
     if (!slot || slot.closed) return;
     slot.closed = true;
     slot.stopping = true;
@@ -1926,13 +2015,24 @@ export function createElectronRustHost({
     if (slot.domain === "mediaStage") {
       slot.boundMedia = null;
       paneAudioStates.delete(slot.paneId);
-      await mediaProtocol.unregisterPane(slot.handleId).catch(() => {});
+      try {
+        await mediaProtocol.unregisterPane(slot.handleId);
+      } catch (err) {
+        if (Array.isArray(errors)) {
+          errors.push(`mediaProtocol.unregisterPane(${slot.handleId}): ${err?.message ?? String(err)}`);
+        } else {
+          emitHostError(err, { domain: "mediaStage", phase: "closeCoordinatorSlot" });
+        }
+      }
     }
     await Promise.allSettled([
       slot.mediaWorkDrainPromise,
       slot.thumbWorkDrainPromise,
       slot.workspaceWorkDrainPromise,
     ]);
+    if (Array.isArray(errors) && Array.isArray(slot.workErrors) && slot.workErrors.length > 0) {
+      errors.push(...slot.workErrors);
+    }
     await Promise.allSettled([
       Promise.resolve().then(() => slot.statesStream?.cancel?.()),
       Promise.resolve().then(() => slot.factsStream?.cancel?.()),
@@ -2302,19 +2402,19 @@ export function createElectronRustHost({
       } finally {
         for (const [sid, slot] of Array.from(views.entries())) {
           views.delete(sid);
-          await closeCoordinatorSlot(slot);
+          await closeCoordinatorSlot(slot, errors);
         }
         for (const [paneId, slot] of Array.from(mediaStages.entries())) {
           mediaStages.delete(paneId);
-          await closeCoordinatorSlot(slot);
+          await closeCoordinatorSlot(slot, errors);
         }
         for (const [paneId, slot] of Array.from(inspectors.entries())) {
           inspectors.delete(paneId);
-          await closeCoordinatorSlot(slot);
+          await closeCoordinatorSlot(slot, errors);
         }
         for (const [domain, slot] of Array.from(singletons.entries())) {
           singletons.delete(domain);
-          await closeCoordinatorSlot(slot);
+          await closeCoordinatorSlot(slot, errors);
         }
         coordViewPaneBySessionId.clear();
         coordViewSessionByPaneId.clear();
@@ -2322,10 +2422,43 @@ export function createElectronRustHost({
       }
     }
 
-    // 6. Close TroveUiApp and release reference.
+    // 6. Settle any retained management cancellations for sessions this host closed using
+    //    full 4-tuple `UiTaskRef` (`instanceId`, `sessionId`, `generation`, `taskId`),
+    //    then close TroveUiApp and release reference.
+    let remainingUnsettledTasks = 0;
     if (uiApp) {
       const appToClose = uiApp;
       uiApp = null;
+      if (typeof appToClose.unsettledManagementTasksJson === "function") {
+        try {
+          const retainedTasks = parseUnsettledManagementTasks(appToClose);
+          for (const taskRef of retainedTasks) {
+            if (
+              closedPortableManagementInstanceIds.has(taskRef.instanceId) &&
+              typeof appToClose.acknowledgeRetainedManagementCancellation === "function"
+            ) {
+              try {
+                appToClose.acknowledgeRetainedManagementCancellation(taskRef);
+              } catch (err) {
+                errors.push(
+                  `TroveUiApp.acknowledgeRetainedManagementCancellation(${taskRef.instanceId}:${taskRef.taskId.toString(10)}): ${err?.message ?? String(err)}`,
+                );
+              }
+            }
+          }
+          const remaining = parseUnsettledManagementTasks(appToClose);
+          remainingUnsettledTasks = remaining.length;
+          if (remainingUnsettledTasks > 0) {
+            errors.push(
+              `TroveUiApp has ${remainingUnsettledTasks} unsettled retained management task(s)`,
+            );
+          }
+        } catch (error) {
+          errors.push(
+            `TroveUiApp.unsettledManagementTasksJson(): ${error?.message ?? String(error)}`,
+          );
+        }
+      }
       try {
         const report = await appToClose.close();
         observer?.onUiClose("app", report);
@@ -2355,6 +2488,7 @@ export function createElectronRustHost({
     }
 
     portableManagementUnbacked = false;
+    closedPortableManagementInstanceIds.clear();
     currentConnectionMeta = null;
     currentCapabilities = null;
     paneAudioStates.clear();
@@ -2367,13 +2501,36 @@ export function createElectronRustHost({
     lifecycleState = finalClose ? "closed" : "idle";
 
     return {
-      clean: errors.length === 0 && trackedHandles.size === 0,
-      unsettledTasks: 0,
+      clean: errors.length === 0 && trackedHandles.size === 0 && remainingUnsettledTasks === 0,
+      unsettledTasks: remainingUnsettledTasks,
       releasedHandles: releasedHandlesCount,
       leakedHandles: trackedHandles.size,
       libraryReports,
       errors,
     };
+  }
+
+  function parseUnsettledManagementTasks(appHandle) {
+    if (!appHandle || typeof appHandle.unsettledManagementTasksJson !== "function") {
+      return [];
+    }
+    const raw = appHandle.unsettledManagementTasksJson();
+    const parsed = safeJsonParse(raw);
+    if (!Array.isArray(parsed)) {
+      throw makeHostError("INTERNAL", "unsettledManagementTasksJson returned invalid JSON array");
+    }
+    return parsed.map((item) => parseHostTaskRef(item));
+  }
+
+  function getUnsettledManagementTasks() {
+    assertOpenAndConnected();
+    return parseUnsettledManagementTasks(uiApp);
+  }
+
+  function acknowledgeRetainedManagementCancellation(rawTaskRef) {
+    assertOpenAndConnected();
+    const taskRef = parseHostTaskRef(rawTaskRef);
+    return uiApp.acknowledgeRetainedManagementCancellation(taskRef);
   }
 
   function assertOpenAndConnected() {
@@ -2428,12 +2585,11 @@ export function createElectronRustHost({
         const { library, primaryCacheDir } = await openLibraryForConfig(config);
         primaryLibrary = library;
 
-        const libraryKey = `${config.mode}:${config.workspaceId}:${config.nodeId}:${
-          config.mode === "daemon" ? config.platformSock : config.root
-        }`;
+        // Derive the single SQLite client-state DB path strictly from Rust's canonical
+        // `(backing_identity, workspace_id)` scope (NEVER omitting pairing identity!).
         const persistencePaths = resolveLibraryPersistencePaths({
           rootDir: cacheRoot,
-          libraryKey,
+          library,
         });
         await fs.mkdir(persistencePaths.stateDir, { recursive: true, mode: 0o700 });
 
@@ -2530,6 +2686,7 @@ export function createElectronRustHost({
           });
           singletons.set("viewEditor", slot);
           attachViewEditorSlot(slot);
+          await reconcilePendingSaveAsOnOpen();
         }
 
         currentConnectionMeta = {
@@ -2537,6 +2694,7 @@ export function createElectronRustHost({
           workspaceId: config.workspaceId,
           nodeId: config.nodeId,
           primaryCacheDir,
+          canonicalScope: persistencePaths.canonicalScope,
           clientStateDbPath: persistencePaths.clientStateDbPath,
           readOnlyCeiling: hostPolicy.readOnlyCeiling,
           portableManagementAttached: Boolean(portableManagementSlot),
@@ -2551,6 +2709,7 @@ export function createElectronRustHost({
           workspaceId: config.workspaceId,
           nodeId: config.nodeId,
           primaryCacheDir,
+          canonicalScope: persistencePaths.canonicalScope,
           clientStateDbPath: persistencePaths.clientStateDbPath,
           readOnlyCeiling: hostPolicy.readOnlyCeiling,
           portableManagementAttached: Boolean(portableManagementSlot),
@@ -2736,6 +2895,18 @@ export function createElectronRustHost({
     });
   }
 
+  async function reconcilePendingSaveAsOnOpen() {
+    const openedCursor = latestSnapshots.get(
+      snapshotKey("viewEditor", DEFAULT_SINGLETON_HANDLE_ID),
+    );
+    const openedSnap = safeJsonParse(openedCursor?.payloadJson);
+    if (openedSnap?.pending_save_as?.awaiting_reconcile && openedSnap.pending_save_as.command_id) {
+      // Strictly receipt-only reconciliation (`ViewStore::create_receipt`) on reopen:
+      // NEVER auto-executes a create/retry mutation without explicit user retry!
+      await reconcilePendingSaveAs();
+    }
+  }
+
   function openViewEditor(rawRequest = {}) {
     return serializeLifecycle(async () => {
       assertOpenAndConnected();
@@ -2755,19 +2926,7 @@ export function createElectronRustHost({
         singletons.set("viewEditor", slot);
         attachViewEditorSlot(slot);
 
-        const openedCursor = latestSnapshots.get(
-          snapshotKey("viewEditor", DEFAULT_SINGLETON_HANDLE_ID),
-        );
-        const openedSnap = safeJsonParse(openedCursor?.payloadJson);
-        if (
-          openedSnap?.pending_save_as?.awaiting_reconcile &&
-          openedSnap.pending_save_as.command_id &&
-          openedSnap?.permissions?.can_write_views === true &&
-          !hostPolicy.readOnlyCeiling &&
-          hostPolicy.canWriteViews !== false
-        ) {
-          await reconcilePendingSaveAs();
-        }
+        await reconcilePendingSaveAsOnOpen();
         flushSnapshots();
         return latestSnapshots.get(snapshotKey("viewEditor", DEFAULT_SINGLETON_HANDLE_ID)) ?? null;
       } catch (error) {
@@ -2820,14 +2979,13 @@ export function createElectronRustHost({
     });
   }
 
+  /**
+   * Perform a strictly read-only receipt check for any pending Save-As command
+   * via Rust `TroveUiViewEditor.reconcilePendingSaveAs()`. NEVER creates a view
+   * and is safe even under read-only ceilings.
+   */
   async function reconcilePendingSaveAs() {
     assertOpenAndConnected();
-    if (hostPolicy.readOnlyCeiling || hostPolicy.canWriteViews === false) {
-      throw makeHostError(
-        "PERMISSION_DENIED",
-        "Cannot reconcile pending Save-As while view writes are disabled",
-      );
-    }
     const slot = singletons.get("viewEditor");
     if (!slot || slot.closed) {
       throw makeHostError("SESSION_NOT_OPEN", "View editor session is not open");
@@ -2837,6 +2995,31 @@ export function createElectronRustHost({
         throw makeHostError("SESSION_NOT_OPEN", "View editor session closed during reconcile");
       }
       return slot.handle.reconcilePendingSaveAs();
+    });
+    return decisionFromEditorEnvelope(rawEnvelope, slot.instanceId ?? "");
+  }
+
+  /**
+   * Explicit user-triggered retry of an unresolved pending Save-As command via
+   * Rust `TroveUiViewEditor.retryPendingSaveAs()`, strictly gated by write policy.
+   */
+  async function retryPendingSaveAs() {
+    assertOpenAndConnected();
+    if (hostPolicy.readOnlyCeiling || hostPolicy.canWriteViews === false) {
+      throw makeHostError(
+        "PERMISSION_DENIED",
+        "Cannot retry pending Save-As while view writes are disabled",
+      );
+    }
+    const slot = singletons.get("viewEditor");
+    if (!slot || slot.closed) {
+      throw makeHostError("SESSION_NOT_OPEN", "View editor session is not open");
+    }
+    const rawEnvelope = await serializeViewEditorOp(slot, async () => {
+      if (slot.closed || !isHostOpen()) {
+        throw makeHostError("SESSION_NOT_OPEN", "View editor session closed during retry");
+      }
+      return slot.handle.retryPendingSaveAs();
     });
     return decisionFromEditorEnvelope(rawEnvelope, slot.instanceId ?? "");
   }
@@ -3098,6 +3281,13 @@ export function createElectronRustHost({
     }
 
     if (request.domain === "viewEditor") {
+      const parsedIntent = safeJsonParse(request.intentJson);
+      if (parsedIntent?.kind === "reconcile_pending_save_as") {
+        return reconcilePendingSaveAs();
+      }
+      if (parsedIntent?.kind === "retry_pending_save_as") {
+        return retryPendingSaveAs();
+      }
       const slot = singletons.get("viewEditor");
       if (!slot || slot.closed) {
         throw makeHostError("SESSION_NOT_OPEN", 'Session "viewEditor" (default) is not open');
@@ -3261,6 +3451,9 @@ export function createElectronRustHost({
     openViewEditor,
     closeViewEditor,
     reconcilePendingSaveAs,
+    retryPendingSaveAs,
+    getUnsettledManagementTasks,
+    acknowledgeRetainedManagementCancellation,
     computeWorkspaceLayout,
     openBatchView,
     setViewportAnchor,

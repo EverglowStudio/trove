@@ -5349,50 +5349,11 @@ pub async fn execute_view_editor_work(library: &Library, work: ViewEditorWork) -
             new_name,
             spec,
         } => {
-            let mut copy = *spec;
-            copy.name = new_name;
-            if let Some(src_id) = source_item_id {
-                match library.view_store().get(src_id.clone()).await {
-                    Ok(original) => {
-                        // Preserve read-only reference to an originally self-mounted directory
-                        // view when stripping `mount` from a Save-As copy.
-                        if let ViewSource::Directory { view_id, subroot } = &mut copy.source
-                            && view_id.is_none()
-                            && original.spec.mount.is_some()
-                        {
-                            *view_id = Some(src_id);
-                            if subroot.is_empty()
-                                && let Some(mount) = &original.spec.mount
-                                && !mount.subroot.is_empty()
-                            {
-                                *subroot = mount.subroot.clone();
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        return ViewEditorReply::SaveFailed {
-                            error: UiError::from(err),
-                        };
-                    }
-                }
-            }
-            // Always strip mount / publish rules from Save-As copies.
-            copy.mount = None;
-            if let Err(err) = copy.validate() {
-                return ViewEditorReply::SaveFailed {
-                    error: UiError::from(err),
-                };
-            }
-            // Reuse the preserved/deterministic `command_id` directly with `ViewStore::create`
-            // so retrying after a disconnect-after-write returns the exact original UUID and
-            // NEVER creates duplicate views!
-            let effective_cmd_id = if command_id.trim().is_empty() {
-                let digest =
-                    blake3::hash(serde_json::to_vec(&copy).unwrap_or_default().as_slice()).to_hex();
-                format!("trove:view:save-as:{}", &digest[..24])
-            } else {
-                command_id
+            let copy = match prepare_save_as_copy(library, source_item_id, new_name, *spec).await {
+                Ok(copy) => copy,
+                Err(error) => return ViewEditorReply::SaveFailed { error },
             };
+            let effective_cmd_id = effective_save_as_command_id(command_id, &copy);
             match library
                 .view_store()
                 .create(effective_cmd_id, None, copy.clone(), true)
@@ -5425,6 +5386,116 @@ pub async fn execute_view_editor_work(library: &Library, work: ViewEditorWork) -
                 },
             }
         }
+        ViewEditorWork::ReconcileSaveAsReceipt {
+            command_id,
+            source_item_id,
+            new_name,
+            spec,
+        } => {
+            let copy = match prepare_save_as_copy(library, source_item_id, new_name, *spec).await {
+                Ok(copy) => copy,
+                Err(error) => {
+                    return ViewEditorReply::SaveAsReceiptReconciled {
+                        command_id,
+                        outcome: crate::view_editor::SaveAsReconcileOutcome::Unknown {
+                            reason: error.message,
+                        },
+                    };
+                }
+            };
+            let effective_cmd_id = effective_save_as_command_id(command_id.clone(), &copy);
+            // Strictly read-only receipt check; NEVER calls `ViewStore::create`!
+            match library
+                .view_store()
+                .create_receipt(&effective_cmd_id, &copy, true)
+                .await
+            {
+                Ok(Some(res)) => {
+                    let Some(new_id) = res
+                        .created_items
+                        .get(trove_core::library::views::CREATED_VIEW)
+                        .cloned()
+                    else {
+                        return ViewEditorReply::SaveAsReceiptReconciled {
+                            command_id,
+                            outcome: crate::view_editor::SaveAsReconcileOutcome::Unknown {
+                                reason: "view save_as receipt missing created item id".into(),
+                            },
+                        };
+                    };
+                    ViewEditorReply::SaveAsReceiptReconciled {
+                        command_id,
+                        outcome: crate::view_editor::SaveAsReconcileOutcome::ConfirmedApplied {
+                            record: Box::new(ViewRecord {
+                                item_id: new_id,
+                                spec: copy,
+                                enabled: true,
+                            }),
+                            new_version: res.state.applied_version,
+                        },
+                    }
+                }
+                Ok(None) => ViewEditorReply::SaveAsReceiptReconciled {
+                    command_id,
+                    outcome: crate::view_editor::SaveAsReconcileOutcome::ConfirmedNotApplied,
+                },
+                Err(err) if err.code == weft_core::ErrorCode::Aborted => {
+                    ViewEditorReply::SaveAsReceiptReconciled {
+                        command_id,
+                        outcome: crate::view_editor::SaveAsReconcileOutcome::Conflict {
+                            error: UiError::from(err),
+                        },
+                    }
+                }
+                Err(err) => ViewEditorReply::SaveAsReceiptReconciled {
+                    command_id,
+                    outcome: crate::view_editor::SaveAsReconcileOutcome::Unknown {
+                        reason: UiError::from(err).message,
+                    },
+                },
+            }
+        }
+    }
+}
+
+async fn prepare_save_as_copy(
+    library: &Library,
+    source_item_id: Option<String>,
+    new_name: String,
+    mut copy: ViewSpec,
+) -> Result<ViewSpec, UiError> {
+    copy.name = new_name;
+    if let Some(src_id) = source_item_id {
+        let original = library
+            .view_store()
+            .get(src_id.clone())
+            .await
+            .map_err(UiError::from)?;
+        if let ViewSource::Directory { view_id, subroot } = &mut copy.source
+            && view_id.is_none()
+            && original.spec.mount.is_some()
+        {
+            *view_id = Some(src_id);
+            if subroot.is_empty()
+                && let Some(mount) = &original.spec.mount
+                && !mount.subroot.is_empty()
+            {
+                *subroot = mount.subroot.clone();
+            }
+        }
+    }
+    copy.mount = None;
+    copy.validate().map_err(UiError::from)?;
+    Ok(copy)
+}
+
+fn effective_save_as_command_id(command_id: String, copy: &ViewSpec) -> String {
+    if command_id.trim().is_empty() {
+        let digest =
+            blake3::hash(serde_json::to_vec(copy).unwrap_or_default().as_slice()).to_hex();
+        format!("trove:view:save-as:{}", &digest[..24])
+    } else {
+        command_id
     }
 }
 
@@ -5480,12 +5551,44 @@ impl LiveViewEditorSession {
                         },
                     );
                 }
-                let is_save_as = matches!(work, ViewEditorWork::SaveAsView { .. });
+                let is_save_as_or_reconcile = matches!(
+                    work,
+                    ViewEditorWork::SaveAsView { .. } | ViewEditorWork::ReconcileSaveAsReceipt { .. }
+                );
                 let reply = execute_view_editor_work(&lib, work).await;
-                if is_save_as && let Some((ref l, ref key)) = ledger_ctx {
+                if is_save_as_or_reconcile && let Some((ref l, ref key)) = ledger_ctx {
                     match &reply {
-                        ViewEditorReply::SavedAs { .. } => {
+                        ViewEditorReply::SavedAs { .. }
+                        | ViewEditorReply::SaveAsReceiptReconciled {
+                            outcome:
+                                crate::view_editor::SaveAsReconcileOutcome::ConfirmedApplied { .. }
+                                | crate::view_editor::SaveAsReconcileOutcome::Conflict { .. },
+                            ..
+                        } => {
                             l.clear(key);
+                        }
+                        ViewEditorReply::SaveAsReceiptReconciled {
+                            outcome:
+                                crate::view_editor::SaveAsReconcileOutcome::ConfirmedNotApplied,
+                            ..
+                        } => {
+                            if let Some(mut cur) = l.get(key) {
+                                cur.awaiting_reconcile = true;
+                                cur.reason =
+                                    Some("confirmed_not_applied_awaiting_retry".into());
+                                l.record(key.clone(), cur);
+                            }
+                        }
+                        ViewEditorReply::SaveAsReceiptReconciled {
+                            outcome:
+                                crate::view_editor::SaveAsReconcileOutcome::Unknown { reason },
+                            ..
+                        } => {
+                            if let Some(mut cur) = l.get(key) {
+                                cur.awaiting_reconcile = true;
+                                cur.reason = Some(reason.clone());
+                                l.record(key.clone(), cur);
+                            }
                         }
                         ViewEditorReply::SaveFailed { error } => {
                             if is_uncertain_save_as_error(error) {

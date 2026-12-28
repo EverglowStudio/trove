@@ -786,4 +786,38 @@ describe("media-protocol HTTP semantics, streaming cap, cancellation, leases, an
     await controller.close();
     expect(harness.stats().leakedCount).toBe(0);
   });
+
+  test("P1-07: records lossless U64String UI mediaGeneration separately from TroveMediaSession readAt() generation", async () => {
+    const harness = createSyntheticMediaHarness(2048, { initialGeneration: 41n });
+    const controller = createMediaProtocolController({
+      releaseReference: harness.releaseReference,
+      maxChunkBytes: 1024,
+    });
+
+    const reg = controller.registerMedia({
+      paneId: "pane-gen",
+      mediaHandle: harness.makeMediaHandle(),
+      mediaGeneration: "9007199254740993",
+    });
+
+    expect(reg.mediaGeneration).toBe("9007199254740993");
+    expect(reg.sessionGeneration).toBe("41");
+
+    const res = await controller.handleRequest(
+      new Request(reg.url, { headers: { Range: "bytes=0-63" } }),
+    );
+    expect(res.status).toBe(206);
+    expect((await res.arrayBuffer()).byteLength).toBe(64);
+    expect(harness.stats().observedReadGenerations).toEqual([41n]);
+
+    expect(() =>
+      controller.registerMedia({
+        paneId: "pane-bad-gen",
+        mediaHandle: harness.makeMediaHandle(),
+        mediaGeneration: "01",
+      }),
+    ).toThrow(/mediaGeneration/);
+
+    await controller.close();
+  });
 });

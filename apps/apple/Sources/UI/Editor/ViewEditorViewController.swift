@@ -63,6 +63,10 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
     let sourceImpactLabel = UILabel()
     let stripInvalidForSourceButton = UIButton(type: .system)
 
+    let pendingSaveAsBannerView = UIView()
+    let pendingSaveAsLabel = UILabel()
+    let retryPendingSaveAsButton = UIButton(type: .system)
+
     let nameTextField = UITextField()
     let sourceSegmentedControl = UISegmentedControl(items: ViewEditorViewController.sourceOptions.map(\.title))
 
@@ -184,13 +188,16 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         do {
             let envelope: UiSnapshotEnvelope
             switch intent {
-            case .saveAs, .reconcilePendingSaveAs:
+            case .saveAs, .reconcilePendingSaveAs, .retryPendingSaveAs:
                 guard !preparingSaveAs else { return currentSnapshot }
                 preparingSaveAs = true
                 defer { preparingSaveAs = false }
-                if case .reconcilePendingSaveAs = intent {
+                switch intent {
+                case .reconcilePendingSaveAs:
                     envelope = try await driver.reconcilePendingSaveAs()
-                } else {
+                case .retryPendingSaveAs:
+                    envelope = try await driver.retryPendingSaveAs()
+                default:
                     envelope = try await driver.dispatchJson(intentJson: UiJson.encode(intent))
                 }
                 if let snap = try? UiJson.decode(ViewEditorSnapshot.self, from: envelope.json),
@@ -261,24 +268,34 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard !host.isReadOnlyEnforced else { return }
-        // F03: If an unresolved Save-As is already tracked in the shared ledger, reconcile the original
-        // `command_id` instead of minting a duplicate view!
+        // P1-01: When an unresolved Save-As is already tracked in the shared ledger, an explicit
+        // user Save-As action retries the preserved `command_id` instead of minting a duplicate view.
         if hasPendingSaveAs() {
-            await triggerReconcilePendingSaveAs()
+            await triggerRetryPendingSaveAs()
             return
         }
         _ = await dispatch(.saveAs(newName: trimmed))
     }
 
-    /// Reconciles an unresolved Save-As command retained across timeout/cancel/reopen (F03 / P0-1).
+    /// Performs Rust's strictly read-only receipt check for an unresolved Save-As command retained
+    /// across timeout/cancel/reopen (P1-01). NEVER auto-creates a view; unapplied entries remain
+    /// pending until an explicit user-triggered `triggerRetryPendingSaveAs()`.
     func triggerReconcilePendingSaveAs() async {
         guard !isClosed else { return }
-        // P0-1: Never replay a pending Save-As write while read-only ceiling or write-views restriction is active!
+        guard host.permissionsInitialized, !host.isAuthorizationRevoked else { return }
+        _ = await dispatch(.reconcilePendingSaveAs)
+    }
+
+    /// Explicitly retries an unresolved Save-As command reusing its preserved `command_id` under
+    /// live write authorization (P1-01 — ONLY invoked on explicit user confirmation, NEVER on reopen!).
+    func triggerRetryPendingSaveAs() async {
+        guard !isClosed else { return }
         guard host.permissionsInitialized,
               !host.isReadOnlyEnforced,
-              currentSnapshot?.permissions.canWriteViews != false
+              currentSnapshot?.permissions.canWriteViews != false,
+              hasPendingSaveAs()
         else { return }
-        _ = await dispatch(.reconcilePendingSaveAs)
+        _ = await dispatch(.retryPendingSaveAs)
     }
 
     /// Explicit "Overwrite Remote with Local" resolution (3B-P1-10).
@@ -354,11 +371,11 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
                 }
             } catch {}
         })
-        // F03 / P0-1: If reopening an editor whose shared ledger holds an unresolved Save-As awaiting reconcile,
-        // automatically reconcile using the original preserved `command_id` ONLY when writes are permitted!
+        // P1-01: On reopen, run ONLY Rust's strictly read-only receipt check for any preserved
+        // pending Save-As command. Unapplied/unknown entries remain unresolved until an explicit
+        // user-triggered retry (`triggerRetryPendingSaveAs()`), NEVER auto-executing `SaveAsView`.
         if host.permissionsInitialized,
-           !host.isReadOnlyEnforced,
-           currentSnapshot?.permissions.canWriteViews != false,
+           !host.isAuthorizationRevoked,
            (currentSnapshot?.pendingSaveAs?.awaitingReconcile == true || hasPendingSaveAs())
         {
             streamTasks.append(Task { @MainActor [weak self] in
@@ -583,6 +600,20 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
             sourceImpactBannerView.isHidden = true
         }
 
+        // Unresolved Pending Save-As banner (P1-01: explicit user retry required when not applied)
+        if let pending = snap.pendingSaveAs {
+            pendingSaveAsBannerView.isHidden = false
+            if pending.reason == "confirmed_not_applied_awaiting_retry" {
+                pendingSaveAsLabel.text = "Pending Save As \"\(pending.newName)\" was not created on the server. Confirm Retry Save As to retry with the original command ID."
+            } else if let reason = pending.reason, !reason.isEmpty {
+                pendingSaveAsLabel.text = "Pending Save As \"\(pending.newName)\" is unresolved (\(reason)). Confirm Retry Save As when ready."
+            } else {
+                pendingSaveAsLabel.text = "Pending Save As \"\(pending.newName)\" is awaiting confirmation."
+            }
+        } else {
+            pendingSaveAsBannerView.isHidden = true
+        }
+
         // Name & Source
         if nameTextField.text != snap.draft.name {
             nameTextField.text = snap.draft.name
@@ -661,6 +692,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         reviewMountDiffButton.isEnabled = !isBusy && mount != nil
         saveButton.isEnabled = !isBusy && snap.permissions.canWriteViews && snap.validationErrors.isEmpty
         saveAsButton.isEnabled = !isBusy
+        retryPendingSaveAsButton.isEnabled = !isBusy && !host.isReadOnlyEnforced && snap.permissions.canWriteViews && snap.pendingSaveAs != nil
         previewButton.isEnabled = !isBusy
 
         // Isolated Live Preview
@@ -1182,6 +1214,38 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
             impactStack.bottomAnchor.constraint(equalTo: sourceImpactBannerView.bottomAnchor, constant: -10),
         ])
         formStack.addArrangedSubview(sourceImpactBannerView)
+
+        // Unresolved Pending Save-As Banner (P1-01)
+        pendingSaveAsBannerView.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.12)
+        pendingSaveAsBannerView.layer.cornerRadius = 8
+        pendingSaveAsBannerView.layer.borderWidth = 1
+        pendingSaveAsBannerView.layer.borderColor = UIColor.systemBlue.withAlphaComponent(0.4).cgColor
+        pendingSaveAsBannerView.isHidden = true
+        pendingSaveAsBannerView.accessibilityIdentifier = "trove.editor.pending-save-as-banner"
+
+        pendingSaveAsLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        pendingSaveAsLabel.numberOfLines = 0
+        pendingSaveAsLabel.accessibilityIdentifier = "trove.editor.pending-save-as.label"
+
+        var retrySaveAsCfg = UIButton.Configuration.filled()
+        retrySaveAsCfg.title = "Retry Save As"
+        retryPendingSaveAsButton.configuration = retrySaveAsCfg
+        retryPendingSaveAsButton.accessibilityIdentifier = "trove.editor.retry-pending-save-as"
+        retryPendingSaveAsButton.addTarget(self, action: #selector(handleRetryPendingSaveAs), for: .touchUpInside)
+
+        let pendingSaveAsStack = UIStackView(arrangedSubviews: [pendingSaveAsLabel, retryPendingSaveAsButton])
+        pendingSaveAsStack.axis = .vertical
+        pendingSaveAsStack.spacing = 8
+        pendingSaveAsStack.alignment = .leading
+        pendingSaveAsStack.translatesAutoresizingMaskIntoConstraints = false
+        pendingSaveAsBannerView.addSubview(pendingSaveAsStack)
+        NSLayoutConstraint.activate([
+            pendingSaveAsStack.topAnchor.constraint(equalTo: pendingSaveAsBannerView.topAnchor, constant: 10),
+            pendingSaveAsStack.leadingAnchor.constraint(equalTo: pendingSaveAsBannerView.leadingAnchor, constant: 10),
+            pendingSaveAsStack.trailingAnchor.constraint(equalTo: pendingSaveAsBannerView.trailingAnchor, constant: -10),
+            pendingSaveAsStack.bottomAnchor.constraint(equalTo: pendingSaveAsBannerView.bottomAnchor, constant: -10),
+        ])
+        formStack.addArrangedSubview(pendingSaveAsBannerView)
     }
 
     private func buildIdentityCard() {
@@ -1632,6 +1696,12 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
     @objc private func handleStripInvalidForSource() {
         Task { @MainActor in
             _ = await dispatch(.stripInvalidForSource)
+        }
+    }
+
+    @objc private func handleRetryPendingSaveAs() {
+        Task { @MainActor in
+            await triggerRetryPendingSaveAs()
         }
     }
 

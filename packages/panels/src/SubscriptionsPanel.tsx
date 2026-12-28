@@ -19,6 +19,7 @@ import type {
   SubscriptionOpsIntent,
   SubscriptionOpsSnapshot,
   SubscriptionRowState,
+  U64String,
 } from "./types.ts";
 import { useSnapshotInput } from "./useSnapshotInput.ts";
 import type { SnapshotInputProps } from "./useSnapshotInput.ts";
@@ -45,7 +46,7 @@ interface DrawerDraftState {
   readonly mode: "create" | "edit";
   readonly providerId: string;
   readonly subscriptionId: string | null;
-  readonly baseRevision: number | null;
+  readonly baseRevision: U64String | null;
   readonly dirty: boolean;
   readonly reloading: boolean;
   readonly kind: "public_identity" | "collection";
@@ -658,7 +659,7 @@ export function SubscriptionsPanel(props: SubscriptionsPanelProps) {
                     command_id: createCommandId(),
                     provider_id: drawer.providerId,
                     subscription_id: drawer.subscriptionId,
-                    expected_revision: drawer.baseRevision ?? editingLiveRow?.revision ?? 0,
+                    expected_revision: drawer.baseRevision ?? editingLiveRow?.revision ?? "0",
                     config,
                   });
                 }

@@ -967,6 +967,7 @@ fn is_mutating_activity_intent(intent: &ActivityIntent) -> bool {
 /// clamping, R3 sensitive claim vault, R2 `CloseBarrier`, R4 `ScopedCallHub` revocation)
 /// cleanly from platform transports (`UDS` / `HTTPS` / `Worker` / `HostClaim`).
 pub struct PortableManagementCore {
+    instance_id: Arc<str>,
     node_id: Arc<Mutex<String>>,
     workspace_id: String,
     source_id: u64,
@@ -1150,6 +1151,7 @@ impl PortableManagementCore {
         ];
 
         Ok(Arc::new(Self {
+            instance_id: uuid::Uuid::now_v7().to_string().into(),
             source_id: scoped_source_id(&format!("mgmt:{node_id}:{workspace_id}")),
             node_id: active_node_id,
             workspace_id,
@@ -1425,6 +1427,7 @@ impl PortableManagementCore {
         activity_authority.set_privileged(can_manage);
 
         Ok(Arc::new(Self {
+            instance_id: uuid::Uuid::now_v7().to_string().into(),
             source_id: scoped_source_id(&format!("mgmt:{node_id}:{workspace_id}")),
             node_id: active_node_id,
             workspace_id,
@@ -1666,6 +1669,7 @@ impl PortableManagementCore {
         activity_authority.set_privileged(can_manage);
 
         Ok(Arc::new(Self {
+            instance_id: uuid::Uuid::now_v7().to_string().into(),
             source_id: scoped_source_id(&format!("mgmt:{node_id}:{workspace_id}")),
             node_id: active_node_id,
             workspace_id,
@@ -1688,6 +1692,10 @@ impl PortableManagementCore {
             settled_notify: Arc::new(Notify::new()),
             closed,
         }))
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
     }
 
     pub fn node_id(&self) -> String {

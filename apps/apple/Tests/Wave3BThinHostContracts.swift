@@ -220,14 +220,12 @@ final class Wave3BThinHostContracts: XCTestCase {
         let secondClaimJson = try claimDriver.claimReadyJson(domain: "routes")
         XCTAssertEqual(secondClaimJson, "[]")
 
-        let claimArr = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(firstClaimJson.utf8)) as? [[String: Any]])
-        let taskId = try XCTUnwrap(
-            (claimArr.first?["task_id"] as? String).flatMap(U64StringCodec.parse)
-                ?? (claimArr.first?["task_id"] as? NSNumber)?.uint64Value
-        )
+        let claimedTasks = try UiJson.decode([ClaimedManagementTask].self, from: firstClaimJson)
+        let claimed = try XCTUnwrap(claimedTasks.first)
+        XCTAssertEqual(claimed.task.instanceId, claimDriver.managementInstanceId)
+        XCTAssertEqual(claimed.task.sessionId, "routes")
         _ = try await claimDriver.completeWorkJson(
-            domain: "routes",
-            taskId: taskId,
+            task: claimed.task.native,
             replyJson: #"{"kind":"mutation_succeeded","subscription_id":"feed-w3b"}"#
         )
 
@@ -1128,11 +1126,11 @@ final class Wave3BThinHostContracts: XCTestCase {
         let cfg = TroveLaunchConfiguration(workspaceId: "ws-p1-8", storeDir: storeDir.path, nodeId: "node-p1-8")
         let host = try await UiHostController.open(appDriver: app, launchConfiguration: cfg)
 
-        // Single-root invariant: ONE required SQLite coordinator receives the real `workspaceStorePath`!
+        // Single-root invariant: ONE required SQLite coordinator receives the scoped SQLite path!
         XCTAssertEqual(
             app.capturedCoordinatorStorePath,
-            cfg.workspaceStorePath,
-            "Single-root coordinator MUST receive the real SQLite workspaceStorePath (never nil)"
+            cfg.fallbackScopedWorkspaceStorePath(),
+            "Single-root coordinator MUST receive the scoped SQLite workspaceStorePath (never nil)"
         )
 
         // Inspector prepares a rating write for an UNRATED work (`previousRating100 == nil`).
@@ -1428,6 +1426,477 @@ final class Wave3BThinHostContracts: XCTestCase {
 
         let report = await host.closeAll()
         XCTAssertTrue(report.clean, "Real Rust presentation host close failed: \(report.errors)")
+    }
+
+    // MARK: - RF-Mac Pi-Review Regressions (P0-01, P1-01, P1-05, P1-07, P1-10, P1-12)
+
+    /// P0-01: Two distinct libraries sharing identical `workspaceId` and `storeDir` MUST derive
+    /// distinct canonical client-state & workspace SQLite DB paths and NEVER cross-hydrate.
+    func testP001DistinctLibrariesSharingWorkspaceIdHaveIsolatedDbPathsAndCannotCrossHydrate() async throws {
+        let base = try makeTempDir("p001-iso")
+        let rootA = base.appendingPathComponent("lib-a", isDirectory: true)
+        let rootB = base.appendingPathComponent("lib-b", isDirectory: true)
+        let sharedStoreDir = base.appendingPathComponent("shared-store", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedStoreDir, withIntermediateDirectories: true)
+
+        let sharedWorkspaceId = "shared-ws-p001"
+        let libA = try await TroveLibrary.initializeLocal(root: rootA.path, workspaceId: sharedWorkspaceId)
+        let libB = try await TroveLibrary.initializeLocal(root: rootB.path, workspaceId: sharedWorkspaceId)
+
+        let cfgA = TroveLaunchConfiguration(
+            workspaceId: sharedWorkspaceId,
+            libraryRoot: rootA.path,
+            storeDir: sharedStoreDir.path,
+            nodeId: "node-p001-a"
+        )
+        let cfgB = TroveLaunchConfiguration(
+            workspaceId: sharedWorkspaceId,
+            libraryRoot: rootB.path,
+            storeDir: sharedStoreDir.path,
+            nodeId: "node-p001-b"
+        )
+
+        let cmdPathA = try cfgA.clientStateStorePath(for: libA)
+        let cmdPathB = try cfgB.clientStateStorePath(for: libB)
+        let wsPathA = try cfgA.workspaceStorePath(for: libA)
+        let wsPathB = try cfgB.workspaceStorePath(for: libB)
+
+        XCTAssertNotEqual(libA.canonicalClientStateScope(), libB.canonicalClientStateScope())
+        XCTAssertNotEqual(cmdPathA, cmdPathB, "P0-01: distinct libraries sharing workspaceId must have distinct client-state DB paths")
+        XCTAssertNotEqual(wsPathA, wsPathB, "P0-01: distinct libraries sharing workspaceId must have distinct workspace DB paths")
+        XCTAssertFalse(wsPathA.hasSuffix("/workspace-\(sharedWorkspaceId).sqlite"))
+        XCTAssertFalse(cmdPathA.hasSuffix("/commands-\(sharedWorkspaceId).sqlite"))
+
+        _ = try await libA.close()
+        _ = try await libB.close()
+
+        // Open Library A via `UiHostController.openExisting`, create a unique tab & column prefs, then close.
+        let hostA1 = try await UiHostController.openExisting(configuration: cfgA)
+        _ = await hostA1.dispatchWorkspace(.addViewTab(
+            tabId: "tab-only-lib-a",
+            viewId: "recent_imports",
+            title: "Only In Library A",
+            layout: .list,
+            select: true
+        ))
+        XCTAssertNotNil(hostA1.workspaceSnapshot?.tabs["tab-only-lib-a"])
+        let customCols = [
+            ListColumnSpec(fieldKey: "title", label: "Title", width: 315, minWidth: 120, sortable: true, compactPriority: 1),
+        ]
+        await hostA1.saveListColumnPreferences(
+            from: ViewSnapshot(
+                sessionId: "sess-p001-a",
+                viewId: "recent_imports",
+                title: "Recent Imports",
+                listColumns: ListColumnsLayoutSnapshot(isCompact: false, showStickyHeader: true, availableWidth: 960, visibleColumns: customCols)
+            ),
+            forViewId: "recent_imports"
+        )
+        let closeA1 = await hostA1.closeAll()
+        XCTAssertTrue(closeA1.clean, "hostA1 close failed: \(closeA1.errors)")
+
+        // Open Library B sharing the EXACT same `storeDir` and `workspaceId` -> ZERO cross-hydration!
+        let hostB = try await UiHostController.openExisting(configuration: cfgB)
+        XCTAssertNil(hostB.workspaceSnapshot?.tabs["tab-only-lib-a"], "P0-01: Library B must NEVER hydrate Library A's workspace tabs")
+        let prefsB = await hostB.loadListColumnPreferences(forViewId: "recent_imports")
+        XCTAssertNil(prefsB, "P0-01: Library B must NEVER hydrate Library A's client-state column preferences")
+        let closeB = await hostB.closeAll()
+        XCTAssertTrue(closeB.clean, "hostB close failed: \(closeB.errors)")
+
+        // Reopen Library A -> its own persisted tab & column preferences remain intact!
+        let hostA2 = try await UiHostController.openExisting(configuration: cfgA)
+        XCTAssertNotNil(hostA2.workspaceSnapshot?.tabs["tab-only-lib-a"], "P0-01: Library A must still restore its own isolated workspace DB")
+        let prefsA2 = await hostA2.loadListColumnPreferences(forViewId: "recent_imports")
+        XCTAssertEqual(prefsA2?.columns.first?.width, 315)
+        let closeA2 = await hostA2.closeAll()
+        XCTAssertTrue(closeA2.clean, "hostA2 close failed: \(closeA2.errors)")
+
+        // Fail-closed Rust boundary check: passing Library A's DB path to Library B MUST fail!
+        let reopenedLibB = try await TroveLibrary.openExisting(root: rootB.path, workspaceId: sharedWorkspaceId, location: .local)
+        let leakedApp = try TroveUiApp.fromLibrary(library: reopenedLibB, nodeId: "node-p001-b", commandStorePath: cmdPathA)
+        do {
+            _ = try await leakedApp.loadListColumnPreferencesJson(viewKey: "recent_imports")
+            XCTFail("P0-01: accessing Library A's client-state DB with Library B must fail closed")
+        } catch UiFfiError.PermissionDenied {
+            // Expected fail-closed scope mismatch error
+        }
+        _ = try await leakedApp.close()
+        let appB = try TroveUiApp.fromLibrary(library: reopenedLibB, nodeId: "node-p001-b", commandStorePath: cmdPathB)
+        do {
+            let leakedCoord = try await appB.openCoordinator(persistedWorkspaceJson: nil, workspaceStorePath: wsPathA)
+            _ = try await leakedCoord.close()
+            XCTFail("P0-01: opening Library A's workspace DB with Library B must fail closed")
+        } catch {
+            // Expected fail-closed scope mismatch error
+        }
+        let appBClose = try await appB.close()
+        XCTAssertTrue(appBClose.clean, "appB close failed: \(appBClose.errors)")
+        _ = try await reopenedLibB.close()
+    }
+
+    /// P1-01: Reopening `ViewEditorViewController` with an unapplied Save-As checkpoint runs ONLY
+    /// Rust's receipt-only reconciliation (creating 0 views) and requires explicit user retry!
+    func testP101ViewEditorReopenUsesReceiptOnlyReconciliationAndRequiresExplicitRetry() async throws {
+        let base = try makeTempDir("p101-saveas")
+        let libRoot = base.appendingPathComponent("library", isDirectory: true)
+        let storeDir = base.appendingPathComponent("store", isDirectory: true)
+        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+
+        let cfg = TroveLaunchConfiguration(workspaceId: "ws-p101", libraryRoot: libRoot.path, storeDir: storeDir.path, nodeId: "node-p101")
+        let host = try await UiHostController.initializeLocal(configuration: cfg)
+        let app = try XCTUnwrap(host.uiApp)
+        let journal = try app.openCommandJournal(storageDir: nil)
+        let scopeId = app.saveAsLibraryIdentity()
+
+        let pendingName = "P1-01 Unapplied Copy"
+        let pendingSpec = ViewSpec(name: pendingName, source: .works, presentation: ViewPresentation(layout: .list))
+        let saveKey = PendingSaveAsKey(workspaceId: "ws-p101", sourceItemId: "builtin:recent_imports")
+        let saveCmd = PendingSaveAsCommand(
+            commandId: "cmd-p101-unapplied-001",
+            sourceItemId: nil,
+            newName: pendingName,
+            spec: pendingSpec,
+            awaitingReconcile: true,
+            reason: "timeout_before_reopen"
+        )
+        let ticketJson = try await journal.prepareSaveAsCheckpointJson(
+            libraryIdentity: scopeId,
+            token: "tok-p101",
+            keyJson: try UiJson.encode(saveKey),
+            commandJson: try UiJson.encode(saveCmd)
+        )
+        try await journal.commitSaveAsCheckpointJson(ticketJson: ticketJson)
+
+        // Reopen ViewEditorViewController -> startDriverStreams triggers receipt-only reconcile ONLY!
+        let editorDriver = try await app.openViewEditorDriver(existingViewId: "recent_imports", canPublishMounts: false)
+        let editorVC = ViewEditorViewController(host: host, driver: editorDriver)
+        editorVC.loadViewIfNeeded()
+
+        // Wait until receipt-only reconcile reports confirmed_not_applied_awaiting_retry.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if editorVC.currentSnapshot?.pendingSaveAs?.reason == "confirmed_not_applied_awaiting_retry" {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(
+            editorVC.currentSnapshot?.pendingSaveAs?.reason,
+            "confirmed_not_applied_awaiting_retry",
+            "P1-01: reopen must settle receipt check into awaiting explicit user retry"
+        )
+        XCTAssertFalse(editorVC.pendingSaveAsBannerView.isHidden, "P1-01: unresolved pending Save-As banner must be visible")
+        XCTAssertTrue(editorVC.retryPendingSaveAsButton.isEnabled, "P1-01: explicit retry button must be enabled when writable")
+
+        let viewsBeforeRetry = try UiJson.decode(ViewListEnvelope.self, from: try await app.listViewsJson()).persisted
+        XCTAssertFalse(
+            viewsBeforeRetry.contains(where: { $0.spec.name == pendingName }),
+            "P1-01: receipt-only reconcile on reopen MUST NEVER auto-create a view!"
+        )
+
+        // Explicit user-triggered retry creates strictly ONE view using the preserved command_id!
+        let savedSignal = MainActorSignal()
+        var savedRecord: ViewRecord?
+        editorVC.onSavedAsNewView = { record, _ in
+            savedRecord = record
+            savedSignal.notify()
+        }
+        await editorVC.triggerRetryPendingSaveAs()
+        try await savedSignal.waitUntil(timeoutSeconds: 5.0) { savedRecord != nil }
+
+        let created = try XCTUnwrap(savedRecord)
+        XCTAssertEqual(created.spec.name, pendingName)
+        let viewsAfterRetry = try UiJson.decode(ViewListEnvelope.self, from: try await app.listViewsJson()).persisted
+            .filter { $0.spec.name == pendingName }
+        XCTAssertEqual(viewsAfterRetry.count, 1, "P1-01: explicit retry must create strictly one saved view")
+
+        let closeReport = await host.closeAll()
+        XCTAssertTrue(closeReport.clean, "P1-01 host close failed: \(closeReport.errors)")
+    }
+
+    /// P1-05: Rust coordinator rejects host-submitted `tab_drained` / `all_sessions_drained`
+    /// replies and owns drain settlement exclusively during tab close & coordinator shutdown.
+    func testP105CoordinatorRejectsHostDrainCompletionsAndOwnsDrainSettlement() async throws {
+        let base = try makeTempDir("p105-drain")
+        let libRoot = base.appendingPathComponent("library", isDirectory: true)
+        let storeDir = base.appendingPathComponent("store", isDirectory: true)
+        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+
+        let cfg = TroveLaunchConfiguration(workspaceId: "ws-p105", libraryRoot: libRoot.path, storeDir: storeDir.path, nodeId: "node-p105")
+        let host = try await UiHostController.initializeLocal(configuration: cfg)
+        let coord = try XCTUnwrap(host.coordinatorDriver as? TroveUiCoordinatorHandle)
+
+        let dummyTask = UiTaskRef(
+            instanceId: coord.workspaceInstanceId(),
+            sessionId: "workspace",
+            generation: 1,
+            taskId: 1
+        )
+        do {
+            _ = try await coord.completeWorkspaceWorkJson(
+                task: dummyTask,
+                replyJson: #"{"kind":"tab_drained","tab_id":"tab-fake"}"#
+            )
+            XCTFail("P1-05: host must be rejected when submitting tab_drained")
+        } catch UiFfiError.PermissionDenied {
+            // Expected fail-closed rejection
+        }
+
+        do {
+            _ = try await coord.completeWorkspaceWorkTwoPhaseJson(
+                task: dummyTask,
+                replyJson: #"{"kind":"all_sessions_drained"}"#
+            )
+            XCTFail("P1-05: host must be rejected when submitting all_sessions_drained")
+        } catch UiFfiError.PermissionDenied {
+            // Expected fail-closed rejection
+        }
+
+        XCTAssertThrowsError(
+            try WorkspaceCompletion(.drainTabResources(tabId: "t", paneIds: [], viewSessionIds: [], mediaPaneIds: []), error: nil)
+        )
+        XCTAssertThrowsError(
+            try WorkspaceCompletion(.drainAllSessions(paneIds: [], viewSessionIds: [], mediaPaneIds: []), error: nil)
+        )
+
+        // Open and close a real unpinned tab, then shut down cleanly without fabricated replies.
+        _ = await host.dispatchWorkspace(.addViewTab(
+            tabId: "tab-p105-ephemeral",
+            viewId: "recent_imports",
+            title: "Ephemeral",
+            layout: .list,
+            select: true
+        ))
+        _ = await host.dispatchWorkspace(.closeTab(tabId: "tab-p105-ephemeral"))
+        XCTAssertNil(host.workspaceSnapshot?.tabs["tab-p105-ephemeral"])
+        XCTAssertNil(host.lastErrorMessage, "P1-05: tab close drain must not record host completion errors")
+
+        let closeReport = await host.closeAll()
+        XCTAssertTrue(closeReport.clean, "P1-05 host close failed: \(closeReport.errors)")
+    }
+
+    /// P1-07: `activeMediaForInstance` enforces BOTH `expectedInstanceId` AND `expectedMediaGeneration`.
+    func testP107ActiveMediaForInstanceEnforcesInstanceIdAndMediaGeneration() async throws {
+        let base = try makeTempDir("p107-media-gen")
+        let libRoot = base.appendingPathComponent("library", isDirectory: true)
+        let storeDir = base.appendingPathComponent("store", isDirectory: true)
+        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+
+        let cfg = TroveLaunchConfiguration(workspaceId: "ws-p107", libraryRoot: libRoot.path, storeDir: storeDir.path, nodeId: "node-p107")
+        let host = try await UiHostController.initializeLocal(configuration: cfg)
+        let coord = try XCTUnwrap(host.coordinatorDriver as? TroveUiCoordinatorHandle)
+
+        let ws = try XCTUnwrap(host.workspaceSnapshot)
+        let activeTab = try XCTUnwrap(ws.tabs[ws.activeTabId])
+        let viewPaneId = try XCTUnwrap(activeTab.root.collectPanes().first(where: { $0.viewState != nil })?.paneId)
+        let target = MediaOpenTarget(
+            sessionId: "sess-p107",
+            queryGeneration: 1,
+            rowId: "row-p107",
+            title: "Missing File",
+            workId: nil,
+            artifactId: nil,
+            bindingId: nil,
+            fileId: "file-p107",
+            expectedHash: String(repeating: "b", count: 64),
+            expectedSize: 1024,
+            aliasOccurrence: nil,
+            mediaKind: .image
+        )
+        let mediaPaneIdOpt = try await coord.openMediaFromViewJson(
+            tabId: ws.activeTabId,
+            viewPaneId: viewPaneId,
+            targetJson: try UiJson.encode(target)
+        )
+        let mediaPaneId = try XCTUnwrap(mediaPaneIdOpt)
+        _ = await host.reconcileCoordinatorPanes()
+
+        let realInstanceId = try coord.mediaStageInstanceId(paneId: mediaPaneId)
+        let stageSnap = try UiJson.decode(MediaStageSnapshot.self, from: try coord.mediaStageSnapshotEnvelope(paneId: mediaPaneId).json)
+
+        // Stale instance ID must throw FailedPrecondition.
+        XCTAssertThrowsError(
+            try coord.activeMediaForInstance(
+                paneId: mediaPaneId,
+                expectedInstanceId: "stale-instance-id",
+                expectedMediaGeneration: stageSnap.mediaGeneration
+            )
+        )
+        // Mismatched media generation returns nil cleanly.
+        let mismatched = try coord.activeMediaForInstance(
+            paneId: mediaPaneId,
+            expectedInstanceId: realInstanceId,
+            expectedMediaGeneration: stageSnap.mediaGeneration + 42
+        )
+        XCTAssertNil(mismatched, "P1-07: mismatched expectedMediaGeneration must return nil")
+        XCTAssertNil(
+            host.activeMediaHandle(for: mediaPaneId, expectedMediaGeneration: stageSnap.mediaGeneration + 42),
+            "P1-07: UiHostController.activeMediaHandle must not fall back to unchecked activeMediaForPane"
+        )
+
+        let closeReport = await host.closeAll()
+        XCTAssertTrue(closeReport.clean, "P1-07 host close failed: \(closeReport.errors)")
+    }
+
+    /// P1-10: `TroveUiApp.unsettledManagementTasksJson()` returns full 4-tuple `UiTaskRef` items and
+    /// `acknowledgeRetainedManagementCancellation(task:)` validates all 4 tuple fields strictly.
+    func testP110RetainedManagementCancellationRequiresFullFourTupleUiTaskRef() async throws {
+        let base = try makeTempDir("p110-retained")
+        let libRoot = base.appendingPathComponent("library", isDirectory: true)
+        let storeDir = base.appendingPathComponent("store", isDirectory: true)
+        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+
+        let (lib, app) = try await openLocalApp(root: libRoot, storeDir: storeDir, workspaceId: "ws-p110")
+        _ = try await app.setManagementAuthorization(
+            localManagement: true,
+            remoteManagement: true,
+            managementNodeId: "node-p110"
+        )
+
+        // Claim a host-claim management task and drop the handle WITHOUT settling it so ChildRegistry retains it.
+        let claimedRef: PendingWorkTaskRef = try await {
+            let mgmt = try app.openPortableManagement(managementNodeId: "node-p110")
+            let subscribeIntent = RouteOpsIntent.subscribeRouteFeed(
+                subscriptionId: "feed-p110",
+                url: "https://routes.example.invalid/p110?token=secret-p110",
+                firstPort: 12100,
+                fetchRoute: .direct
+            )
+            _ = try await mgmt.dispatchRoutesJson(intentJson: try UiJson.encode(subscribeIntent))
+            let claimed = try UiJson.decode([ClaimedManagementTask].self, from: try mgmt.claimReadyJson(domain: "routes"))
+            let first = try XCTUnwrap(claimed.first)
+            XCTAssertEqual(first.task.instanceId, mgmt.managementInstanceId())
+            XCTAssertEqual(first.task.sessionId, "routes")
+            return first.task
+        }()
+
+        let unsettled = try UiJson.decode([PendingWorkTaskRef].self, from: try app.unsettledManagementTasksJson())
+        XCTAssertTrue(
+            unsettled.contains(claimedRef),
+            "P1-10: unsettledManagementTasksJson must expose exact 4-tuple PendingWorkTaskRef"
+        )
+
+        // Mismatched instance_id / session_id / generation / task_id MUST NOT acknowledge the retained task!
+        let wrongInstance = UiTaskRef(
+            instanceId: "wrong-instance",
+            sessionId: claimedRef.sessionId,
+            generation: claimedRef.generation,
+            taskId: claimedRef.taskId
+        )
+        XCTAssertFalse((try? app.acknowledgeRetainedManagementCancellation(task: wrongInstance)) ?? false)
+
+        let wrongSession = UiTaskRef(
+            instanceId: claimedRef.instanceId,
+            sessionId: "subscriptions",
+            generation: claimedRef.generation,
+            taskId: claimedRef.taskId
+        )
+        XCTAssertFalse((try? app.acknowledgeRetainedManagementCancellation(task: wrongSession)) ?? false)
+
+        let wrongGen = UiTaskRef(
+            instanceId: claimedRef.instanceId,
+            sessionId: claimedRef.sessionId,
+            generation: claimedRef.generation + 99,
+            taskId: claimedRef.taskId
+        )
+        XCTAssertFalse((try? app.acknowledgeRetainedManagementCancellation(task: wrongGen)) ?? false)
+
+        let wrongTask = UiTaskRef(
+            instanceId: claimedRef.instanceId,
+            sessionId: claimedRef.sessionId,
+            generation: claimedRef.generation,
+            taskId: claimedRef.taskId + 99
+        )
+        XCTAssertFalse((try? app.acknowledgeRetainedManagementCancellation(task: wrongTask)) ?? false)
+
+        // Exact 4-tuple acknowledgement succeeds and drains cleanly!
+        let acked = try app.acknowledgeRetainedManagementCancellation(task: claimedRef.native)
+        XCTAssertTrue(acked, "P1-10: exact 4-tuple UiTaskRef must acknowledge retained management cancellation")
+
+        let remaining = try UiJson.decode([PendingWorkTaskRef].self, from: try app.unsettledManagementTasksJson())
+        XCTAssertFalse(remaining.contains(claimedRef))
+
+        let appClose = try await app.close()
+        XCTAssertTrue(appClose.clean, "P1-10 app close failed: \(appClose.errors)")
+        _ = try await lib.close()
+    }
+
+    /// P1-12: Subscription & Activity concurrency revisions round-trip losslessly as canonical
+    /// decimal `U64String` JSON strings (preserving precision above 2^53).
+    func testP112SubscriptionAndActivityRevisionsUseLosslessU64StringWireEncoding() throws {
+        let largeRev: UInt64 = 9_007_199_254_740_993 // 2^53 + 1
+        let draftBaseRev: UInt64 = 9_007_199_254_740_995
+        let serverRev: UInt64 = 9_007_199_254_740_997
+
+        let draft = SubscriptionDraft(
+            kind: .publicIdentity,
+            title: "Precision Check",
+            externalId: ExternalId(namespace: "creator", value: "id-1"),
+            sourceProvider: "provider.test",
+            config: SubscriptionConfig(enabled: true, intervalSecs: 3600, executionNodeId: "local")
+        )
+        let subRow = SubscriptionRowState(
+            subscriptionId: "sub-p112",
+            revision: largeRev,
+            draft: draft,
+            draftDirty: true,
+            draftBaseRevision: draftBaseRev,
+            draftConflict: true,
+            serverRevision: serverRev
+        )
+        let subJson = try UiJson.encode(subRow)
+        let subObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(subJson.utf8)) as? [String: Any])
+        XCTAssertEqual(subObj["revision"] as? String, String(largeRev))
+        XCTAssertEqual(subObj["draft_base_revision"] as? String, String(draftBaseRev))
+        XCTAssertEqual(subObj["server_revision"] as? String, String(serverRev))
+        let decodedSub = try UiJson.decode(SubscriptionRowState.self, from: subJson)
+        XCTAssertEqual(decodedSub.revision, largeRev)
+        XCTAssertEqual(decodedSub.draftBaseRevision, draftBaseRev)
+        XCTAssertEqual(decodedSub.serverRevision, serverRev)
+
+        // Intents: UpdateSubscription, RunNow, WithdrawPendingRunNow encode `expected_revision` as U64String!
+        let updateJson = try UiJson.encode(SubscriptionOpsIntent.updateSubscription(
+            commandId: "cmd-1",
+            providerId: "provider.test",
+            subscriptionId: "sub-p112",
+            expectedRevision: largeRev,
+            config: draft.config
+        ))
+        let updateObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(updateJson.utf8)) as? [String: Any])
+        XCTAssertEqual(updateObj["expected_revision"] as? String, String(largeRev))
+
+        let runNowJson = try UiJson.encode(SubscriptionOpsIntent.runNow(
+            requestId: "req-1",
+            subscriptionId: "sub-p112",
+            expectedRevision: draftBaseRev,
+            deferExecution: false
+        ))
+        let runNowObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(runNowJson.utf8)) as? [String: Any])
+        XCTAssertEqual(runNowObj["expected_revision"] as? String, String(draftBaseRev))
+
+        let withdrawJson = try UiJson.encode(SubscriptionOpsIntent.withdrawPendingRunNow(
+            subscriptionId: "sub-p112",
+            requestId: "req-1",
+            expectedRevision: serverRev
+        ))
+        let withdrawObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(withdrawJson.utf8)) as? [String: Any])
+        XCTAssertEqual(withdrawObj["expected_revision"] as? String, String(serverRev))
+
+        // JobRowState durable_revision encodes/decodes strictly as U64String!
+        let jobRow = JobRowState(
+            runCommandId: "run-p112",
+            name: "Precision Job",
+            durableRevision: serverRev
+        )
+        let jobJson = try UiJson.encode(jobRow)
+        let jobObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jobJson.utf8)) as? [String: Any])
+        XCTAssertEqual(jobObj["durable_revision"] as? String, String(serverRev))
+        let decodedJob = try UiJson.decode(JobRowState.self, from: jobJson)
+        XCTAssertEqual(decodedJob.durableRevision, serverRev)
+
+        // Reject legacy JSON number encoding for durable_revision (strict U64String wire contract).
+        let numericJobJson = jobJson.replacingOccurrences(of: "\"\(serverRev)\"", with: "\(serverRev)")
+        XCTAssertThrowsError(try UiJson.decode(JobRowState.self, from: numericJobJson))
     }
 }
 

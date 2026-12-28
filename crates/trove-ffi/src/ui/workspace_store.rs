@@ -6,6 +6,7 @@ use super::{
     Arc, BTreeMap, Mutex, UiFfiError, Weak, WorkspaceSnapshot,
     storage::SqliteJournalStoragePort,
 };
+use serde::{Deserialize, Serialize};
 use trove_ui::{
     CommandJournalStoragePort, DualClassCommandJournal, UiError,
     command_journal::JOURNAL_NS_WORKSPACE,
@@ -13,22 +14,66 @@ use trove_ui::{
 
 const DEFAULT_WORKSPACE_SLOT_KEY: &str = "workspace";
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ScopedWorkspaceEnvelope {
+    pub(super) scope_key: String,
+    pub(super) workspace_id: String,
+    pub(super) snapshot: WorkspaceSnapshot,
+}
+
+pub(super) fn decode_scoped_workspace_snapshot(
+    raw_json: &str,
+    expected_scope: &str,
+    expected_workspace_id: &str,
+) -> Result<WorkspaceSnapshot, UiFfiError> {
+    let envelope: ScopedWorkspaceEnvelope = serde_json::from_str(raw_json).map_err(|err| {
+        UiFfiError::PermissionDenied {
+            message: format!(
+                "workspace snapshot missing valid scope metadata envelope: {err}"
+            ),
+        }
+    })?;
+    if envelope.scope_key != expected_scope
+        || envelope.workspace_id != expected_workspace_id
+        || envelope.snapshot.workspace_id != expected_workspace_id
+    {
+        return Err(UiFfiError::PermissionDenied {
+            message: "workspace snapshot scope mismatch: refusing cross-library/cross-workspace hydration".into(),
+        });
+    }
+    Ok(envelope.snapshot)
+}
+
 #[derive(Default)]
 pub(super) struct WorkspaceFiles(Mutex<BTreeMap<String, Weak<WorkspaceStore>>>);
 
 impl WorkspaceFiles {
-    /// Open or reuse a `WorkspaceStore` bound to an explicit native SQLite path.
-    pub fn open(&self, path: Option<&str>) -> Arc<WorkspaceStore> {
+    /// Open or reuse a `WorkspaceStore` bound to an explicit native SQLite path and canonical scope.
+    pub fn open(
+        &self,
+        path: Option<&str>,
+        expected_scope: &str,
+        expected_workspace_id: &str,
+    ) -> Arc<WorkspaceStore> {
         let Some(path) = path else {
-            return Arc::new(WorkspaceStore::ephemeral());
+            return Arc::new(WorkspaceStore::ephemeral(
+                expected_scope.to_owned(),
+                expected_workspace_id.to_owned(),
+            ));
         };
+        let map_key = format!("explicit:{expected_scope}:{path}");
         let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
         slots.retain(|_, writer| writer.strong_count() != 0);
-        if let Some(current) = slots.get(path).and_then(Weak::upgrade) {
+        if let Some(current) = slots.get(&map_key).and_then(Weak::upgrade) {
             return current;
         }
-        let owner = Arc::new(WorkspaceStore::for_explicit_path(path));
-        slots.insert(path.to_string(), Arc::downgrade(&owner));
+        let owner = Arc::new(WorkspaceStore::for_explicit_path(
+            path,
+            expected_scope.to_owned(),
+            expected_workspace_id.to_owned(),
+        ));
+        slots.insert(map_key, Arc::downgrade(&owner));
         owner
     }
 
@@ -38,14 +83,21 @@ impl WorkspaceFiles {
         &self,
         journal: DualClassCommandJournal,
         slot_key: &str,
+        expected_scope: &str,
+        expected_workspace_id: &str,
     ) -> Arc<WorkspaceStore> {
-        let map_key = format!("journal:{slot_key}");
+        let map_key = format!("journal:{expected_scope}:{slot_key}");
         let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
         slots.retain(|_, writer| writer.strong_count() != 0);
         if let Some(current) = slots.get(&map_key).and_then(Weak::upgrade) {
             return current;
         }
-        let owner = Arc::new(WorkspaceStore::for_journal(journal, slot_key.to_owned()));
+        let owner = Arc::new(WorkspaceStore::for_journal(
+            journal,
+            slot_key.to_owned(),
+            expected_scope.to_owned(),
+            expected_workspace_id.to_owned(),
+        ));
         slots.insert(map_key, Arc::downgrade(&owner));
         owner
     }
@@ -94,33 +146,48 @@ enum WorkspaceBackend {
 pub(super) struct WorkspaceStore {
     head: Mutex<Head>,
     write_lock: tokio::sync::Mutex<()>,
+    expected_scope: String,
+    expected_workspace_id: String,
     backend: WorkspaceBackend,
 }
 
 impl Default for WorkspaceStore {
     fn default() -> Self {
-        Self::ephemeral()
+        Self::ephemeral(String::new(), String::new())
     }
 }
 
 impl WorkspaceStore {
-    pub fn ephemeral() -> Self {
+    pub fn ephemeral(expected_scope: String, expected_workspace_id: String) -> Self {
         Self {
             head: Mutex::new(Head::default()),
             write_lock: tokio::sync::Mutex::new(()),
+            expected_scope,
+            expected_workspace_id,
             backend: WorkspaceBackend::Ephemeral,
         }
     }
 
-    pub fn for_journal(journal: DualClassCommandJournal, slot_key: String) -> Self {
+    pub fn for_journal(
+        journal: DualClassCommandJournal,
+        slot_key: String,
+        expected_scope: String,
+        expected_workspace_id: String,
+    ) -> Self {
         Self {
             head: Mutex::new(Head::default()),
             write_lock: tokio::sync::Mutex::new(()),
+            expected_scope,
+            expected_workspace_id,
             backend: WorkspaceBackend::SharedJournal { journal, slot_key },
         }
     }
 
-    pub fn for_explicit_path(path: &str) -> Self {
+    pub fn for_explicit_path(
+        path: &str,
+        expected_scope: String,
+        expected_workspace_id: String,
+    ) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         let backend = WorkspaceBackend::ExplicitNativePath {
             db_path: std::path::PathBuf::from(path),
@@ -128,12 +195,14 @@ impl WorkspaceStore {
         };
         #[cfg(target_arch = "wasm32")]
         let backend = WorkspaceBackend::ExplicitWasmScope {
-            scope_key: path.to_owned(),
+            scope_key: format!("{expected_scope}:{path}"),
             port: tokio::sync::Mutex::new(None),
         };
         Self {
             head: Mutex::new(Head::default()),
             write_lock: tokio::sync::Mutex::new(()),
+            expected_scope,
+            expected_workspace_id,
             backend,
         }
     }
@@ -192,9 +261,12 @@ impl WorkspaceStore {
                 }
                 let mut slot = port.lock().await;
                 if slot.is_none() {
-                    let opened = SqliteJournalStoragePort::open_native(&target)
-                        .await
-                        .map_err(|err| format!("workspace write failed ({err})"))?;
+                    let opened = SqliteJournalStoragePort::open_native_scoped_file(
+                        &target,
+                        &self.expected_scope,
+                    )
+                    .await
+                    .map_err(|err| format!("workspace write failed ({err})"))?;
                     *slot = Some(Arc::new(opened));
                 }
                 let arc_port: Arc<dyn CommandJournalStoragePort> =
@@ -247,9 +319,12 @@ impl WorkspaceStore {
                 }
                 let mut slot = port.lock().await;
                 if slot.is_none() {
-                    let opened = SqliteJournalStoragePort::open_native(db_path)
-                        .await
-                        .map_err(UiFfiError::from)?;
+                    let opened = SqliteJournalStoragePort::open_native_scoped_file(
+                        db_path,
+                        &self.expected_scope,
+                    )
+                    .await
+                    .map_err(UiFfiError::from)?;
                     *slot = Some(Arc::new(opened));
                 }
                 let sqlite = slot.as_ref().expect("sqlite port initialized").clone();
@@ -276,16 +351,17 @@ impl WorkspaceStore {
         };
 
         match raw {
-            Some(json) if !json.trim().is_empty() => {
-                let snap: WorkspaceSnapshot =
-                    serde_json::from_str(&json).map_err(UiFfiError::invalid_json)?;
-                Ok(Some(snap))
-            }
+            Some(json) if !json.trim().is_empty() => Ok(Some(decode_scoped_workspace_snapshot(
+                &json,
+                &self.expected_scope,
+                &self.expected_workspace_id,
+            )?)),
             _ => Ok(None),
         }
     }
 
-    /// Persist `snapshot` for `revision` asynchronously into SQLite / OPFS-SQLite.
+    /// Persist `snapshot` for `revision` asynchronously into SQLite / OPFS-SQLite
+    /// wrapped in a scope-verified [`ScopedWorkspaceEnvelope`].
     ///
     /// Never holds a sync mutex across `.await`, skips superseded revisions so late writes
     /// cannot clobber newer snapshots, and surfaces every storage failure explicitly.
@@ -295,7 +371,21 @@ impl WorkspaceStore {
         path: &str,
         snapshot: &WorkspaceSnapshot,
     ) -> Option<String> {
-        let payload = match serde_json::to_string(snapshot) {
+        if snapshot.workspace_id != self.expected_workspace_id {
+            return self.finish(
+                revision,
+                Err(format!(
+                    "workspace write failed (workspace_id '{}' does not match bound scope '{}')",
+                    snapshot.workspace_id, self.expected_workspace_id
+                )),
+            );
+        }
+        let envelope = ScopedWorkspaceEnvelope {
+            scope_key: self.expected_scope.clone(),
+            workspace_id: self.expected_workspace_id.clone(),
+            snapshot: snapshot.clone(),
+        };
+        let payload = match serde_json::to_string(&envelope) {
             Ok(json) => json,
             Err(err) => {
                 return self.finish(
@@ -358,15 +448,15 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("workspace.sqlite");
         let files = WorkspaceFiles::default();
-        let writer = files.open(path.to_str());
-        let second = files.open(path.to_str());
+        let writer = files.open(path.to_str(), "scope:v1:test", "ws-final");
+        let second = files.open(path.to_str(), "scope:v1:test", "ws-final");
 
         let stale = writer.issue();
         let final_revision = second.issue();
 
         let mut final_snap = WorkspaceSession::new("ws-final").view();
         final_snap.closed = true;
-        let mut stale_snap = WorkspaceSession::new("ws-stale").view();
+        let mut stale_snap = WorkspaceSession::new("ws-final").view();
         stale_snap.closed = false;
 
         assert!(
@@ -390,6 +480,16 @@ mod tests {
         assert_eq!(reloaded.workspace_id, "ws-final");
         assert!(reloaded.closed);
 
+        // Cross-scope workspace load against the SAME SQLite file MUST fail closed!
+        let foreign = files.open(path.to_str(), "scope:v1:other", "ws-final");
+        assert!(
+            matches!(
+                foreign.load_snapshot().await,
+                Err(UiFfiError::PermissionDenied { .. })
+            ),
+            "mismatched scope must fail closed before hydrating workspace snapshot"
+        );
+
         let failure = second.issue();
         assert_eq!(
             second.finish(failure, Err("disk full".into())).as_deref(),
@@ -404,11 +504,15 @@ mod tests {
     async fn workspace_store_shares_client_state_sqlite_journal_and_reloads_cleanly() {
         let root = tempfile::tempdir().unwrap();
         let db_path = root.path().join("client-state.sqlite");
-        let sqlite = Arc::new(SqliteJournalStoragePort::open_native(&db_path).await.unwrap());
+        let sqlite = Arc::new(
+            SqliteJournalStoragePort::open_native_scoped_file(&db_path, "scope:v1:lib-a")
+                .await
+                .unwrap(),
+        );
         let journal = DualClassCommandJournal::new(sqlite.clone());
 
         let files = WorkspaceFiles::default();
-        let ws_store = files.open_in_journal(journal.clone(), "lib-a:ws-1");
+        let ws_store = files.open_in_journal(journal.clone(), "lib-a:ws-1", "scope:v1:lib-a", "ws-1");
         let snap = WorkspaceSession::new("ws-1").view();
         let rev = ws_store.issue();
         assert!(
@@ -419,15 +523,36 @@ mod tests {
         );
         sqlite.close().await.unwrap();
 
-        let reopened_sqlite = Arc::new(SqliteJournalStoragePort::open_native(&db_path).await.unwrap());
+        let reopened_sqlite = Arc::new(
+            SqliteJournalStoragePort::open_native_scoped_file(&db_path, "scope:v1:lib-a")
+                .await
+                .unwrap(),
+        );
         let reopened_journal = DualClassCommandJournal::new(reopened_sqlite.clone());
-        let reopened_ws = WorkspaceFiles::default().open_in_journal(reopened_journal, "lib-a:ws-1");
+        let reopened_ws = WorkspaceFiles::default().open_in_journal(
+            reopened_journal.clone(),
+            "lib-a:ws-1",
+            "scope:v1:lib-a",
+            "ws-1",
+        );
         let loaded = reopened_ws
             .load_snapshot()
             .await
             .expect("load from reopened sqlite")
             .expect("workspace snapshot persisted");
         assert_eq!(loaded.workspace_id, "ws-1");
+
+        // Mismatched scope on shared journal slot MUST fail closed before hydration!
+        let foreign_ws = WorkspaceFiles::default().open_in_journal(
+            reopened_journal,
+            "lib-a:ws-1",
+            "scope:v1:lib-b",
+            "ws-1",
+        );
+        assert!(matches!(
+            foreign_ws.load_snapshot().await,
+            Err(UiFfiError::PermissionDenied { .. })
+        ));
         reopened_sqlite.close().await.unwrap();
     }
 }

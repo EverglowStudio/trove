@@ -126,6 +126,16 @@ export function validateBindingsModule(mod, sourceLabel = "trove-electron bindin
       { missingSymbols: missingLibraryCtors },
     );
   }
+  if (
+    typeof TroveLibrary === "function" &&
+    (typeof TroveLibrary.prototype?.canonicalClientStateScope !== "function" ||
+      typeof TroveLibrary.prototype?.defaultClientStateDbPath !== "function")
+  ) {
+    throw makeBindingsError(
+      "BINDINGS_MISSING_EXPORTS",
+      `${sourceLabel} is missing canonical scope helpers on TroveLibrary.prototype (canonicalClientStateScope, defaultClientStateDbPath). Rebuild with "python3 tools/electron-bindings.py build".`,
+    );
+  }
 
   const TroveUiApp = api.TroveUiApp;
   if (

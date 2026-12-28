@@ -211,16 +211,18 @@ pub fn client_state_scope_key(
     out
 }
 
-/// Derive the canonical client-state scope key for a live `TroveLibrary` backing.
+/// Derive the canonical, collision-free, opaque client-state scope string for a live
+/// `TroveLibrary` backing `(LibraryBackingIdentity, workspace_id)`.
 ///
-/// - Local OPFS libraries scope by `(owner_identity, workspace)`.
-/// - Remote HTTPS peer libraries (no local library `Owner`) scope independently by
-///   `(origin, remote_node_id, workspace)` so switching remote nodes or workspaces never
-///   shares or leaks command journals or workspace snapshots.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub(crate) fn scope_key_for_library(
+/// - Local native/OPFS libraries scope by `(owner_identity, root, workspace)`.
+/// - Paired native/daemon libraries scope by `(owner_identity/sock, pairing_id, base_url, workspace)`.
+/// - Remote HTTPS peer libraries scope by `(origin, workspace)`.
+///
+/// Returns an opaque `"scope:v1:<32-hex>"` fingerprint so host persistence keys and SQLite
+/// metadata never leak raw filesystem paths, sockets, or server URLs while remaining
+/// collision-free across distinct libraries sharing the same `workspace_id`.
+pub(crate) fn canonical_scope_key_for_backing(
     backing: &LibraryBackingIdentity,
-    node_id: &str,
     workspace_id: &str,
 ) -> String {
     let mut out = String::new();
@@ -276,7 +278,6 @@ pub(crate) fn scope_key_for_library(
         LibraryBackingIdentity::WebPeer { origin, workspace } => {
             push_len_prefixed(&mut out, "web-peer");
             push_len_prefixed(&mut out, origin);
-            push_len_prefixed(&mut out, node_id.trim());
             push_len_prefixed(&mut out, workspace);
         }
         #[cfg(target_arch = "wasm32")]
@@ -290,7 +291,77 @@ pub(crate) fn scope_key_for_library(
         }
     }
     push_len_prefixed(&mut out, workspace_id);
-    out
+    format!("scope:v1:{}", deterministic_scope_digest(&out))
+}
+
+/// Derive the canonical client-state scope key for a live `TroveLibrary` backing.
+/// Delegates to [`canonical_scope_key_for_backing`] so `TroveLibrary` and `TroveUiApp`
+/// always produce identical scopes for the same backing library and workspace.
+pub(crate) fn scope_key_for_library(
+    backing: &LibraryBackingIdentity,
+    _node_id: &str,
+    workspace_id: &str,
+) -> String {
+    canonical_scope_key_for_backing(backing, workspace_id)
+}
+
+/// Derive the default isolated client-state SQLite DB path (or OPFS URL on `wasm32`)
+/// from `base_dir` and a canonical `scope_key`.
+pub(crate) fn default_client_state_db_path_for_scope(
+    base_dir: &str,
+    scope_key: &str,
+) -> Result<String, UiError> {
+    if base_dir.trim().is_empty() || base_dir.contains('\0') {
+        return Err(UiError::invalid_argument(
+            "base_dir must be a non-empty valid directory path",
+        ));
+    }
+    if scope_key.trim().is_empty() || scope_key.contains('\0') {
+        return Err(UiError::invalid_argument(
+            "scope_key must be non-empty",
+        ));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let digest = deterministic_scope_digest(scope_key);
+        let path = std::path::Path::new(base_dir).join(format!("ui-state-{digest}.sqlite"));
+        Ok(path.to_string_lossy().into_owned())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = base_dir;
+        Ok(opfs_client_state_db_url(scope_key))
+    }
+}
+
+/// Derive the default isolated workspace-snapshot SQLite DB path (or OPFS URL on `wasm32`)
+/// from `base_dir` and a canonical `scope_key`.
+pub(crate) fn default_workspace_db_path_for_scope(
+    base_dir: &str,
+    scope_key: &str,
+) -> Result<String, UiError> {
+    if base_dir.trim().is_empty() || base_dir.contains('\0') {
+        return Err(UiError::invalid_argument(
+            "base_dir must be a non-empty valid directory path",
+        ));
+    }
+    if scope_key.trim().is_empty() || scope_key.contains('\0') {
+        return Err(UiError::invalid_argument(
+            "scope_key must be non-empty",
+        ));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let digest = deterministic_scope_digest(scope_key);
+        let path = std::path::Path::new(base_dir).join(format!("ui-workspace-{digest}.sqlite"));
+        Ok(path.to_string_lossy().into_owned())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = base_dir;
+        let digest = deterministic_scope_digest(scope_key);
+        Ok(format!("sqlite:trove-ui-workspace-{digest}.db"))
+    }
 }
 
 /// Derive the isolated OPFS SQLite URL (`sqlite:trove-ui-state-<hash>.db`) for `scope_key`.
@@ -386,14 +457,17 @@ async fn bootstrap_journal_schema(
                     meta.schema_version, JOURNAL_SCHEMA_VERSION
                 )));
             }
-            if let Some(expected) = expected_scope
-                && !expected.is_empty()
-                && !meta.scope_key.is_empty()
-                && meta.scope_key != expected
-            {
-                return Err(UiError::permission_denied(
-                    "SQLite UI journal scope mismatch: refusing cross-library/cross-workspace access",
-                ));
+            if let Some(expected) = expected_scope {
+                if expected.trim().is_empty() {
+                    return Err(UiError::invalid_argument(
+                        "SQLite UI journal expected scope_key must be non-empty",
+                    ));
+                }
+                if meta.scope_key != expected {
+                    return Err(UiError::permission_denied(
+                        "SQLite UI journal scope mismatch: refusing cross-library/cross-workspace access",
+                    ));
+                }
             }
         } else if has_kv {
             return Err(UiError::failed_precondition(
@@ -623,6 +697,24 @@ impl SqliteJournalStoragePort {
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn open_native(db_path: impl AsRef<std::path::Path>) -> Result<Self, UiError> {
         let port = Self::lazy_native(db_path.as_ref().to_path_buf(), None)?;
+        port.verify_open().await?;
+        Ok(port)
+    }
+
+    /// Eagerly open and validate a native file-backed SQLite journal database at an explicit
+    /// path while strictly writing and verifying canonical `scope_key` metadata fail-closed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn open_native_scoped_file(
+        db_path: impl AsRef<std::path::Path>,
+        scope_key: &str,
+    ) -> Result<Self, UiError> {
+        if scope_key.trim().is_empty() || scope_key.contains('\0') {
+            return Err(UiError::invalid_argument(
+                "SQLite journal scope_key must be non-empty",
+            ));
+        }
+        let port =
+            Self::lazy_native(db_path.as_ref().to_path_buf(), Some(scope_key.to_owned()))?;
         port.verify_open().await?;
         Ok(port)
     }
@@ -889,11 +981,11 @@ impl CommandJournalStoragePort for SqliteJournalStoragePort {
 /// Construct the default production SQLite / OPFS-SQLite journal for a `TroveUiApp`.
 ///
 /// - On Native: uses an isolated SQLite DB when `command_store_path` is provided (explicit file
-///   path or `<state_dir>/ui-state-<hash>.sqlite` when a directory is passed), and an in-memory
-///   SQLite DB when `None` (no durable path requested). Never falls back to JSON files or
-///   `InMemoryJournalStoragePort` when a durable path is requested.
-/// - On `wasm32`: ALWAYS uses an OPFS SQLite DB keyed cleanly by local OPFS `(owner_identity, workspace)`
-///   OR remote HTTPS `(origin, remote_node_id, workspace)` — never degrades to in-memory!
+///   path or `<state_dir>/ui-state-<hash>.sqlite` when a directory is passed), ALWAYS writing and
+///   verifying the canonical `(backing_identity, workspace_id)` scope metadata even for explicit
+///   filenames! Uses an in-memory SQLite DB when `None` (no durable path requested).
+/// - On `wasm32`: ALWAYS uses an OPFS SQLite DB keyed cleanly by canonical `(backing_identity, workspace_id)`
+///   — never degrades to in-memory!
 pub(super) fn make_sqlite_journal_for_app(
     backing: &LibraryBackingIdentity,
     library_identity: &str,
@@ -908,6 +1000,8 @@ pub(super) fn make_sqlite_journal_for_app(
             "command_store_path must be a non-empty valid path",
         ));
     }
+    let canonical_scope = scope_key_for_library(backing, node_id, workspace_id);
+    let _ = library_identity;
 
     #[cfg(not(target_arch = "wasm32"))]
     let port = match command_store_path {
@@ -915,24 +1009,23 @@ pub(super) fn make_sqlite_journal_for_app(
             let path = std::path::PathBuf::from(raw_path);
             let is_dir_target = path.is_dir() || raw_path.ends_with('/') || raw_path.ends_with('\\');
             if is_dir_target {
-                SqliteJournalStoragePort::lazy_scoped_native(path, library_identity, workspace_id)?
+                let digest = deterministic_scope_digest(&canonical_scope);
+                let db_path = path.join(format!("ui-state-{digest}.sqlite"));
+                SqliteJournalStoragePort::lazy_native(db_path, Some(canonical_scope))?
             } else {
-                SqliteJournalStoragePort::lazy_native(path, None)?
+                // NEVER disable scope metadata verification on explicit filenames!
+                SqliteJournalStoragePort::lazy_native(path, Some(canonical_scope))?
             }
         }
-        None => {
-            let _ = (backing, node_id);
-            SqliteJournalStoragePort::lazy_in_memory()
-        }
+        None => SqliteJournalStoragePort::lazy_in_memory(),
     };
 
     #[cfg(target_arch = "wasm32")]
     let port = {
-        let mut scope = scope_key_for_library(backing, node_id, workspace_id);
+        let mut scope = canonical_scope;
         if let Some(extra_key) = command_store_path {
             push_len_prefixed(&mut scope, extra_key);
         }
-        let _ = library_identity;
         SqliteJournalStoragePort::lazy_opfs(scope)?
     };
 
@@ -943,10 +1036,10 @@ pub(super) fn make_sqlite_journal_for_app(
 
 /// Construct a standalone SQLite / OPFS-SQLite `DualClassCommandJournal` for
 /// `TroveUiApp::open_command_journal(Some(storage_dir))`.
+/// ALWAYS verifies canonical scope metadata even when an explicit DB filename is passed.
 pub(super) fn make_sqlite_or_memory_journal(
     storage_dir: Option<&str>,
-    library_identity: &str,
-    workspace_id: &str,
+    canonical_scope: &str,
 ) -> Result<DualClassCommandJournal, UiFfiError> {
     let Some(dir) = storage_dir else {
         #[cfg(not(target_arch = "wasm32"))]
@@ -957,9 +1050,8 @@ pub(super) fn make_sqlite_or_memory_journal(
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let scope = client_state_scope_key("wasm-journal", library_identity, workspace_id);
             return Ok(DualClassCommandJournal::new(Arc::new(
-                SqliteJournalStoragePort::lazy_opfs(scope)?,
+                SqliteJournalStoragePort::lazy_opfs(canonical_scope.to_owned())?,
             )));
         }
     };
@@ -976,15 +1068,18 @@ pub(super) fn make_sqlite_or_memory_journal(
             .and_then(|e| e.to_str())
             .is_some_and(|ext| matches!(ext, "sqlite" | "sqlite3" | "db"));
         let port = if looks_like_db_file && !path.is_dir() {
-            SqliteJournalStoragePort::lazy_native(path, None)?
+            SqliteJournalStoragePort::lazy_native(path, Some(canonical_scope.to_owned()))?
         } else {
-            SqliteJournalStoragePort::lazy_scoped_native(path, library_identity, workspace_id)?
+            let digest = deterministic_scope_digest(canonical_scope);
+            let db_path = path.join(format!("ui-state-{digest}.sqlite"));
+            SqliteJournalStoragePort::lazy_native(db_path, Some(canonical_scope.to_owned()))?
         };
         Ok(DualClassCommandJournal::new(Arc::new(port)))
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let scope = client_state_scope_key(dir, library_identity, workspace_id);
+        let mut scope = canonical_scope.to_owned();
+        push_len_prefixed(&mut scope, dir);
         let port = SqliteJournalStoragePort::lazy_opfs(scope)?;
         Ok(DualClassCommandJournal::new(Arc::new(port)))
     }

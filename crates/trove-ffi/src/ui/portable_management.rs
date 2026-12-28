@@ -6,6 +6,7 @@
 use super::{
     AppCoordinator, ClosableSession, MANAGEMENT_OPS_CLOSE_TIMEOUT, ManagementScope, RetainedDrain,
     TroveUiApp, UiCloseReport, UiDiagnostics, UiFactEvent, UiFfiError, UiSnapshotEnvelope,
+    UiTaskRef,
     coordinator::barrier_report_to_ui_close,
     publisher::RevocablePublisher,
     session::{PendingWorkSnapshotWire, format_pending_update_event},
@@ -173,10 +174,27 @@ fn domain_session_owner(domain: Domain) -> (u64, &'static str) {
     }
 }
 
+fn resolve_management_task_ref(
+    task: &UiTaskRef,
+    expected_instance_id: &str,
+) -> Result<(Domain, TaskRef), UiFfiError> {
+    if task.instance_id.is_empty() || task.instance_id != expected_instance_id {
+        return Err(UiFfiError::invalid_input(
+            "task.instance_id belongs to a different management session instance",
+        ));
+    }
+    let domain = parse_domain(&task.session_id)?;
+    let (owner, label) = domain_session_owner(domain);
+    let resolved = task.resolve(expected_instance_id, label, owner)?;
+    Ok((domain, resolved))
+}
+
 /// Independently owned drain & acknowledgement endpoint retained in `ChildRegistry`
-/// until every claimed host task settles so dropping `TroveUiPortableManagement` can
-/// NEVER abandon claimed work or bypass `TroveUiApp::close()` drain (P0-1).
+/// indexed by `instance_id` until every claimed host task settles so dropping
+/// `TroveUiPortableManagement` can NEVER abandon claimed work or bypass
+/// `TroveUiApp::close()` drain (P0-1 / P1-10).
 pub(super) struct PortableManagementDrain {
+    instance_id: Arc<str>,
     inner: Arc<PortableManagementCore>,
     #[cfg(unix)]
     client_handle: Mutex<Option<Client>>,
@@ -189,17 +207,17 @@ pub(super) struct PortableManagementDrain {
 }
 
 impl PortableManagementDrain {
-    fn unsettled_summary(&self) -> Vec<(String, u64)> {
+    fn unsettled_tasks(&self) -> Vec<UiTaskRef> {
         let (subs, routes, act) = self.inner.unsettled_claimed_tasks();
         let mut out = Vec::with_capacity(subs.len() + routes.len() + act.len());
         for t in subs {
-            out.push(("subscriptions".into(), t.id));
+            out.push(UiTaskRef::new(&self.instance_id, "subscriptions", t));
         }
         for t in routes {
-            out.push(("routes".into(), t.id));
+            out.push(UiTaskRef::new(&self.instance_id, "routes", t));
         }
         for t in act {
-            out.push(("activity".into(), t.id));
+            out.push(UiTaskRef::new(&self.instance_id, "activity", t));
         }
         out
     }
@@ -227,17 +245,22 @@ impl PortableManagementDrain {
             })
             .await;
             if inner.has_unsettled_claimed_tasks() {
-                let remaining = self.unsettled_summary();
-                let ids: Vec<u64> = remaining.iter().map(|(_, id)| *id).collect();
+                let remaining = self.unsettled_tasks();
+                let ids: Vec<String> = remaining
+                    .iter()
+                    .map(|t| format!("{}:{}:{}", t.session_id, t.generation, t.task_id))
+                    .collect();
                 let reason = if self.handle_dropped.load(Ordering::Acquire) {
                     format!(
-                        "portable_management handle dropped with {} unsettled claimed host task(s): {:?}",
+                        "portable_management `{}` handle dropped with {} unsettled claimed host task(s): {:?}",
+                        self.instance_id,
                         ids.len(),
                         ids
                     )
                 } else {
                     format!(
-                        "portable_management close timed out with {} unsettled claimed host task(s): {:?}",
+                        "portable_management `{}` close timed out with {} unsettled claimed host task(s): {:?}",
+                        self.instance_id,
                         ids.len(),
                         ids
                     )
@@ -310,30 +333,26 @@ impl ClosableSession for PortableManagementDrain {
 }
 
 impl RetainedDrain for PortableManagementDrain {
+    fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
     fn is_terminal(&self) -> bool {
         self.terminal.load(Ordering::Acquire)
     }
 
-    fn acknowledge_cancelled_task(&self, domain: &str, task_id: u64) -> Result<bool, UiFfiError> {
-        let Ok(domain) = parse_domain(domain) else {
-            return Ok(false);
-        };
-        let (owner, _) = domain_session_owner(domain);
-        let task = TaskRef {
-            session: owner,
-            generation: 1,
-            id: task_id,
-        };
+    fn acknowledge_cancelled_task(&self, task: &UiTaskRef) -> Result<bool, UiFfiError> {
+        let (domain, resolved) = resolve_management_task_ref(task, &self.instance_id)?;
         let acked = match domain {
-            Domain::Subscriptions => self.inner.acknowledge_cancelled_subscriptions(&[task]),
-            Domain::Routes => self.inner.acknowledge_cancelled_routes(&[task]),
-            Domain::Activity => self.inner.acknowledge_cancelled_activity(&[task]),
+            Domain::Subscriptions => self.inner.acknowledge_cancelled_subscriptions(&[resolved]),
+            Domain::Routes => self.inner.acknowledge_cancelled_routes(&[resolved]),
+            Domain::Activity => self.inner.acknowledge_cancelled_activity(&[resolved]),
         };
         Ok(acked > 0)
     }
 
-    fn unsettled_claimed_summary(&self) -> Vec<(String, u64)> {
-        self.unsettled_summary()
+    fn unsettled_claimed_tasks(&self) -> Vec<UiTaskRef> {
+        self.unsettled_tasks()
     }
 }
 
@@ -487,10 +506,11 @@ impl TroveUiPortableManagement {
         initial_authority: Option<(ManagementScope, u64)>,
         on_close: Option<Box<dyn FnOnce() + Send + Sync>>,
     ) -> Arc<Self> {
-        let instance_id: Arc<str> = uuid::Uuid::now_v7().to_string().into();
+        let instance_id: Arc<str> = inner.instance_id().into();
         let closed_flag = Arc::new(AtomicBool::new(false));
         let stream_revoked = Arc::new(AtomicBool::new(false));
         let drain = Arc::new(PortableManagementDrain {
+            instance_id: Arc::clone(&instance_id),
             inner: Arc::clone(&inner),
             #[cfg(unix)]
             client_handle: Mutex::new(None),
@@ -527,10 +547,11 @@ impl TroveUiPortableManagement {
         client_handle: Option<Client>,
         on_close: Option<Box<dyn FnOnce() + Send + Sync>>,
     ) -> Arc<Self> {
-        let instance_id: Arc<str> = uuid::Uuid::now_v7().to_string().into();
+        let instance_id: Arc<str> = inner.instance_id().into();
         let closed_flag = Arc::new(AtomicBool::new(false));
         let stream_revoked = Arc::new(AtomicBool::new(false));
         let drain = Arc::new(PortableManagementDrain {
+            instance_id: Arc::clone(&instance_id),
             inner: Arc::clone(&inner),
             client_handle: Mutex::new(client_handle),
             on_close: Mutex::new(on_close),
@@ -957,7 +978,8 @@ impl TroveUiPortableManagement {
     }
 
     /// Authorized R3 one-shot claim for queued work in `domain`, returning
-    /// `[{"task_id": U64String, "work": ...}]`. Sensitive payloads move out of engine vault on claim.
+    /// `[{"task": UiTaskRef, "work": ...}]` with full 4-tuple `(instance_id, session_id,
+    /// generation, task_id)`. Sensitive payloads move out of the engine vault on claim.
     pub fn claim_ready_json(&self, domain: String) -> Result<String, UiFfiError> {
         if self.inner.transport_kind() != ManagementTransportKind::HostClaim {
             return Err(UiFfiError::FailedPrecondition {
@@ -966,11 +988,11 @@ impl TroveUiPortableManagement {
         }
         #[derive(serde::Serialize)]
         struct ClaimedItem<W> {
-            #[serde(with = "trove_ui::u64_decimal_serde")]
-            task_id: u64,
+            task: UiTaskRef,
             work: W,
         }
         let domain = parse_domain(&domain)?;
+        let (_, label) = domain_session_owner(domain);
         // P0-2 & P0-5: revalidate authoritative bound target, epoch, and read-only ceiling
         // before claiming queued work!
         let _ = self.sync_live_capabilities_sync();
@@ -983,7 +1005,7 @@ impl TroveUiPortableManagement {
                 let items: Vec<_> = claimed
                     .into_iter()
                     .map(|c| ClaimedItem {
-                        task_id: c.task.id,
+                        task: UiTaskRef::new(&self.instance_id, label, c.task),
                         work: c.into_payload(),
                     })
                     .collect();
@@ -994,7 +1016,7 @@ impl TroveUiPortableManagement {
                 let items: Vec<_> = claimed
                     .into_iter()
                     .map(|c| ClaimedItem {
-                        task_id: c.task.id,
+                        task: UiTaskRef::new(&self.instance_id, label, c.task),
                         work: c.into_payload(),
                     })
                     .collect();
@@ -1008,7 +1030,7 @@ impl TroveUiPortableManagement {
                 let items: Vec<_> = claimed
                     .into_iter()
                     .map(|c| ClaimedItem {
-                        task_id: c.task.id,
+                        task: UiTaskRef::new(&self.instance_id, label, c.task),
                         work: c.into_payload(),
                     })
                     .collect();
@@ -1017,11 +1039,11 @@ impl TroveUiPortableManagement {
         }
     }
 
-    /// Complete a claimed task in `domain` using R3 tiered `complete_and_acknowledge`.
+    /// Complete a claimed task validated by full 4-tuple `UiTaskRef` (`instance_id`,
+    /// `session_id` = domain, `generation`, `task_id`) using R3 tiered `complete_and_acknowledge`.
     pub async fn complete_work_json(
         &self,
-        domain: String,
-        task_id: u64,
+        task: UiTaskRef,
         reply_json: String,
     ) -> Result<String, UiFfiError> {
         if self.inner.transport_kind() != ManagementTransportKind::HostClaim {
@@ -1029,71 +1051,73 @@ impl TroveUiPortableManagement {
                 message: "host-claim completion is disabled when direct Rust Connect transport is active".into(),
             });
         }
-        let domain = parse_domain(&domain)?;
-        let (owner, _) = domain_session_owner(domain);
-        let task = TaskRef {
-            session: owner,
-            generation: 1,
-            id: task_id,
-        };
+        let (domain, resolved) = resolve_management_task_ref(&task, &self.instance_id)?;
         match domain {
             Domain::Subscriptions => {
                 let mut reply: SubscriptionOpsReply = serde_json::from_str(&reply_json)
                     .map_err(|err| UiFfiError::redacted_invalid_json("subscription reply", &err))?;
                 sanitize_subscription_reply(&mut reply);
-                let _ = self.inner.complete_subscription_work(task, reply).await?;
+                let _ = self.inner.complete_subscription_work(resolved, reply).await?;
             }
             Domain::Routes => {
                 let mut reply: RouteOpsReply = serde_json::from_str(&reply_json)
                     .map_err(|err| UiFfiError::redacted_invalid_json("route reply", &err))?;
                 sanitize_route_reply(&mut reply);
-                let _ = self.inner.complete_route_work(task, reply).await?;
+                let _ = self.inner.complete_route_work(resolved, reply).await?;
             }
             Domain::Activity => {
                 let mut reply: ActivityReply = serde_json::from_str(&reply_json)
                     .map_err(|err| UiFfiError::redacted_invalid_json("activity reply", &err))?;
                 sanitize_activity_reply(&mut reply);
-                let _ = self.inner.complete_activity_work(task, reply).await?;
+                let _ = self.inner.complete_activity_work(resolved, reply).await?;
             }
         }
         self.snapshot_json()
     }
 
-    /// Confirm host-side abort for a batch of `CancelRequested` tasks in `domain`.
-    pub fn acknowledge_cancelled_batch(
-        &self,
-        domain: String,
-        task_ids: Vec<u64>,
-    ) -> Result<u32, UiFfiError> {
-        let domain = parse_domain(&domain)?;
-        let (owner, _) = domain_session_owner(domain);
-        let tasks: Vec<TaskRef> = task_ids
-            .into_iter()
-            .map(|id| TaskRef {
-                session: owner,
-                generation: 1,
-                id,
-            })
-            .collect();
-        let acked = match domain {
-            Domain::Subscriptions => self.inner.acknowledge_cancelled_subscriptions(&tasks),
-            Domain::Routes => self.inner.acknowledge_cancelled_routes(&tasks),
-            Domain::Activity => self.inner.acknowledge_cancelled_activity(&tasks),
-        };
-        Ok(u32::try_from(acked).unwrap_or(u32::MAX))
+    /// Confirm host-side abort for a batch of `CancelRequested` tasks validated by full 4-tuple
+    /// `UiTaskRef` (`instance_id`, `session_id`, `generation`, `task_id`). Rejects any task with
+    /// a mismatched `instance_id` or unknown domain before acknowledging.
+    pub fn acknowledge_cancelled_batch(&self, tasks: Vec<UiTaskRef>) -> Result<u32, UiFfiError> {
+        let mut sub_tasks = Vec::new();
+        let mut route_tasks = Vec::new();
+        let mut act_tasks = Vec::new();
+        for task in &tasks {
+            let (domain, resolved) = resolve_management_task_ref(task, &self.instance_id)?;
+            match domain {
+                Domain::Subscriptions => sub_tasks.push(resolved),
+                Domain::Routes => route_tasks.push(resolved),
+                Domain::Activity => act_tasks.push(resolved),
+            }
+        }
+        let mut total = 0usize;
+        if !sub_tasks.is_empty() {
+            total += self.inner.acknowledge_cancelled_subscriptions(&sub_tasks);
+        }
+        if !route_tasks.is_empty() {
+            total += self.inner.acknowledge_cancelled_routes(&route_tasks);
+        }
+        if !act_tasks.is_empty() {
+            total += self.inner.acknowledge_cancelled_activity(&act_tasks);
+        }
+        Ok(u32::try_from(total).unwrap_or(u32::MAX))
     }
 
-    /// Acknowledge a batch of accepted two-phase activity receipts (`StartWatchJobProgress`).
-    pub fn acknowledge_activity_batch(&self, task_ids: Vec<u64>) -> u32 {
-        let tasks: Vec<TaskRef> = task_ids
-            .into_iter()
-            .map(|id| TaskRef {
-                session: 3,
-                generation: 1,
-                id,
-            })
-            .collect();
-        u32::try_from(self.inner.acknowledge_activity_batch(&tasks)).unwrap_or(u32::MAX)
+    /// Acknowledge a batch of accepted two-phase activity receipts (`StartWatchJobProgress`)
+    /// validated by full 4-tuple `UiTaskRef` (`instance_id`, `session_id == "activity"`,
+    /// `generation`, `task_id`).
+    pub fn acknowledge_activity_batch(&self, tasks: Vec<UiTaskRef>) -> Result<u32, UiFfiError> {
+        let mut resolved_tasks = Vec::with_capacity(tasks.len());
+        for task in &tasks {
+            let (domain, resolved) = resolve_management_task_ref(task, &self.instance_id)?;
+            if domain != Domain::Activity {
+                return Err(UiFfiError::invalid_input(
+                    "acknowledge_activity_batch requires task.session_id == `activity`",
+                ));
+            }
+            resolved_tasks.push(resolved);
+        }
+        Ok(u32::try_from(self.inner.acknowledge_activity_batch(&resolved_tasks)).unwrap_or(u32::MAX))
     }
 
     /// Gracefully close all three management engines via R2 `CloseBarrier` and retire R4 `Calls`.

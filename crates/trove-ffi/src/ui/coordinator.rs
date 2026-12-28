@@ -31,7 +31,7 @@ use super::{
     },
     query_depends_on_rating, query_remote_watermark_confirmation,
     receipts::{Directives, PendingWorkDirective},
-    registry::CoordinatorRootPhase,
+    registry::CoordinatorCloseHook,
     resolve_media_sequence_for_source, rows, serialize_media_stage_snapshot,
     serialize_thumbnail_window_snapshot,
     session::{
@@ -550,14 +550,15 @@ impl RevocablePublisher for CoordMediaPane {
     }
 }
 
-/// UniFFI handle over Rust's unified [`TroveUiCoordinator`] (Sinks 1–5, 8, 9a).
+/// Lightweight, independently owned coordinator drain endpoint retained in
+/// `CoordinatorRootRegistry` until `close_once` reaches a terminal `Closed` state.
 ///
-/// Hosts subscribe to ordered `UiSnapshotEnvelope` streams, mount/unmount only the
-/// published active pane IDs, dispatch intents receiving pure `UiDispatchDecision`
-/// responses, settle real host directives via 4-tuple `UiTaskRef`, and await one
-/// unidirectional `close()` barrier.
-#[derive(uniffi::Object)]
-pub struct TroveUiCoordinatorHandle {
+/// Holds no strong reference back to `TroveUiCoordinatorHandle` (zero reference cycle)
+/// and owns the exact immutable `CoordinatorCloseHook` returned at activation so:
+/// 1. Repeated `close()` calls on an old handle can never touch a replacement root;
+/// 2. Dropping `TroveUiCoordinatorHandle` without calling `.close()` still triggers
+///    the shared `close_once` barrier and allows `TroveUiApp::close()` to join it.
+pub(super) struct CoordinatorDrainEndpoint {
     inner: Arc<TroveUiCoordinator>,
     topology: Arc<CoordTopologyPublisher>,
     topo_cancel: CancellationToken,
@@ -568,13 +569,215 @@ pub struct TroveUiCoordinatorHandle {
     view_panes: Arc<PaneInstanceRegistry<CoordViewPane>>,
     media_panes: Arc<PaneInstanceRegistry<CoordMediaPane>>,
     inspector_panes: Arc<PaneInstanceRegistry<PublishedSession<InspectorSession>>>,
-    library: Arc<TroveLibrary>,
-    core_library: Arc<Library>,
-    app_coordinator: Arc<AppCoordinator>,
     workspace_store: Arc<WorkspaceStore>,
     workspace_persist_errors: Arc<Mutex<Vec<String>>>,
     closing: Arc<AtomicBool>,
-    close_once: Arc<OnceLock<rust_runtime::SharedTask<UiCloseReport>>>,
+    close_hook: OnceLock<CoordinatorCloseHook<TroveUiCoordinatorHandle>>,
+    close_once: OnceLock<rust_runtime::SharedTask<UiCloseReport>>,
+    #[cfg(feature = "ui-smoke")]
+    smoke_generation: Arc<futures::lock::Mutex<Option<u64>>>,
+}
+
+impl CoordinatorDrainEndpoint {
+    fn attach_close_hook(&self, hook: CoordinatorCloseHook<TroveUiCoordinatorHandle>) {
+        let _ = self.close_hook.set(hook);
+    }
+
+    fn start_or_get_close_task(&self) -> rust_runtime::SharedTask<UiCloseReport> {
+        self.closing.store(true, Ordering::Release);
+        let inner = Arc::clone(&self.inner);
+        let topology = Arc::clone(&self.topology);
+        let topo_cancel = self.topo_cancel.clone();
+        let connection = self.connection.clone();
+        let workspace = self.workspace.clone();
+        let action_center = self.action_center.clone();
+        let thumbnails = self.thumbnails.clone();
+        let view_panes = Arc::clone(&self.view_panes);
+        let media_panes = Arc::clone(&self.media_panes);
+        let inspector_panes = Arc::clone(&self.inspector_panes);
+        let workspace_store = Arc::clone(&self.workspace_store);
+        let workspace_persist_errors = Arc::clone(&self.workspace_persist_errors);
+        let close_hook = self.close_hook.get().cloned();
+        #[cfg(feature = "ui-smoke")]
+        let smoke_generation = Arc::clone(&self.smoke_generation);
+
+        self.close_once
+            .get_or_init(|| {
+                // Transition THIS handle's immutable `instance_id` to `Closing` strictly inside
+                // the once-only close initializer so repeated `close()` calls on a retired handle
+                // can NEVER observe or corrupt a replacement root!
+                if let Some(ref hook) = close_hook {
+                    let _ = hook.register_closing();
+                }
+                rust_runtime::spawn(async move {
+                    // Stop background media->workspace and topology bridge tasks FIRST so no new
+                    // business intents are generated during drain.
+                    topo_cancel.cancel();
+                    for pane_id in inner.media_panes().keys() {
+                        if let Some(pane) = media_panes.get(&pane_id) {
+                            pane.bridge_cancel.cancel();
+                            pane.adjacent
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .seal();
+                        }
+                    }
+
+                    #[cfg(feature = "ui-smoke")]
+                    let revoke_failed = {
+                        let mut generation = smoke_generation.lock().await;
+                        generation.take().is_some()
+                            && inner.revoke_flight_recording().await.is_err()
+                    };
+
+                    let mut report = barrier_report_to_ui_close(inner.close().await);
+
+                    #[cfg(feature = "ui-smoke")]
+                    if revoke_failed {
+                        report
+                            .errors
+                            .push("smoke recording revocation failed".into());
+                    }
+                    for err in inner.retained_close_errors() {
+                        if !report.errors.contains(&err) {
+                            report.errors.push(err);
+                        }
+                    }
+                    for err in workspace_persist_errors
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drain(..)
+                    {
+                        if !report.errors.contains(&err) {
+                            report.errors.push(err);
+                        }
+                    }
+                    if let Some(err) = workspace_store.last_error()
+                        && !report.errors.contains(&err)
+                    {
+                        report.errors.push(err);
+                    }
+
+                    // Revoke all publishers & drain leftover media/adjacent handles AFTER CloseBarrier.
+                    topology.revoke();
+                    connection.revoke();
+                    workspace.revoke();
+                    action_center.revoke();
+                    thumbnails.revoke();
+                    let _ = view_panes.revoke_all();
+                    let _ = inspector_panes.revoke_all();
+                    let leftover_media = media_panes.revoke_all();
+
+                    for (pane_id, entry) in leftover_media {
+                        let bridge_task = entry
+                            .bridge_task
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some(task) = bridge_task {
+                            let _ = task.wait().await;
+                        }
+                        let adjacent_task = entry
+                            .adjacent_task
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some(task) = adjacent_task {
+                            if let Ok(Err(err)) = task.wait().await {
+                                report
+                                    .errors
+                                    .push(format!("media pane `{pane_id}` adjacent prefetch: {err}"));
+                            }
+                        }
+                        let skipped = inner
+                            .media_panes()
+                            .get(&pane_id)
+                            .and_then(|e| e.snapshot())
+                            .map(|p| match p.view.close_phase {
+                                MediaStageClosePhase::Closed { report } => {
+                                    report.skipped_rust_reader_close
+                                }
+                                _ => true,
+                            })
+                            .unwrap_or(true);
+                        let held = entry
+                            .active_media
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some((_, media)) = held {
+                            if skipped {
+                                media.begin_close();
+                            } else if let Err(err) = media.close().await {
+                                report.errors.push(format!("media pane `{pane_id}`: {err}"));
+                            }
+                        }
+                    }
+
+                    // Transition THIS handle's immutable `instance_id` `Closing -> Closed` ONLY
+                    // after CloseBarrier + cleanup finish (which also releases this drain endpoint
+                    // from `CoordinatorRootRegistry`).
+                    if let Some(hook) = close_hook {
+                        let _ = hook.mark_closed();
+                    }
+
+                    report.clean = report.errors.is_empty();
+                    report
+                })
+                .shared()
+            })
+            .clone()
+    }
+
+    fn trigger_close_non_blocking(&self) {
+        self.closing.store(true, Ordering::Release);
+        #[cfg(not(target_arch = "wasm32"))]
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let _ = self.start_or_get_close_task();
+    }
+
+    async fn close(&self) -> UiCloseReport {
+        let task = self.start_or_get_close_task();
+        match task.wait().await.business {
+            Ok(report) => report,
+            Err(err) => UiCloseReport {
+                clean: false,
+                errors: vec![err.to_string()],
+            },
+        }
+    }
+}
+
+impl ClosableSession for CoordinatorDrainEndpoint {
+    fn close_erased(&self) -> BoxFuture<'_, UiCloseReport> {
+        Box::pin(self.close())
+    }
+}
+
+/// UniFFI handle over Rust's unified [`TroveUiCoordinator`] (Sinks 1–5, 8, 9a).
+///
+/// Hosts subscribe to ordered `UiSnapshotEnvelope` streams, mount/unmount only the
+/// published active pane IDs, dispatch intents receiving pure `UiDispatchDecision`
+/// responses, settle real host directives via 4-tuple `UiTaskRef`, and await one
+/// unidirectional `close()` barrier.
+#[derive(uniffi::Object)]
+pub struct TroveUiCoordinatorHandle {
+    inner: Arc<TroveUiCoordinator>,
+    topology: Arc<CoordTopologyPublisher>,
+    connection: PublishedSession<ConnectionSession>,
+    workspace: PublishedSession<WorkspaceSession>,
+    action_center: PublishedSession<ActionCenter>,
+    thumbnails: PublishedSession<ThumbnailWindowSession>,
+    view_panes: Arc<PaneInstanceRegistry<CoordViewPane>>,
+    media_panes: Arc<PaneInstanceRegistry<CoordMediaPane>>,
+    inspector_panes: Arc<PaneInstanceRegistry<PublishedSession<InspectorSession>>>,
+    library: Arc<TroveLibrary>,
+    core_library: Arc<Library>,
+    app_coordinator: Arc<AppCoordinator>,
+    closing: Arc<AtomicBool>,
+    drain: Arc<CoordinatorDrainEndpoint>,
     #[cfg(feature = "ui-smoke")]
     pub(super) smoke_generation: Arc<futures::lock::Mutex<Option<u64>>>,
 }
@@ -807,6 +1010,7 @@ impl TroveUiCoordinatorHandle {
             Arc::clone(action_center.engine()),
             Arc::clone(thumbnails.engine()),
         )?;
+        inner.set_app_read_only_ceiling(app_coordinator.read_only_ceiling());
         inner.set_core_instance_label("connection", connection.instance_id().to_owned());
         inner.set_core_instance_label("workspace", workspace.instance_id().to_owned());
         inner.set_core_instance_label("action_center", action_center.instance_id().to_owned());
@@ -842,27 +1046,59 @@ impl TroveUiCoordinatorHandle {
             drop(task);
         }
 
+        let view_panes = Arc::new(PaneInstanceRegistry::new());
+        let media_panes = Arc::new(PaneInstanceRegistry::new());
+        let inspector_panes = Arc::new(PaneInstanceRegistry::new());
+        let closing = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "ui-smoke")]
+        let smoke_generation: Arc<futures::lock::Mutex<Option<u64>>> = Arc::default();
+
+        let drain = Arc::new(CoordinatorDrainEndpoint {
+            inner: Arc::clone(&inner),
+            topology: Arc::clone(&topology),
+            topo_cancel,
+            connection: connection.clone(),
+            workspace: workspace.clone(),
+            action_center: action_center.clone(),
+            thumbnails: thumbnails.clone(),
+            view_panes: Arc::clone(&view_panes),
+            media_panes: Arc::clone(&media_panes),
+            inspector_panes: Arc::clone(&inspector_panes),
+            workspace_store,
+            workspace_persist_errors,
+            closing: Arc::clone(&closing),
+            close_hook: OnceLock::new(),
+            close_once: OnceLock::new(),
+            #[cfg(feature = "ui-smoke")]
+            smoke_generation: Arc::clone(&smoke_generation),
+        });
+
         Ok(Arc::new(Self {
             inner,
             topology,
-            topo_cancel,
             connection,
             workspace,
             action_center,
             thumbnails,
-            view_panes: Arc::new(PaneInstanceRegistry::new()),
-            media_panes: Arc::new(PaneInstanceRegistry::new()),
-            inspector_panes: Arc::new(PaneInstanceRegistry::new()),
+            view_panes,
+            media_panes,
+            inspector_panes,
             library,
             core_library,
             app_coordinator,
-            workspace_store,
-            workspace_persist_errors,
-            closing: Arc::new(AtomicBool::new(false)),
-            close_once: Arc::default(),
+            closing,
+            drain,
             #[cfg(feature = "ui-smoke")]
-            smoke_generation: Arc::default(),
+            smoke_generation,
         }))
+    }
+
+    pub(super) fn attach_close_hook(&self, hook: CoordinatorCloseHook<TroveUiCoordinatorHandle>) {
+        self.drain.attach_close_hook(hook);
+    }
+
+    pub(super) fn drain_endpoint(&self) -> Arc<dyn ClosableSession> {
+        Arc::clone(&self.drain) as Arc<dyn ClosableSession>
     }
 
     #[cfg(feature = "ui-smoke")]
@@ -870,7 +1106,7 @@ impl TroveUiCoordinatorHandle {
         (
             &self.inner,
             &self.app_coordinator,
-            self.closing.load(Ordering::Acquire) || self.close_once.get().is_some(),
+            self.closing.load(Ordering::Acquire) || self.drain.close_once.get().is_some(),
         )
     }
 
@@ -879,6 +1115,7 @@ impl TroveUiCoordinatorHandle {
         let can_write_views = self.app_coordinator.can_write_views() && !read_only;
         let capabilities = self.app_coordinator.capabilities();
 
+        self.inner.set_app_read_only_ceiling(read_only);
         let _ = self
             .inner
             .action_center()
@@ -1833,11 +2070,13 @@ impl TroveUiCoordinatorHandle {
 #[cfg_attr(not(feature = "owned-byte-bindings"), uniffi::export)]
 impl TroveUiCoordinatorHandle {
     /// Take an authorized prefetched adjacent image input strictly bound to the active
-    /// coordinator media pane instance (`pane_id`, optional `expected_instance_id`, and `image`).
+    /// coordinator media pane instance (`pane_id`, optional `expected_instance_id`,
+    /// optional `expected_media_generation`, and `image`).
     pub async fn media_stage_take_adjacent_image(
         &self,
         pane_id: String,
         expected_instance_id: Option<String>,
+        expected_media_generation: Option<u64>,
         image: Arc<TroveImageSession>,
     ) -> Result<adjacent::AdjacentImageInput, MediaError> {
         let pane = self.media_panes.get(&pane_id).ok_or(MediaError::Closed)?;
@@ -1845,6 +2084,14 @@ impl TroveUiCoordinatorHandle {
             && expected != pane.published.instance_id()
         {
             return Err(MediaError::Stale);
+        }
+        if let Some(expected_gen) = expected_media_generation {
+            let view = pane.published.current_view().map_err(|_| MediaError::Closed)?;
+            if view.media_generation != expected_gen
+                || view.active_media_generation != Some(expected_gen)
+            {
+                return Err(MediaError::Stale);
+            }
         }
         adjacent::take_adjacent_for_stage(
             || {
@@ -1953,6 +2200,10 @@ impl TroveUiCoordinatorHandle {
 
     /// Complete and acknowledge a workspace host directive validated by full 4-tuple `UiTaskRef`,
     /// returning pure `UiDispatchDecision` JSON. Remains open during close drain.
+    ///
+    /// Strictly rejects coordinator-owned drain replies (`TabDrained`, `AllSessionsDrained`) and
+    /// drain tasks (`DrainTabResources`, `DrainAllSessions`), which may ONLY be settled internally
+    /// by Rust's coordinator.
     pub async fn complete_workspace_work_json(
         &self,
         task: UiTaskRef,
@@ -1965,6 +2216,7 @@ impl TroveUiCoordinatorHandle {
         )?;
         let reply: WorkspaceReply =
             serde_json::from_str(&reply_json).map_err(UiFfiError::invalid_json)?;
+        self.reject_host_drain_settlement(task_ref.id, &reply)?;
         let decision = self
             .workspace
             .engine()
@@ -1989,6 +2241,7 @@ impl TroveUiCoordinatorHandle {
         )?;
         let reply: WorkspaceReply =
             serde_json::from_str(&reply_json).map_err(UiFfiError::invalid_json)?;
+        self.reject_host_drain_settlement(task_ref.id, &reply)?;
         let decision = self.workspace.engine().complete(task_ref, reply).await?;
         let wire = self.workspace.decision_from(&decision)?;
         serde_json::to_string(&wire).map_err(UiFfiError::serialization)
@@ -2999,20 +3252,27 @@ impl TroveUiCoordinatorHandle {
 
     /// Return the currently open Rust-backed `TroveLibraryMedia` handle for an active
     /// coordinator media pane so native/Web players can stream bytes through Rust.
+    /// Never returns a previous/retiring generation's reader.
     pub fn active_media_for_pane(&self, pane_id: String) -> Option<Arc<TroveLibraryMedia>> {
         let pane = self.media_panes.get(&pane_id)?;
+        let active_gen = pane.published.current_view().ok()?.active_media_generation?;
         pane.active_media
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
+            .filter(|(held_gen, _)| *held_gen == active_gen)
             .map(|(_, media)| Arc::clone(media))
     }
 
-    /// Return the active `TroveLibraryMedia` handle strictly bound to `expected_instance_id`.
+    /// Return the active `TroveLibraryMedia` handle strictly bound to BOTH `expected_instance_id`
+    /// AND `expected_media_generation`. Rejects stale instances with `FailedPrecondition` and
+    /// returns `Ok(None)` whenever the current active reader generation does not exactly match
+    /// `expected_media_generation` (never returning a previous generation's reader!).
     pub fn active_media_for_instance(
         &self,
         pane_id: String,
         expected_instance_id: String,
+        expected_media_generation: u64,
     ) -> Result<Option<Arc<TroveLibraryMedia>>, UiFfiError> {
         let pane = self.media_pane(&pane_id)?;
         if expected_instance_id != pane.published.instance_id() {
@@ -3022,11 +3282,18 @@ impl TroveUiCoordinatorHandle {
                 ),
             });
         }
+        let view = pane.published.current_view()?;
+        if view.active_media_generation != Some(expected_media_generation)
+            || view.media_generation != expected_media_generation
+        {
+            return Ok(None);
+        }
         Ok(pane
             .active_media
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
+            .filter(|(held_gen, _)| *held_gen == expected_media_generation)
             .map(|(_, media)| Arc::clone(media)))
     }
 
@@ -3641,173 +3908,55 @@ impl TroveUiCoordinatorHandle {
 
     /// Ordered unidirectional shutdown via R2 `CloseBarrier`:
     /// 1. Stop accepting new business inputs immediately (keeping completion/ack/observation open).
-    /// 2. Transition `CoordinatorRootRegistry` `Active -> Closing`.
+    /// 2. Transition `CoordinatorRootRegistry` `Active -> Closing` strictly once using THIS
+    ///    handle's immutable `CoordinatorCloseHook`.
     /// 3. Drain child media 5-phase close, view/inspector panes, thumbnail two-phase acks,
     ///    action center journal flush, workspace persistence + drain, and connection.
     /// 4. Revoke all publishers/streams & clean up adjacent/media handles.
     /// 5. Transition `CoordinatorRootRegistry` `Closing -> Closed` ONLY after drain finishes.
     pub async fn close(&self) -> UiCloseReport {
-        self.closing.store(true, Ordering::Release);
-        let workspace_key = format!(
-            "{}:{}",
-            self.app_coordinator.library_identity, self.app_coordinator.workspace_id
-        );
-        let root_instance_id = match self
-            .app_coordinator
-            .registry
-            .coordinator_root_phase(&workspace_key)
-        {
-            CoordinatorRootPhase::Active { instance_id } => {
-                let _ = self
-                    .app_coordinator
-                    .registry
-                    .register_coordinator_closing(&workspace_key, &instance_id);
-                Some(instance_id)
-            }
-            CoordinatorRootPhase::Closing { instance_id } => Some(instance_id),
-            _ => None,
-        };
+        self.drain.close().await
+    }
+}
 
-        let inner = Arc::clone(&self.inner);
-        let topology = Arc::clone(&self.topology);
-        let topo_cancel = self.topo_cancel.clone();
-        let connection = self.connection.clone();
-        let workspace = self.workspace.clone();
-        let action_center = self.action_center.clone();
-        let thumbnails = self.thumbnails.clone();
-        let view_panes = Arc::clone(&self.view_panes);
-        let media_panes = Arc::clone(&self.media_panes);
-        let inspector_panes = Arc::clone(&self.inspector_panes);
-        let workspace_store = Arc::clone(&self.workspace_store);
-        let workspace_persist_errors = Arc::clone(&self.workspace_persist_errors);
-        let app_coordinator = Arc::clone(&self.app_coordinator);
-        #[cfg(feature = "ui-smoke")]
-        let smoke_generation = Arc::clone(&self.smoke_generation);
-
-        let task = self.close_once.get_or_init(|| {
-            rust_runtime::spawn(async move {
-                // Stop background media->workspace and topology bridge tasks FIRST so no new
-                // business intents are generated during drain.
-                topo_cancel.cancel();
-                for pane_id in inner.media_panes().keys() {
-                    if let Some(pane) = media_panes.get(&pane_id) {
-                        pane.bridge_cancel.cancel();
-                        pane.adjacent
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .seal();
-                    }
-                }
-
-                #[cfg(feature = "ui-smoke")]
-                let revoke_failed = {
-                    let mut generation = smoke_generation.lock().await;
-                    generation.take().is_some() && inner.revoke_flight_recording().await.is_err()
-                };
-
-                let mut report = barrier_report_to_ui_close(inner.close().await);
-
-                #[cfg(feature = "ui-smoke")]
-                if revoke_failed {
-                    report
-                        .errors
-                        .push("smoke recording revocation failed".into());
-                }
-                for err in inner.retained_close_errors() {
-                    if !report.errors.contains(&err) {
-                        report.errors.push(err);
-                    }
-                }
-                for err in workspace_persist_errors
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .drain(..)
-                {
-                    if !report.errors.contains(&err) {
-                        report.errors.push(err);
-                    }
-                }
-                if let Some(err) = workspace_store.last_error()
-                    && !report.errors.contains(&err)
-                {
-                    report.errors.push(err);
-                }
-
-                // Revoke all publishers & drain leftover media/adjacent handles AFTER CloseBarrier.
-                topology.revoke();
-                connection.revoke();
-                workspace.revoke();
-                action_center.revoke();
-                thumbnails.revoke();
-                let _ = view_panes.revoke_all();
-                let _ = inspector_panes.revoke_all();
-                let leftover_media = media_panes.revoke_all();
-
-                for (pane_id, entry) in leftover_media {
-                    let bridge_task = entry
-                        .bridge_task
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take();
-                    if let Some(task) = bridge_task {
-                        let _ = task.wait().await;
-                    }
-                    let adjacent_task = entry
-                        .adjacent_task
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take();
-                    if let Some(task) = adjacent_task {
-                        if let Ok(Err(err)) = task.wait().await {
-                            report
-                                .errors
-                                .push(format!("media pane `{pane_id}` adjacent prefetch: {err}"));
-                        }
-                    }
-                    let skipped = inner
-                        .media_panes()
-                        .get(&pane_id)
-                        .and_then(|e| e.snapshot())
-                        .map(|p| match p.view.close_phase {
-                            MediaStageClosePhase::Closed { report } => {
-                                report.skipped_rust_reader_close
-                            }
-                            _ => true,
-                        })
-                        .unwrap_or(true);
-                    let held = entry
-                        .active_media
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take();
-                    if let Some((_, media)) = held {
-                        if skipped {
-                            media.begin_close();
-                        } else if let Err(err) = media.close().await {
-                            report.errors.push(format!("media pane `{pane_id}`: {err}"));
-                        }
-                    }
-                }
-
-                // Transition root slot `Closing -> Closed` ONLY after CloseBarrier + cleanup finish.
-                if let Some(instance_id) = root_instance_id {
-                    let _ = app_coordinator
-                        .registry
-                        .mark_coordinator_closed(&workspace_key, &instance_id);
-                }
-
-                report.clean = report.errors.is_empty();
-                report
-            })
-            .shared()
-        });
-        match task.wait().await.business {
-            Ok(report) => report,
-            Err(err) => UiCloseReport {
-                clean: false,
-                errors: vec![err.to_string()],
-            },
+impl TroveUiCoordinatorHandle {
+    fn reject_host_drain_settlement(
+        &self,
+        task_id: rust_state::TaskId,
+        reply: &WorkspaceReply,
+    ) -> Result<(), UiFfiError> {
+        if matches!(
+            reply,
+            WorkspaceReply::TabDrained { .. } | WorkspaceReply::AllSessionsDrained
+        ) {
+            return Err(UiFfiError::PermissionDenied {
+                message: "coordinator-owned drain replies cannot be settled by host".into(),
+            });
         }
+        if self
+            .workspace
+            .engine()
+            .pending()
+            .work
+            .get(&task_id)
+            .is_some_and(|w| {
+                matches!(
+                    w,
+                    WorkspaceWork::DrainTabResources { .. } | WorkspaceWork::DrainAllSessions { .. }
+                )
+            })
+        {
+            return Err(UiFfiError::PermissionDenied {
+                message: "coordinator-owned drain work cannot be settled by host".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TroveUiCoordinatorHandle {
+    fn drop(&mut self) {
+        self.drain.trigger_close_non_blocking();
     }
 }
 

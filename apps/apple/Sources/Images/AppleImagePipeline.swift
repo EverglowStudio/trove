@@ -15,21 +15,25 @@ struct CoordinatorAdjacentImageSource: AdjacentImageSource {
     let coordinator: TroveUiCoordinatorHandle
     let paneId: String
     let expectedInstanceId: String?
+    let expectedMediaGeneration: UInt64?
 
     init(
         coordinator: TroveUiCoordinatorHandle,
         paneId: String,
-        expectedInstanceId: String? = nil
+        expectedInstanceId: String? = nil,
+        expectedMediaGeneration: UInt64? = nil
     ) {
         self.coordinator = coordinator
         self.paneId = paneId
         self.expectedInstanceId = expectedInstanceId
+        self.expectedMediaGeneration = expectedMediaGeneration
     }
 
     func takeAdjacentImage(image: TroveImageSession) async throws -> AdjacentImageInput {
         try await coordinator.mediaStageTakeAdjacentImage(
             paneId: paneId,
             expectedInstanceId: expectedInstanceId,
+            expectedMediaGeneration: expectedMediaGeneration,
             image: image
         )
     }
