@@ -168,7 +168,10 @@ fn reconnect_uses_the_checkpoint_identity_and_never_resends_an_unknown_command()
     )
     .unwrap();
     assert_eq!(blocked.outcome, Outcome::Unconfirmed);
-    assert_eq!(blocked.pending.unwrap().command_ids, [id.clone()]);
+    assert_eq!(
+        blocked.pending.unwrap().command_ids,
+        std::slice::from_ref(&id)
+    );
     let reconcile = |command_id: String| Event::Reconcile {
         request_id: request_id.clone(),
         jobs: vec![Lookup {
