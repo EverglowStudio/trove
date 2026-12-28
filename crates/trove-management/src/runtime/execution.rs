@@ -49,6 +49,22 @@ struct Input {
 }
 
 impl Management {
+    fn publication_drain(
+        &self,
+        id: &str,
+        task: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<CancellationToken> {
+        let admission = self.admission.lock().expect("management admission");
+        let current = admission.executions.get(id)?;
+        if admission.closed || !admission.paused || !Arc::ptr_eq(&current.handed_off, task) {
+            return None;
+        }
+        admission
+            .publication_drain
+            .clone()
+            .filter(|stop| !stop.is_cancelled())
+    }
+
     /// Resolve the exact pinned `(plugin_id, artifact)`'s `ProviderViewSpec`.
     /// Returns `Some(view)` only when the exact pinned artifact is registered
     /// (or for `weft.local-import`, which explicitly has no provider view),
@@ -301,7 +317,6 @@ impl Management {
         let repair_queue = self.projection_repair_queue.clone();
         let repair_wake = self.projection_repair_wake.clone();
         let repair_owner = self.self_weak();
-        let projection_stop = self.current_active_token();
         #[cfg(test)]
         let before_remember_hook = self
             .start_before_remember_hook
@@ -405,6 +420,7 @@ impl Management {
             let heartbeat_progress = progress.clone();
             let handed_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let task_handed_off = handed_off.clone();
+            let projection_stop = self.current_active_token();
             let execution = Execution {
                 recovered_placement: (!explicit_start && processor.is_some() && published)
                     .then(|| request.clone()),
@@ -527,15 +543,27 @@ impl Management {
                                             processing_store
                                                 .unregister_adopted_command(&submission.key.command_id);
                                         }
-                                        let projection_raw = Box::pin(
-                                            publications.drain_after_execution(
-                                                &library,
-                                                jobs,
-                                                submission,
-                                                &projection_stop,
-                                            ),
-                                        )
-                                        .await;
+                                        // The public ingest handle closes before transfer detach.
+                                        // Only this admitted tail may finish under the platform
+                                        // writer fence, until its handoff join ends.
+                                        let projection_raw = tokio::select! {
+                                            biased;
+                                            _ = projection_stop.cancelled() => {
+                                                let permit = repair_owner.upgrade()
+                                                    .filter(|_| !matches!(&result, Err(e) if e.is_fenced()))
+                                                    .and_then(|owner| owner.publication_drain(&submission.key.command_id, &task_handed_off));
+                                                let (tail_jobs, stop) = match (processing_store.publication_jobs.as_ref(), permit.as_ref()) {
+                                                    (Some(store), Some(stop)) => (store, stop),
+                                                    _ => (jobs, &projection_stop),
+                                                };
+                                                Box::pin(publications.drain_after_execution(
+                                                    &library, tail_jobs, submission, stop,
+                                                )).await
+                                            }
+                                            outcome = Box::pin(publications.drain_with_retry(
+                                                &library, jobs, submission, &processing_shutdown,
+                                            )) => outcome,
+                                        };
                                         if let Err(ProjectionFailure::Retry(ref error)) =
                                             projection_raw
                                             && !error.is_fenced()

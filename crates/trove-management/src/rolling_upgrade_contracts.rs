@@ -6750,6 +6750,14 @@ async fn p1_5_failed_prepare_handoff_reclaims_and_redispatches_detached_job() {
         version: "v1".into(),
         ..Default::default()
     };
+    world.set_direct_target(
+        Target {
+            id: "ordinary-file".into(),
+            display_name: "ordinary.bin".into(),
+            ..target.clone()
+        },
+        payload.clone(),
+    );
     world.set_direct_target(target, payload.clone());
     reader.pause_target_for_handoff("unwind-file");
 
@@ -6800,16 +6808,96 @@ async fn p1_5_failed_prepare_handoff_reclaims_and_redispatches_detached_job() {
         jobs.pending_projections(&key, "", 1).await.unwrap().len(),
         1
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
-    assert!(matches!(
-        node.mgmt.drain_completed_projections(deadline).await,
-        Err(Error::Conflict)
-    ));
-    assert!(!node.mgmt.owner_epoch_token().is_cancelled());
-    let mut handoff = Box::pin(node.mgmt.prepare_handoff(5_000));
+    // Recreate a non-detachable transfer that the host must redispatch on
+    // rollback. No adopted claim exists for this command.
+    let ordinary_id = uuid();
+    let (ordinary, _) = node
+        .store
+        .bind_job(Submit {
+            command_id: ordinary_id.clone(),
+            source_id: create_source(&node.store, PROVIDER, "ordinary-file").await,
+            artifact: "v1".into(),
+            start: Some(false),
+            max_file_bytes: 1024 * 1024,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    node.store
+        .remember_start(
+            &Start {
+                command_id: ordinary_id.clone(),
+                anonymous: true,
+                route: Some(direct_route()).into(),
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let claim = jobs
+        .claim(
+            &ordinary.request.key,
+            &node.store.node_id,
+            "ordinary",
+            60_000,
+        )
+        .await
+        .unwrap();
+    assert!(!jobs.pause(&claim).await.unwrap().paused_by_user);
+    node.mgmt
+        .inject_prepare_handoff_failure_for_test(Error::Conflict);
+    let epoch = node.mgmt.owner_epoch_token();
+    let mut handoff = Box::pin(node.mgmt.prepare_handoff_for_host(5_000));
     assert!(futures::poll!(&mut handoff).is_pending());
+    // Refuse new work and detach transfers before waiting for this blocked tail.
+    assert!(epoch.is_cancelled());
+    assert!(matches!(
+        jobs.writer_fence(),
+        weft_storage::WriterFence::ReadOnly
+    ));
+    assert_eq!(
+        jobs.pending_projections(&key, "", 1).await.unwrap().len(),
+        1
+    );
     drop(projection);
-    assert!(handoff.await.unwrap().drained_cleanly);
+    assert!(matches!(handoff.await, Err(Error::Conflict)));
+    assert!(matches!(
+        node.mgmt.owner_lifecycle(),
+        OwnerLifecycle::PreparingHandoff { .. }
+    ));
+    use crate::store::entities::record as rows;
+    assert!(
+        rows::Entity::find()
+            .filter(rows::Column::Kind.eq(records::KIND_JOB_RESULTS))
+            .filter(rows::Column::Provider.eq(&cmd_id))
+            .one(&node.store.connection)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    node.mgmt.resume_from_handoff(SPACE).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_for_job_terminal(&node.ingest, &node.job_completed, &ordinary.request.key)
+        )
+        .await
+        .expect("rollback must redispatch ordinary paused jobs")
+        .state(),
+        JobState::Completed
+    );
+    node.mgmt.wait(&ordinary_id).await.unwrap();
+    assert!(
+        node.mgmt
+            .prepare_handoff_for_host(5_000)
+            .await
+            .unwrap()
+            .drained_cleanly
+    );
 
     // Unwind MUST reclaim and redispatch the detached job so it completes cleanly instead
     // of remaining stranded in `Running`.

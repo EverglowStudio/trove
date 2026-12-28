@@ -4327,14 +4327,26 @@ impl HostRolloutController for RollingController {
             let _guard = self.lifecycle.lock().await;
             let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
             self.drain_media_for_handoff().await?;
-            let projections = self
-                .current_management()
-                .drain_completed_projections(deadline)
-                .await;
-            // Revoke ownership even if the projection join failed or timed out.
-            self.finish_demotion(projections.is_ok()).await?;
-            projections.map_err(|error| {
-                ConnectError::new(error.code(), format!("projection drain failed: {error}"))
+            let management = self.current_management();
+            let drain = if matches!(
+                management.owner_lifecycle(),
+                trove_management::OwnerLifecycle::Active { .. }
+            ) {
+                management
+                    .prepare_handoff_for_host(
+                        deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .as_millis() as u64,
+                    )
+                    .await
+                    .map(|summary| summary.drained_cleanly)
+            } else {
+                Ok(true)
+            };
+            // Revoke ownership even when an admitted execution failed or timed out.
+            self.finish_demotion(matches!(drain, Ok(true))).await?;
+            drain.map_err(|error| {
+                ConnectError::new(error.code(), format!("management drain failed: {error}"))
             })?;
             Ok(self.status_snapshot().await)
         })

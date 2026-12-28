@@ -76,6 +76,7 @@ pub(crate) struct Admission {
     pub(crate) closed: bool,
     pub(crate) paused: bool,
     drain: Option<drain::Lease>,
+    publication_drain: Option<CancellationToken>,
     work: TaskTracker,
     pub(crate) retentions: crate::placement::retention::admission::RetentionAdmission,
     external: external::ExternalAdmission,
@@ -1212,6 +1213,7 @@ impl Management {
                 closed: false,
                 paused: standby,
                 drain: None,
+                publication_drain: None,
                 work: TaskTracker::new(),
                 retentions: Default::default(),
                 external: Default::default(),
@@ -1471,48 +1473,6 @@ impl Management {
         }
     }
 
-    /// A completed ingest can still be publishing its Catalog acknowledgement.
-    /// Join only those local executions while the old writer can still mark
-    /// projections. Live transfers must remain available for handoff.
-    pub async fn drain_completed_projections(&self, deadline: tokio::time::Instant) -> Result<()> {
-        if !self.store.has_catalog() {
-            return Ok(());
-        }
-        let active = self
-            .admission
-            .lock()
-            .expect("management admission")
-            .executions
-            .iter()
-            .filter(|(_, execution)| execution.done.completed().is_none())
-            .map(|(id, execution)| (id.clone(), execution.clone()))
-            .collect::<Vec<_>>();
-        let jobs = self.ingest.jobs();
-        tokio::time::timeout_at(deadline, async {
-            for (id, execution) in active {
-                let key = store::job_key(&id)?;
-                let job = match jobs.query(&key).await {
-                    Ok(JobRecord::Full(job)) => job,
-                    // A newly admitted intent may not yet have an ingest row.
-                    Ok(_) | Err(weft_ingest::jobs::JobError::NotFound) => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                if job.state == JobState::Completed
-                    && job.request.incremental.is_none()
-                    && !jobs.pending_projections(&key, "", 1).await?.is_empty()
-                {
-                    execution.wait().await.map_err(|failure| failure.cause)?;
-                    if !jobs.pending_projections(&key, "", 1).await?.is_empty() {
-                        return Err(Error::Conflict);
-                    }
-                }
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| Error::Conflict)?
-    }
-
     async fn prepare_handoff_inner(
         &self,
         timeout_ms: u64,
@@ -1542,16 +1502,19 @@ impl Management {
                     .clone()
             });
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        self.drain_completed_projections(deadline).await?;
-        let (epoch, draining_gen) = self.owner_gate.begin_preparing_handoff()?;
-        let in_flight_executions: Vec<(String, Execution)> = {
+        // Publish the tail permit under the same lock that closes admission.
+        // An execution observing epoch cancellation cannot miss the handoff.
+        let drain = self.stop.child_token();
+        let drain_guard = drain.clone().drop_guard();
+        let (epoch, draining_gen, in_flight_executions) = {
             let mut admission = self.admission.lock().expect("management admission");
             if admission.closed {
-                let _ = self.owner_gate.transition_to_demoted();
                 return Err(Error::Closed);
             }
+            let (epoch, draining_gen) = self.owner_gate.begin_preparing_handoff()?;
             admission.paused = true;
-            admission
+            admission.publication_drain = Some(drain);
+            let executions = admission
                 .executions
                 .iter()
                 .filter(|(_, execution)| execution.done.completed().is_none())
@@ -1562,7 +1525,8 @@ impl Management {
                     execution.pause.cancel();
                     (id.clone(), execution.clone())
                 })
-                .collect()
+                .collect::<Vec<_>>();
+            (epoch, draining_gen, executions)
         };
         // Stop admitting new scheduled/dispatched work before signalling handoff
         // on `IngestRuntime`, while keeping already-spawned tasks alive to drain.
@@ -1580,6 +1544,7 @@ impl Management {
         // `Error::HandedOff` and detach their proxy route leases cleanly BEFORE
         // awaiting background loops and in-flight direct executions.
         if let Err(error) = self.ingest.deactivate_writer_for_handoff().await {
+            drop(drain_guard);
             // The generation was already removed from the gate. Even a failed
             // handoff must join admitted imports before demotion or reactivation.
             if let Some(generation) = &draining_gen {
@@ -1596,7 +1561,7 @@ impl Management {
             return Err(err);
         }
         let loops_stopped = self.stop_active_loops(Some(deadline)).await;
-        let mut executions_stopped = true;
+        let mut execution_error = None;
         let mut handed_off_keys = self.adopted_job_keys();
         for (id, execution) in in_flight_executions {
             let joined =
@@ -1607,7 +1572,7 @@ impl Management {
                     Err(_) => false,
                 };
             if !joined {
-                executions_stopped = false;
+                execution_error.get_or_insert(Error::Conflict);
             } else if execution.is_handed_off() {
                 if let Ok(key) = store::job_key(&id) {
                     handed_off_keys.insert(key);
@@ -1617,8 +1582,14 @@ impl Management {
                     .expect("management admission")
                     .executions
                     .remove(&id);
+            } else if let Some(Err(failure)) = execution.done.completed()
+                && (failure.cause.is_fenced() || execution_error.is_none())
+            {
+                // A lost writer must never enter the non-fenced rollback path.
+                execution_error = Some(failure.cause);
             }
         }
+        drop(drain_guard);
         // Drain every in-flight generation-scoped sidecar/version mutation
         // (`plugin-versions.json` commits and `enrichment.sqlite` writes/workers)
         // BEFORE closing `enrichment.sqlite` or returning to release `host.lock`.
@@ -1629,6 +1600,9 @@ impl Management {
         self.close_enrichment().await;
 
         let step_result: Result<HandoffQuiesceSummary> = async {
+            if let Some(error) = execution_error {
+                return Err(error);
+            }
             #[cfg(test)]
             if let Some(err) = self
                 .prepare_handoff_fail_once
@@ -1690,7 +1664,6 @@ impl Management {
                 active_external,
                 active_billing,
                 drained_cleanly: loops_stopped
-                    && executions_stopped
                     && active_external == 0
                     && active_billing == 0
                     && !maintenance_busy
