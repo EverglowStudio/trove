@@ -103,6 +103,11 @@ pub(crate) struct ActiveLoops {
     pub(crate) draining: Vec<Completion<()>>,
 }
 
+enum HandoffMode {
+    Prepare { timeout_ms: u64, auto_unwind: bool },
+    Demote { deadline: tokio::time::Instant },
+}
+
 /// Summary returned by [`Management::prepare_handoff`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct HandoffQuiesceSummary {
@@ -1387,7 +1392,11 @@ impl Management {
     /// with admission reopened and all background loops restarted so the host is
     /// never stranded.
     pub async fn prepare_handoff(&self, timeout_ms: u64) -> Result<HandoffQuiesceSummary> {
-        self.prepare_handoff_inner(timeout_ms, true).await
+        self.prepare_handoff_inner(HandoffMode::Prepare {
+            timeout_ms,
+            auto_unwind: true,
+        })
+        .await
     }
 
     /// Host-controlled variant of [`Self::prepare_handoff`] that does NOT
@@ -1396,7 +1405,19 @@ impl Management {
     /// reconciliation, lease adoption/reclaim, `update_lease`, and
     /// `resume_from_handoff` before restoring active ownership.
     pub async fn prepare_handoff_for_host(&self, timeout_ms: u64) -> Result<HandoffQuiesceSummary> {
-        self.prepare_handoff_inner(timeout_ms, false).await
+        self.prepare_handoff_inner(HandoffMode::Prepare {
+            timeout_ms,
+            auto_unwind: false,
+        })
+        .await
+    }
+
+    /// Detach transfers and join admitted file tails before the host revokes
+    /// ownership. A hung paid dispatch must remain fenced for the next owner.
+    pub async fn drain_files_for_demotion(&self, deadline: tokio::time::Instant) -> Result<()> {
+        self.prepare_handoff_inner(HandoffMode::Demote { deadline })
+            .await
+            .map(drop)
     }
 
     async fn unwind_detached_handoff(
@@ -1473,11 +1494,7 @@ impl Management {
         }
     }
 
-    async fn prepare_handoff_inner(
-        &self,
-        timeout_ms: u64,
-        auto_unwind: bool,
-    ) -> Result<HandoffQuiesceSummary> {
+    async fn prepare_handoff_inner(&self, mode: HandoffMode) -> Result<HandoffQuiesceSummary> {
         let _lifecycle = self.lifecycle_lock.lock().await;
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
@@ -1501,7 +1518,17 @@ impl Management {
                     .expect("management last scheduler workspace")
                     .clone()
             });
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let (deadline, auto_unwind) = match mode {
+            HandoffMode::Prepare {
+                timeout_ms,
+                auto_unwind,
+            } => (
+                tokio::time::Instant::now() + Duration::from_millis(timeout_ms),
+                auto_unwind,
+            ),
+            HandoffMode::Demote { deadline } => (deadline, false),
+        };
+        let direct = matches!(mode, HandoffMode::Demote { .. });
         // Publish the tail permit under the same lock that closes admission.
         // An execution observing epoch cancellation cannot miss the handoff.
         let drain = self.stop.child_token();
@@ -1560,7 +1587,8 @@ impl Management {
             }
             return Err(err);
         }
-        let loops_stopped = self.stop_active_loops(Some(deadline)).await;
+        // Direct demotion joins the cancelled owner loops in demote_owner.
+        let loops_stopped = !direct && self.stop_active_loops(Some(deadline)).await;
         let mut execution_error = None;
         let mut handed_off_keys = self.adopted_job_keys();
         for (id, execution) in in_flight_executions {
@@ -1595,6 +1623,11 @@ impl Management {
         // BEFORE closing `enrichment.sqlite` or returning to release `host.lock`.
         if let Some(generation) = draining_gen {
             generation.drain().await;
+        }
+        if direct {
+            // Never run the reversible handoff's critical-section wait or
+            // provider flush. The host must finish demotion even on error.
+            return execution_error.map_or_else(|| Ok(HandoffQuiesceSummary::default()), Err);
         }
         self.store.reset_catalog_inits().await;
         self.close_enrichment().await;

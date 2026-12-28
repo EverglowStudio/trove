@@ -4332,19 +4332,12 @@ impl HostRolloutController for RollingController {
                 management.owner_lifecycle(),
                 trove_management::OwnerLifecycle::Active { .. }
             ) {
-                management
-                    .prepare_handoff_for_host(
-                        deadline
-                            .saturating_duration_since(tokio::time::Instant::now())
-                            .as_millis() as u64,
-                    )
-                    .await
-                    .map(|summary| summary.drained_cleanly)
+                management.drain_files_for_demotion(deadline).await
             } else {
-                Ok(true)
+                Ok(())
             };
             // Revoke ownership even when an admitted execution failed or timed out.
-            self.finish_demotion(matches!(drain, Ok(true))).await?;
+            self.finish_demotion(drain.is_ok()).await?;
             drain.map_err(|error| {
                 ConnectError::new(error.code(), format!("management drain failed: {error}"))
             })?;

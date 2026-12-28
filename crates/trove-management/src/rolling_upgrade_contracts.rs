@@ -1277,8 +1277,26 @@ async fn standby_activate_handoff_demote_reactivate_preserves_holds_windows_paus
     assert!(mgmt_a.scheduler_running());
     assert!(mgmt_a.admit_work().is_ok());
 
-    // Clear the synthetic external dispatch row so handoff can quiesce external critical sections
-    // (leaving the PendingVerification billing fence persisted to prove it survives handoff intact).
+    // Direct demotion must leave hung paid calls for the next writer. Its
+    // file deadline must not become a wait for external or billing completion.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        mgmt_a.drain_files_for_demotion(tokio::time::Instant::now() + Duration::from_secs(30)),
+    )
+    .await
+    .expect("direct demotion waited for a hung paid operation")
+    .unwrap();
+    assert!(matches!(
+        ingest_a.jobs().writer_fence(),
+        WriterFence::ReadOnly
+    ));
+    assert!(matches!(mgmt_a.admit_work(), Err(Error::Conflict)));
+    let retained = store_a.drain_counts_detailed().await.unwrap();
+    assert_eq!(retained.external_dispatch_fenced, 1);
+    assert_eq!(retained.billing_cancel_fenced, 1);
+
+    // Remove the synthetic dispatch (it has no backing operation) before
+    // activating Host B. The real PG matrix verifies recovered_fence.
     {
         use crate::external::entities::dispatch as ext_dispatch;
         let tx = store_a.begin().await.unwrap();
@@ -1291,7 +1309,6 @@ async fn standby_activate_handoff_demote_reactivate_preserves_holds_windows_paus
     }
 
     // Demote Host A cleanly without killing process_stop.
-    let _ = mgmt_a.prepare_handoff(1).await.unwrap();
     mgmt_a.demote_owner().await.unwrap();
     ingest_a.deactivate_writer().await.unwrap();
     assert_eq!(store_a.writer_fence(), WriterFence::ReadOnly);
@@ -6879,6 +6896,7 @@ async fn p1_5_failed_prepare_handoff_reclaims_and_redispatches_detached_job() {
             .unwrap()
             .is_some()
     );
+    let projection = node.mgmt.projection_lock(SPACE).lock_owned().await;
     node.mgmt.resume_from_handoff(SPACE).await.unwrap();
     assert_eq!(
         tokio::time::timeout(
@@ -6890,14 +6908,30 @@ async fn p1_5_failed_prepare_handoff_reclaims_and_redispatches_detached_job() {
         .state(),
         JobState::Completed
     );
-    node.mgmt.wait(&ordinary_id).await.unwrap();
-    assert!(
-        node.mgmt
-            .prepare_handoff_for_host(5_000)
+    // Direct demotion must still join the restored file's blocked projection.
+    assert_eq!(
+        jobs.pending_projections(&ordinary.request.key, "", 1)
             .await
             .unwrap()
-            .drained_cleanly
+            .len(),
+        1
     );
+    let mut direct = Box::pin(
+        node.mgmt
+            .drain_files_for_demotion(tokio::time::Instant::now() + Duration::from_secs(5)),
+    );
+    assert!(futures::poll!(&mut direct).is_pending());
+    assert!(matches!(jobs.writer_fence(), WriterFence::ReadOnly));
+    drop(projection);
+    direct.await.unwrap();
+    assert!(
+        jobs.pending_projections(&ordinary.request.key, "", 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    node.mgmt.wait(&ordinary_id).await.unwrap();
+    node.mgmt.demote_owner().await.unwrap();
 
     // Unwind MUST reclaim and redispatch the detached job so it completes cleanly instead
     // of remaining stranded in `Running`.
