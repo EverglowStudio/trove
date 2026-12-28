@@ -14,13 +14,18 @@ async fn new_tag_and_reused_link_without_rename_refresh_both_days() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_reused_links_without_a_rename_refresh_both_days() {
-    Box::pin(check_batch(Batch::Links)).await;
+    Box::pin(check_batch(Batch::Links(2))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_reused_links_without_a_rename_refresh_both_days() {
+    Box::pin(check_batch(Batch::Links(3))).await;
 }
 
 enum Batch {
     Rename,
     Create,
-    Links,
+    Links(u32),
 }
 
 async fn check_batch(batch: Batch) {
@@ -31,28 +36,28 @@ async fn check_batch(batch: Batch) {
     project_page(&f, &first, JULY_02, "first.jpg", 1, "Album").await;
     project_page(&f, &second, JULY_02 + DAY_MS, "second.jpg", 2, "Album").await;
     let (work, artifact, binding) = f.representation(&first.0).await;
-    let other = if matches!(batch, Batch::Links) {
-        let tag = f
-            .library
-            .catalog()
-            .create(
-                id(),
-                Record {
-                    type_id: TAG_TYPE.into(),
-                    title: "Second label".into(),
-                    external_id: None,
-                    properties: Default::default(),
-                },
-            )
-            .await
-            .unwrap();
-        Some(tag.created_items["record"].clone())
-    } else {
-        None
-    };
-    let mut changes = if let Some(tag) = &other {
+    let mut extra_tags = Vec::new();
+    let mut changes = if let Batch::Links(count) = batch {
         let mut changes = resync(&work, &artifact, &binding, &f.tag);
-        changes.push(updated::other_assertion(&work, tag, 0));
+        for index in 1..count {
+            let tag = f
+                .library
+                .catalog()
+                .create(
+                    id(),
+                    Record {
+                        type_id: TAG_TYPE.into(),
+                        title: format!("Additional label {index}"),
+                        external_id: None,
+                        properties: Default::default(),
+                    },
+                )
+                .await
+                .unwrap();
+            let tag = tag.created_items["record"].clone();
+            changes.push(updated::other_assertion(&work, &tag, index));
+            extra_tags.push(tag);
+        }
         changes
     } else if matches!(batch, Batch::Create) {
         let mut changes = created::create_tag_and_resync(&work, &artifact, &binding);
@@ -164,9 +169,12 @@ async fn check_batch(batch: Batch) {
         added_edges: [link(&f.tag)].into(),
         ..Default::default()
     };
-    if let Some(tag) = &other {
-        expected.edge_endpoint_ids.insert(tag.clone());
-        expected.added_edges.insert(link(tag));
+    if let Batch::Links(count) = batch {
+        for tag in &extra_tags {
+            expected.edge_endpoint_ids.insert(tag.clone());
+            expected.added_edges.insert(link(tag));
+        }
+        assert_eq!(expected.added_edges.len(), count as usize);
     } else {
         let touched_tag = if matches!(batch, Batch::Create) {
             &result.created_items["fresh"]
@@ -231,7 +239,7 @@ async fn check_batch(batch: Batch) {
     let mut missing_id = (*summary).clone();
     let mut untyped = *summary;
     untyped.untyped_titles = true;
-    if matches!(batch, Batch::Links) {
+    if matches!(batch, Batch::Links(_)) {
         missing_type.title_item_ids.insert(artifact.clone());
         missing_id
             .title_types

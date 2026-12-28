@@ -191,11 +191,9 @@ impl TaggedBinding {
         if self.tags.len() == 1 {
             return true;
         }
-        // Two link-only assertions can accompany a metadata refresh of the
-        // same Work and Artifact. Both Tags and all bindings are verified at
-        // the pin before refreshing the Work's full set of retained days.
-        self.tags.len() == 2
-            && summary.properties.len() == allowed.len()
+        // from_summary bounds the set of links to a single Work. Every Tag
+        // and assertion is verified at the pin under the shared edge budget.
+        summary.properties.len() == allowed.len()
             && summary.touched_types.len() == 3
             && [CATALOG_TYPE, WORK_TYPE, ARTIFACT_TYPE]
                 .iter()
