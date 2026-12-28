@@ -177,6 +177,30 @@ impl Publications {
         self
     }
 
+    pub(in crate::runtime) async fn drain_after_execution(
+        &mut self,
+        library: &Library,
+        jobs: &JobStore,
+        request: &SubmitJob,
+        epoch_stop: &CancellationToken,
+    ) -> std::result::Result<(), ProjectionFailure> {
+        // The epoch can end while the final drain is awaiting its first read.
+        // Only the stopped execution's durable receipts can prove it had no work left.
+        let result = self
+            .drain_with_retry(library, jobs, request, epoch_stop)
+            .await;
+        if matches!(result, Err(ProjectionFailure::Retry(Error::Closed)))
+            && epoch_stop.is_cancelled()
+            && jobs
+                .pending_projections(&request.key, "", 1)
+                .await?
+                .is_empty()
+        {
+            return Ok(());
+        }
+        result
+    }
+
     pub(in crate::runtime) async fn drain_with_retry(
         &mut self,
         library: &Library,
@@ -8239,10 +8263,38 @@ mod tests {
                 work_media_metadata("trove.alpha", "work:h3", "media:h3", "h3.mp4"),
             )
             .await;
-        Publications::new(&store, &platform, None)
-            .drain(&library, &jobs, &job2)
-            .await
-            .unwrap();
+        let mut consumer = Publications::new(&store, &platform, None);
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        assert!(matches!(
+            consumer
+                .drain_after_execution(&library, &jobs, &job2, &stopped)
+                .await,
+            Err(ProjectionFailure::Retry(Error::Closed))
+        ));
+        consumer.drain(&library, &jobs, &job2).await.unwrap();
+
+        // Hold the only SQLite connection until the final drain is in flight.
+        // Cancellation now races the empty-page read, not entry to the drain.
+        {
+            let tx = store.begin().await.unwrap();
+            let epoch = CancellationToken::new();
+            let mut drain =
+                Box::pin(consumer.drain_after_execution(&library, &jobs, &job2, &epoch));
+            assert!(futures::poll!(&mut drain).is_pending());
+            epoch.cancel();
+            tx.rollback().await.unwrap();
+            drain.await.unwrap();
+        }
+        let mut missing = job2.clone();
+        missing.key.command_id = id();
+        assert!(matches!(
+            consumer
+                .drain_after_execution(&library, &jobs, &missing, &stopped)
+                .await,
+            Err(ProjectionFailure::Retry(Error::Job(JobError::NotFound)))
+        ));
+        drop(consumer);
         assert_eq!(
             store
                 .catalog_init
