@@ -982,12 +982,117 @@ def store_apple_bindings_cache(
             stage.rename(target)
             stage = None
             _write_provenance(prov_dir, cache_key, provenance)
-            return target
+            stored = target
         finally:
             os.close(lock_fd)
+        try:
+            prune_apple_bindings_cache(cache_dir, provenance_dir=prov_dir, apply=True)
+        except OSError:
+            pass
+        return stored
     finally:
         if stage is not None and stage.exists():
             shutil.rmtree(stage, ignore_errors=True)
+
+
+def _dir_allocated_bytes(root: Path) -> int:
+    total = 0
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        try:
+            info = node.lstat()
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            try:
+                pending.extend(node.iterdir())
+            except OSError:
+                pass
+        else:
+            total += info.st_blocks * 512
+    return total
+
+
+def prune_apple_bindings_cache(
+    cache_dir: Path,
+    *,
+    keep_entries: int = 3,
+    max_bytes: int = 2 * 1024 ** 3,
+    provenance_dir: Path | None = None,
+    apply: bool = False,
+) -> dict:
+    """Prune stale Apple binding cache entries using per-key non-blocking exclusive locks."""
+    entries_dir = cache_dir / "entries"
+    locks_dir = cache_dir / "locks"
+    prov_dir = default_apple_provenance_dir() if provenance_dir is None else provenance_dir
+    result = {
+        "cache_dir": str(cache_dir),
+        "dry_run": not apply,
+        "kept": [],
+        "removable": [],
+        "removed": [],
+        "busy": [],
+        "skipped": [],
+    }
+    if not entries_dir.is_dir() or entries_dir.is_symlink():
+        return result
+    candidates: list[tuple[int, str, Path, int]] = []
+    for child in sorted(entries_dir.iterdir()):
+        name = child.name
+        if name.startswith((".stage-", ".stale-")) or child.is_symlink() or not child.is_dir():
+            result["skipped"].append({"name": name, "reason": "staging_or_non_entry"})
+            continue
+        if not _CACHE_KEY_RE.fullmatch(name):
+            result["skipped"].append({"name": name, "reason": "invalid_key"})
+            continue
+        try:
+            dir_mtime = child.lstat().st_mtime_ns
+            meta = child / "entry.json"
+            meta_mtime = meta.lstat().st_mtime_ns if meta.is_file() and not meta.is_symlink() else dir_mtime
+            rank_ns = max(dir_mtime, meta_mtime)
+            alloc = _dir_allocated_bytes(child)
+        except OSError:
+            result["skipped"].append({"name": name, "reason": "stat_failed"})
+            continue
+        candidates.append((rank_ns, name, child, alloc))
+    candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    kept_bytes = 0
+    evict: list[tuple[str, Path, int]] = []
+    for _, key, path, alloc in candidates:
+        if len(result["kept"]) < keep_entries and (not result["kept"] or kept_bytes + alloc <= max_bytes):
+            result["kept"].append({"key": key, "allocated_bytes": alloc})
+            kept_bytes += alloc
+        else:
+            evict.append((key, path, alloc))
+    if not apply:
+        for key, path, alloc in evict:
+            result["removable"].append({"key": key, "path": str(path), "allocated_bytes": alloc})
+        return result
+    _ensure_private_dir(locks_dir)
+    for key, path, alloc in evict:
+        lock_fd = _open_lock_fd(locks_dir, f"{key}.lock")
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                result["busy"].append({"key": key, "path": str(path)})
+                continue
+            if not path.exists() or path.is_symlink() or not path.is_dir():
+                continue
+            stale = entries_dir / f".stale-{key[:12]}-{os.getpid()}-{os.urandom(4).hex()}"
+            path.rename(stale)
+            shutil.rmtree(stale, ignore_errors=True)
+            try:
+                prov_file = prov_dir / f"{key}.json"
+                if prov_file.is_file() and not prov_file.is_symlink():
+                    prov_file.unlink()
+            except OSError:
+                pass
+            result["removed"].append({"key": key, "path": str(path), "allocated_bytes": alloc})
+        finally:
+            os.close(lock_fd)
+    return result
 
 
 def restore_apple_bindings_cache(
@@ -1037,6 +1142,10 @@ def restore_apple_bindings_cache(
                         or _json_sha256(restored_artifacts["libraries"]) != provenance["libraries_sha256"]):
                     raise RuntimeError("Restored package SHA-256 or libraries mismatch")
                 atomic_replace_dir(staged_bindings, dest_bindings)
+                try:
+                    os.utime(entry_dir / "entry.json", None)
+                except OSError:
+                    pass
                 return restored_artifacts, "hit"
             finally:
                 if stage.exists():

@@ -933,6 +933,74 @@ class AppleSmokeTargetsTests(unittest.TestCase):
             with patch.object(apple, "SMOKE", False), self.assertRaises(RuntimeError):
                 apple.check_package(package)
 
+    def test_apple_bindings_cache_lru_utime_hit_and_concurrent_per_key_lock(self):
+        import fcntl
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        cache_dir = tmp / "shared-cache"
+        prov_dir = tmp / "shared-provenance"
+        targets = ["aarch64-apple-ios-sim", "aarch64-apple-ios-macabi"]
+        gen_sha = "a" * 64
+        keys = [f"{i:064x}" for i in range(1, 6)]
+
+        def make_src(idx: int) -> tuple[Path, dict]:
+            src = tmp / f"src-{idx}"
+            _write_fake_apple_bundle(src, payload=f"payload-{idx}".encode())
+            with patch.object(apple, "output", _fake_vtool):
+                arts = apple.check_package(src / "artifacts/apple")
+            return src, arts
+
+        base_t = time.time() - 300
+        for idx in range(3):
+            src, arts = make_src(idx)
+            apple_sources.store_apple_bindings_cache(
+                cache_dir, keys[idx], {"idx": idx}, targets, src, arts, gen_sha,
+                provenance_dir=prov_dir,
+            )
+            entry_dir = cache_dir / "entries" / keys[idx]
+            ts = base_t + idx * 10
+            os.utime(entry_dir, (ts, ts))
+            os.utime(entry_dir / "entry.json", (ts, ts))
+
+        dest = tmp / "restored-k1"
+        with patch.object(apple, "output", _fake_vtool):
+            restored, status = apple_sources.restore_apple_bindings_cache(
+                cache_dir, keys[0], targets, dest, apple.check_package, provenance_dir=prov_dir,
+            )
+        self.assertEqual(status, "hit")
+        self.assertIsNotNone(restored)
+
+        stage_dir = cache_dir / "entries/.stage-active-123"
+        stale_dir = cache_dir / "entries/.stale-old-456"
+        stage_dir.mkdir(parents=True)
+        stale_dir.mkdir(parents=True)
+
+        k2_lock = cache_dir / "locks" / f"{keys[1]}.lock"
+        fd = os.open(k2_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            src4, arts4 = make_src(3)
+            apple_sources.store_apple_bindings_cache(
+                cache_dir, keys[3], {"idx": 3}, targets, src4, arts4, gen_sha,
+                provenance_dir=prov_dir,
+            )
+            self.assertTrue((cache_dir / "entries" / keys[1]).is_dir())
+            pruned_busy = apple_sources.prune_apple_bindings_cache(
+                cache_dir, keep_entries=3, provenance_dir=prov_dir, apply=True,
+            )
+            self.assertEqual([b["key"] for b in pruned_busy["busy"]], [keys[1]])
+            self.assertTrue(stage_dir.is_dir() and stale_dir.is_dir())
+        finally:
+            os.close(fd)
+
+        pruned = apple_sources.prune_apple_bindings_cache(
+            cache_dir, keep_entries=3, provenance_dir=prov_dir, apply=True,
+        )
+        self.assertEqual([r["key"] for r in pruned["removed"]], [keys[1]])
+        self.assertFalse((cache_dir / "entries" / keys[1]).exists())
+        self.assertFalse((prov_dir / f"{keys[1]}.json").exists())
+        for k in (keys[0], keys[2], keys[3]):
+            self.assertTrue((cache_dir / "entries" / k).is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()
