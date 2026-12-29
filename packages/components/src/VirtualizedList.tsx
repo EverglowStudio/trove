@@ -388,7 +388,7 @@ export function computeVirtualRange(options: ComputeVirtualRangeOptions): Virtua
 
   const firstVisibleItemIndex = firstVisibleItemEntry ? firstVisibleItemEntry.itemIndex : null;
   const firstVisiblePixelOffset = firstVisibleItemEntry
-    ? effectiveScrollTop - firstVisibleItemEntry.top
+    ? Math.max(0, effectiveScrollTop - firstVisibleItemEntry.top)
     : 0;
 
   return {

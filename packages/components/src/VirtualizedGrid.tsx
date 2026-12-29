@@ -270,7 +270,7 @@ export function computeGridVirtualRange({
     visibleStartIndex >= 0 && visibleStartIndex < safeCount ? visibleStartIndex : null;
   const firstVisibleRowTop = metrics.padding + visibleStartRow * metrics.rowPitch;
   const firstVisiblePixelOffset =
-    firstVisibleIndex !== null ? effectiveScrollTop - firstVisibleRowTop : 0;
+    firstVisibleIndex !== null ? Math.max(0, effectiveScrollTop - firstVisibleRowTop) : 0;
 
   return {
     startRow,

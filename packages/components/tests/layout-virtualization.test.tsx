@@ -50,6 +50,71 @@ function makeRows(start: number, count: number): RowModel[] {
   });
 }
 
+for (const layout of ["list", "grid"] as const) {
+  it(`reports zero above a ${layout} row and restores the in-row offset`, () => {
+    const rows = makeRows(0, 40);
+    const updates: VirtualViewportChange[] = [];
+    const props = {
+      items: rows,
+      getItemKey: (row: RowModel) => row.id,
+      estimatedViewportHeight: 200,
+      onViewportChange: (change: VirtualViewportChange) => updates.push(change),
+    };
+    const render = (anchor?: VirtualViewportChange) => {
+      const restoreAnchor = anchor?.firstVisibleKey
+        ? { key: anchor.firstVisibleKey, pixelOffset: anchor.pixelOffset, token: 1 }
+        : null;
+      return layout === "list" ? (
+        <VirtualizedList
+          {...props}
+          restoreAnchor={restoreAnchor}
+          rowHeight={40}
+          sectionHeaderHeight={28}
+          sections={[
+            { id: "a", title: "A", startIndex: 0, count: 2 },
+            { id: "b", title: "B", startIndex: 2, count: 38 },
+          ]}
+          renderItem={(row) => row.label}
+        />
+      ) : (
+        <VirtualizedGrid
+          {...props}
+          restoreAnchor={restoreAnchor}
+          tileWidth={180}
+          fallbackWidth={824}
+          padding={12}
+          gap={12}
+          renderTile={(row) => row.label}
+        />
+      );
+    };
+
+    activeMount = mountReact(render());
+    const scroller = activeMount.container.querySelector(`[data-testid="virtualized-${layout}"]`)!;
+    activeMount.flushAnimationFrames();
+    expect(updates.at(-1)).toMatchObject({ firstVisibleKey: "row-0", pixelOffset: 0 });
+
+    const rowTop = layout === "list"
+      ? 28 + 2 * 40 + 28
+      : 12 + computeGridMetrics({ containerWidth: 824, itemCount: rows.length, tileWidth: 180 }).rowPitch;
+    const firstVisibleKey = layout === "list" ? "row-2" : "row-4";
+    scroller.scrollTop = rowTop - 5; // Inside the second section header or the inter-row gap.
+    fireEvent(scroller, "scroll");
+    activeMount.flushAnimationFrames();
+    expect(updates.at(-1)).toMatchObject({ firstVisibleKey, pixelOffset: 0 });
+
+    scroller.scrollTop = rowTop + 6;
+    fireEvent(scroller, "scroll");
+    activeMount.flushAnimationFrames();
+    const anchor = updates.at(-1);
+    expect(anchor).toMatchObject({ firstVisibleKey, pixelOffset: 6 });
+    scroller.scrollTop = 0;
+    fireEvent(scroller, "scroll");
+    activeMount.rerender(render(anchor));
+    expect(scroller.scrollTop).toBe(rowTop + 6);
+  });
+}
+
 describe("VirtualizedList", () => {
   it("computes exact O(log N) virtual ranges for flat and sectioned lists with variable heights", () => {
     // 10,000 flat fixed-height rows
