@@ -838,6 +838,43 @@ class AppleBindingsCacheTests(unittest.TestCase):
             (root / "src/.DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
             self.assertEqual(apple_sources.hashes_excluding_target(root), baseline)
             (root / ".DS_Store").unlink()
+
+    def test_owned_target_accepts_verified_external_build_root_and_rejects_unverified(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "trove"
+            root.mkdir()
+            build_base = base / "weft-build"
+            build_base.mkdir(mode=0o700)
+            owner_dir = build_base / "task-b" / "trove"
+            owner_dir.mkdir(parents=True, mode=0o700)
+            (owner_dir / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+            (owner_dir / ".build-root.lock").touch(mode=0o600)
+            (owner_dir / "owner.json").write_text(json.dumps({
+                "schema": "weft-build-root-v1",
+                "task": "task-b",
+                "task_dir": "task-b",
+                "workspace_root": str(root),
+            }))
+            with patch.object(apple_sources, "ROOT", root), \
+                 patch.dict(os.environ, {"WEFT_BUILD_ROOT_BASE": str(build_base), "WEFT_TASK_ID": "task-b"}):
+                self.assertEqual(apple_sources.owned_target(owner_dir), owner_dir)
+                nested = owner_dir / "binding-cache/generator/abc"
+                self.assertEqual(apple_sources.owned_target(nested), nested)
+                # Symlink inside build root is rejected.
+                escape = base / "outside"
+                escape.mkdir()
+                (owner_dir / "escape").symlink_to(escape)
+                with self.assertRaisesRegex(RuntimeError, "outside this checkout"):
+                    apple_sources.owned_target(owner_dir / "escape/sub")
+                # Wrong workspace_root is rejected.
+                (owner_dir / "owner.json").write_text(json.dumps({
+                    "schema": "weft-build-root-v1",
+                    "task": "task-b",
+                    "workspace_root": str(base / "other"),
+                }))
+                with self.assertRaisesRegex(RuntimeError, "outside this checkout"):
+                    apple_sources.owned_target(owner_dir)
             (root / ".DS_Store").symlink_to(root / "src/lib.rs")
             with self.assertRaisesRegex(RuntimeError, "Symlinked source input"):
                 apple_sources.hashes_excluding_target(root)

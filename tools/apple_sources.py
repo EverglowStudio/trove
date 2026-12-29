@@ -80,14 +80,124 @@ def output(argv: list[str], cwd: Path = ROOT, *, env=None) -> str:
     return result.stdout.strip()
 
 
+def _task_assigned_build_root(workspace_root: Path, env=None) -> Path | None:
+    source = os.environ if env is None else env
+    raw_map = (source.get("WEFT_TASK_BUILD_ROOTS") or "").strip()
+    if not raw_map:
+        return None
+    try:
+        mapping = json.loads(raw_map)
+    except ValueError as exc:
+        raise RuntimeError("WEFT_TASK_BUILD_ROOTS is not valid JSON") from exc
+    if not isinstance(mapping, dict):
+        raise RuntimeError("WEFT_TASK_BUILD_ROOTS must be a JSON object")
+    ws_key = str(workspace_root.resolve())
+    if ws_key not in mapping:
+        return None
+    assigned = mapping[ws_key]
+    if not isinstance(assigned, str) or _verified_build_root(Path(assigned), workspace_root, env=source) is None:
+        raise RuntimeError(f"Task build root failed verification: {assigned}")
+    return Path(assigned).resolve()
+
+
 def metadata(manifest: Path, offline: bool, *args: str) -> dict:
     argv = ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", str(manifest), *args]
     if offline:
         argv.append("--offline")
-    return json.loads(output(argv))
+    env = None
+    ws_root = manifest.resolve().parent
+    if (not os.environ.get("CARGO_TARGET_DIR") and not os.environ.get("CARGO_BUILD_TARGET_DIR")
+            and not os.environ.get("CARGO_BUILD_BUILD_DIR")):
+        assigned = _task_assigned_build_root(ws_root)
+        if assigned is not None:
+            env = dict(os.environ, CARGO_TARGET_DIR=str(assigned), CARGO_BUILD_BUILD_DIR=str(assigned))
+    return json.loads(output(argv, env=env))
+
+
+_BUILD_ROOT_ENV = "WEFT_BUILD_ROOT_BASE"
+_BUILD_ROOT_SCHEMA = "weft-build-root-v1"
+_CACHEDIR_SIG = b"Signature: 8a477f597d28d172789f06886806bc55"
+
+
+def _verified_build_root(raw_path: Path, workspace_root: Path, *, env=None) -> Path | None:
+    source = os.environ if env is None else env
+    raw_base = (source.get(_BUILD_ROOT_ENV) or "").strip()
+    base_raw = Path(raw_base).expanduser() if raw_base else (Path.home() / "Developer/.weft-build")
+    try:
+        base_st = base_raw.lstat()
+        ws_resolved = workspace_root.resolve()
+        ws_st = ws_resolved.stat()
+    except OSError:
+        return None
+    if (not stat.S_ISDIR(base_st.st_mode) or stat.S_ISLNK(base_st.st_mode)
+            or base_st.st_uid != os.getuid() or (base_st.st_mode & 0o022)
+            or base_st.st_dev != ws_st.st_dev):
+        return None
+    base = base_raw.resolve()
+    if base == ws_resolved or base.is_relative_to(ws_resolved) or ws_resolved.is_relative_to(base):
+        return None
+    if not raw_path.is_absolute():
+        return None
+    rel_raw = None
+    for anchor in (base, base_raw):
+        try:
+            rel_raw = raw_path.relative_to(anchor)
+            break
+        except ValueError:
+            pass
+    if (rel_raw is None or len(rel_raw.parts) < 2 or rel_raw.parts[0] == ".discarded"
+            or any(part in ("", ".", "..") for part in rel_raw.parts)):
+        return None
+    cur = base
+    for part in rel_raw.parts:
+        cur = cur / part
+        if os.path.lexists(cur):
+            info = cur.lstat()
+            if (stat.S_ISLNK(info.st_mode) or info.st_dev != base_st.st_dev
+                    or info.st_uid != os.getuid() or (info.st_mode & 0o022)
+                    or (cur / ".git").exists()):
+                return None
+    candidate = base / rel_raw
+    if candidate.resolve() != candidate:
+        return None
+    owner_dir = base / rel_raw.parts[0] / rel_raw.parts[1]
+    try:
+        owner_st = owner_dir.lstat()
+        if (not stat.S_ISDIR(owner_st.st_mode) or stat.S_ISLNK(owner_st.st_mode)
+                or owner_st.st_uid != os.getuid() or (owner_st.st_mode & 0o022)
+                or owner_st.st_dev != base_st.st_dev):
+            return None
+        for name in ("CACHEDIR.TAG", "owner.json", ".build-root.lock"):
+            st = (owner_dir / name).lstat()
+            if (not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_nlink != 1
+                    or st.st_uid != os.getuid() or (st.st_mode & 0o022) or st.st_dev != base_st.st_dev):
+                return None
+        if not (owner_dir / "CACHEDIR.TAG").read_bytes().startswith(_CACHEDIR_SIG):
+            return None
+        data = json.loads((owner_dir / "owner.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    task_id = (source.get("WEFT_TASK_ID") or "").strip() or None
+    if (not isinstance(data, dict) or data.get("schema") != _BUILD_ROOT_SCHEMA
+            or data.get("task_dir", data.get("task")) != rel_raw.parts[0]
+            or (task_id is not None and data.get("task") != task_id)
+            or data.get("workspace_root") != str(ws_resolved)):
+        return None
+    return owner_dir
 
 
 def owned_target(value: str | Path) -> Path:
+    raw = Path(value).expanduser()
+    if raw.is_absolute():
+        owner_dir = _verified_build_root(raw, ROOT)
+        if owner_dir is not None:
+            path = raw.resolve()
+            for parent in (path, *path.parents):
+                if parent == owner_dir:
+                    break
+                if (parent / "Cargo.toml").is_file():
+                    raise RuntimeError(f"Cargo output belongs to another workspace: {path}")
+            return path
     path = Path(value).resolve()
     if path == ROOT or not path.is_relative_to(ROOT) or any(
         (parent / ".git").exists() for parent in (path, *path.parents) if ROOT in parent.parents
