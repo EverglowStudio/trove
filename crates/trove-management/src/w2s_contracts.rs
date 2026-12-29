@@ -178,7 +178,7 @@ impl TestHost {
     ) -> Self {
         let url = format!("sqlite:{}", root.path().join("management.db").display());
         let owner = Owner::open(&url).await.unwrap();
-        let platform = Arc::new(Store::open(&url).await.unwrap());
+        let platform = Arc::new(Store::open_existing(&url).await.unwrap());
         let mut store = ManagementStore::open(&platform).await.unwrap();
         if let Some(clock) = clock {
             store = store.with_clock(clock);
@@ -290,14 +290,19 @@ impl TestHost {
         for task in self.plugin_tasks {
             let _ = task.await;
         }
-        let _ = self.host.close().await;
+        self.host.close().await.unwrap();
+        self._routes.close().await.unwrap();
+        self._files.close().await.unwrap();
+        self._logging.close().await.unwrap();
         drop(self.management);
         drop(self._ingest);
-        drop(self._routes);
-        if let Ok(platform) = Arc::try_unwrap(self.platform) {
-            let _ = platform.close().await;
-        }
-        let _ = self.owner.close().await;
+        self.owner.close().await.unwrap();
+        Arc::try_unwrap(self.platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
         self._root
     }
 }
@@ -318,7 +323,7 @@ impl TestStore {
     async fn open_in(root: tempfile::TempDir) -> Self {
         let url = format!("sqlite:{}", root.path().join("management.db").display());
         let owner = Owner::open(&url).await.unwrap();
-        let platform = Arc::new(Store::open(&url).await.unwrap());
+        let platform = Arc::new(Store::open_existing(&url).await.unwrap());
         let mut store = ManagementStore::open(&platform).await.unwrap();
         store.attach_owner(&owner);
         Self {
@@ -336,10 +341,13 @@ impl TestStore {
 
     async fn close(self) -> tempfile::TempDir {
         drop(self.store);
-        if let Ok(platform) = Arc::try_unwrap(self.platform) {
-            let _ = platform.close().await;
-        }
-        let _ = self.owner.close().await;
+        self.owner.close().await.unwrap();
+        Arc::try_unwrap(self.platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
         self._root
     }
 }

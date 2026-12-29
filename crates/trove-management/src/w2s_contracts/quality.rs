@@ -127,6 +127,11 @@ async fn import(
     selectors: Value,
 ) {
     let management = &host.management;
+    let store = &management.store;
+    store
+        .ensure_catalog_initialized(&store.library(SPACE).unwrap(), "quality_import_fixture")
+        .await
+        .unwrap();
     let source_id = id();
     management
         .store
