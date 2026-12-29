@@ -46,8 +46,8 @@ class AppleBuildTests(unittest.TestCase):
 
     def test_xcode_quota(self):
         with patch.object(os, "cpu_count", return_value=12):
-            self.assertEqual(apple.xcode_jobs({}), "12")
-            self.assertEqual(apple.xcode_jobs({"CARGO_BUILD_JOBS": "3"}), "3")
+            self.assertEqual(apple.xcode_jobs({}), "2")
+            self.assertEqual(apple.xcode_jobs({"CARGO_BUILD_JOBS": "1"}), "1")
             env = {"CARGO_BUILD_JOBS": "3", "WEFT_XCODE_JOBS": "8", "WEFT_MAX_COMPILE_JOBS": "6"}
             self.assertEqual(apple.xcode_jobs(env), "6")
             self.assertEqual(apple.xcode_jobs(dict(env, WEFT_RELEASE_ISOLATED="1")), "3")

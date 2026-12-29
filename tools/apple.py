@@ -89,14 +89,11 @@ def xcode_jobs(env: dict) -> str:
     cap = compile_cap(env)
     cargo = env.get("CARGO_BUILD_JOBS", "").strip()
     requested = env.get("WEFT_XCODE_JOBS", "").strip()
-    if not requested or env.get("WEFT_RELEASE_ISOLATED") == "1":
-        if cargo.isdecimal() and int(cargo):
-            cap = min(cap, int(cargo))
-    if requested:
-        if not requested.isdecimal() or int(requested) < 1:
-            raise ValueError("invalid WEFT_XCODE_JOBS")
-        cap = min(cap, int(requested))
-    return str(cap)
+    if requested and (not requested.isdecimal() or int(requested) < 1):
+        raise ValueError("invalid WEFT_XCODE_JOBS")
+    if (not requested or env.get("WEFT_RELEASE_ISOLATED") == "1") and cargo.isdecimal() and int(cargo):
+        cap = min(cap, int(cargo))
+    return str(min(cap, int(requested or 2)))
 
 
 def native_environment() -> dict:
