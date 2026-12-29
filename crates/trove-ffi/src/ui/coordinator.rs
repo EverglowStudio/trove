@@ -1291,8 +1291,8 @@ impl TroveUiCoordinatorHandle {
             });
         }
         let mut resolved_specs = BTreeMap::new();
-        for (pane_id, view_id) in view_refs {
-            if self.inner.view_panes().get(&pane_id).is_some() {
+        for (pane_id, view_id) in &view_refs {
+            if self.inner.view_panes().contains(pane_id) {
                 continue;
             }
             let result = match resolve(view_id.clone()).await {
@@ -1310,7 +1310,11 @@ impl TroveUiCoordinatorHandle {
         }
         let summary = self
             .inner
-            .reconcile_panes(
+            .reconcile_panes_when_ready(
+                |pane_id, context| {
+                    view_refs.contains_key(pane_id)
+                        || matches!(context.view_reference(), Ok(ViewReference::Batch { .. }))
+                },
                 |pane_id, session_id, context| {
                     if let Ok(ViewReference::Batch { run_command_id }) = context.view_reference() {
                         let initial = ViewSession::pending_batch(session_id, &run_command_id);
@@ -1323,7 +1327,7 @@ impl TroveUiCoordinatorHandle {
                     }
                     let (_, result) = resolved_specs
                         .remove(pane_id)
-                        .filter(|(requested, _)| requested == &context.view_id)
+                        .filter(|(requested, _)| *requested == &context.view_id)
                         .ok_or_else(|| UiError::conflict("view changed during resolution"))?;
                     let (view_id, spec, version) = result?;
                     let canonical_alias = BuiltinViewAlias::from_alias(&context.view_id);
@@ -4078,6 +4082,39 @@ mod reconcile_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn view_inserted_during_resolution_binds_and_closes_cleanly() {
+        let host = Host::open().await;
+        let c = &host.coordinator;
+        let trigger = host.add("trigger", "native").await;
+        let late = OnceLock::new();
+        let (slot, source) = (&late, &host);
+        let first = c
+            .reconcile_with(|id| async move {
+                if id == "native" {
+                    slot.set(source.add("late", "recent-imports").await)
+                        .unwrap();
+                }
+                c.app_coordinator.resolve_view_for_host(&id).await
+            })
+            .await
+            .unwrap();
+        let first: trove_ui::PaneReconcileSummary = serde_json::from_str(&first).unwrap();
+        let pane = late.into_inner().unwrap();
+        assert_eq!(first.spawned_view_panes, [trigger]);
+        assert!(!c.inner.view_panes().contains(&pane));
+        let second: trove_ui::PaneReconcileSummary =
+            serde_json::from_str(&c.reconcile_panes_json().await.unwrap()).unwrap();
+        assert_eq!(second.spawned_view_panes, [pane.clone()]);
+        assert!(second.retirement_errors.is_empty());
+        let snapshot: Value = serde_json::from_str(&c.view_snapshot_json(pane).unwrap()).unwrap();
+        assert_eq!(snapshot["view_id"], "recent_imports");
+        let close = c.close().await;
+        assert!(close.clean, "{:?}", close.errors);
+        assert!(first.retirement_errors.is_empty());
+        host.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn conflicting_view_does_not_block_other_panes() {
         let host = Host::open().await;
         let c = &host.coordinator;
@@ -4134,6 +4171,11 @@ mod reconcile_tests {
                 .await,
             Err(UiFfiError::Closed)
         ));
+        let close = c.close().await;
+        assert!(!close.clean);
+        for message in ["definition changed", "revision advanced"] {
+            assert!(close.errors.iter().any(|err| err.contains(message)));
+        }
         host.close().await;
     }
 }

@@ -1878,6 +1878,28 @@ impl TroveUiCoordinator {
     /// `Inspector -> ActionCenter`) for newly spawned panes and draining retired panes (Sinks 1, 2, 3, 5).
     pub async fn reconcile_panes<FV, FM, FI>(
         &self,
+        spawn_view: FV,
+        spawn_media: FM,
+        spawn_inspector: FI,
+    ) -> Result<PaneReconcileSummary, UiError>
+    where
+        FV: FnMut(
+            &PaneId,
+            &ViewSessionId,
+            &ViewPaneContext,
+        ) -> Result<Arc<Engine<ViewSession>>, UiError>,
+        FM: FnMut(&PaneId) -> Result<Arc<Engine<MediaStageSession>>, UiError>,
+        FI: FnMut(&PaneId) -> Result<Arc<Engine<InspectorSession>>, UiError>,
+    {
+        self.reconcile_panes_when_ready(|_, _| true, spawn_view, spawn_media, spawn_inspector)
+            .await
+    }
+
+    /// Defer new views that still need asynchronous preparation until the next reconciliation.
+    /// Existing sessions and retirements always follow the current workspace.
+    pub async fn reconcile_panes_when_ready<FV, FM, FI>(
+        &self,
+        view_ready: impl Fn(&PaneId, &ViewPaneContext) -> bool,
         mut spawn_view: FV,
         mut spawn_media: FM,
         mut spawn_inspector: FI,
@@ -1914,12 +1936,18 @@ impl TroveUiCoordinator {
             .snapshot()
             .ok_or_else(|| UiError::new(UiErrorCode::Closed, "workspace closed"))?
             .view;
-        let topo = desired_pane_topology(&ws);
+        let mut topo = desired_pane_topology(&ws);
 
         let mut tab_for_pane: BTreeMap<PaneId, TabId> = BTreeMap::new();
         for (tab_id, tab) in &ws.tabs {
             tab.root.for_each_pane(&mut |pane| {
                 tab_for_pane.insert(pane.pane_id.clone(), tab_id.clone());
+                if let PaneKind::View(view) = &pane.kind
+                    && !view_ready(&pane.pane_id, &view.context)
+                    && !self.view_panes.contains(&pane.pane_id)
+                {
+                    topo.view_panes.remove(&pane.pane_id);
+                }
             });
         }
 
