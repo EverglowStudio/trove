@@ -5231,9 +5231,9 @@ async fn c03_legacy_v1_or_tampered_preview_against_indeterminate_batch_cannot_pa
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn w4_d1_business_path_2_confirm_import_run_targets_receipt_batch_works_and_mount_parity() {
     use trove_core::library::views::{
-        AppPredicate, AppViewQuery, FieldOp, OrderDirection, ScopedOrder, VIEW_SPEC_VERSION,
-        ViewLayout, ViewPageRequest, ViewPresentation, ViewQueryRequest, ViewRowPayload,
-        ViewSource, ViewSpec, presets,
+        AppPredicate, AppViewQuery, EntryIdentity, FieldOp, OrderDirection, ScopedOrder,
+        VIEW_SPEC_VERSION, ViewLayout, ViewPageRequest, ViewPresentation, ViewQueryRequest,
+        ViewRowPayload, ViewSource, ViewSpec, ViewTarget, presets,
     };
 
     const WS_BP2: &str = "ws-bp2-confirm-import";
@@ -5360,26 +5360,41 @@ async fn w4_d1_business_path_2_confirm_import_run_targets_receipt_batch_works_an
     );
     assert!(run2.duplicate);
 
-    // 3. Track job & child targets until terminal state.
+    // 3. Job execution can finish before its catalog projections. Wait for the
+    // subscription to settle this command before reading targets and results.
     let run_job_id = run1.run_command_id.clone();
     let settled = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let job = client
-                .get_job(JobKey {
-                    command_id: run_job_id.clone(),
-                    ..Default::default()
-                })
+            let entry = client
+                .get_subscription(sub_key.clone())
                 .await
                 .unwrap()
                 .into_owned();
-            if matches!(job.state.as_str(), "completed" | "failed" | "cancelled") {
-                return job;
+            if entry
+                .last_settled_run
+                .as_option()
+                .is_some_and(|run| run.command_id == run_job_id)
+            {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        let settled = client
+            .get_job(JobKey {
+                command_id: run_job_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        assert!(matches!(
+            settled.state.as_str(),
+            "completed" | "failed" | "cancelled"
+        ));
+        settled
     })
     .await
-    .expect("BP2 subscription job settles");
+    .expect("BP2 subscription run settles");
     assert_eq!(settled.published_files, 2, "2 valid files published");
 
     let targets = client
@@ -5403,6 +5418,27 @@ async fn w4_d1_business_path_2_confirm_import_run_targets_receipt_batch_works_an
             .count(),
         1,
         "1 failed target tracked distinctly"
+    );
+
+    let files: BTreeSet<_> = targets
+        .targets
+        .iter()
+        .filter(|t| !t.directory)
+        .map(|t| {
+            (
+                t.name.as_str(),
+                t.projected,
+                t.failure.as_option().is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        files,
+        BTreeSet::from([
+            ("bp2_photo_01.png", true, false),
+            ("bp2_clip_02.mp4", true, false),
+            ("bp2_broken_03.mp4", false, true),
+        ])
     );
 
     // 4. Authoritative `ListJobResults` receipt: separates file vs work count and excludes failed target.
@@ -5445,6 +5481,11 @@ async fn w4_d1_business_path_2_confirm_import_run_targets_receipt_batch_works_an
         .filter_map(|r| r.file_id.clone())
         .collect();
     assert_eq!(imported_file_ids.len(), 2);
+    assert_eq!(summary.imported_work_ids, batch_work_ids);
+    assert_eq!(
+        summary.imported_file_ids,
+        imported_file_ids.iter().cloned().collect::<Vec<_>>()
+    );
 
     // 5. Jump from receipt into Batch Works view -> ONLY this batch's ingested works appear,
     //    AND derived mount catalog (`Views::open`/`page`) sees the exact same published files!
@@ -5498,6 +5539,7 @@ async fn w4_d1_business_path_2_confirm_import_run_targets_receipt_batch_works_an
         2,
         "BatchWorks shows ONLY this batch's 2 ingested works (failed work excluded)"
     );
+    let mut batch_members = BTreeMap::new();
     let mut visible_member_file_ids = BTreeSet::new();
     for row in &batch_page.rows {
         let ViewRowPayload::Work(work) = &row.payload else {
@@ -5506,7 +5548,9 @@ async fn w4_d1_business_path_2_confirm_import_run_targets_receipt_batch_works_an
         assert!(batch_work_ids.contains(&work.work_id));
         assert_eq!(work.media_count, 1);
         for member in &work.members {
-            visible_member_file_ids.insert(member.primary_representation.file_id.clone());
+            let file = &member.primary_representation.file_id;
+            visible_member_file_ids.insert(file.clone());
+            batch_members.insert(file.clone(), work.work_id.clone());
         }
     }
     assert_eq!(
@@ -5514,26 +5558,48 @@ async fn w4_d1_business_path_2_confirm_import_run_targets_receipt_batch_works_an
         "Path 2: BatchWorks member file IDs match receipt exactly"
     );
 
+    for result in &results.results {
+        if let Some(file) = &result.file_id {
+            assert_eq!(result.work_ids, [batch_members[file].clone()]);
+        }
+    }
+
     // Cross-check derived mount (`date-type` / FSKit catalog parity) sees the exact same published files!
     let views = lib.views().expect("derived mount views");
     let plan = views
         .open(&presets::date_type().identity)
         .await
         .expect("open derived mount date_type plan");
-    let root_page = views
-        .page(ViewPageRequest {
+    let mut directories = vec![plan.root.clone()];
+    let mut mounted = BTreeMap::new();
+    while let Some(directory) = directories.pop() {
+        let page = Box::pin(views.page(ViewPageRequest {
             view: plan.definition.identity.clone(),
-            directory: plan.root.clone(),
+            directory,
             generation: Some(plan.generation.clone()),
             after: String::new(),
             limit: 64,
-        })
+        }))
         .await
-        .expect("derived mount root page");
-    assert!(
-        !root_page.entries.is_empty(),
-        "derived mount catalog reflects published BP2 batch"
-    );
+        .expect("derived mount page");
+        if page.directory == plan.root {
+            assert!(
+                !page.entries.is_empty(),
+                "derived mount catalog reflects published BP2 batch"
+            );
+        }
+        assert!(!page.has_more);
+        for entry in page.entries {
+            match (entry.identity, entry.target) {
+                (_, ViewTarget::Directory { key }) => directories.push(key),
+                (EntryIdentity::Representation { file, work, .. }, ViewTarget::File { .. }) => {
+                    assert!(mounted.insert(file, work).is_none());
+                }
+                _ => panic!("unexpected date-type leaf"),
+            }
+        }
+    }
+    assert_eq!(mounted, batch_members, "derived mount matches the batch");
 
     // 6. Verify receipt distinguishes committed/ingested vs pending-sync (`unprojected` / `sync_lag`):
     let committed_unprojected = vec![
