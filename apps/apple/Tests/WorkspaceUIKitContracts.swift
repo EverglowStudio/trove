@@ -1305,14 +1305,15 @@ private final class ContractViewDriver: @unchecked Sendable {
 
             case "set_available_width":
                 if let width = obj["width"] as? Double {
+                    // Priority 0 and 1 columns stay visible even below their combined minimum width.
                     let isCompact = width < cols.minWideWidth
                     cols = ListColumnsLayoutSnapshot(
                         isCompact: isCompact,
                         showStickyHeader: !isCompact,
                         availableWidth: width,
                         minWideWidth: cols.minWideWidth,
-                        visibleColumns: isCompact ? Array(s.persistedWideColumns.prefix(1)) : s.persistedWideColumns,
-                        overflowToInspector: isCompact ? Array(s.persistedWideColumns.dropFirst().map(\.fieldKey)) : []
+                        visibleColumns: isCompact ? s.persistedWideColumns.filter { $0.compactPriority <= 1 } : s.persistedWideColumns,
+                        overflowToInspector: isCompact ? s.persistedWideColumns.filter { $0.compactPriority > 1 }.map(\.fieldKey) : []
                     )
                     if let nav = colNav {
                         let collapsed = width < 560 && nav.columns.count > 2
@@ -3046,7 +3047,8 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                     paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
                     positionMs: cur.positionMs, durationMs: cur.durationMs,
-                    volume: cur.volume, userMuted: muted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                    volume: cur.volume, userMuted: muted, audioOwner: cur.audioOwner,
+                    closePhase: cur.closePhase, pendingWork: cur.pendingWork
                 )
             case "toggle_play_pause":
                 let nextPlaying = cur.playbackIntent != .playing
@@ -4069,9 +4071,19 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
 
     private func ensureMediaDriver(for paneId: String) -> ContractMediaStageDriver {
         let deferOpen = app.deferMediaOpenForNewStages.withLock { $0 }
+        let workspace = app.workspace.currentSnapshot
         return app.mediaDrivers.withLock { map in
             if let existing = map[paneId] { return existing }
             let created = ContractMediaStageDriver(paneId: paneId, deferActiveMediaOpen: deferOpen)
+            // The stage stream and workspace audio directives must start from the same pane state.
+            if let media = workspace.tabs.values.lazy.compactMap({ $0.root.findPane(paneId)?.mediaState }).first {
+                created.withOwner {
+                    $0.snapshot = MediaStageSnapshot(
+                        paneId: paneId, volume: media.volume, userMuted: media.userMuted,
+                        audioOwner: workspace.activeAudioPaneId == paneId
+                    )
+                }
+            }
             map[paneId] = created
             return created
         }
@@ -4160,7 +4172,18 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
     }
 
     func dispatchWorkspaceJson(intentJson: String) async throws -> String {
-        try contractDecisionJson(from: try await app.workspace.dispatchJson(intentJson: intentJson))
+        let previous = app.workspace.currentSnapshot.activeAudioPaneId
+        let envelope = try await app.workspace.dispatchJson(intentJson: intentJson)
+        let owner = app.workspace.currentSnapshot.activeAudioPaneId
+        if previous != owner {
+            // Mirror the coordinator's AudioOwnerChanged route as well as the ordered host directives.
+            let drivers = app.mediaDrivers.withLock { $0 }
+            for (id, driver) in drivers {
+                let intent = MediaStageIntent.setAudioOwnership(isOwner: id == owner, mutedByCoordinator: id != owner)
+                _ = try await driver.dispatchJson(intentJson: UiJson.encode(intent))
+            }
+        }
+        return try contractDecisionJson(from: envelope)
     }
 
     func dispatchConnectionJson(intentJson: String) async throws -> String {
@@ -6004,12 +6027,20 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertNotNil(stage2.videoBackend)
         XCTAssertFalse(stage1.videoBackend === stage2.videoBackend)
 
+        try await eventually {
+            stage1.videoBackend?.acknowledgedAudio?.muted == false
+                && stage2.videoBackend?.acknowledgedAudio?.muted == true
+        }
+        XCTAssertEqual(stage2.videoBackend?.acknowledgedAudio?.volume, 0.75)
+
         // Transfer audio ownership from pane-media-1 -> pane-media-2:
         // STRICT invariant: mute_audio_pane(media-1) MUST execute strictly BEFORE apply_audio_state(media-2)!
         host.clearAudioEventLog()
         _ = await host.dispatchWorkspace(.activateAudioPane(tabId: "tab-main", paneId: "pane-media-2"))
         try await eventually {
-            host.audioEventLog.count >= 2 && stage1.videoBackend?.acknowledgedAudio?.muted == true
+            host.audioEventLog.count >= 2
+                && stage1.currentSnapshot?.audioOwner == false && stage2.currentSnapshot?.audioOwner == true
+                && stage1.videoBackend?.acknowledgedAudio?.muted == true
                 && stage2.videoBackend?.acknowledgedAudio?.muted == false
         }
 
@@ -6037,7 +6068,9 @@ final class WorkspaceUIKitContracts: XCTestCase {
         host.clearAudioEventLog()
         _ = await host.dispatchWorkspace(.activateAudioPane(tabId: "tab-main", paneId: "pane-media-1"))
         try await eventually {
-            host.audioEventLog.count >= 2 && backend2.acknowledgedAudio?.muted == true
+            host.audioEventLog.count >= 2
+                && stage1.currentSnapshot?.audioOwner == true && stage2.currentSnapshot?.audioOwner == false
+                && backend2.acknowledgedAudio?.muted == true
                 && backend1.acknowledgedAudio?.volume == Double(Float(0.8))
         }
 
@@ -9360,12 +9393,12 @@ final class WorkspaceUIKitContracts: XCTestCase {
 
     func testS4AA05CustomViewPresentationColumnsWideCompactAndRowAvailableActionsExecution() async throws {
         let defaultWideCols = [
-            ListColumnSpec(fieldKey: "work.title", label: "Title", width: 220, minWidth: 140, sortable: true, compactPriority: 0),
+            ListColumnSpec(fieldKey: "work.title", label: "Title", width: 300, minWidth: 280, sortable: true, compactPriority: 0),
             ListColumnSpec(fieldKey: "work.source", label: "Source", width: 110, minWidth: 80, sortable: true, compactPriority: 1),
             ListColumnSpec(fieldKey: "work.rating100", label: "Rating", width: 100, minWidth: 80, sortable: true, compactPriority: 1),
         ]
         let customWideCols = [
-            ListColumnSpec(fieldKey: "work.title", label: "Title", width: 240, minWidth: 140, sortable: true, compactPriority: 0),
+            ListColumnSpec(fieldKey: "work.title", label: "Title", width: 300, minWidth: 280, sortable: true, compactPriority: 0),
             ListColumnSpec(fieldKey: "work.rating100", label: "Rating", width: 100, minWidth: 80, sortable: true, compactPriority: 1),
         ]
         let workVer: ItemVersion = [ItemPeerVersion(peerId: "18446744073709551615", counter: 1)]
@@ -9396,12 +9429,12 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let defaultSnap = ViewSnapshot(
             sessionId: "sess-a05-default", viewId: "view-default", title: "Default Works", sourceKind: .works,
             layout: .list, rows: [defaultRow],
-            listColumns: ListColumnsLayoutSnapshot(isCompact: false, showStickyHeader: true, availableWidth: 700, minWideWidth: 320, visibleColumns: defaultWideCols)
+            listColumns: ListColumnsLayoutSnapshot(isCompact: false, showStickyHeader: true, availableWidth: 800, minWideWidth: 440, visibleColumns: defaultWideCols)
         )
         let customSnap = ViewSnapshot(
             sessionId: "sess-a05-custom", viewId: "view-custom", title: "Custom No-Source Works", sourceKind: .works,
             layout: .list, rows: [customRow],
-            listColumns: ListColumnsLayoutSnapshot(isCompact: false, showStickyHeader: true, availableWidth: 700, minWideWidth: 260, visibleColumns: customWideCols)
+            listColumns: ListColumnsLayoutSnapshot(isCompact: false, showStickyHeader: true, availableWidth: 800, minWideWidth: 360, visibleColumns: customWideCols)
         )
 
         let paneDefault = Pane(paneId: "pane-a05-def", kind: .view(ViewPaneState(sessionId: "sess-a05-default", context: ViewPaneContext(viewId: "view-default", layout: .list))))
@@ -9423,20 +9456,31 @@ final class WorkspaceUIKitContracts: XCTestCase {
 
         let host = try await UiHostController.open(appDriver: appDriver)
         self.host = host
-        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
-        _ = try mountInWindow(root, size: CGSize(width: 1400, height: 600))
+        let tree = PaneTreeContainerViewController(host: host, layoutChrome: .zeroDividerNet)
+        let window = try mountInWindow(tree, size: CGSize(width: 1800, height: 600))
         try await eventually {
-            root.paneTreeController.viewPaneController(for: "pane-a05-def")?.currentSnapshot?.rows.count == 1
-                && root.paneTreeController.viewPaneController(for: "pane-a05-cus")?.currentSnapshot?.rows.count == 1
+            tree.viewPaneController(for: "pane-a05-def")?.currentSnapshot?.rows.count == 1
+                && tree.viewPaneController(for: "pane-a05-cus")?.currentSnapshot?.rows.count == 1
         }
-        let vpDef = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-a05-def"))
-        let vpCus = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-a05-cus"))
+        let vpDef = try XCTUnwrap(tree.viewPaneController(for: "pane-a05-def"))
+        let vpCus = try XCTUnwrap(tree.viewPaneController(for: "pane-a05-cus"))
 
         func allLabelTexts(in view: UIView) -> [String] {
             var texts: [String] = []
             if let lbl = view as? UILabel, let t = lbl.text { texts.append(t) }
             for sub in view.subviews { texts.append(contentsOf: allLabelTexts(in: sub)) }
             return texts
+        }
+
+        func hasLayout(_ pane: ViewPaneViewController, sessionId: String, compact: Bool) -> Bool {
+            guard let snapshot = pane.currentSnapshot, snapshot.sessionId == sessionId else { return false }
+            let columns = snapshot.listColumns
+            return columns.availableWidth == Double(pane.compactListCollectionView.bounds.width)
+                && columns.isCompact == compact && pane.stickyListHeader.isHidden == compact
+        }
+        try await eventually {
+            hasLayout(vpDef, sessionId: defaultSnap.sessionId, compact: false)
+                && hasLayout(vpCus, sessionId: customSnap.sessionId, compact: false)
         }
 
         // 1. WIDE layout comparison: Default shows `"StudioSource"` + `work.source` column; Custom HIDES `"StudioSource"` AND shows row action button!
@@ -9461,24 +9505,15 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertNil(appDriver.actionCenter.rowActionDispatches.first?.payloadJson)
         XCTAssertEqual(appDriver.actionCenter.currentRating(for: "work-a05"), 100)
 
-        // 3. COMPACT layout comparison: force both views into compact mode -> Default shows `"StudioSource"`, Custom STILL HIDES `"StudioSource"` AND keeps row action button!
-        try defDriver.pushCustomSnapshot { old in
-            ViewSnapshot(
-                sessionId: old.sessionId, viewId: old.viewId, title: old.title, sourceKind: old.sourceKind,
-                layout: .list, rows: old.rows,
-                listColumns: ListColumnsLayoutSnapshot(isCompact: true, showStickyHeader: false, availableWidth: 300, minWideWidth: 320, visibleColumns: defaultWideCols)
-            )
-        }
-        try cusDriver.pushCustomSnapshot { old in
-            ViewSnapshot(
-                sessionId: old.sessionId, viewId: old.viewId, title: old.title, sourceKind: old.sourceKind,
-                layout: .list, rows: old.rows,
-                listColumns: ListColumnsLayoutSnapshot(isCompact: true, showStickyHeader: false, availableWidth: 300, minWideWidth: 260, visibleColumns: customWideCols)
-            )
-        }
+        // Keep both panes above the split minimum but below either list's wide threshold.
+        window.frame.size.width = 680
+        tree.view.frame = window.bounds
+        tree.view.setNeedsLayout()
+        tree.view.layoutIfNeeded()
+        XCTAssertFalse(tree.isStackedDegradationBarVisible)
         try await eventually {
-            vpDef.currentSnapshot?.listColumns.isCompact == true
-                && vpCus.currentSnapshot?.listColumns.isCompact == true
+            hasLayout(vpDef, sessionId: defaultSnap.sessionId, compact: true)
+                && hasLayout(vpCus, sessionId: customSnap.sessionId, compact: true)
         }
         vpDef.compactListCollectionView.layoutIfNeeded()
         vpCus.compactListCollectionView.layoutIfNeeded()
@@ -9486,7 +9521,9 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let cusCompactCell = try XCTUnwrap(vpCus.compactListCollectionView.cellForItem(at: IndexPath(item: 0, section: 0)))
         XCTAssertTrue(allLabelTexts(in: defCompactCell).joined(separator: " ").contains("StudioSource"), "Default compact row shows work.source when in visibleColumns")
         XCTAssertFalse(allLabelTexts(in: cusCompactCell).joined(separator: " ").contains("StudioSource"), "A05: Custom compact row MUST hide work.source even when subtitle is populated")
-        XCTAssertNotNil(findView(withAccessibilityId: "trove.row.action.w-row-1.work.rate", in: cusCompactCell), "A05: Custom compact row must render interactive row action button")
+        XCTAssertNil(findView(withAccessibilityId: "trove.row.action.w-row-1.work.rate", in: defCompactCell))
+        let compactAction = try XCTUnwrap(findView(withAccessibilityId: "trove.row.action.w-row-1.work.rate", in: cusCompactCell) as? UIButton)
+        XCTAssertTrue(compactAction.isEnabled)
 
         // 4. Read-only ceiling disables the row action button!
         _ = await host.setReadOnlyCeiling(true)
@@ -9494,6 +9531,8 @@ final class WorkspaceUIKitContracts: XCTestCase {
         vpCus.compactListCollectionView.layoutIfNeeded()
         let roCell = try XCTUnwrap(vpCus.compactListCollectionView.cellForItem(at: IndexPath(item: 0, section: 0)))
         let roBtn = try XCTUnwrap(findView(withAccessibilityId: "trove.row.action.w-row-1.work.rate", in: roCell) as? UIButton)
+        XCTAssertEqual(appDriver.actionCenter.rowActionDispatches.map(\.rowId), [customRow.rowId])
+        XCTAssertEqual(appDriver.actionCenter.committedReceipts.map(\.workId), ["work-a05"])
         XCTAssertFalse(roBtn.isEnabled, "A05: Row action button MUST be disabled when read-only ceiling is active")
     }
 
