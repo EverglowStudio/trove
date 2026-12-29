@@ -6,7 +6,7 @@ use crate::{
         AutoCancelTickReport,
         auto_cancel::{
             AUTO_CANCEL_TIMEOUT_MARGIN_MS, AutoCancelFenceOutcome, PullEvaluation,
-            terms_match_reservation,
+            membership_revocation_reason, terms_match_reservation,
         },
     },
     store::records::{PendingInventoryEffect, PendingInventoryEffectPayload},
@@ -553,16 +553,8 @@ impl Worker {
         {
             let revoke_reason = if !present {
                 Some("membership_removed")
-            } else if observed.state != wire::MembershipState::Active {
-                Some("membership_ended")
-            } else if observed.renews != Some(true) {
-                Some("renewal_disabled")
-            } else if observed.paid != Some(true) {
-                Some("membership_unpaid")
-            } else if observed.billing_charge_at_ms() != Some(reservation.billing_cycle_at_ms) {
-                Some("billing_cycle_rolled_over")
             } else {
-                None
+                membership_revocation_reason(&observed, reservation.billing_cycle_at_ms)
             };
             if let Some(reason) = revoke_reason {
                 self.store
@@ -590,6 +582,7 @@ impl Worker {
                     .await
                 {
                     ReviewCheck::Matches(_) => {}
+                    ReviewCheck::Incomplete => return Ok(()),
                     ReviewCheck::Revoke(reason) => {
                         self.store
                             .revoke_auto_cancel_reservation(
@@ -1005,6 +998,7 @@ impl Worker {
             .await
         {
             ReviewCheck::Matches(terms) => terms,
+            ReviewCheck::Incomplete => return Ok(()),
             ReviewCheck::Revoke(reason) => {
                 self.store
                     .revoke_auto_cancel_reservation(
@@ -1061,14 +1055,13 @@ impl Worker {
                 }
                 AutoCancelFenceOutcome::VerifyOnly { reservation } => {
                     // Already fenced by a concurrent caller: NEVER send external Cancel!
-                    Ok(Some((reservation, false)))
+                    Ok(Some(reservation))
                 }
                 AutoCancelFenceOutcome::Send {
                     reservation,
                     review,
                     reason,
                 } => {
-                    report.cancels_sent += 1;
                     let invoked = self
                         .call(
                             &attempt,
@@ -1105,7 +1098,14 @@ impl Worker {
                             report.alerted += 1;
                             Ok(None)
                         }
-                        Ok(_) => Ok(Some((reservation, true))),
+                        Ok(response) => {
+                            if response.result
+                                == InventoryResult::Cancel(wire::CancellationDispatch::Sent)
+                            {
+                                report.cancels_sent += 1;
+                            }
+                            Ok(Some(reservation))
+                        }
                         Err(error) => {
                             // Lost response or transport error after commit: keep
                             // PendingVerification fence and alert; recovery runs Verify ONLY!
@@ -1130,7 +1130,7 @@ impl Worker {
         }
         .await;
         let follow_up = Error::combine(send_result, permit.release().await.map_err(Error::from))?;
-        if let Some((fenced_res, _)) = follow_up {
+        if let Some(fenced_res) = follow_up {
             Box::pin(self.verify_pending_auto_cancel(workspace, &fenced_res, report)).await?;
         }
         Ok(())
@@ -1299,10 +1299,14 @@ impl Worker {
             Some(charge_ms) if charge_ms != reservation.billing_cycle_at_ms => {
                 return ReviewCheck::Revoke("billing_cycle_rolled_over");
             }
-            None => {
-                return ReviewCheck::Alert("missing_billing_charge_time".into());
-            }
+            None => return ReviewCheck::Incomplete,
             Some(_) => {}
+        }
+        if terms.membership.paid.is_none()
+            || terms.membership.renews.is_none()
+            || terms.membership.state == wire::MembershipState::Unknown
+        {
+            return ReviewCheck::Incomplete;
         }
         match terms_match_reservation(reservation, &terms) {
             Ok(true) => ReviewCheck::Matches(terms),
@@ -1336,6 +1340,8 @@ impl Worker {
 
 #[allow(clippy::large_enum_variant)]
 enum ReviewCheck {
+    // Keep the reservation due for a fresh review on the next tick.
+    Incomplete,
     Matches(wire::CancellationTerms),
     Revoke(&'static str),
     Alert(String),

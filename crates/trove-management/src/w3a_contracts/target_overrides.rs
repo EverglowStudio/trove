@@ -312,3 +312,173 @@ async fn w3a_auto_cancel_target_overrides_stop_inflight_and_manual_reservations_
     let (_root, url) = host.close().await;
     check_offline_url(&url).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn w3a_auto_cancel_preserves_same_cycle_after_incomplete_inventory() {
+    let (host, state, account) = setup().await;
+    let cycle = base_time_ms() + 2 * AUTO_CANCEL_LEAD_MS;
+    set_rule(&host, account, 0, policy(true, &[])).await;
+    let targets = [(KEEP, "a"), (OTHER, "b")];
+    page(&state, cycle, &targets).await;
+    host.refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+        .await;
+    let original = host.list_auto_cancels(account).await;
+    assert_eq!(original.len(), 2);
+
+    let no_date = active_membership(KEEP, "a", "Monthly", None, None, false);
+    let mut unknown = active_membership(OTHER, "b", "Monthly", Some(cycle), None, false);
+    unknown.renews = None;
+    state.lock().await.set_page(
+        REMOTE,
+        COLLECTION_MEMBERSHIPS,
+        vec![
+            p::InventoryObservation::Membership {
+                membership: no_date,
+            },
+            p::InventoryObservation::Membership {
+                membership: unknown,
+            },
+        ],
+        true,
+    );
+    host.refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+        .await;
+    page(&state, cycle, &targets).await;
+    host.refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+        .await;
+    let restored = host.list_auto_cancels(account).await;
+    assert_eq!(restored.len(), 2);
+    for reservation in restored {
+        assert_eq!(
+            reservation.state,
+            AutoCancelState::Scheduled,
+            "{reservation:?}"
+        );
+        assert_eq!(reservation.billing_cycle_at_ms, cycle);
+    }
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn w3a_auto_cancel_counts_only_confirmed_dispatches() {
+    let (host, state, account) = due_manual_reservations(&[(KEEP, "a"), (OTHER, "b")]).await;
+    {
+        let mut state = state.lock().await;
+        state
+            .cancel_mode_by_target
+            .insert(KEEP.into(), CancelMode::TermsChangedBeforeSend);
+        state
+            .cancel_mode_by_target
+            .insert(OTHER.into(), CancelMode::LostResponseAfterEffect);
+    }
+    let tick = host
+        .management
+        .run_auto_cancel_tick(Some(account))
+        .await
+        .unwrap();
+    let reservations = host.list_auto_cancels(account).await;
+    assert!(
+        reservations.iter().any(
+            |r| r.target_key == KEEP && r.alert.as_deref() == Some("terms_changed_before_send")
+        )
+    );
+    assert!(
+        reservations
+            .iter()
+            .any(|r| r.target_key == OTHER && r.state == AutoCancelState::PendingVerification)
+    );
+    assert_eq!(tick.cancels_sent, 0);
+    let retry = host
+        .management
+        .run_auto_cancel_tick(Some(account))
+        .await
+        .unwrap();
+    assert_eq!(retry.cancels_sent, 0);
+    assert_eq!(retry.verified, 1);
+    assert_eq!(state.lock().await.cancel_calls.len(), 1);
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}
+
+async fn due_manual_reservations(
+    targets: &[(&str, &str)],
+) -> (VirtualHost, Arc<Mutex<MockState>>, Uuid) {
+    let (host, state, account) = setup().await;
+    let cycle = base_time_ms() + 2 * AUTO_CANCEL_LEAD_MS;
+    set_rule(&host, account, 0, policy(false, &[])).await;
+    page(&state, cycle, targets).await;
+    host.refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+        .await;
+    for &(target, plan) in targets {
+        host.inventory(Action::ReserveAutoCancel {
+            account_id: account,
+            workspace_id: SPACE.into(),
+            collection: None,
+            key: membership_key(target, plan),
+            route: direct_route(),
+            reason_id: None,
+            anti_renewal_priority: true,
+        })
+        .await
+        .unwrap();
+    }
+    host._clock
+        .advance_to(cycle - AUTO_CANCEL_TIMEOUT_MARGIN_MS)
+        .await;
+    (host, state, account)
+}
+
+#[tokio::test(start_paused = true)]
+async fn w3a_auto_cancel_waits_for_fresh_billing_date_before_sending() {
+    let (host, state, account) = due_manual_reservations(&[(KEEP, "a")]).await;
+    let cycle = host.list_auto_cancels(account).await[0].billing_cycle_at_ms;
+    let no_date = active_membership(KEEP, "a", "Monthly", None, None, false);
+    {
+        let mut state = state.lock().await;
+        state.set_page(
+            REMOTE,
+            COLLECTION_MEMBERSHIPS,
+            vec![p::InventoryObservation::Membership {
+                membership: no_date.clone(),
+            }],
+            true,
+        );
+        state.set_review(
+            REMOTE,
+            KEEP,
+            "a",
+            Some(make_terms(
+                no_date,
+                p::CancellationEffect::KeepAccessUntilExpiry,
+                vec![],
+                "$10",
+            )),
+        );
+    }
+    host.refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+        .await;
+    let tick = host
+        .management
+        .run_auto_cancel_tick(Some(account))
+        .await
+        .unwrap();
+    assert_eq!(tick.cancels_sent, 0);
+    assert!(state.lock().await.cancel_calls.is_empty());
+    assert_eq!(
+        host.list_auto_cancels(account).await[0].state,
+        AutoCancelState::Scheduled
+    );
+
+    // Only the provider has recovered. The cached inventory still has no date.
+    page(&state, cycle, &[(KEEP, "a")]).await;
+    let retry = host
+        .management
+        .run_auto_cancel_tick(Some(account))
+        .await
+        .unwrap();
+    assert_eq!(retry.cancels_sent, 1);
+    assert_eq!(state.lock().await.cancel_calls.len(), 1);
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}

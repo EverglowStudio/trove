@@ -214,6 +214,28 @@ fn membership_eligible_charge_ms(membership: &p::Membership, now_ms: i64) -> Opt
     (charge > now_ms).then_some(charge)
 }
 
+/// Incomplete observations cannot invalidate a reservation. Sending still requires
+/// positive evidence from a fresh review and the transactional terms check.
+pub(crate) fn membership_revocation_reason(
+    membership: &p::Membership,
+    cycle: i64,
+) -> Option<&'static str> {
+    if membership.state == p::MembershipState::Ended {
+        Some("membership_ended")
+    } else if membership.renews == Some(false) {
+        Some("renewal_disabled")
+    } else if membership.paid == Some(false) {
+        Some("membership_unpaid")
+    } else if membership
+        .billing_charge_at_ms()
+        .is_some_and(|charge| charge != cycle)
+    {
+        Some("billing_cycle_rolled_over")
+    } else {
+        None
+    }
+}
+
 /// Called inside `apply_inventory_with_metadata`'s SQL transaction.
 ///
 /// 1. Revokes non-fenced reservations (and deletes obsolete pending candidates) whose membership
@@ -270,19 +292,7 @@ pub(super) async fn reconcile_on_apply_in(
         }
         let key = (res.target_key.as_str(), res.plan_key.as_str());
         let revoke_reason = match staged_memberships.get(&key) {
-            Some(membership) => {
-                if membership.state != p::MembershipState::Active {
-                    Some("membership_ended")
-                } else if membership.renews != Some(true) {
-                    Some("renewal_disabled")
-                } else if membership.paid != Some(true) {
-                    Some("membership_unpaid")
-                } else if membership.billing_charge_at_ms() != Some(res.billing_cycle_at_ms) {
-                    Some("billing_cycle_rolled_over")
-                } else {
-                    None
-                }
-            }
+            Some(membership) => membership_revocation_reason(membership, res.billing_cycle_at_ms),
             None if batch.complete => Some("membership_removed"),
             None => None,
         };
@@ -314,12 +324,7 @@ pub(super) async fn reconcile_on_apply_in(
             );
             let obsolete = eff_col == &batch.collection
                 && match staged_memberships.get(&key) {
-                    Some(m) => {
-                        m.state != p::MembershipState::Active
-                            || m.renews != Some(true)
-                            || m.paid != Some(true)
-                            || m.billing_charge_at_ms() != Some(*billing_cycle_at_ms)
-                    }
+                    Some(m) => membership_revocation_reason(m, *billing_cycle_at_ms).is_some(),
                     None => batch.complete,
                 };
             if obsolete {
