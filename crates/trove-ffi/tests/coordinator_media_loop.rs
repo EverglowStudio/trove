@@ -1448,6 +1448,7 @@ async fn coordinator_close_timeout_reports_exact_unreturned_resource_identities(
 #[cfg(feature = "ui-smoke")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coordinator_media_loop_rsb1_recording_certifies_m2_causal_closed_all_sessions() {
+    use serde_json::json;
     use trove_ffi::{LibraryLocation, library::smoke::seed_native};
 
     const WS: &str = "ui-smoke-media-loop";
