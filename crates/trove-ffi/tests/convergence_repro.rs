@@ -402,7 +402,11 @@ async fn repro1b_portable_management_pure_pending_out_of_commit_update() {
     .expect("parse pending_meta before claim");
     let before_pending_rev = before_meta["revision"]
         .as_u64()
-        .or_else(|| before_meta["revision"].as_str().and_then(|s| s.parse().ok()))
+        .or_else(|| {
+            before_meta["revision"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+        })
         .expect("pending_meta revision before claim");
     assert!(
         !before_meta["entries"]
@@ -484,8 +488,7 @@ async fn repro2_coordinator_workspace_driver_must_not_fabricate_open_media_or_dr
             .remove("pending_work");
         serde_json::from_value(val).expect("parse WorkspaceSnapshot")
     };
-    let initial_ws =
-        parse_ws_snapshot(&coord.workspace_snapshot_json().expect("ws snapshot"));
+    let initial_ws = parse_ws_snapshot(&coord.workspace_snapshot_json().expect("ws snapshot"));
     let source_tab_id = initial_ws.active_tab_id.clone();
     let mut source_pane_ids = Vec::new();
     initial_ws.tabs[&source_tab_id]
@@ -522,7 +525,9 @@ async fn repro2_coordinator_workspace_driver_must_not_fabricate_open_media_or_dr
         .await
         .expect("dispatch double_click_media");
 
-    let ws_after_open_raw = coord.workspace_snapshot_json().expect("ws snapshot after open");
+    let ws_after_open_raw = coord
+        .workspace_snapshot_json()
+        .expect("ws snapshot after open");
     let ws_after_open_val: Value =
         serde_json::from_str(&ws_after_open_raw).expect("parse ws json after open");
     let ws_after_open = parse_ws_snapshot(&ws_after_open_raw);
@@ -982,8 +987,8 @@ async fn repro4_coordinator_smoke_recording_must_be_m2_causal_closed_with_thumbn
     let library = TroveLibrary::open_existing(root, WS.into(), LibraryLocation::Local)
         .await
         .expect("open seeded smoke fixture");
-    let app = TroveUiApp::from_library(library.clone(), "local".into(), None)
-        .expect("open TroveUiApp");
+    let app =
+        TroveUiApp::from_library(library.clone(), "local".into(), None).expect("open TroveUiApp");
     let handle = app
         .open_coordinator(None, None)
         .await
@@ -1006,7 +1011,10 @@ async fn repro4_coordinator_smoke_recording_must_be_m2_causal_closed_with_thumbn
         trove_ui::smoke_replay::verify_bundle(&bytes).expect("verify_bundle should parse RSB1");
     let report: Value = serde_json::from_str(&replay_json).expect("parse verify_bundle report");
 
-    assert!(handle.close().await.clean, "coordinator close must be clean");
+    assert!(
+        handle.close().await.clean,
+        "coordinator close must be clean"
+    );
     assert!(app.close().await.clean, "app close must be clean");
     assert!(
         library.close().await.first_error.is_none(),
@@ -1142,9 +1150,11 @@ async fn p1_05_host_cannot_settle_coordinator_owned_drain_tab_or_drain_all_sessi
             .unwrap(),
         )
         .await
-        .err()
-        .expect("host MUST NOT settle TabDrained");
-    assert!(matches!(tab_err, trove_ffi::UiFfiError::PermissionDenied { .. }));
+        .expect_err("host MUST NOT settle TabDrained");
+    assert!(matches!(
+        tab_err,
+        trove_ffi::UiFfiError::PermissionDenied { .. }
+    ));
 
     // 2. Host attempting to settle `AllSessionsDrained` MUST fail with PermissionDenied!
     let all_err = coord
@@ -1153,9 +1163,11 @@ async fn p1_05_host_cannot_settle_coordinator_owned_drain_tab_or_drain_all_sessi
             serde_json::to_string(&WorkspaceReply::AllSessionsDrained).unwrap(),
         )
         .await
-        .err()
-        .expect("host MUST NOT settle AllSessionsDrained");
-    assert!(matches!(all_err, trove_ffi::UiFfiError::PermissionDenied { .. }));
+        .expect_err("host MUST NOT settle AllSessionsDrained");
+    assert!(matches!(
+        all_err,
+        trove_ffi::UiFfiError::PermissionDenied { .. }
+    ));
 
     // 3. Two-phase host endpoint MUST ALSO reject `TabDrained` and `AllSessionsDrained`!
     let two_phase_err = coord
@@ -1167,9 +1179,11 @@ async fn p1_05_host_cannot_settle_coordinator_owned_drain_tab_or_drain_all_sessi
             .unwrap(),
         )
         .await
-        .err()
-        .expect("host two-phase MUST NOT settle TabDrained");
-    assert!(matches!(two_phase_err, trove_ffi::UiFfiError::PermissionDenied { .. }));
+        .expect_err("host two-phase MUST NOT settle TabDrained");
+    assert!(matches!(
+        two_phase_err,
+        trove_ffi::UiFfiError::PermissionDenied { .. }
+    ));
 
     // Internal coordinator reconcile cleanly settles the tab drain!
     coord

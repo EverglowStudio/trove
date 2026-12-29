@@ -34,11 +34,11 @@ pub use management::{
     ClockFn, ManagementBackend, ManagementOpsDriver, execute_activity_work, execute_route_work,
     execute_subscription_work, resolve_authoritative_node_id,
 };
-#[cfg(target_arch = "wasm32")]
-pub use management_fetch::{RestrictedManagementFetchTransport, WasmFetchBody, WasmFetchTransport};
 pub use management_fetch::{
     MANAGEMENT_HEADER_NAME, MANAGEMENT_SERVICE_PREFIX, MAX_MANAGEMENT_ELEMENT_MEMORY_BYTES,
     MAX_MANAGEMENT_MESSAGE_BYTES, ManagementAuthHandle, RestrictedManagementFetchConfig,
     RestrictedManagementTransport, RevocableRedactedBody, redact_management_connect_error,
     redact_management_error, static_connect_error_message, validate_management_endpoint,
 };
+#[cfg(target_arch = "wasm32")]
+pub use management_fetch::{RestrictedManagementFetchTransport, WasmFetchBody, WasmFetchTransport};

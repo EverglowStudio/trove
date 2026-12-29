@@ -3185,7 +3185,10 @@ impl TroveUiCoordinator {
                 }
             }
             for (task_ref, reply) in to_complete {
-                let _ = self.workspace.complete_and_acknowledge(task_ref, reply).await;
+                let _ = self
+                    .workspace
+                    .complete_and_acknowledge(task_ref, reply)
+                    .await;
             }
         }
 
@@ -3540,8 +3543,7 @@ impl TroveUiCoordinator {
                 if thumbnails.snapshot().is_some_and(|p| !p.view.closed) {
                     let _ = thumbnails.cleanup(ThumbnailIntent::Close).await;
                 }
-                if !thumbnails.pending().tasks.is_empty()
-                    || !thumbnails.unacknowledged().is_empty()
+                if !thumbnails.pending().tasks.is_empty() || !thumbnails.unacknowledged().is_empty()
                 {
                     let (_, mut pending_updates) = thumbnails.observe_pending();
                     let drained = weft_core::timeout(std::time::Duration::from_secs(2), async {
@@ -3962,9 +3964,10 @@ async fn drain_media_pane_close(
         let _ = engine.cleanup(MediaStageIntent::Close).await;
     }
     let is_settled = || {
-        engine.snapshot().is_some_and(|p| {
-            matches!(p.view.close_phase, MediaStageClosePhase::Closed { .. })
-        }) && engine.pending().tasks.is_empty()
+        engine
+            .snapshot()
+            .is_some_and(|p| matches!(p.view.close_phase, MediaStageClosePhase::Closed { .. }))
+            && engine.pending().tasks.is_empty()
             && engine.unacknowledged().is_empty()
     };
     let reached = if is_settled() {

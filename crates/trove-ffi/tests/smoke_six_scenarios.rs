@@ -42,9 +42,10 @@ use trove_ffi::{
     library::web::{is_isolated_smoke_scope, open_isolated_smoke_media_source},
 };
 use trove_ui::{
-    ActionIntent, InspectorIntent, InspectorTarget, MediaItemKind, MediaOpenTarget, MediaStageReply,
-    ThumbnailDerivationKind, ThumbnailIntent, ThumbnailKey, ThumbnailPixelTier, ThumbnailReply,
-    ThumbnailRequest, ViewIntent, ViewPhase, WorkRatingInput, WorkspaceIntent, WorkspaceSnapshot,
+    ActionIntent, InspectorIntent, InspectorTarget, MediaItemKind, MediaOpenTarget,
+    MediaStageReply, ThumbnailDerivationKind, ThumbnailIntent, ThumbnailKey, ThumbnailPixelTier,
+    ThumbnailReply, ThumbnailRequest, ViewIntent, ViewPhase, WorkRatingInput, WorkspaceIntent,
+    WorkspaceSnapshot,
     smoke::{self, CrashInjectionPoint, SmokeScenario},
     smoke_fixture::{
         SeededFileRecord, scenario_expected_work_titles, verify_mp4_has_video_and_audio,
@@ -148,15 +149,22 @@ async fn all_six_scenarios_generate_deterministic_plans_and_seed_isolated_librar
         // Seed isolated native library cleanly
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("lib").display().to_string();
-        let fixture_json =
-            TroveLibrary::seed_ui_smoke_native_scenario(root.clone(), ws.clone(), scenario.as_str())
-                .await
-                .unwrap_or_else(|e| panic!("seed {} failed: {e:?}", scenario.as_str()));
+        let fixture_json = TroveLibrary::seed_ui_smoke_native_scenario(
+            root.clone(),
+            ws.clone(),
+            scenario.as_str(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("seed {} failed: {e:?}", scenario.as_str()));
 
         // Re-seeding an existing directory MUST fail
         assert_eq!(
-            TroveLibrary::seed_ui_smoke_native_scenario(root.clone(), ws.clone(), scenario.as_str())
-                .await,
+            TroveLibrary::seed_ui_smoke_native_scenario(
+                root.clone(),
+                ws.clone(),
+                scenario.as_str()
+            )
+            .await,
             Err(LibraryError::InvalidInput)
         );
 
@@ -330,13 +338,9 @@ async fn scenario2_real_png_and_mp4_decode_through_native_cas_and_web_isolated_s
             size: rec.size,
             media_type: rec.media_type.clone(),
         };
-        let web_src = open_isolated_smoke_media_source(
-            WS,
-            WS,
-            &item_file,
-            Representation::Original,
-        )
-        .expect("isolated ui-smoke-* Web source must open");
+        let web_src =
+            open_isolated_smoke_media_source(WS, WS, &item_file, Representation::Original)
+                .expect("isolated ui-smoke-* Web source must open");
         let session = MediaSession::open(web_src).unwrap();
         let web_gen = session.snapshot().generation;
         let web_read = session
@@ -418,11 +422,13 @@ async fn record_real_scenario1_bundle(ws: &str) -> (Vec<u8>, BTreeMap<String, St
 
     let ws0 = parse_ws_snapshot(&coord.workspace_snapshot_json().unwrap());
     let mut home_view = String::new();
-    ws0.tabs[&ws0.active_tab_id].root.for_each_pane(&mut |pane| {
-        if pane.is_view() {
-            home_view = pane.pane_id.clone();
-        }
-    });
+    ws0.tabs[&ws0.active_tab_id]
+        .root
+        .for_each_pane(&mut |pane| {
+            if pane.is_view() {
+                home_view = pane.pane_id.clone();
+            }
+        });
     assert!(!home_view.is_empty());
 
     // Start unified M2 recording
@@ -717,14 +723,15 @@ async fn scenario1_and_scenario2_live_coordinator_recordings_pass_strict_m2_and_
         )
         .await
         .unwrap();
-    assert_eq!(coord.acknowledge_thumbnail_batch(vec![rel_task]).unwrap(), 1);
+    assert_eq!(
+        coord.acknowledge_thumbnail_batch(vec![rel_task]).unwrap(),
+        1
+    );
 
     // Wait briefly for MediaStage OpenMedia driver completion before cutting
     let open_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < open_deadline {
-        let stage_json = coord
-            .media_stage_snapshot_json(media_pane.clone())
-            .unwrap();
+        let stage_json = coord.media_stage_snapshot_json(media_pane.clone()).unwrap();
         let stage: Value = serde_json::from_str(&stage_json).unwrap();
         if stage["audio_owner"].as_bool() == Some(true)
             && stage["phase"].as_str().is_some_and(|p| p != "opening")
@@ -817,15 +824,22 @@ async fn scenario4_crash_injection_distinguishes_from_normal_exit_and_forbids_fa
 
         // Supplying a fabricated normal-exit RSB1 bundle for a crashed process MUST be rejected!
         assert!(
-            correlate_strict(&corr.to_string(), &report.to_string(), Some(&s1_bytes), None)
-                .is_err()
+            correlate_strict(
+                &corr.to_string(),
+                &report.to_string(),
+                Some(&s1_bytes),
+                None
+            )
+            .is_err()
         );
 
         // Fabricating a normal-exit close_report on a crashed process MUST be rejected!
         let mut fake_close = corr.clone();
         fake_close["close_report"] =
             json!({ "ui_clean": true, "library_clean": true, "ack": true, "exited": true });
-        assert!(correlate_strict(&fake_close.to_string(), &report.to_string(), None, None).is_err());
+        assert!(
+            correlate_strict(&fake_close.to_string(), &report.to_string(), None, None).is_err()
+        );
     }
 }
 
@@ -872,9 +886,15 @@ async fn scenario5_isolated_loopback_management_fixture_and_companion_r3_proof()
                             return Ok::<_, hyper::Error>(res);
                         }
                         let ok_auth = !r.load(Ordering::Acquire)
-                            && req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+                            && req
+                                .headers()
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
                                 == Some(format!("Bearer {b}").as_str())
-                            && req.headers().get("x-trove-management").and_then(|v| v.to_str().ok())
+                            && req
+                                .headers()
+                                .get("x-trove-management")
+                                .and_then(|v| v.to_str().ok())
                                 == Some(m.as_str());
                         if !ok_auth {
                             let mut res = Response::new(Full::new(Bytes::from(
@@ -884,12 +904,14 @@ async fn scenario5_isolated_loopback_management_fixture_and_companion_r3_proof()
                             return Ok(res);
                         }
                         let raw = req.into_body().collect().await?.to_bytes();
-                        let body: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+                        let body: Value =
+                            serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
                         if let Some(ws) = body.get("workspaceId").and_then(Value::as_str)
                             && ws != WS
                         {
                             let mut res = Response::new(Full::new(Bytes::from(
-                                json!({"code": "permission_denied", "message": "wrong workspace"}).to_string(),
+                                json!({"code": "permission_denied", "message": "wrong workspace"})
+                                    .to_string(),
                             )));
                             *res.status_mut() = StatusCode::FORBIDDEN;
                             return Ok(res);
@@ -945,8 +967,12 @@ async fn scenario5_isolated_loopback_management_fixture_and_companion_r3_proof()
         .request(
             Request::builder()
                 .method("POST")
-                .uri(format!("{base}/trove.management.v1.ManagementService/ListJobs"))
-                .body(Full::new(Bytes::from(json!({"workspaceId": WS}).to_string())))
+                .uri(format!(
+                    "{base}/trove.management.v1.ManagementService/ListJobs"
+                ))
+                .body(Full::new(Bytes::from(
+                    json!({"workspaceId": WS}).to_string(),
+                )))
                 .unwrap(),
         )
         .await
@@ -958,7 +984,9 @@ async fn scenario5_isolated_loopback_management_fixture_and_companion_r3_proof()
         .request(
             Request::builder()
                 .method("POST")
-                .uri(format!("{base}/trove.management.v1.ManagementService/ListJobs"))
+                .uri(format!(
+                    "{base}/trove.management.v1.ManagementService/ListJobs"
+                ))
                 .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
                 .header("x-trove-management", &mgmt_token)
                 .body(Full::new(Bytes::from(
@@ -975,10 +1003,14 @@ async fn scenario5_isolated_loopback_management_fixture_and_companion_r3_proof()
         .request(
             Request::builder()
                 .method("POST")
-                .uri(format!("{base}/trove.management.v1.ManagementService/ListJobs"))
+                .uri(format!(
+                    "{base}/trove.management.v1.ManagementService/ListJobs"
+                ))
                 .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
                 .header("x-trove-management", &mgmt_token)
-                .body(Full::new(Bytes::from(json!({"workspaceId": WS}).to_string())))
+                .body(Full::new(Bytes::from(
+                    json!({"workspaceId": WS}).to_string(),
+                )))
                 .unwrap(),
         )
         .await
@@ -994,7 +1026,9 @@ async fn scenario5_isolated_loopback_management_fixture_and_companion_r3_proof()
         .request(
             Request::builder()
                 .method("POST")
-                .uri(format!("{base}/trove.management.v1.ManagementService/CancelJob"))
+                .uri(format!(
+                    "{base}/trove.management.v1.ManagementService/CancelJob"
+                ))
                 .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
                 .header("x-trove-management", &mgmt_token)
                 .body(Full::new(Bytes::from(
@@ -1010,10 +1044,14 @@ async fn scenario5_isolated_loopback_management_fixture_and_companion_r3_proof()
         .request(
             Request::builder()
                 .method("POST")
-                .uri(format!("{base}/trove.management.v1.ManagementService/ListJobs"))
+                .uri(format!(
+                    "{base}/trove.management.v1.ManagementService/ListJobs"
+                ))
                 .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
                 .header("x-trove-management", &mgmt_token)
-                .body(Full::new(Bytes::from(json!({"workspaceId": WS}).to_string())))
+                .body(Full::new(Bytes::from(
+                    json!({"workspaceId": WS}).to_string(),
+                )))
                 .unwrap(),
         )
         .await
@@ -1093,7 +1131,15 @@ async fn scenario5_isolated_loopback_management_fixture_and_companion_r3_proof()
     )
     .unwrap();
     // Missing companion proof rejected for Scenario 5
-    assert!(correlate_strict(&corr.to_string(), &report.to_string(), Some(&s5_bytes), None).is_err());
+    assert!(
+        correlate_strict(
+            &corr.to_string(),
+            &report.to_string(),
+            Some(&s5_bytes),
+            None
+        )
+        .is_err()
+    );
     // Spoofed RST4 integrity_verified or leaked bearer token rejected!
     let mut spoofed = proof.clone();
     spoofed["integrity_verified_for_rst4"] = json!(true);
@@ -1102,7 +1148,9 @@ async fn scenario5_isolated_loopback_management_fixture_and_companion_r3_proof()
     );
     let mut leaked = proof.clone();
     leaked["terminal_receipt_id"] = json!(format!("Bearer {bearer}"));
-    assert!(verify_management_lifecycle_proof(&leaked.to_string(), "run-s5", 1, "web", WS).is_err());
+    assert!(
+        verify_management_lifecycle_proof(&leaked.to_string(), "run-s5", 1, "web", WS).is_err()
+    );
 }
 
 #[tokio::test]
@@ -1197,7 +1245,10 @@ async fn negative_verifier_rejects_every_required_failure_mode() {
         .find(|s| s.kind == "thumbnails")
         .unwrap()
         .instance_id;
-    no_thumbs.manifest.sessions.retain(|s| s.kind != "thumbnails");
+    no_thumbs
+        .manifest
+        .sessions
+        .retain(|s| s.kind != "thumbnails");
     no_thumbs.session_tapes.remove(&thumb_id);
     no_thumbs
         .global_event_index
@@ -1284,7 +1335,9 @@ async fn negative_verifier_rejects_every_required_failure_mode() {
             .to_bytes()
             .unwrap();
         let mut skipped_bundle = valid_bundle.clone();
-        skipped_bundle.session_tapes.insert(thumb_id, non_empty_tape);
+        skipped_bundle
+            .session_tapes
+            .insert(thumb_id, non_empty_tape);
         if let Some(span) = skipped_bundle
             .manifest
             .sessions

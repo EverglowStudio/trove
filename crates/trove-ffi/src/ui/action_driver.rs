@@ -381,9 +381,7 @@ pub(super) async fn execute_action_work_with_journal_checkpoint(
         } => {
             if let Err(err) = store.remove_ordinary_command(command_id).await {
                 store.record_journal_error(
-                    format!(
-                        "failed to remove reconciled unapplied command `{command_id}`: {err}"
-                    ),
+                    format!("failed to remove reconciled unapplied command `{command_id}`: {err}"),
                     err,
                 );
             }
@@ -394,9 +392,7 @@ pub(super) async fn execute_action_work_with_journal_checkpoint(
         } => {
             if let Err(err) = store.mark_ordinary_unknown(command_id).await {
                 store.record_journal_error(
-                    format!(
-                        "failed to retain unknown status for command `{command_id}`: {err}"
-                    ),
+                    format!("failed to retain unknown status for command `{command_id}`: {err}"),
                     err,
                 );
             }

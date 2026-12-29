@@ -175,11 +175,7 @@ pub struct OrdinaryJournalEntry {
 }
 
 impl OrdinaryJournalEntry {
-    fn from_record(
-        workspace_id: &str,
-        rec: &ActionRecord,
-        status: JournalCommandStatus,
-    ) -> Self {
+    fn from_record(workspace_id: &str, rec: &ActionRecord, status: JournalCommandStatus) -> Self {
         Self {
             command_id: rec.command_id.clone(),
             workspace_id: workspace_id.to_owned(),
@@ -362,7 +358,10 @@ impl DualClassCommandJournal {
 
     /// Record a new pending ordinary command atomically via CAS. Rejects duplicate
     /// `command_id` with `UiErrorCode::Conflict` so lost receipts cannot be overwritten.
-    pub async fn record_ordinary_pending(&self, entry: OrdinaryJournalEntry) -> Result<(), UiError> {
+    pub async fn record_ordinary_pending(
+        &self,
+        entry: OrdinaryJournalEntry,
+    ) -> Result<(), UiError> {
         if entry.command_id.trim().is_empty() || entry.workspace_id.trim().is_empty() {
             return Err(UiError::invalid_argument(
                 "command_id and workspace_id must not be empty",
@@ -751,14 +750,16 @@ impl DualClassCommandJournal {
         existing.awaiting_reconcile = true;
         existing.reason = next_reason;
         ledger.record(key.clone(), existing);
-        let next_json =
-            serde_json::to_string(&SaveAsJournalEnvelope::from_ledger(library_identity, &ledger))
-                .map_err(|err| {
-                    UiError::new(
-                        UiErrorCode::Internal,
-                        format!("failed to serialize save-as ledger: {err}"),
-                    )
-                })?;
+        let next_json = serde_json::to_string(&SaveAsJournalEnvelope::from_ledger(
+            library_identity,
+            &ledger,
+        ))
+        .map_err(|err| {
+            UiError::new(
+                UiErrorCode::Internal,
+                format!("failed to serialize save-as ledger: {err}"),
+            )
+        })?;
         let swapped = self
             .storage
             .compare_and_swap(
@@ -968,8 +969,7 @@ impl DualClassCommandJournal {
         command_id: &str,
     ) -> Result<bool, UiError> {
         let _guard = self.serialize_lock.lock().await;
-        let (Some(prior_raw), ledger) =
-            self.load_save_as_raw_unlocked(library_identity).await?
+        let (Some(prior_raw), ledger) = self.load_save_as_raw_unlocked(library_identity).await?
         else {
             return Ok(false);
         };
@@ -1590,7 +1590,10 @@ mod tests {
             .expect("record unrelated");
         // Empty save_unresolved from ws_store MUST preserve the unrelated entry!
         ws_store.save_unresolved(&[]).await.expect("save empty");
-        let after = journal.load_ordinary("ws-cas").await.expect("load ordinary");
+        let after = journal
+            .load_ordinary("ws-cas")
+            .await
+            .expect("load ordinary");
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].command_id, "cmd-unrelated-other-handle");
 
@@ -1607,9 +1610,7 @@ mod tests {
                 .prepare_save_as_checkpoint("lib-cas-shared", "t2", key.clone(), cmd2)
                 .await
                 .expect("prepare b");
-            j_a.commit_save_as_checkpoint(&t_a)
-                .await
-                .expect("commit a");
+            j_a.commit_save_as_checkpoint(&t_a).await.expect("commit a");
             let err_b = j_b
                 .commit_save_as_checkpoint(&t_b)
                 .await
@@ -1625,7 +1626,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_as_execution_checkpoint_and_unknown_transitions_enforce_cas_and_no_resurrection() {
+    async fn save_as_execution_checkpoint_and_unknown_transitions_enforce_cas_and_no_resurrection()
+    {
         let storage = Arc::new(InMemoryJournalStoragePort::new());
         let journal = DualClassCommandJournal::new(storage.clone());
         let spec = app_builtin_views().into_iter().next().unwrap().spec;

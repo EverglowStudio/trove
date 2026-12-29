@@ -47,8 +47,9 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D:
         type Value = u64;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter
-                .write_str("a canonical decimal u64 string matching ^(0|[1-9][0-9]*)$ in 0..=u64::MAX")
+            formatter.write_str(
+                "a canonical decimal u64 string matching ^(0|[1-9][0-9]*)$ in 0..=u64::MAX",
+            )
         }
 
         fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
@@ -72,10 +73,7 @@ pub mod option {
         }
     }
 
-    pub fn serialize<S: Serializer>(
-        value: &Option<u64>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
         match value {
             Some(v) => serializer.serialize_some(&v.to_string()),
             None => serializer.serialize_none(),
@@ -198,8 +196,14 @@ mod tests {
                 }),
             };
             let json = serde_json::to_value(&sample).expect("serialize");
-            assert_eq!(json["required"], serde_json::Value::String(expected.clone()));
-            assert_eq!(json["optional"], serde_json::Value::String(expected.clone()));
+            assert_eq!(
+                json["required"],
+                serde_json::Value::String(expected.clone())
+            );
+            assert_eq!(
+                json["optional"],
+                serde_json::Value::String(expected.clone())
+            );
             assert_eq!(
                 json["read_version"]["change_head"],
                 serde_json::Value::String(expected)

@@ -350,12 +350,9 @@ async fn real_http_connect_redirect_rejection_zero_ambient_headers_dual_tokens_a
     )
     .expect("valid loopback config");
     let cfg = cfg.with_json(true);
-    let transport = RestrictedManagementTransport::new(
-        cfg.clone(),
-        auth.clone(),
-        HttpClient::plaintext(),
-    )
-    .expect("construct restricted transport");
+    let transport =
+        RestrictedManagementTransport::new(cfg.clone(), auth.clone(), HttpClient::plaintext())
+            .expect("construct restricted transport");
 
     // 1. Verify ambient cookies/credentials are stripped and exact dual tokens reach the server.
     let req = Request::builder()
@@ -452,10 +449,8 @@ async fn real_http_connect_redirect_rejection_zero_ambient_headers_dual_tokens_a
         )
         .await
         .expect("dispatch load provider groups");
-        let (env, snap) = wait_envelope_matching(&mut states, |_, s| {
-            s.subscriptions.last_error.is_some()
-        })
-        .await;
+        let (env, snap) =
+            wait_envelope_matching(&mut states, |_, s| s.subscriptions.last_error.is_some()).await;
         let expected_code = if err_mode == "403_leaky" {
             UiErrorCode::PermissionDenied
         } else {
@@ -486,7 +481,7 @@ async fn real_http_connect_redirect_rejection_zero_ambient_headers_dual_tokens_a
 
 #[tokio::test]
 async fn real_http_connect_uniform_activity_semantics_cross_workspace_isolation_and_live_retry_auth()
-{
+ {
     let target_page_calls = Arc::new(AtomicU64::new(0));
     let target_calls_srv = Arc::clone(&target_page_calls);
 
@@ -825,13 +820,13 @@ async fn real_http_connect_mid_stream_revocation_aborts_watch_and_blocks_subsequ
                                     (None, rx_opt, guard),
                                 ));
                             }
-                            if let Some(ref mut rx) = rx_opt {
-                                if let Some(more) = rx.recv().await {
-                                    return Some((
-                                        Ok::<Frame<Bytes>, Infallible>(Frame::data(more)),
-                                        (None, rx_opt, guard),
-                                    ));
-                                }
+                            if let Some(ref mut rx) = rx_opt
+                                && let Some(more) = rx.recv().await
+                            {
+                                return Some((
+                                    Ok::<Frame<Bytes>, Infallible>(Frame::data(more)),
+                                    (None, rx_opt, guard),
+                                ));
                             }
                             None
                         },
@@ -869,11 +864,7 @@ async fn real_http_connect_mid_stream_revocation_aborts_watch_and_blocks_subsequ
 
     let mgmt = host
         .app
-        .open_portable_management_with_restricted_transport(
-            cfg,
-            auth,
-            HttpClient::plaintext(),
-        )
+        .open_portable_management_with_restricted_transport(cfg, auth, HttpClient::plaintext())
         .expect("open restricted management");
 
     let mut states = mgmt.states_json();
@@ -938,7 +929,7 @@ async fn real_http_connect_mid_stream_revocation_aborts_watch_and_blocks_subsequ
                 .all(|j| !j.supports_pause && !j.supports_cancel && !j.supports_retry)
     })
     .await;
-    assert_eq!(rev_snap.capabilities.remote_management, false);
+    assert!(!rev_snap.capabilities.remote_management);
 
     // 3. Mutating job control is rejected with PermissionDenied!
     let pause_err = mgmt
@@ -1049,7 +1040,9 @@ async fn published_session_pure_pending_out_of_commit_updates_and_atomic_observe
     assert_eq!(commit_env.pending_revision, 1);
 
     // Pure-pending out-of-commit update #1: `claim_ready_json` advances `pending_revision` without a Store commit!
-    let claimed_raw = mgmt.claim_ready_json("routes".into()).expect("claim routes");
+    let claimed_raw = mgmt
+        .claim_ready_json("routes".into())
+        .expect("claim routes");
     assert!(claimed_raw.contains("SUPER_SECRET_VAULT_TOKEN_321"));
     let claimed: Vec<Value> = serde_json::from_str(&claimed_raw).unwrap();
     let route_task: UiTaskRef = serde_json::from_value(claimed[0]["task"].clone()).unwrap();
@@ -1288,7 +1281,11 @@ async fn p1_10_retained_management_sessions_with_colliding_numeric_task_ids_isol
             .await
             .is_err()
     );
-    assert!(mgmt_b.acknowledge_cancelled_batch(vec![task_a.clone()]).is_err());
+    assert!(
+        mgmt_b
+            .acknowledge_cancelled_batch(vec![task_a.clone()])
+            .is_err()
+    );
 
     // Drop BOTH handles without settling so BOTH are retained in ChildRegistry!
     drop(mgmt_a);
@@ -1296,8 +1293,14 @@ async fn p1_10_retained_management_sessions_with_colliding_numeric_task_ids_isol
 
     let unsettled: Vec<UiTaskRef> =
         serde_json::from_str(&host.app.unsettled_management_tasks_json().unwrap()).unwrap();
-    assert!(unsettled.contains(&task_a), "task_a must be retained: {unsettled:?}");
-    assert!(unsettled.contains(&task_b), "task_b must be retained: {unsettled:?}");
+    assert!(
+        unsettled.contains(&task_a),
+        "task_a must be retained: {unsettled:?}"
+    );
+    assert!(
+        unsettled.contains(&task_b),
+        "task_b must be retained: {unsettled:?}"
+    );
 
     // Wrong-instance cancellation ack MUST be rejected!
     let forged_instance = UiTaskRef {
@@ -1315,19 +1318,18 @@ async fn p1_10_retained_management_sessions_with_colliding_numeric_task_ids_isol
         generation: task_b.generation + 99,
         ..task_b.clone()
     };
-    assert_eq!(
-        host.app
+    assert!(
+        !host
+            .app
             .acknowledge_retained_management_cancellation(wrong_gen_b)
-            .unwrap(),
-        false
+            .unwrap()
     );
 
     // Acknowledging session B's exact 4-tuple UiTaskRef MUST settle ONLY session B, NEVER session A!
-    assert_eq!(
+    assert!(
         host.app
             .acknowledge_retained_management_cancellation(task_b.clone())
-            .unwrap(),
-        true
+            .unwrap()
     );
     let after_ack_b: Vec<UiTaskRef> =
         serde_json::from_str(&host.app.unsettled_management_tasks_json().unwrap()).unwrap();
@@ -1338,11 +1340,10 @@ async fn p1_10_retained_management_sessions_with_colliding_numeric_task_ids_isol
     );
 
     // Now acknowledge session A's exact 4-tuple UiTaskRef -> drains cleanly!
-    assert_eq!(
+    assert!(
         host.app
             .acknowledge_retained_management_cancellation(task_a.clone())
-            .unwrap(),
-        true
+            .unwrap()
     );
     let after_ack_a: Vec<UiTaskRef> =
         serde_json::from_str(&host.app.unsettled_management_tasks_json().unwrap()).unwrap();

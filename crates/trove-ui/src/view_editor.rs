@@ -1260,9 +1260,7 @@ impl ViewEditorSession {
     fn retry_pending_save_as(&mut self, cx: &mut Context<ViewEditorWork, ViewEditorFact>) {
         if !self.writes_allowed() {
             cx.fact(ViewEditorFact::ValidationBlocked {
-                errors: vec![
-                    "permission denied: read-only editor cannot retry SaveAs view".into(),
-                ],
+                errors: vec!["permission denied: read-only editor cannot retry SaveAs view".into()],
             });
             return;
         }

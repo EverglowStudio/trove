@@ -42,14 +42,7 @@ pub(super) struct TargetStatusWire {
     pub(super) can_write_views: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ChildTag {
-    ViewEditor,
-    PortableManagement,
-}
-
 pub(super) struct ChildEntry {
-    pub(super) tag: ChildTag,
     pub(super) session: Weak<dyn ClosableSession>,
 }
 
@@ -218,7 +211,6 @@ impl ChildRegistry {
         state.portable_managements.retain(|w| w.strong_count() > 0);
         state.retained_drains.retain(|_, d| !d.is_terminal());
         state.children.push(ChildEntry {
-            tag: ChildTag::PortableManagement,
             session: Arc::downgrade(&erased),
         });
         state.portable_managements.push(Arc::downgrade(mgmt));
@@ -353,7 +345,6 @@ impl ChildRegistry {
                     .retain(|entry| entry.session.strong_count() > 0);
                 state.view_editors.retain(|w| w.strong_count() > 0);
                 state.children.push(ChildEntry {
-                    tag: ChildTag::ViewEditor,
                     session: Arc::downgrade(&erased),
                 });
                 state.view_editors.push(Arc::downgrade(editor));
@@ -814,23 +805,6 @@ impl AppCoordinator {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .read_only_ceiling
-    }
-
-    pub(super) fn authorize_target(&self, target_node_id: &str) -> Option<(ManagementScope, u64)> {
-        let state = self
-            .target_state
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        state.authorize_target(&self.node_id, target_node_id)
-    }
-
-    pub(super) fn target_retargeted_away_from(&self, bound_node_id: &str) -> bool {
-        let state = self
-            .target_state
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let targets = state.configured_management_targets(&self.node_id);
-        !targets.is_empty() && !targets.iter().any(|t| t.node_id == bound_node_id)
     }
 
     pub(super) fn can_write_views(&self) -> bool {

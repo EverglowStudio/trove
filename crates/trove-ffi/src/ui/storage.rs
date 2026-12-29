@@ -317,9 +317,7 @@ pub(crate) fn default_client_state_db_path_for_scope(
         ));
     }
     if scope_key.trim().is_empty() || scope_key.contains('\0') {
-        return Err(UiError::invalid_argument(
-            "scope_key must be non-empty",
-        ));
+        return Err(UiError::invalid_argument("scope_key must be non-empty"));
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -346,9 +344,7 @@ pub(crate) fn default_workspace_db_path_for_scope(
         ));
     }
     if scope_key.trim().is_empty() || scope_key.contains('\0') {
-        return Err(UiError::invalid_argument(
-            "scope_key must be non-empty",
-        ));
+        return Err(UiError::invalid_argument("scope_key must be non-empty"));
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -630,8 +626,9 @@ async fn db_compare_and_swap(
                     active.payload = Set(text.to_owned());
                     active.revision = Set(next_rev);
                     active.updated_at_ms = Set(now_ms);
-                    weft_storage::db!(active.update(&tx))
-                        .map_err(|err| map_db_err("failed to CAS-update SQLite journal slot", err))?;
+                    weft_storage::db!(active.update(&tx)).map_err(|err| {
+                        map_db_err("failed to CAS-update SQLite journal slot", err)
+                    })?;
                 } else {
                     let active = kv_entity::ActiveModel {
                         namespace: Set(namespace.to_owned()),
@@ -713,8 +710,7 @@ impl SqliteJournalStoragePort {
                 "SQLite journal scope_key must be non-empty",
             ));
         }
-        let port =
-            Self::lazy_native(db_path.as_ref().to_path_buf(), Some(scope_key.to_owned()))?;
+        let port = Self::lazy_native(db_path.as_ref().to_path_buf(), Some(scope_key.to_owned()))?;
         port.verify_open().await?;
         Ok(port)
     }
@@ -1007,7 +1003,8 @@ pub(super) fn make_sqlite_journal_for_app(
     let port = match command_store_path {
         Some(raw_path) => {
             let path = std::path::PathBuf::from(raw_path);
-            let is_dir_target = path.is_dir() || raw_path.ends_with('/') || raw_path.ends_with('\\');
+            let is_dir_target =
+                path.is_dir() || raw_path.ends_with('/') || raw_path.ends_with('\\');
             if is_dir_target {
                 let digest = deterministic_scope_digest(&canonical_scope);
                 let db_path = path.join(format!("ui-state-{digest}.sqlite"));

@@ -2,20 +2,16 @@
 //! Engine owns admission, work, delivery receipts, cancellation and shutdown on both
 //! native and Web executors.
 use super::{
-    UiCloseReport, UiDispatchDecision, UiFactEvent, UiFfiError, UiRowFrame, UiSnapshotEnvelope,
-    UiTaskRef, UiWorkDisposition, UiWorkResult, UiWorkState,
-    publisher::{
-        PublishedFullObservation, PublishedObservation, PublishedRowObservation, PublishedSession,
-    },
-    receipts::Directives,
-    rows::{Frame, FrameMeta, Layout, Views},
+    UiCloseReport, UiFactEvent, UiFfiError, UiSnapshotEnvelope, UiTaskRef, UiWorkDisposition,
+    UiWorkState, publisher::PublishedSession, receipts::Directives, rows::Layout,
 };
+#[cfg(test)]
+use super::{UiRowFrame, UiWorkResult};
 use rust_runtime::{BoxFuture, BoxStream, CancellationToken, SendOutsideWasm, SyncOutsideWasm};
 use rust_state::{
-    ActorError, Admission, ClaimAuthority, ClaimError, ClaimToken, ClaimedTask, CloseHandle,
-    Command, Decision, Disposition, Event, EventLog, HostWorkStatus, MonotonicClock,
-    PendingEvent, PendingMeta, PendingRemoval, PendingSnapshot, PendingUpdate, RedactedPublication,
-    RuntimeFeature, Store, TaskId, TaskRef, WorkClassification,
+    ActorError, Admission, Command, Event, HostWorkStatus, MonotonicClock, PendingEvent,
+    PendingMeta, PendingRemoval, PendingSnapshot, PendingUpdate, RuntimeFeature, Store, TaskId,
+    WorkClassification,
 };
 use serde::Serialize;
 use std::future::Future;
@@ -94,11 +90,7 @@ pub(super) struct PendingWorkSnapshotWire {
 }
 
 impl PendingWorkSnapshotWire {
-    pub(super) fn from_snapshot(
-        instance_id: &str,
-        session: &str,
-        snap: &PendingSnapshot,
-    ) -> Self {
+    pub(super) fn from_snapshot(instance_id: &str, session: &str, snap: &PendingSnapshot) -> Self {
         Self {
             revision: snap.revision,
             cursor: snap.cursor,
@@ -232,26 +224,6 @@ where
     S::Work: Clone + Serialize + SyncOutsideWasm,
     S::Reply: Clone + PartialEq + SyncOutsideWasm,
 {
-    pub(super) fn start<Fut>(
-        initial: S,
-        generation: fn(&S::View) -> u64,
-        layout: Layout,
-        driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
-    ) -> Result<Self, UiFfiError>
-    where
-        S::View: Serialize,
-        Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
-    {
-        Self::start_from_store(
-            Store::new(initial),
-            generation,
-            |view, _| serde_json::to_string(view),
-            layout,
-            Delivery::Internal,
-            driver,
-        )
-    }
-
     pub(super) fn start_from_store<Fut, Ser>(
         store: Store<S>,
         generation: fn(&S::View) -> u64,
@@ -266,258 +238,19 @@ where
             + 'static,
         Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
     {
-        Self::start_from_store_with_clock_and_notify(
-            store,
-            MonotonicClock::default(),
-            generation,
-            serialize,
-            layout,
-            delivery,
-            |_| {},
-            driver,
-        )
-    }
-
-    pub(super) fn start_from_store_with_clock<Fut, Ser>(
-        store: Store<S>,
-        clock: MonotonicClock,
-        generation: fn(&S::View) -> u64,
-        serialize: Ser,
-        layout: Layout,
-        delivery: Delivery<S>,
-        driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
-    ) -> Result<Self, UiFfiError>
-    where
-        Ser: Fn(&S::View, Directives<'_, S::Work>) -> Result<String, serde_json::Error>
-            + SendOutsideWasm
-            + 'static,
-        Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
-    {
-        Self::start_from_store_with_clock_and_notify(
-            store,
-            clock,
-            generation,
-            serialize,
-            layout,
-            delivery,
-            |_| {},
-            driver,
-        )
-    }
-
-    pub(super) fn start_from_store_with_notify<Fut, Ser, Notify>(
-        store: Store<S>,
-        generation: fn(&S::View) -> u64,
-        serialize: Ser,
-        layout: Layout,
-        delivery: Delivery<S>,
-        on_notify: Notify,
-        driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
-    ) -> Result<Self, UiFfiError>
-    where
-        Ser: Fn(&S::View, Directives<'_, S::Work>) -> Result<String, serde_json::Error>
-            + SendOutsideWasm
-            + 'static,
-        Notify: FnMut(&S::Work) + SendOutsideWasm + 'static,
-        Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
-    {
-        Self::start_from_store_with_clock_and_notify(
-            store,
-            MonotonicClock::default(),
-            generation,
-            serialize,
-            layout,
-            delivery,
-            on_notify,
-            driver,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn start_from_store_with_clock_and_notify<Fut, Ser, Notify>(
-        store: Store<S>,
-        clock: MonotonicClock,
-        generation: fn(&S::View) -> u64,
-        serialize: Ser,
-        layout: Layout,
-        delivery: Delivery<S>,
-        on_notify: Notify,
-        driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
-    ) -> Result<Self, UiFfiError>
-    where
-        Ser: Fn(&S::View, Directives<'_, S::Work>) -> Result<String, serde_json::Error>
-            + SendOutsideWasm
-            + 'static,
-        Notify: FnMut(&S::Work) + SendOutsideWasm + 'static,
-        Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
-    {
         let published = PublishedSession::start_raw(
             None,
             store,
-            clock,
-            generation,
-            serialize,
-            layout,
-            delivery,
-            None,
-            on_notify,
-            driver,
-        )?;
-        Ok(Self { published })
-    }
-
-    /// Start a session whose row frames are projected directly from typed views
-    /// via R1 `IndexedProjection` without double JSON serialization/parsing.
-    pub(super) fn start_typed_from_store<Fut, Build>(
-        store: Store<S>,
-        generation: fn(&S::View) -> u64,
-        build_frame: Build,
-        delivery: Delivery<S>,
-        driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
-    ) -> Result<Self, UiFfiError>
-    where
-        Build: Fn(
-                FrameMeta,
-                &S::View,
-                Directives<'_, S::Work>,
-                &str,
-                Option<&Frame>,
-            ) -> Result<Arc<Frame>, UiFfiError>
-            + SendOutsideWasm
-            + 'static,
-        Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
-    {
-        Self::start_typed_from_store_with_clock(
-            store,
             MonotonicClock::default(),
             generation,
-            build_frame,
-            delivery,
-            driver,
-        )
-    }
-
-    pub(super) fn start_typed_from_store_with_clock<Fut, Build>(
-        store: Store<S>,
-        clock: MonotonicClock,
-        generation: fn(&S::View) -> u64,
-        build_frame: Build,
-        delivery: Delivery<S>,
-        driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
-    ) -> Result<Self, UiFfiError>
-    where
-        Build: Fn(
-                FrameMeta,
-                &S::View,
-                Directives<'_, S::Work>,
-                &str,
-                Option<&Frame>,
-            ) -> Result<Arc<Frame>, UiFfiError>
-            + SendOutsideWasm
-            + 'static,
-        Fut: Future<Output = Result<S::Reply, ActorError>> + SendOutsideWasm + 'static,
-    {
-        let published = PublishedSession::start_typed(
-            None,
-            store,
-            clock,
-            generation,
-            move |meta, view, directives, _instance_id, session_id, old| {
-                build_frame(meta, view, directives, session_id, old)
-            },
-            delivery,
-            driver,
-        )?;
-        Ok(Self { published })
-    }
-
-    /// Start an R3-converged sensitive host session backed directly by `rust-state`'s
-    /// `Engine::external` + `classify_host_work` + `claim_authority` + `pending_log` +
-    /// `observe_redacted` + `observe_pending()`. Sensitive payloads live exclusively inside
-    /// `rust-state`'s private vault, never enter `Pending::work` or `observe`, and are
-    /// retrievable strictly once via authorized `claim_ready`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn start_r3_private_host<Ser, Obs>(
-        store: Store<S>,
-        generation: fn(&S::View) -> u64,
-        classify: fn(&S::Work) -> WorkClassification,
-        authority: ClaimAuthority,
-        serialize: Ser,
-        layout: Layout,
-        on_redacted_commit: Obs,
-    ) -> Result<Self, UiFfiError>
-    where
-        S::View: Clone,
-        Ser: Fn(&S::View, &[PendingMeta]) -> Result<String, serde_json::Error>
-            + SendOutsideWasm
-            + 'static,
-        Obs: FnMut(&RedactedPublication<'_, S>, &EventLog<UiFactEvent>) + SendOutsideWasm + 'static,
-    {
-        let published = PublishedSession::start_redacted(
-            None,
-            store,
-            generation,
-            classify,
-            authority,
             serialize,
             layout,
-            on_redacted_commit,
+            delivery,
+            None,
+            |_| {},
+            driver,
         )?;
         Ok(Self { published })
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn published(&self) -> &PublishedSession<S> {
-        &self.published
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn instance_id(&self) -> &str {
-        self.published.instance_id()
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn observe_initial_and_stream(&self) -> Result<PublishedObservation, UiFfiError> {
-        self.published.observe_initial_and_stream()
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn observe_with_facts(&self) -> Result<PublishedFullObservation, UiFfiError> {
-        self.published.observe_with_facts()
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn observe_rows_and_stream(&self) -> Result<PublishedRowObservation, UiFfiError> {
-        self.published.observe_rows_and_stream()
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn recover_from_gap(
-        &self,
-        expected_instance_id: &str,
-    ) -> Result<PublishedFullObservation, UiFfiError> {
-        self.published.recover_from_gap(expected_instance_id)
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn revoke(&self) {
-        self.published.revoke();
-    }
-
-    #[allow(dead_code)]
-    pub(super) async fn dispatch_decision(
-        &self,
-        intent: S::Intent,
-    ) -> Result<UiDispatchDecision, UiFfiError> {
-        self.published.dispatch_decision(intent).await
-    }
-
-    pub(super) async fn republish_snapshot(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        self.published.republish_snapshot().await
-    }
-
-    pub(super) fn owner_id(&self) -> u64 {
-        self.published.owner_id()
     }
 
     pub(super) fn set_metrics_enabled(&self, enabled: bool) {
@@ -531,10 +264,6 @@ where
         self.published.drain_diagnostics()
     }
 
-    pub(super) fn fact_sender(&self) -> EventLog<UiFactEvent> {
-        self.published.fact_sender()
-    }
-
     pub(super) fn snapshot(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
         self.published.snapshot()
     }
@@ -543,14 +272,11 @@ where
         self.published.current_view()
     }
 
-    pub(super) fn subscribe_views(&self) -> Views {
-        self.published.subscribe_views()
-    }
-
     pub(super) fn states(&self) -> BoxStream<'static, Result<UiSnapshotEnvelope, UiFfiError>> {
         self.published.states()
     }
 
+    #[cfg(test)]
     pub(super) fn row_updates(&self) -> BoxStream<'static, Result<UiRowFrame, UiFfiError>> {
         self.published.row_updates()
     }
@@ -564,59 +290,6 @@ where
 
     pub(super) fn facts(&self) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         self.published.facts()
-    }
-
-    // ---- R3 Redacted Pending Metadata, Decoupled Updates & Batch Ack ----
-
-    pub(super) fn pending_meta_raw(&self) -> PendingSnapshot {
-        self.published.pending_meta_raw()
-    }
-
-    pub(super) fn pending_meta_json(&self) -> Result<String, UiFfiError> {
-        self.published.pending_meta_json()
-    }
-
-    pub(super) fn pending_updates_json(&self) -> BoxStream<'static, Result<String, UiFfiError>> {
-        self.published.pending_updates_json()
-    }
-
-    pub(super) fn claim_ready(
-        &self,
-        auth: &ClaimToken,
-    ) -> Result<Vec<ClaimedTask<S::Work>>, ClaimError> {
-        self.published.claim_ready(auth)
-    }
-
-    pub(super) fn host_work_status_raw(&self, task: TaskRef) -> Option<HostWorkStatus> {
-        self.published.host_work_status_raw(task)
-    }
-
-    pub(super) fn disposition_raw(&self, task: TaskRef) -> Disposition {
-        self.published.disposition_raw(task)
-    }
-
-    pub(super) fn unacknowledged_cancellations_raw(&self) -> Vec<TaskRef> {
-        self.published.unacknowledged_cancellations_raw()
-    }
-
-    pub(super) fn acknowledge_cancelled_raw(&self, task: TaskRef) -> bool {
-        self.published.acknowledge_cancelled_raw(task)
-    }
-
-    pub(super) fn acknowledge_cancelled_batch_raw(&self, tasks: &[TaskRef]) -> usize {
-        self.published.acknowledge_cancelled_batch_raw(tasks)
-    }
-
-    pub(super) async fn complete_and_acknowledge_raw(
-        &self,
-        task: TaskRef,
-        reply: S::Reply,
-    ) -> Result<Decision<S::Fact>, ActorError> {
-        self.published.complete_and_acknowledge_raw(task, reply).await
-    }
-
-    pub(super) fn begin_close_raw(&self) -> CloseHandle {
-        self.published.begin_close_raw()
     }
 
     async fn request(
@@ -688,6 +361,7 @@ where
         Ok(self.request(Command::Cleanup(intent)).await?.0.snapshot)
     }
 
+    #[cfg(test)]
     pub(super) async fn receive(
         &self,
         task: UiTaskRef,
@@ -705,91 +379,19 @@ where
         Ok(UiWorkResult { disposition, state })
     }
 
-    /// R3 tiered completion: completes and auto-acknowledges non-lease host tasks in one
-    /// round-trip while preserving strict two-phase receipts for `requires_two_phase_ack` tasks.
-    pub(super) async fn receive_and_acknowledge(
-        &self,
-        task: UiTaskRef,
-        reply: S::Reply,
-    ) -> Result<UiWorkResult, UiFfiError> {
-        let id = task.resolve(
-            self.published.instance_id(),
-            self.published.session_id(),
-            self.published.owner_id(),
-        )?;
-        let decision = match self.published.complete_and_acknowledge_raw(id, reply).await {
-            Ok(decision) => decision,
-            Err(ActorError::Cancelled)
-                if self.published.is_closing_started()
-                    && self.published.disposition_raw(id) == rust_state::Disposition::Retired =>
-            {
-                return Err(UiFfiError::Closed);
-            }
-            Err(err) => return Err(err.into()),
-        };
-        let disposition =
-            decision
-                .disposition
-                .map(Into::into)
-                .ok_or_else(|| UiFfiError::Internal {
-                    message: "missing host disposition".into(),
-                })?;
-        let mut state = self.reconcile().await?;
-        state.snapshot.respond(&decision)?;
-        Ok(UiWorkResult { disposition, state })
-    }
-
-    pub(super) async fn reconcile(&self) -> Result<UiWorkState, UiFfiError> {
-        Ok(self.request(Command::Inspect).await?.0)
-    }
-
+    #[cfg(test)]
     pub(super) fn disposition(&self, task: UiTaskRef) -> Result<UiWorkDisposition, UiFfiError> {
         self.published.disposition(task)
     }
 
+    #[cfg(test)]
     pub(super) fn acknowledge(&self, task: UiTaskRef) -> Result<bool, UiFfiError> {
         self.published.acknowledge(task)
     }
 
-    pub(super) fn acknowledge_batch(&self, tasks: &[UiTaskRef]) -> Result<u32, UiFfiError> {
-        self.published.acknowledge_batch(tasks)
-    }
-
+    #[cfg(test)]
     pub(super) fn pending_work_json(&self) -> Result<String, UiFfiError> {
         self.published.pending_work_json()
-    }
-
-    pub(super) fn pending_work_count(&self, predicate: impl Fn(&S::Work) -> bool) -> usize {
-        self.published.pending_work_count(predicate)
-    }
-
-    pub(super) async fn wait_until_no_pending_work(
-        &self,
-        mut rx: Views,
-        predicate: impl Fn(&S::Work) -> bool,
-    ) {
-        while rx.borrow_and_update().is_some() && self.pending_work_count(&predicate) > 0 {
-            if rx.changed().await.is_err() {
-                return;
-            }
-        }
-    }
-
-    pub(super) async fn wait_view_until(
-        &self,
-        mut rx: Views,
-        predicate: impl Fn(&S::View) -> bool,
-    ) {
-        loop {
-            if rx.borrow_and_update().is_none()
-                || self.current_view().is_ok_and(|view| predicate(&view))
-            {
-                return;
-            }
-            if rx.changed().await.is_err() {
-                return;
-            }
-        }
     }
 
     pub(super) fn cancel(&self) {

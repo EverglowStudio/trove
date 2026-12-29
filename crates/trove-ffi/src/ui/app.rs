@@ -2,6 +2,8 @@
 //! wiring SQLite / OPFS-SQLite journal & workspace persistence, single-root coordinator
 //! ownership, and unified child session shutdown.
 
+#[cfg(unix)]
+use super::app_state::LiveManagementRecord;
 use super::{
     TroveUiCommandJournal, TroveUiCoordinatorHandle, TroveUiPortableManagement, TroveUiViewEditor,
     UiCloseReport, UiFfiError, UiManagementTransportCallback, UiSnapshotEnvelope, UiStoragePort,
@@ -15,17 +17,15 @@ use super::{
     storage::{self, SqliteJournalStoragePort},
     workspace_store,
 };
-#[cfg(unix)]
-use super::app_state::LiveManagementRecord;
 use crate::library::{LibraryError, LibraryMediaOpenTarget, TroveLibrary, TroveLibraryMedia};
 use futures::future::join_all;
 use serde::Serialize;
 #[cfg(unix)]
-use std::sync::atomic::AtomicU64;
+use std::sync::{Weak, atomic::AtomicU64};
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -231,8 +231,7 @@ impl TroveUiApp {
             &workspace_id,
             command_store_path.as_deref(),
         )?;
-        let has_durable_journal_path =
-            cfg!(target_arch = "wasm32") || command_store_path.is_some();
+        let has_durable_journal_path = cfg!(target_arch = "wasm32") || command_store_path.is_some();
 
         let coordinator = Arc::new(AppCoordinator {
             node_id: normalized_node.clone(),
@@ -305,7 +304,6 @@ impl TroveUiApp {
         self.registry.register_view_editor_async(&handle).await?;
         Ok(handle)
     }
-
 
     /// Open a unified Rust `TroveUiCoordinatorHandle` enforcing strict single-root ownership
     /// per workspace instance (`Idle -> Opening -> Active -> Closing -> Closed`) and async
@@ -612,7 +610,6 @@ impl TroveUiApp {
         storage::save_column_preferences_to_journal(&journal, &view_key, &prefs_json).await
     }
 
-
     /// Resolve any view reference (persisted UUID or canonical built-in sidebar alias).
     pub async fn resolve_view_reference_json(
         &self,
@@ -665,7 +662,6 @@ impl TroveUiApp {
         };
         serde_json::to_string(&wire).map_err(UiFfiError::serialization)
     }
-
 
     /// Return the live dual-target routing & authorization status JSON.
     pub fn target_status_json(&self) -> Result<String, UiFfiError> {

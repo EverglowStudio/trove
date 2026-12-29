@@ -4,14 +4,11 @@ use trove_core::library::views::{
     ViewMountSpec, ViewPresentation, ViewSource, ViewSourceKind, ViewSpec, presets,
     validate_view_spec,
 };
-use weft_core::items::ItemPeerVersion;
 use trove_ui::{
     action_center::{ActionIntent, WorkRatingInput},
     connection::Capabilities,
     error::{MediaItemKind, UiErrorCode},
-    inspector::{
-        DisambiguationState, InspectorDetail, InspectorPhase, InspectorSnapshot,
-    },
+    inspector::{DisambiguationState, InspectorDetail, InspectorPhase, InspectorSnapshot},
     presentation::{
         ActionLabel, ColumnSpec, ColumnWidthBudget, ComicControlAction, CommandPaletteActionKind,
         CommandPaletteCategory, CommandPaletteContext, CommandPaletteEntry, CommandPaletteTabItem,
@@ -37,6 +34,7 @@ use trove_ui::{
         ViewRow, evaluate_rating_predicate_match,
     },
 };
+use weft_core::items::ItemPeerVersion;
 
 fn v(peer: u64, counter: u32) -> Vec<ItemPeerVersion> {
     vec![ItemPeerVersion {
@@ -160,11 +158,20 @@ fn semantic_action_field_and_status_labels_eliminate_raw_keys() {
 
     // Status labels normalize snake_case and PascalCase consistently.
     assert_eq!(humanize_status_label("connected"), "Connected");
-    assert_eq!(humanize_status_label("DaemonUnavailable"), "Daemon Unavailable");
-    assert_eq!(humanize_status_label("daemon_unavailable"), "Daemon Unavailable");
+    assert_eq!(
+        humanize_status_label("DaemonUnavailable"),
+        "Daemon Unavailable"
+    );
+    assert_eq!(
+        humanize_status_label("daemon_unavailable"),
+        "Daemon Unavailable"
+    );
     assert_eq!(humanize_status_label("local_saved"), "Saved Locally");
     assert_eq!(humanize_status_label("pending_sync"), "Pending Sync");
-    assert_eq!(humanize_status_label("remote_confirmed"), "Remote Confirmed");
+    assert_eq!(
+        humanize_status_label("remote_confirmed"),
+        "Remote Confirmed"
+    );
     assert_eq!(
         humanize_status_label("unknown_awaiting_reconcile"),
         "Awaiting Verification"
@@ -245,7 +252,10 @@ fn undo_and_conflict_summaries_never_leak_raw_uuids_or_raw_action_keys() {
 
     // Historical rating value preserved accurately in Undo summary
     let historical = format_undo_summary("work.undoRating", Some("Archive"), Some(79));
-    assert_eq!(historical.message, "Restored rating for \"Archive\" to 79/100");
+    assert_eq!(
+        historical.message,
+        "Restored rating for \"Archive\" to 79/100"
+    );
     assert_eq!(historical.rating_badge.as_deref(), Some("79/100"));
 
     // Conflict summary scrubs UUIDs from both entity_title AND reason!
@@ -487,7 +497,14 @@ fn pagination_and_bounded_directory_restore_enforce_guards_and_fallback() {
     assert!(!should_fetch_next_page(64, Some(200), 53, 10, false, true)); // 53 + 10 = 63 < 64
     assert!(should_fetch_next_page(64, Some(200), 54, 10, false, true)); // 54 + 10 = 64 >= 64
     assert!(should_fetch_next_page(192, None, 185, 8, false, true)); // sliding window unknown total
-    assert!(should_fetch_next_page(10, None, usize::MAX, 10, false, true)); // overflow-safe
+    assert!(should_fetch_next_page(
+        10,
+        None,
+        usize::MAX,
+        10,
+        false,
+        true
+    )); // overflow-safe
 
     // Previous-page prefetch gates
     assert!(!should_fetch_prev_page(0, 5, true, true));
@@ -496,10 +513,8 @@ fn pagination_and_bounded_directory_restore_enforce_guards_and_fallback() {
     assert!(should_fetch_prev_page(5, 5, false, true));
 
     // Exact restore
-    let exact = plan_bounded_directory_restore(
-        &["photos".into(), "2025".into(), "autumn".into()],
-        8,
-    );
+    let exact =
+        plan_bounded_directory_restore(&["photos".into(), "2025".into(), "autumn".into()], 8);
     assert_eq!(exact.outcome, DirectoryRestoreOutcome::Exact);
     assert_eq!(exact.resolved_segments, vec!["photos", "2025", "autumn"]);
     assert_eq!(exact.restore_steps.len(), 3);
@@ -516,8 +531,14 @@ fn pagination_and_bounded_directory_restore_enforce_guards_and_fallback() {
     let deep: Vec<String> = (0..10).map(|i| format!("dir_{i}")).collect();
     let bounded = plan_bounded_directory_restore(&deep, 4);
     assert_eq!(bounded.outcome, DirectoryRestoreOutcome::TruncatedToDepth);
-    assert_eq!(bounded.resolved_segments, vec!["dir_0", "dir_1", "dir_2", "dir_3"]);
-    assert_eq!(bounded.fallback_ancestor, vec!["dir_0", "dir_1", "dir_2", "dir_3"]);
+    assert_eq!(
+        bounded.resolved_segments,
+        vec!["dir_0", "dir_1", "dir_2", "dir_3"]
+    );
+    assert_eq!(
+        bounded.fallback_ancestor,
+        vec!["dir_0", "dir_1", "dir_2", "dir_3"]
+    );
     assert_eq!(bounded.dropped_segment_count, 6);
     assert_eq!(bounded.max_depth_applied, 4);
 
@@ -530,7 +551,10 @@ fn pagination_and_bounded_directory_restore_enforce_guards_and_fallback() {
 
     // Traversal and invalid segment rejections -> deterministic safe ancestor fallback
     for (bad_segments, expected_prefix) in [
-        (vec!["photos", "2025", "..", "secret"], vec!["photos", "2025"]),
+        (
+            vec!["photos", "2025", "..", "secret"],
+            vec!["photos", "2025"],
+        ),
         (vec!["..", "etc", "passwd"], vec![]),
         (vec!["photos", "", "leaf"], vec!["photos"]),
         (vec!["photos", "   "], vec!["photos"]),
@@ -541,7 +565,10 @@ fn pagination_and_bounded_directory_restore_enforce_guards_and_fallback() {
     ] {
         let input: Vec<String> = bad_segments.into_iter().map(str::to_owned).collect();
         let plan = plan_bounded_directory_restore(&input, 8);
-        assert_eq!(plan.outcome, DirectoryRestoreOutcome::RejectedInvalidSegment);
+        assert_eq!(
+            plan.outcome,
+            DirectoryRestoreOutcome::RejectedInvalidSegment
+        );
         assert_eq!(plan.resolved_segments, expected_prefix);
         assert_eq!(plan.fallback_ancestor, expected_prefix);
         assert!(plan.rejected_reason.is_some());
@@ -549,10 +576,8 @@ fn pagination_and_bounded_directory_restore_enforce_guards_and_fallback() {
     }
 
     // Even when traversal occurs past max_depth, it MUST still be flagged as rejected.
-    let late_traversal = plan_bounded_directory_restore(
-        &["a".into(), "b".into(), "..".into(), "c".into()],
-        2,
-    );
+    let late_traversal =
+        plan_bounded_directory_restore(&["a".into(), "b".into(), "..".into(), "c".into()], 2);
     assert_eq!(
         late_traversal.outcome,
         DirectoryRestoreOutcome::RejectedInvalidSegment
@@ -674,7 +699,11 @@ fn quick_filters_produce_validated_view_specs_and_strip_mounts_on_save_as() {
     // Default wall-clock entrypoint also validates cleanly.
     let live_filtered = apply_quick_filters_to_view_spec(
         &base_works,
-        &["unrated".into(), "comics_only".into(), "recent_7_days".into()],
+        &[
+            "unrated".into(),
+            "comics_only".into(),
+            "recent_7_days".into(),
+        ],
         Some("Unrated Recent Comics"),
     );
     validate_view_spec(&live_filtered).expect("wall-clock quick-filter spec validates");
@@ -682,7 +711,10 @@ fn quick_filters_produce_validated_view_specs_and_strip_mounts_on_save_as() {
     // Source-aware chip filtering excludes inapplicable chips (e.g. Subscriptions has no rating/media chips).
     let sub_chips = quick_filter_chips_for_source(ViewSourceKind::Subscriptions);
     assert_eq!(sub_chips.len(), 1);
-    assert_eq!(sub_chips[0].predicate_kind, QuickFilterPredicateKind::Recent7Days);
+    assert_eq!(
+        sub_chips[0].predicate_kind,
+        QuickFilterPredicateKind::Recent7Days
+    );
 
     // Search source validates all its supported chips too.
     let search_spec = ViewSpec {
@@ -1070,7 +1102,11 @@ fn command_palette_covers_all_surfaces_ranks_fuzzy_queries_and_enforces_capabili
 
     // Zero raw UUIDs leak into any palette entry.
     for entry in &full {
-        assert!(!contains_raw_uuid(&entry.title), "UUID leaked in {}", entry.title);
+        assert!(
+            !contains_raw_uuid(&entry.title),
+            "UUID leaked in {}",
+            entry.title
+        );
         if let Some(sub) = &entry.subtitle {
             assert!(!contains_raw_uuid(sub), "UUID leaked in subtitle {sub}");
         }
@@ -1083,7 +1119,10 @@ fn command_palette_covers_all_surfaces_ranks_fuzzy_queries_and_enforces_capabili
             .find(|e| e.action_kind == CommandPaletteActionKind::RateSelectedWork { stars })
             .expect("rating shortcut present");
         assert!(entry.enabled);
-        assert_eq!(entry.shortcut_hint.as_deref(), Some(stars.to_string().as_str()));
+        assert_eq!(
+            entry.shortcut_hint.as_deref(),
+            Some(stars.to_string().as_str())
+        );
     }
     let clear_entry = full
         .iter()
@@ -1108,13 +1147,10 @@ fn command_palette_covers_all_surfaces_ranks_fuzzy_queries_and_enforces_capabili
     );
 
     let filter_vid = build_command_palette(&base_ctx, "filter vid");
-    assert!(
-        filter_vid
-            .iter()
-            .any(|e| e.action_kind == CommandPaletteActionKind::ToggleQuickFilter {
-                chip_id: "videos_only".into()
-            })
-    );
+    assert!(filter_vid.iter().any(|e| e.action_kind
+        == CommandPaletteActionKind::ToggleQuickFilter {
+            chip_id: "videos_only".into()
+        }));
 
     assert!(build_command_palette(&base_ctx, "zzzz-no-match-999").is_empty());
 
@@ -1151,7 +1187,10 @@ fn command_palette_covers_all_surfaces_ranks_fuzzy_queries_and_enforces_capabili
     ] {
         let entry = find_action(write_action);
         assert!(!entry.enabled);
-        assert_eq!(entry.disabled_reason.as_deref(), Some("Read-only mode active"));
+        assert_eq!(
+            entry.disabled_reason.as_deref(),
+            Some("Read-only mode active")
+        );
     }
 
     // Management destinations disabled without management capabilities; Connection stays enabled

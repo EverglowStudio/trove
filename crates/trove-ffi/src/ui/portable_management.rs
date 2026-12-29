@@ -3,6 +3,8 @@
 //! capability clamping, R3 sensitive claim vault, R2 `CloseBarrier`, R4 `Calls` revocation)
 //! from platform transport executors (`UnixUds` / `HttpsConnect` / `WebWorkerBridge` / `HostClaim`).
 
+#[cfg(unix)]
+use super::LiveManagementRecord;
 use super::{
     AppCoordinator, ClosableSession, MANAGEMENT_OPS_CLOSE_TIMEOUT, ManagementScope, RetainedDrain,
     TroveUiApp, UiCloseReport, UiDiagnostics, UiFactEvent, UiFfiError, UiSnapshotEnvelope,
@@ -11,8 +13,6 @@ use super::{
     publisher::RevocablePublisher,
     session::{PendingWorkSnapshotWire, format_pending_update_event},
 };
-#[cfg(unix)]
-use super::LiveManagementRecord;
 use crate::MediaReadCancellation;
 #[cfg(unix)]
 use crate::library::{LibraryError, TroveLibrary};
@@ -33,7 +33,9 @@ use trove_ui::{
     ManagementTransportKind, ManagementTransportRequest, ManagementTransportResponse,
     PortableManagementCore, RouteOpsIntent, RouteOpsReply, SubscriptionOpsIntent,
     SubscriptionOpsReply, UiError, UiErrorCode,
-    driver::{ManagementAuthHandle, RestrictedManagementFetchConfig, RestrictedManagementTransport},
+    driver::{
+        ManagementAuthHandle, RestrictedManagementFetchConfig, RestrictedManagementTransport,
+    },
     management_ops::portable::{PortableManagementFactEvent, PortablePublishedSnapshot},
     sanitize_activity_reply, sanitize_route_reply, sanitize_subscription_reply,
     static_management_error_message,
@@ -405,9 +407,7 @@ impl TroveUiPortableObservedStream {
         })))
     }
 
-    pub fn facts(
-        &self,
-    ) -> Result<BoxStream<'static, Result<UiFactEvent, UiFfiError>>, UiFfiError> {
+    pub fn facts(&self) -> Result<BoxStream<'static, Result<UiFactEvent, UiFfiError>>, UiFfiError> {
         self.facts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -689,8 +689,8 @@ impl TroveUiPortableManagement {
         let initial = frame_to_envelope(&self.instance_id, domain, initial_frame)?;
         let instance_id = Arc::clone(&self.instance_id);
         let stream_revoked = Arc::clone(&self.stream_revoked);
-        let mapped_stream: BoxStream<'static, Result<UiSnapshotEnvelope, UiFfiError>> = Box::pin(
-            stream::unfold(
+        let mapped_stream: BoxStream<'static, Result<UiSnapshotEnvelope, UiFfiError>> =
+            Box::pin(stream::unfold(
                 (tail, instance_id, stream_revoked, domain),
                 |(mut tail, inst, revoked, dom)| async move {
                     if revoked.load(Ordering::Acquire) {
@@ -705,12 +705,11 @@ impl TroveUiPortableManagement {
                         .and_then(|frame| frame_to_envelope(&inst, dom, frame));
                     Some((res, (tail, inst, revoked, dom)))
                 },
-            ),
-        );
+            ));
         let fact_revoked = Arc::clone(&self.stream_revoked);
         let domain_filter = domain.map(|d| domain_session_owner(d).1);
-        let mapped_facts: BoxStream<'static, Result<UiFactEvent, UiFfiError>> = Box::pin(
-            stream::unfold(
+        let mapped_facts: BoxStream<'static, Result<UiFactEvent, UiFfiError>> =
+            Box::pin(stream::unfold(
                 (raw_facts, fact_revoked, domain_filter),
                 |(mut raw, revoked, filter)| async move {
                     loop {
@@ -730,8 +729,7 @@ impl TroveUiPortableManagement {
                         return Some((Ok(fact_event_to_ui_fact(ev)), (raw, revoked, filter)));
                     }
                 },
-            ),
-        );
+            ));
         Ok(Arc::new(TroveUiPortableObservedStream {
             initial,
             stream: Mutex::new(Some(mapped_stream)),
@@ -983,7 +981,9 @@ impl TroveUiPortableManagement {
     pub fn claim_ready_json(&self, domain: String) -> Result<String, UiFfiError> {
         if self.inner.transport_kind() != ManagementTransportKind::HostClaim {
             return Err(UiFfiError::FailedPrecondition {
-                message: "host-claim work loop is disabled when direct Rust Connect transport is active".into(),
+                message:
+                    "host-claim work loop is disabled when direct Rust Connect transport is active"
+                        .into(),
             });
         }
         #[derive(serde::Serialize)]
@@ -1048,7 +1048,9 @@ impl TroveUiPortableManagement {
     ) -> Result<String, UiFfiError> {
         if self.inner.transport_kind() != ManagementTransportKind::HostClaim {
             return Err(UiFfiError::FailedPrecondition {
-                message: "host-claim completion is disabled when direct Rust Connect transport is active".into(),
+                message:
+                    "host-claim completion is disabled when direct Rust Connect transport is active"
+                        .into(),
             });
         }
         let (domain, resolved) = resolve_management_task_ref(&task, &self.instance_id)?;
@@ -1057,7 +1059,10 @@ impl TroveUiPortableManagement {
                 let mut reply: SubscriptionOpsReply = serde_json::from_str(&reply_json)
                     .map_err(|err| UiFfiError::redacted_invalid_json("subscription reply", &err))?;
                 sanitize_subscription_reply(&mut reply);
-                let _ = self.inner.complete_subscription_work(resolved, reply).await?;
+                let _ = self
+                    .inner
+                    .complete_subscription_work(resolved, reply)
+                    .await?;
             }
             Domain::Routes => {
                 let mut reply: RouteOpsReply = serde_json::from_str(&reply_json)
@@ -1117,7 +1122,10 @@ impl TroveUiPortableManagement {
             }
             resolved_tasks.push(resolved);
         }
-        Ok(u32::try_from(self.inner.acknowledge_activity_batch(&resolved_tasks)).unwrap_or(u32::MAX))
+        Ok(
+            u32::try_from(self.inner.acknowledge_activity_batch(&resolved_tasks))
+                .unwrap_or(u32::MAX),
+        )
     }
 
     /// Gracefully close all three management engines via R2 `CloseBarrier` and retire R4 `Calls`.
@@ -1211,10 +1219,8 @@ impl TroveUiApp {
         )?;
         #[cfg(target_arch = "wasm32")]
         {
-            let inner = trove_ui::driver::WasmFetchTransport::new(
-                auth.clone(),
-                config.bound_generation(),
-            );
+            let inner =
+                trove_ui::driver::WasmFetchTransport::new(auth.clone(), config.bound_generation());
             self.open_portable_management_with_restricted_transport(config, auth, inner)
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1268,7 +1274,10 @@ impl TroveUiApp {
                 });
             }
             (
-                state.capabilities(&self.coordinator.node_id, self.coordinator.library_is_remote),
+                state.capabilities(
+                    &self.coordinator.node_id,
+                    self.coordinator.library_is_remote,
+                ),
                 state.read_only_ceiling,
             )
         };

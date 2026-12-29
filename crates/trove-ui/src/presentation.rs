@@ -900,8 +900,8 @@ pub fn format_conflict_summary(
         clean_reason.clone()
     };
 
-    let technical_detail = (!clean_reason.is_empty() && clean_reason != friendly_reason)
-        .then_some(clean_reason);
+    let technical_detail =
+        (!clean_reason.is_empty() && clean_reason != friendly_reason).then_some(clean_reason);
 
     ConflictBannerPresentation {
         title: format!("Update conflict on {display_target}"),
@@ -938,7 +938,12 @@ pub fn is_title_field_key(key: &str) -> bool {
 pub fn is_rating_field_key(key: &str) -> bool {
     matches!(
         key.trim(),
-        "work.rating100" | "dir.rating100" | "search.rating100" | "work.rating" | "rating100" | "rating"
+        "work.rating100"
+            | "dir.rating100"
+            | "search.rating100"
+            | "work.rating"
+            | "rating100"
+            | "rating"
     )
 }
 
@@ -1175,9 +1180,8 @@ pub fn fit_list_columns_with_budget(
 
     let wide_gaps = gap * (normalized.len().saturating_sub(1) as f64);
     let min_wide_width_pt = normalized.iter().map(|c| c.min_w).sum::<f64>() + wide_gaps;
-    let is_compact = viewport + 1e-6 < breakpoint
-        || viewport + 1e-6 < min_wide_width_pt
-        || available < 1.0;
+    let is_compact =
+        viewport + 1e-6 < breakpoint || viewport + 1e-6 < min_wide_width_pt || available < 1.0;
 
     if !is_compact {
         let content_budget = (available - wide_gaps).max(0.0);
@@ -1489,8 +1493,8 @@ pub fn normalize_list_column_preferences(
     prefs: &ListColumnPreferences,
     allowed_fields: Option<&[String]>,
 ) -> ListColumnPreferences {
-    let allowed: Option<BTreeSet<&str>> = allowed_fields
-        .map(|fields| fields.iter().map(String::as_str).collect());
+    let allowed: Option<BTreeSet<&str>> =
+        allowed_fields.map(|fields| fields.iter().map(String::as_str).collect());
     let mut seen = BTreeSet::new();
     let mut columns = Vec::with_capacity(prefs.columns.len());
 
@@ -1703,7 +1707,9 @@ pub fn plan_bounded_directory_restore(
     let restore_steps: Vec<Vec<String>> = (1..=resolved_segments.len())
         .map(|len| resolved_segments[..len].to_vec())
         .collect();
-    let dropped_segment_count = target_segments.len().saturating_sub(resolved_segments.len());
+    let dropped_segment_count = target_segments
+        .len()
+        .saturating_sub(resolved_segments.len());
 
     let outcome = if rejected_reason.is_some() {
         DirectoryRestoreOutcome::RejectedInvalidSegment
@@ -1829,9 +1835,8 @@ fn quick_filter_predicate_for_source(
 
     match kind {
         QuickFilterPredicateKind::Unrated => rating_field.map(AppPredicate::missing),
-        QuickFilterPredicateKind::Rated4Plus => rating_field.map(|field| {
-            AppPredicate::field(field, FieldOp::Gte, serde_json::Value::from(80_i64))
-        }),
+        QuickFilterPredicateKind::Rated4Plus => rating_field
+            .map(|field| AppPredicate::field(field, FieldOp::Gte, serde_json::Value::from(80_i64))),
         QuickFilterPredicateKind::Rated5 => rating_field.map(|field| {
             AppPredicate::field(field, FieldOp::Gte, serde_json::Value::from(100_i64))
         }),
@@ -2299,7 +2304,11 @@ impl FrozenRatingTarget {
 
     /// Build the titled Undo toast presentation bound to this frozen Work.
     pub fn undo_preview(&self) -> UndoToastPresentation {
-        format_undo_summary(&self.action_key, Some(&self.work_title), self.target_rating100)
+        format_undo_summary(
+            &self.action_key,
+            Some(&self.work_title),
+            self.target_rating100,
+        )
     }
 }
 
@@ -2410,10 +2419,12 @@ pub fn freeze_rating_target_from_inspector(
     let rating_locked = detail.locked_fields.iter().any(|f| f == "rating100");
     let request = RatingTargetFreezeRequest {
         work_id,
-        binding_id: snapshot
-            .resolved_binding_id
-            .clone()
-            .or_else(|| detail.disambiguation.resolved_binding_id().map(str::to_owned)),
+        binding_id: snapshot.resolved_binding_id.clone().or_else(|| {
+            detail
+                .disambiguation
+                .resolved_binding_id()
+                .map(str::to_owned)
+        }),
         expected_version: detail.expected_version.clone(),
         previous_rating100: detail.rating100,
         work_title: Some(detail.title.clone()),
@@ -2611,10 +2622,7 @@ pub struct CommandPaletteContext {
 
 /// Build the capability-gated `⌘K` command palette catalog and rank entries
 /// deterministically against `query` using multi-token fuzzy matching.
-pub fn build_command_palette(
-    ctx: &CommandPaletteContext,
-    query: &str,
-) -> Vec<CommandPaletteEntry> {
+pub fn build_command_palette(ctx: &CommandPaletteContext, query: &str) -> Vec<CommandPaletteEntry> {
     let entries = build_full_palette_catalog(ctx);
     let trimmed = query.trim();
     if trimmed.is_empty() {

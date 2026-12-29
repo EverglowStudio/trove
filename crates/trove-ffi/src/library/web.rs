@@ -66,10 +66,7 @@ mod isolated_smoke_media {
                 }
                 let start = usize::try_from(offset).map_err(|_| MediaError::InvalidInput)?;
                 let stop = usize::try_from(end).map_err(|_| MediaError::InvalidInput)?;
-                let slice = self
-                    .bytes
-                    .get(start..stop)
-                    .ok_or(MediaError::Integrity)?;
+                let slice = self.bytes.get(start..stop).ok_or(MediaError::Integrity)?;
                 Ok(SourceRead {
                     source: self.descriptor.clone(),
                     bytes: slice.to_vec().into(),
@@ -243,8 +240,8 @@ pub async fn seed_ui_smoke_opfs_scenario(
     if !is_isolated_smoke_scope(&storage_key, &workspace_id) {
         return Err(LibraryError::InvalidInput);
     }
-    let parsed = trove_ui::smoke::SmokeScenario::parse(&scenario)
-        .map_err(|_| LibraryError::InvalidInput)?;
+    let parsed =
+        trove_ui::smoke::SmokeScenario::parse(&scenario).map_err(|_| LibraryError::InvalidInput)?;
     #[cfg(target_arch = "wasm32")]
     {
         let library = open_opfs_store(storage_key, workspace_id, true, true).await?;

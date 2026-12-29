@@ -4995,10 +4995,12 @@ pub async fn execute_action_work_with_store(
                 }
             }
         }
-        ActionWork::PersistUnresolved { commands } => match store.save_unresolved(&commands).await {
-            Ok(()) => ActionReply::UnresolvedPersisted,
-            Err(error) => ActionReply::PersistFailed { error },
-        },
+        ActionWork::PersistUnresolved { commands } => {
+            match store.save_unresolved(&commands).await {
+                Ok(()) => ActionReply::UnresolvedPersisted,
+                Err(error) => ActionReply::PersistFailed { error },
+            }
+        }
     }
 }
 
@@ -5491,8 +5493,7 @@ async fn prepare_save_as_copy(
 
 fn effective_save_as_command_id(command_id: String, copy: &ViewSpec) -> String {
     if command_id.trim().is_empty() {
-        let digest =
-            blake3::hash(serde_json::to_vec(copy).unwrap_or_default().as_slice()).to_hex();
+        let digest = blake3::hash(serde_json::to_vec(copy).unwrap_or_default().as_slice()).to_hex();
         format!("trove:view:save-as:{}", &digest[..24])
     } else {
         command_id
@@ -5553,7 +5554,8 @@ impl LiveViewEditorSession {
                 }
                 let is_save_as_or_reconcile = matches!(
                     work,
-                    ViewEditorWork::SaveAsView { .. } | ViewEditorWork::ReconcileSaveAsReceipt { .. }
+                    ViewEditorWork::SaveAsView { .. }
+                        | ViewEditorWork::ReconcileSaveAsReceipt { .. }
                 );
                 let reply = execute_view_editor_work(&lib, work).await;
                 if is_save_as_or_reconcile && let Some((ref l, ref key)) = ledger_ctx {
@@ -5568,20 +5570,17 @@ impl LiveViewEditorSession {
                             l.clear(key);
                         }
                         ViewEditorReply::SaveAsReceiptReconciled {
-                            outcome:
-                                crate::view_editor::SaveAsReconcileOutcome::ConfirmedNotApplied,
+                            outcome: crate::view_editor::SaveAsReconcileOutcome::ConfirmedNotApplied,
                             ..
                         } => {
                             if let Some(mut cur) = l.get(key) {
                                 cur.awaiting_reconcile = true;
-                                cur.reason =
-                                    Some("confirmed_not_applied_awaiting_retry".into());
+                                cur.reason = Some("confirmed_not_applied_awaiting_retry".into());
                                 l.record(key.clone(), cur);
                             }
                         }
                         ViewEditorReply::SaveAsReceiptReconciled {
-                            outcome:
-                                crate::view_editor::SaveAsReconcileOutcome::Unknown { reason },
+                            outcome: crate::view_editor::SaveAsReconcileOutcome::Unknown { reason },
                             ..
                         } => {
                             if let Some(mut cur) = l.get(key) {

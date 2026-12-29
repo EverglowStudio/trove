@@ -19,11 +19,13 @@ use trove_core::library::{
     ItemReadVersion, ItemVersion,
     views::{DirectoryKey, ViewAnchor, ViewLayout, ViewSourceKind},
 };
+#[cfg(test)]
+use trove_ui::{ActivitySnapshot, ActivityWork, JobsBadge, ViewThisBatchState};
 use trove_ui::{
-    ActivitySnapshot, ActivityWork, BatchViewOpenContext, ColumnAnchorRestoreSnapshot, ColumnState,
-    JobRowState, JobsBadge, ListColumnsLayoutSnapshot, MediaOpenTarget, RandomOrderRuleDescriptor,
-    RefreshNotice, RenderedRowGroup, SearchUiState, SectionSnapshot, SortDirection, UiError,
-    ViewCapabilities, ViewPhase, ViewRow, ViewSnapshot, ViewThisBatchState,
+    BatchViewOpenContext, ColumnAnchorRestoreSnapshot, ColumnState, JobRowState,
+    ListColumnsLayoutSnapshot, MediaOpenTarget, RandomOrderRuleDescriptor, RefreshNotice,
+    RenderedRowGroup, SearchUiState, SectionSnapshot, SortDirection, UiError, ViewCapabilities,
+    ViewPhase, ViewRow, ViewSnapshot,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -1026,6 +1028,7 @@ impl ViewHeader {
     }
 }
 
+#[cfg(test)]
 struct ActivityHeader {
     node_id: String,
     workspace_id: String,
@@ -1044,6 +1047,7 @@ struct ActivityHeader {
     closed: bool,
 }
 
+#[cfg(test)]
 impl ActivityHeader {
     fn from_borrowed(view: &ActivitySnapshot) -> Self {
         Self {
@@ -1316,6 +1320,7 @@ fn serialize_view_header_json(
     String::from_utf8(out).map_err(|_| invalid())
 }
 
+#[cfg(test)]
 fn serialize_activity_header_json(
     header: &ActivityHeader,
     jobs: Option<&TypedRowList<JobRowState>>,
@@ -1608,6 +1613,7 @@ fn serialize_view_full_and_spans(
     Ok((full, root_spans, col_spans_all))
 }
 
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 fn serialize_activity_full_and_spans(
     header: &ActivityHeader,
@@ -1681,6 +1687,7 @@ enum TypedData {
         header: ViewHeader,
         lists: Vec<TypedRowList<ViewRow>>,
     },
+    #[cfg(test)]
     Activity {
         header: ActivityHeader,
         pending_work: Box<RawValue>,
@@ -1700,6 +1707,7 @@ impl TypedData {
                 };
                 serialize_view_header_json(header, root, cols)
             }
+            #[cfg(test)]
             Self::Activity {
                 header,
                 pending_work,
@@ -1936,6 +1944,7 @@ impl Frame {
     }
 
     /// Zero-clone, zero-double-parse R1 typed frame builder for borrowed `&ViewSnapshot` (P1-17).
+    #[cfg(test)]
     pub(super) fn from_typed_view(
         meta: FrameMeta,
         view: &ViewSnapshot,
@@ -2084,6 +2093,7 @@ impl Frame {
     }
 
     /// Zero-clone, zero-double-parse R1 typed frame builder for borrowed `&ActivitySnapshot` (P1-17).
+    #[cfg(test)]
     pub(super) fn from_typed_activity(
         meta: FrameMeta,
         view: &ActivitySnapshot,
@@ -2104,6 +2114,7 @@ impl Frame {
     /// Zero-clone, zero-double-parse R1 typed frame builder separating UUIDv7 `instance_id`
     /// from logical `session` / `pane_id` while fencing delta patches on both `generation`
     /// and `instance_id`.
+    #[cfg(test)]
     pub(super) fn from_typed_activity_with_instance(
         meta: FrameMeta,
         view: &ActivitySnapshot,

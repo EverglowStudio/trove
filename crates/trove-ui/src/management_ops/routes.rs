@@ -529,7 +529,9 @@ pub enum RouteOpsFact {
         #[serde(with = "crate::u64_decimal_serde")]
         generation: u64,
     },
-    ProviderOverrideChanged { provider_id: String },
+    ProviderOverrideChanged {
+        provider_id: String,
+    },
     Closed,
 }
 

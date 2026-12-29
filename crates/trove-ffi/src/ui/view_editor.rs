@@ -396,8 +396,7 @@ impl TroveUiViewEditor {
                                         err,
                                     );
                                 } else {
-                                    let mut slot =
-                                        cached.lock().unwrap_or_else(|e| e.into_inner());
+                                    let mut slot = cached.lock().unwrap_or_else(|e| e.into_inner());
                                     if let Some(p) = slot.as_mut()
                                         && p.command_id == *command_id
                                     {
@@ -722,9 +721,8 @@ impl TroveUiViewEditor {
                         ));
                     }
                 }
-                let drained = std::mem::take(
-                    &mut *journal_errors.lock().unwrap_or_else(|e| e.into_inner()),
-                );
+                let drained =
+                    std::mem::take(&mut *journal_errors.lock().unwrap_or_else(|e| e.into_inner()));
                 errors.extend(drained);
                 let shutdown = session.shutdown().await;
                 errors.extend(shutdown.errors);

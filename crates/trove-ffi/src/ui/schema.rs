@@ -1664,7 +1664,9 @@ pub fn render_swift(doc: &SchemaDocument) -> String {
                     for f in &s.fields {
                         let prop = swift_escape_ident(&snake_to_camel(f.json_name));
                         match &f.ty {
-                            TypeRef::Option(inner) if matches!(inner.as_ref(), TypeRef::U64String) => {
+                            TypeRef::Option(inner)
+                                if matches!(inner.as_ref(), TypeRef::U64String) =>
+                            {
                                 writeln!(
                                     out,
                                     "            self.{prop} = try U64StringCodec.decodeIfPresent(from: c, forKey: .{prop})"
@@ -1731,7 +1733,9 @@ pub fn render_swift(doc: &SchemaDocument) -> String {
                     for f in &s.fields {
                         let prop = swift_escape_ident(&snake_to_camel(f.json_name));
                         match &f.ty {
-                            TypeRef::Option(inner) if matches!(inner.as_ref(), TypeRef::U64String) => {
+                            TypeRef::Option(inner)
+                                if matches!(inner.as_ref(), TypeRef::U64String) =>
+                            {
                                 writeln!(
                                     out,
                                     "            try U64StringCodec.encodeIfPresent({prop}, to: &c, forKey: .{prop})"
@@ -1753,11 +1757,8 @@ pub fn render_swift(doc: &SchemaDocument) -> String {
                                 .unwrap();
                             }
                             _ => {
-                                writeln!(
-                                    out,
-                                    "            try c.encode({prop}, forKey: .{prop})"
-                                )
-                                .unwrap();
+                                writeln!(out, "            try c.encode({prop}, forKey: .{prop})")
+                                    .unwrap();
                             }
                         }
                     }
@@ -2422,7 +2423,10 @@ mod tests {
         })
         .unwrap();
         assert_struct_fields_match_json(&doc, "UiSnapshotEnvelope", &envelope_val);
-        assert_eq!(envelope_val["sequence"], serde_json::json!(max_u64.to_string()));
+        assert_eq!(
+            envelope_val["sequence"],
+            serde_json::json!(max_u64.to_string())
+        );
         assert_eq!(
             envelope_val["revision"],
             serde_json::json!(((1u64 << 53) + 1).to_string())
@@ -2441,7 +2445,10 @@ mod tests {
         })
         .unwrap();
         assert_struct_fields_match_json(&doc, "UiDispatchDecision", &decision_val);
-        assert_eq!(decision_val["sequence"], serde_json::json!(max_u64.to_string()));
+        assert_eq!(
+            decision_val["sequence"],
+            serde_json::json!(max_u64.to_string())
+        );
         assert_struct_fields_match_json(
             &doc,
             "SaveAsCheckpointTicket",
@@ -2743,7 +2750,10 @@ mod tests {
         };
         let sub_row_val = serde_json::to_value(&sub_row).unwrap();
         assert_struct_fields_match_json(&doc, "SubscriptionRowState", &sub_row_val);
-        assert_eq!(sub_row_val["revision"], serde_json::json!("9007199254740993"));
+        assert_eq!(
+            sub_row_val["revision"],
+            serde_json::json!("9007199254740993")
+        );
         assert_eq!(
             sub_row_val["draft_base_revision"],
             serde_json::json!("9007199254740993")

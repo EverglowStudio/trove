@@ -22,9 +22,7 @@ use crate::{
 };
 use connectrpc::client::ClientTransport;
 use http_body::Body as HttpBody;
-use rust_runtime::{
-    BoxFuture, CancellationToken, SendOutsideWasm, SyncOutsideWasm, TaskHandle,
-};
+use rust_runtime::{BoxFuture, CancellationToken, SendOutsideWasm, SyncOutsideWasm, TaskHandle};
 use rust_state::{ActorError, BoxStream, Change, Engine, Inbox, ListUpdate, Published};
 use std::{
     collections::{BTreeMap, BTreeSet},

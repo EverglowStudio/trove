@@ -12,9 +12,7 @@ use super::{
     session::{Delivery, PendingWorkSnapshotWire, format_pending_update_event},
 };
 use futures::{Stream, StreamExt, stream};
-use rust_runtime::{
-    BoxStream, CancellationToken, SendOutsideWasm, SharedTask, SyncOutsideWasm,
-};
+use rust_runtime::{BoxStream, CancellationToken, SendOutsideWasm, SharedTask, SyncOutsideWasm};
 use rust_state::{
     ActorError, ClaimAuthority, ClaimError, ClaimToken, ClaimedTask, CloseHandle, Command,
     Decision, Disposition, Effect, Engine, Event, EventLog, HostWorkStatus, MonotonicClock,
@@ -907,10 +905,6 @@ impl<S: RuntimeFeature> PublishedSession<S> {
         self.views.clone()
     }
 
-    pub(super) fn fact_sender(&self) -> EventLog<UiFactEvent> {
-        self.facts.clone()
-    }
-
     pub fn snapshot(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
         if self.is_revoked() {
             return Err(UiFfiError::Closed);
@@ -1128,10 +1122,7 @@ impl<S: RuntimeFeature> PublishedSession<S> {
         )
     }
 
-    pub fn facts_after(
-        &self,
-        cursor: u64,
-    ) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
+    pub fn facts_after(&self, cursor: u64) -> BoxStream<'static, Result<UiFactEvent, UiFfiError>> {
         self.facts_after_log(&self.facts, cursor)
     }
 
@@ -1204,7 +1195,8 @@ impl<S: RuntimeFeature> PublishedSession<S> {
     pub fn pending_meta_json(&self) -> Result<String, UiFfiError> {
         let _ = self.snapshot()?;
         let snap = self.engine.pending_meta();
-        let wire = PendingWorkSnapshotWire::from_snapshot(&self.instance_id, &self.session_id, &snap);
+        let wire =
+            PendingWorkSnapshotWire::from_snapshot(&self.instance_id, &self.session_id, &snap);
         serde_json::to_string(&wire).map_err(UiFfiError::serialization)
     }
 
@@ -1297,9 +1289,11 @@ impl<S: RuntimeFeature> PublishedSession<S> {
     /// `pending_revision` and `revision` under the single publication lock and publishes a fresh
     /// [`UiSnapshotEnvelope`] on the unified ordered stream without a Store commit.
     pub fn acknowledge(&self, task: UiTaskRef) -> Result<bool, UiFfiError> {
-        let removed = self
-            .engine
-            .acknowledge(task.resolve(&self.instance_id, &self.session_id, self.owner)?);
+        let removed = self.engine.acknowledge(task.resolve(
+            &self.instance_id,
+            &self.session_id,
+            self.owner,
+        )?);
         if removed {
             self.acknowledged.send_replace(());
             self.publish_ack_bump();
@@ -2407,7 +2401,14 @@ mod tests {
             |view, pending| {
                 let ids: Vec<String> = pending
                     .iter()
-                    .map(|m| format!("{}:{:?}:{}", m.task.id, m.status, m.kind.as_deref().unwrap_or("")))
+                    .map(|m| {
+                        format!(
+                            "{}:{:?}:{}",
+                            m.task.id,
+                            m.status,
+                            m.kind.as_deref().unwrap_or("")
+                        )
+                    })
                     .collect();
                 serde_json::to_string(&serde_json::json!({
                     "step": view.step,

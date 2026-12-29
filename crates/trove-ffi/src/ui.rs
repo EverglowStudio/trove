@@ -15,21 +15,21 @@ pub mod envelope;
 pub mod journal_store;
 pub mod portable_management;
 pub mod publisher;
-pub use app::TroveUiApp;
-pub(crate) use app_state::AppCoordinator;
-#[cfg(unix)]
-use app_state::LiveManagementRecord;
-use app_state::{ManagementScope, RetainedDrain};
 #[cfg(test)]
 use action_driver::classify_reconcile_precheck_error;
 use action_driver::{
     enforce_action_intent_permissions, execute_action_work_with_journal_checkpoint,
 };
+pub use app::TroveUiApp;
+pub(crate) use app_state::AppCoordinator;
+#[cfg(unix)]
+use app_state::LiveManagementRecord;
+use app_state::{ManagementScope, RetainedDrain};
 pub use coordinator::TroveUiCoordinatorHandle;
 pub use diagnostics::{UiDiagnostics, UiMetric};
 pub use envelope::{UiDispatchDecision, UiHostTaskIdentity, UiSnapshotEnvelope};
-pub use journal_store::{TroveUiCommandJournal, WorkspaceJournalStore};
 use journal_store::AppJournalCommandStore;
+pub use journal_store::{TroveUiCommandJournal, WorkspaceJournalStore};
 pub use portable_management::{TroveUiPortableManagement, UiManagementTransportCallback};
 // Generated Wasm hosts refer to the defining modules of exported records.
 pub mod receipts;
@@ -55,14 +55,21 @@ use rust_runtime::TaskHandle;
 #[cfg(test)]
 use rust_state::Store;
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use std::{collections::BTreeSet, sync::atomic::Ordering};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
+#[cfg(test)]
+use std::{collections::BTreeSet, sync::atomic::Ordering};
 use tokio::sync::watch;
+#[cfg(test)]
+use trove_ui::{
+    ActionCategory, ActionCenter, ActionIntent, ActivityReply, ConnectionIntent, MediaStageIntent,
+    MediaStageReply, MediaStageSession, RouteCatalogSnapshot, RouteChoiceValue, RouteOpsIntent,
+    RouteOpsReply, SubscriptionOpsIntent, SubscriptionOpsReply, ThumbnailIntent, ThumbnailReply,
+    ViewIntent,
+};
 use trove_ui::{
     BoundaryNotice, MediaItemKind, MediaOpenTarget, MediaPaneBinding, MediaStageClosePhase,
     MediaStageError, MediaStageErrorKind, MediaStageSnapshot, MediaStageWork, OutputLease,
@@ -74,13 +81,6 @@ use trove_ui::{
         query_remote_watermark_confirmation, resolve_media_sequence_for_source,
     },
     query_depends_on_rating,
-};
-#[cfg(test)]
-use trove_ui::{
-    ActionCategory, ActionCenter, ActionIntent, ActivityReply, ConnectionIntent, MediaStageIntent,
-    MediaStageReply, MediaStageSession, RouteCatalogSnapshot, RouteChoiceValue, RouteOpsIntent,
-    RouteOpsReply, SubscriptionOpsIntent, SubscriptionOpsReply, ThumbnailIntent, ThumbnailReply,
-    ViewIntent,
 };
 use weft_core::ConnectError;
 
@@ -360,8 +360,7 @@ struct ViewViewportAnchor {
     pixel_offset: f64,
 }
 
-#[derive(Deserialize)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
 struct SyncedStageSignature {
     tab_id: String,
     binding: MediaPaneBinding,
@@ -509,7 +508,6 @@ fn portable_unix_ms() -> Option<u64> {
         .ok()
         .and_then(|d| u64::try_from(d.as_millis()).ok())
 }
-
 
 #[cfg(test)]
 mod unit_tests {
@@ -989,7 +987,8 @@ mod unit_tests {
             .expect("claim routes");
         assert!(claimed_routes.contains("pm-secret"));
         let claimed_arr: Vec<serde_json::Value> = serde_json::from_str(&claimed_routes).unwrap();
-        let claimed_task: UiTaskRef = serde_json::from_value(claimed_arr[0]["task"].clone()).unwrap();
+        let claimed_task: UiTaskRef =
+            serde_json::from_value(claimed_arr[0]["task"].clone()).unwrap();
         assert_eq!(claimed_task.instance_id, pm_claim.management_instance_id());
         assert_eq!(claimed_task.session_id, "routes");
         pm_claim
@@ -1165,7 +1164,9 @@ mod unit_tests {
             )
             .await
             .expect("FlushDebouncedCommits");
-        let ws_snap = coord2.workspace_snapshot_json().expect("workspace snapshot");
+        let ws_snap = coord2
+            .workspace_snapshot_json()
+            .expect("workspace snapshot");
         assert!(ws_snap.contains("\"pane-1\":1.5"));
         let coord2_close = coord2.close().await;
         assert!(
@@ -1206,8 +1207,7 @@ mod unit_tests {
             }
             serde_json::from_value(val).unwrap()
         };
-        let ws_before =
-            parse_ws_projection(&coord.workspace_snapshot_json().expect("ws snap"));
+        let ws_before = parse_ws_projection(&coord.workspace_snapshot_json().expect("ws snap"));
         let tab_id = ws_before.active_tab_id.clone();
         let mut view_pane_id = String::new();
         ws_before.tabs[&tab_id].root.for_each_pane(&mut |pane| {
@@ -1778,7 +1778,10 @@ mod unit_tests {
             serde_json::from_str(&pm_drop_ack.claim_ready_json("routes".into()).unwrap()).unwrap();
         assert_eq!(claimed.len(), 1);
         let claimed_task: UiTaskRef = serde_json::from_value(claimed[0]["task"].clone()).unwrap();
-        assert_eq!(claimed_task.instance_id, pm_drop_ack.management_instance_id());
+        assert_eq!(
+            claimed_task.instance_id,
+            pm_drop_ack.management_instance_id()
+        );
         assert_eq!(claimed_task.session_id, "routes");
         drop(pm_drop_ack);
         let unsettled: Vec<UiTaskRef> =

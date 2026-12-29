@@ -469,7 +469,21 @@ fn inactive_pane_cannot_take_focus_and_close_cancels_unacknowledged_open() {
             .admission,
         Admission::Stale
     );
-    // Only the explicit persistence and tab-drain requests may outlive this pane.
+    // Only the latest persistence and tab-drain requests may outlive this pane;
+    // superseded PersistWorkspace tasks are explicitly cancelled and rejected as Stale.
+    let cancelled: std::collections::BTreeSet<_> = opened
+        .step
+        .effects
+        .iter()
+        .chain(&selected.step.effects)
+        .chain(&close.step.effects)
+        .filter_map(|e| match e {
+            Effect::Cancel { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mut applied_persist = 0usize;
+    let mut applied_drain = 0usize;
     for effect in opened
         .step
         .effects
@@ -478,16 +492,31 @@ fn inactive_pane_cannot_take_focus_and_close_cancels_unacknowledged_open() {
         .chain(&close.step.effects)
     {
         if let Effect::Run { id, work } = effect {
-            let reply = match work {
-                WorkspaceWork::PersistWorkspace { .. } => WorkspaceReply::Persisted,
-                WorkspaceWork::DrainTabResources { tab_id, .. } => WorkspaceReply::TabDrained {
-                    tab_id: tab_id.clone(),
-                },
+            let (reply, is_persist) = match work {
+                WorkspaceWork::PersistWorkspace { .. } => (WorkspaceReply::Persisted, true),
+                WorkspaceWork::DrainTabResources { tab_id, .. } => (
+                    WorkspaceReply::TabDrained {
+                        tab_id: tab_id.clone(),
+                    },
+                    false,
+                ),
                 _ => continue,
             };
-            assert_eq!(log.receive(*id, reply).step.admission, Admission::Applied);
+            let expected = if is_persist && cancelled.contains(id) {
+                Admission::Stale
+            } else {
+                if is_persist {
+                    applied_persist += 1;
+                } else {
+                    applied_drain += 1;
+                }
+                Admission::Applied
+            };
+            assert_eq!(log.receive(*id, reply).step.admission, expected);
         }
     }
+    assert_eq!(applied_persist, 1);
+    assert_eq!(applied_drain, 1);
     log.finish().verify().unwrap();
 }
 

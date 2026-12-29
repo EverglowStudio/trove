@@ -15,6 +15,12 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+/// Retained drain endpoints plus live fallback hooks collected during app shutdown.
+pub(crate) type ShutdownDrains<H> = (
+    Vec<Arc<dyn ClosableSession>>,
+    Vec<(CoordinatorCloseHook<H>, Arc<H>)>,
+);
+
 /// Publicly inspectable phase of a workspace instance's single coordinator root slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoordinatorRootPhase {
@@ -108,9 +114,7 @@ impl<H> CoordinatorRootRegistry<H> {
     ) -> Result<CoordinatorOpenGuard<H>, UiFfiError> {
         let workspace_key = workspace_key.into();
         if workspace_key.trim().is_empty() {
-            return Err(UiFfiError::invalid_input(
-                "workspace_key must be non-empty",
-            ));
+            return Err(UiFfiError::invalid_input("workspace_key must be non-empty"));
         }
         let instance_id: Arc<str> = uuid::Uuid::now_v7().to_string().into();
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -338,7 +342,7 @@ impl<H> CoordinatorRootRegistry<H> {
     /// `close_once` barrier even if the caller dropped `TroveUiCoordinatorHandle` without `.close()`.
     pub(crate) fn take_closing_or_active_drains_for_shutdown(
         self: &Arc<Self>,
-    ) -> (Vec<Arc<dyn ClosableSession>>, Vec<(CoordinatorCloseHook<H>, Arc<H>)>) {
+    ) -> ShutdownDrains<H> {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         let mut drains = Vec::new();
         let mut hooks_without_drain = Vec::new();
@@ -380,14 +384,11 @@ impl<H> CoordinatorRootRegistry<H> {
 
     fn rollback_opening(&self, workspace_key: &str, expected_instance_id: &str) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let should_restore = match slots.get(workspace_key) {
+        let should_restore = matches!(
+            slots.get(workspace_key),
             Some(RootSlot::Opening { instance_id, .. })
-                if instance_id.as_ref() == expected_instance_id =>
-            {
-                true
-            }
-            _ => false,
-        };
+                if instance_id.as_ref() == expected_instance_id
+        );
         if !should_restore {
             return;
         }
@@ -473,12 +474,10 @@ impl<H> CoordinatorOpenGuard<H> {
         mut self,
         handle: &Arc<H>,
     ) -> Result<CoordinatorCloseHook<H>, (Self, UiFfiError)> {
-        match self.registry.activate_opening(
-            &self.workspace_key,
-            &self.instance_id,
-            handle,
-            None,
-        ) {
+        match self
+            .registry
+            .activate_opening(&self.workspace_key, &self.instance_id, handle, None)
+        {
             Ok(hook) => {
                 self.armed = false;
                 Ok(hook)

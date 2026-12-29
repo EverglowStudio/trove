@@ -14,11 +14,11 @@ use trove_core::{
     ItemPeerVersion,
     library::{ItemContentKind, ItemMutation, Library, catalog},
 };
+use trove_ffi::TroveLibrary;
 use trove_ffi::ui::{
     SqliteJournalStoragePort, TroveUiApp, UiFfiError, UiSnapshotEnvelope, UiStoragePort,
     storage::{client_state_scope_key, opfs_client_state_db_url},
 };
-use trove_ffi::TroveLibrary;
 use trove_ui::{
     ActionCategory, ActionCenter, ActionIntent, CommandJournalStoragePort, DualClassCommandJournal,
     FrozenActionTarget, JournalCommandStatus, ListColumnPreferences, OrdinaryJournalEntry,
@@ -196,12 +196,7 @@ async fn native_sqlite_journal_durable_write_and_reload_across_fresh_handle_open
     assert_eq!(loaded_ordinary.len(), 1);
     assert_eq!(loaded_ordinary[0].command_id, "cmd-durable-1");
     assert_eq!(
-        loaded_ordinary[0]
-            .frozen
-            .expected_version
-            .as_ref()
-            .unwrap()[0]
-            .peer_id,
+        loaded_ordinary[0].frozen.expected_version.as_ref().unwrap()[0].peer_id,
         large_peer_id
     );
 
@@ -248,7 +243,8 @@ async fn native_sqlite_journal_durable_write_and_reload_across_fresh_handle_open
 }
 
 #[tokio::test]
-async fn three_crash_interrupt_points_reconcile_strictly_by_original_command_id_with_zero_duplicate_write() {
+async fn three_crash_interrupt_points_reconcile_strictly_by_original_command_id_with_zero_duplicate_write()
+ {
     let dir = tempfile::tempdir().expect("tempdir");
     let lib_root = dir.path().join("crash-lib");
     let db_path = dir.path().join("crash-journal.sqlite");
@@ -321,7 +317,10 @@ async fn three_crash_interrupt_points_reconcile_strictly_by_original_command_id_
             Some(db_path.to_string_lossy().into_owned()),
         )
         .expect("reopen after crash point 2");
-        let coord = app.open_coordinator(None, None).await.expect("reopen coord");
+        let coord = app
+            .open_coordinator(None, None)
+            .await
+            .expect("reopen coord");
         let ac_snap: serde_json::Value =
             serde_json::from_str(&coord.action_center_snapshot_json().unwrap()).unwrap();
         assert_eq!(
@@ -355,10 +354,9 @@ async fn three_crash_interrupt_points_reconcile_strictly_by_original_command_id_
         drop(ac_stream);
 
         let journal = app.open_command_journal(None).unwrap();
-        let remaining: Vec<OrdinaryJournalEntry> = serde_json::from_str(
-            &journal.load_ordinary_json("ws-crash".into()).await.unwrap(),
-        )
-        .unwrap();
+        let remaining: Vec<OrdinaryJournalEntry> =
+            serde_json::from_str(&journal.load_ordinary_json("ws-crash".into()).await.unwrap())
+                .unwrap();
         assert!(
             remaining.is_empty(),
             "reconciled unapplied command must be removed from SQLite journal: {remaining:?}"
@@ -412,7 +410,10 @@ async fn three_crash_interrupt_points_reconcile_strictly_by_original_command_id_
             Some(db_path.to_string_lossy().into_owned()),
         )
         .expect("reopen after crash point 3");
-        let coord = app.open_coordinator(None, None).await.expect("reopen coord");
+        let coord = app
+            .open_coordinator(None, None)
+            .await
+            .expect("reopen coord");
         let ac_snap: serde_json::Value =
             serde_json::from_str(&coord.action_center_snapshot_json().unwrap()).unwrap();
         assert_eq!(
@@ -429,12 +430,16 @@ async fn three_crash_interrupt_points_reconcile_strictly_by_original_command_id_
             let env_json = ac_stream.next().await.unwrap().unwrap();
             let env: UiSnapshotEnvelope = serde_json::from_str(&env_json).unwrap();
             let val: serde_json::Value = serde_json::from_str(&env.json).unwrap();
-            if val["commands"][&cmd_lost_receipt]["status"]["status"].as_str() == Some("succeeded") {
+            if val["commands"][&cmd_lost_receipt]["status"]["status"].as_str() == Some("succeeded")
+            {
                 break val;
             }
         };
         let receipt_json = &recovered["commands"][&cmd_lost_receipt]["status"]["receipt"];
-        assert_eq!(receipt_json["command_id"].as_str(), Some(cmd_lost_receipt.as_str()));
+        assert_eq!(
+            receipt_json["command_id"].as_str(),
+            Some(cmd_lost_receipt.as_str())
+        );
         assert_eq!(receipt_json["new_rating100"].as_i64(), Some(80));
         assert_eq!(
             serde_json::to_value(&committed_version).ok().map(|_| ()),
@@ -450,10 +455,9 @@ async fn three_crash_interrupt_points_reconcile_strictly_by_original_command_id_
         drop(ac_stream);
 
         let journal = app.open_command_journal(None).unwrap();
-        let remaining: Vec<OrdinaryJournalEntry> = serde_json::from_str(
-            &journal.load_ordinary_json("ws-crash".into()).await.unwrap(),
-        )
-        .unwrap();
+        let remaining: Vec<OrdinaryJournalEntry> =
+            serde_json::from_str(&journal.load_ordinary_json("ws-crash".into()).await.unwrap())
+                .unwrap();
         assert!(
             remaining.is_empty(),
             "settled reconciled command must be removed from SQLite journal: {remaining:?}"
@@ -471,8 +475,16 @@ async fn atomic_cas_conflict_detection_on_concurrent_save_as_tickets_and_view_ed
     let db_path = dir.path().join("cas-save-as.sqlite");
 
     // 1. Two independent SqliteJournalStoragePort handles racing on the SAME SQLite file!
-    let port_a = Arc::new(SqliteJournalStoragePort::open_native(&db_path).await.unwrap());
-    let port_b = Arc::new(SqliteJournalStoragePort::open_native(&db_path).await.unwrap());
+    let port_a = Arc::new(
+        SqliteJournalStoragePort::open_native(&db_path)
+            .await
+            .unwrap(),
+    );
+    let port_b = Arc::new(
+        SqliteJournalStoragePort::open_native(&db_path)
+            .await
+            .unwrap(),
+    );
     let journal_a = DualClassCommandJournal::new(port_a.clone());
     let journal_b = DualClassCommandJournal::new(port_b.clone());
 
@@ -534,12 +546,10 @@ async fn atomic_cas_conflict_detection_on_concurrent_save_as_tickets_and_view_ed
     //    (ZERO SaveAsLedgerStore / host confirm_save_as_checkpoint round-trip!).
     let lib_root = dir.path().join("view-editor-lib");
     let editor_db = dir.path().join("view-editor-journal.sqlite");
-    let lib = TroveLibrary::initialize_local(
-        lib_root.to_string_lossy().into_owned(),
-        "ws-editor".into(),
-    )
-    .await
-    .expect("initialize_local");
+    let lib =
+        TroveLibrary::initialize_local(lib_root.to_string_lossy().into_owned(), "ws-editor".into())
+            .await
+            .expect("initialize_local");
     let app = TroveUiApp::from_library(
         lib.clone(),
         "node-editor".into(),
@@ -632,8 +642,7 @@ async fn atomic_cas_conflict_detection_on_concurrent_save_as_tickets_and_view_ed
     let after_reconcile = loop {
         let env = states2.next().await.unwrap().unwrap();
         let val: serde_json::Value = serde_json::from_str(&env.json).unwrap();
-        if val["pending_save_as"]["reason"].as_str()
-            == Some("confirmed_not_applied_awaiting_retry")
+        if val["pending_save_as"]["reason"].as_str() == Some("confirmed_not_applied_awaiting_retry")
         {
             break val;
         }
@@ -689,10 +698,7 @@ async fn atomic_cas_conflict_detection_on_concurrent_save_as_tickets_and_view_ed
     );
     assert!(
         journal
-            .find_save_as_by_command_id_json(
-                app.save_as_library_identity(),
-                reconcile_cmd_id,
-            )
+            .find_save_as_by_command_id_json(app.save_as_library_identity(), reconcile_cmd_id,)
             .await
             .unwrap()
             .is_none(),
@@ -707,7 +713,8 @@ async fn atomic_cas_conflict_detection_on_concurrent_save_as_tickets_and_view_ed
 }
 
 #[tokio::test]
-async fn p0_01_two_libraries_same_workspace_id_cannot_open_or_reconcile_each_others_explicit_sqlite_db() {
+async fn p0_01_two_libraries_same_workspace_id_cannot_open_or_reconcile_each_others_explicit_sqlite_db()
+ {
     let dir = tempfile::tempdir().expect("tempdir");
     let state_dir = dir.path().join("client-state");
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -729,7 +736,10 @@ async fn p0_01_two_libraries_same_workspace_id_cannot_open_or_reconcile_each_oth
     // 1. Canonical scope & default DB paths MUST differ even with identical `workspace_id`!
     let scope_a = lib_a.canonical_client_state_scope();
     let scope_b = lib_b.canonical_client_state_scope();
-    assert_ne!(scope_a, scope_b, "distinct libraries must produce distinct canonical scopes");
+    assert_ne!(
+        scope_a, scope_b,
+        "distinct libraries must produce distinct canonical scopes"
+    );
 
     let db_a = lib_a
         .default_client_state_db_path(state_dir.to_string_lossy().into_owned())
@@ -828,8 +838,7 @@ async fn p0_01_two_libraries_same_workspace_id_cannot_open_or_reconcile_each_oth
         let load_err = journal_b_on_a
             .load_ordinary_json("shared-ws".into())
             .await
-            .err()
-            .expect("Library B MUST fail closed reading Library A's explicit journal DB");
+            .expect_err("Library B MUST fail closed reading Library A's explicit journal DB");
         assert!(matches!(load_err, UiFfiError::PermissionDenied { .. }));
         let _ = app_b_on_a_db.close().await;
 
@@ -854,7 +863,10 @@ async fn p0_01_two_libraries_same_workspace_id_cannot_open_or_reconcile_each_oth
             .expect("reopen app_a");
         let journal_a2 = app_a2.open_command_journal(None).unwrap();
         let entries: Vec<OrdinaryJournalEntry> = serde_json::from_str(
-            &journal_a2.load_ordinary_json("shared-ws".into()).await.unwrap(),
+            &journal_a2
+                .load_ordinary_json("shared-ws".into())
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(entries.len(), 1);
@@ -933,7 +945,9 @@ async fn read_only_directory_and_corrupt_sqlite_file_fail_closed_never_in_memory
         let port = SqliteJournalStoragePort::open_native(&file_ro_path)
             .await
             .expect("open writable");
-        port.save("ns", "k1", Some("v1")).await.expect("initial write");
+        port.save("ns", "k1", Some("v1"))
+            .await
+            .expect("initial write");
         std::fs::set_permissions(&file_ro_path, std::fs::Permissions::from_mode(0o444)).unwrap();
         let write_err = port.save("ns", "k2", Some("v2")).await;
         assert!(
@@ -978,10 +992,15 @@ async fn remote_mode_client_state_sqlite_db_isolation_across_node_and_workspace_
 
     // 1. Verify collision-free OPFS client-state DB URLs for remote HTTPS libraries
     //    keyed by (remote_node_id, workspace_id) — including ambiguous delimiter strings!
-    let url_1 = opfs_client_state_db_url(&client_state_scope_key("web-peer", "nas-alpha", "ws-main"));
-    let url_2 = opfs_client_state_db_url(&client_state_scope_key("web-peer", "nas-beta", "ws-main"));
-    let url_3 =
-        opfs_client_state_db_url(&client_state_scope_key("web-peer", "nas-alpha", "ws-secondary"));
+    let url_1 =
+        opfs_client_state_db_url(&client_state_scope_key("web-peer", "nas-alpha", "ws-main"));
+    let url_2 =
+        opfs_client_state_db_url(&client_state_scope_key("web-peer", "nas-beta", "ws-main"));
+    let url_3 = opfs_client_state_db_url(&client_state_scope_key(
+        "web-peer",
+        "nas-alpha",
+        "ws-secondary",
+    ));
     let url_delim_a = opfs_client_state_db_url(&client_state_scope_key("web-peer", "a:b", "c"));
     let url_delim_b = opfs_client_state_db_url(&client_state_scope_key("web-peer", "a", "b:c"));
     assert_ne!(url_1, url_2);
@@ -1048,7 +1067,11 @@ async fn remote_mode_client_state_sqlite_db_isolation_across_node_and_workspace_
         1
     );
     assert!(
-        j_beta_main.load_ordinary("ws-main").await.unwrap().is_empty(),
+        j_beta_main
+            .load_ordinary("ws-main")
+            .await
+            .unwrap()
+            .is_empty(),
         "remote node beta MUST NOT observe commands from remote node alpha"
     );
     assert!(
@@ -1146,7 +1169,10 @@ async fn journal_settlement_failure_is_explicitly_surfaced_not_silently_dropped(
     });
     app.attach_storage_port(port).unwrap();
 
-    let coord = app.open_coordinator(None, None).await.expect("open_coordinator");
+    let coord = app
+        .open_coordinator(None, None)
+        .await
+        .expect("open_coordinator");
     let mut states = coord.action_center_states_json();
     let cmd_id = uuid::Uuid::now_v7().to_string();
     coord
@@ -1174,8 +1200,8 @@ async fn journal_settlement_failure_is_explicitly_surfaced_not_silently_dropped(
         }
     };
     assert_eq!(read_work_rating(&core_lib, &work_id).await, Some(100));
-    let settle_diag = &settled_snap["commands"][&cmd_id]["status"]["receipt"]["detail"]
-        ["journal_settle_error"];
+    let settle_diag =
+        &settled_snap["commands"][&cmd_id]["status"]["receipt"]["detail"]["journal_settle_error"];
     assert!(
         settle_diag["message"]
             .as_str()

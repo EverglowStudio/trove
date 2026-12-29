@@ -3,8 +3,7 @@
 //! newer persistence error.
 
 use super::{
-    Arc, BTreeMap, Mutex, UiFfiError, Weak, WorkspaceSnapshot,
-    storage::SqliteJournalStoragePort,
+    Arc, BTreeMap, Mutex, UiFfiError, Weak, WorkspaceSnapshot, storage::SqliteJournalStoragePort,
 };
 use serde::{Deserialize, Serialize};
 use trove_ui::{
@@ -27,13 +26,10 @@ pub(super) fn decode_scoped_workspace_snapshot(
     expected_scope: &str,
     expected_workspace_id: &str,
 ) -> Result<WorkspaceSnapshot, UiFfiError> {
-    let envelope: ScopedWorkspaceEnvelope = serde_json::from_str(raw_json).map_err(|err| {
-        UiFfiError::PermissionDenied {
-            message: format!(
-                "workspace snapshot missing valid scope metadata envelope: {err}"
-            ),
-        }
-    })?;
+    let envelope: ScopedWorkspaceEnvelope =
+        serde_json::from_str(raw_json).map_err(|err| UiFfiError::PermissionDenied {
+            message: format!("workspace snapshot missing valid scope metadata envelope: {err}"),
+        })?;
     if envelope.scope_key != expected_scope
         || envelope.workspace_id != expected_workspace_id
         || envelope.snapshot.workspace_id != expected_workspace_id
@@ -512,15 +508,11 @@ mod tests {
         let journal = DualClassCommandJournal::new(sqlite.clone());
 
         let files = WorkspaceFiles::default();
-        let ws_store = files.open_in_journal(journal.clone(), "lib-a:ws-1", "scope:v1:lib-a", "ws-1");
+        let ws_store =
+            files.open_in_journal(journal.clone(), "lib-a:ws-1", "scope:v1:lib-a", "ws-1");
         let snap = WorkspaceSession::new("ws-1").view();
         let rev = ws_store.issue();
-        assert!(
-            ws_store
-                .persist(rev, "lib-a:ws-1", &snap)
-                .await
-                .is_none()
-        );
+        assert!(ws_store.persist(rev, "lib-a:ws-1", &snap).await.is_none());
         sqlite.close().await.unwrap();
 
         let reopened_sqlite = Arc::new(

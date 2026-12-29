@@ -57,7 +57,10 @@ pub(super) fn inspector_action(intent: &InspectorIntent) -> DispatchMeta {
             user("work.rate")
         }
         InspectorIntent::PrepareWriteAction { action_key, .. }
-            if matches!(action_key.as_str(), "work.clearRating" | "work.clear_rating") =>
+            if matches!(
+                action_key.as_str(),
+                "work.clearRating" | "work.clear_rating"
+            ) =>
         {
             user("work.clearRating")
         }
@@ -165,11 +168,10 @@ impl TroveUiCoordinatorHandle {
                             .await
                         {
                             Ok(bundle) => {
-                                let unrecoverable = bundle
-                                    .manifest
-                                    .sessions
-                                    .iter()
-                                    .any(|s| s.evicted_prefix_events > 0 || !s.integrity_verified);
+                                let unrecoverable =
+                                    bundle.manifest.sessions.iter().any(|s| {
+                                        s.evicted_prefix_events > 0 || !s.integrity_verified
+                                    });
                                 if bundle.manifest.consistency == ConsistencyMode::M2CausalClosed
                                     || unrecoverable
                                     || web_time::Instant::now() >= deadline

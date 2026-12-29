@@ -2632,7 +2632,8 @@ impl Feature for WorkspaceSession {
                     };
 
                     let resolved;
-                    let emit_host_open_work = matches!(intent, WorkspaceIntent::DoubleClickMedia { .. });
+                    let emit_host_open_work =
+                        matches!(intent, WorkspaceIntent::DoubleClickMedia { .. });
                     let media = match intent {
                         WorkspaceIntent::DoubleClickMedia { media, .. }
                         | WorkspaceIntent::OpenCoordinatorMedia { media, .. } => media,

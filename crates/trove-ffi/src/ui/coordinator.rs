@@ -18,9 +18,9 @@
 
 use super::{
     ActiveStageMedia, AppCoordinator, AppJournalCommandStore, ClosableSession,
-    MEDIA_READ_DRAIN_TIMEOUT, SyncedStageSignature, UiCloseReport, UiFactEvent,
-    UiFfiError, UiRowActionTarget, UiRowFrame, UiSnapshotEnvelope, UiTaskRef, UiWorkDisposition,
-    UiWorkState, VIEW_PAGE_SIZE, ViewViewportAnchor, adjacent, build_batch_view_context,
+    MEDIA_READ_DRAIN_TIMEOUT, SyncedStageSignature, UiCloseReport, UiFactEvent, UiFfiError,
+    UiRowActionTarget, UiRowFrame, UiSnapshotEnvelope, UiTaskRef, UiWorkDisposition, UiWorkState,
+    VIEW_PAGE_SIZE, ViewViewportAnchor, adjacent, build_batch_view_context,
     build_batch_works_view_spec, enforce_action_intent_permissions,
     execute_action_work_with_journal_checkpoint, fulfill_media_stage_boundary_request,
     map_library_error_to_stage_error, map_media_error_to_stage_error, media_host_generation,
@@ -72,17 +72,15 @@ use trove_core::{
 };
 use trove_ui::{
     ActionCategory, ActionCenter, ActionIntent, BatchViewOpenContext, BuiltinViewAlias,
-    Capabilities,
-    CommandPersistenceStore, ConnectionIntent, ConnectionReply, ConnectionSession,
+    Capabilities, CommandPersistenceStore, ConnectionIntent, ConnectionReply, ConnectionSession,
     ConnectionSnapshot, InspectorIntent, InspectorSession, LayoutChrome, ListColumnPreferences,
     MediaItemKind, MediaOpenTarget, MediaSequenceSource, MediaStageClosePhase, MediaStageError,
     MediaStageErrorKind, MediaStageFact, MediaStageIntent, MediaStageReply, MediaStageSession,
-    MediaStageWork, PaneKind, Rect, ResourceBudget, SyncCommitState,
-    ThumbnailDerivationKind, ThumbnailIntent, ThumbnailPixelTier, ThumbnailReply,
-    ThumbnailWindowSession, ThumbnailWork, TroveUiCoordinator, UiError, UiErrorCode, ViewIntent,
-    ViewReference, ViewReply, ViewSession, ViewWork, WorkspaceIntent, WorkspaceReply,
-    WorkspaceSession, WorkspaceSnapshot, WorkspaceWork, canonical_category_for_action_key,
-    compute_layout_with_stacks,
+    MediaStageWork, PaneKind, Rect, ResourceBudget, SyncCommitState, ThumbnailDerivationKind,
+    ThumbnailIntent, ThumbnailPixelTier, ThumbnailReply, ThumbnailWindowSession, ThumbnailWork,
+    TroveUiCoordinator, UiError, UiErrorCode, ViewIntent, ViewReference, ViewReply, ViewSession,
+    ViewWork, WorkspaceIntent, WorkspaceReply, WorkspaceSession, WorkspaceSnapshot, WorkspaceWork,
+    canonical_category_for_action_key, compute_layout_with_stacks,
     driver::{
         CANONICAL_BUILTIN_SIMILAR_SEED, execute_connection_work, execute_inspector_work,
         execute_view_work,
@@ -193,10 +191,9 @@ fn envelope_stream_json_from_observation(
     obs: PublishedObservation,
 ) -> BoxStream<'static, Result<String, UiFfiError>> {
     let initial = serde_json::to_string(&obs.initial).map_err(UiFfiError::serialization);
-    let tail = obs
-        .stream
-        .into_box_stream()
-        .map(|item| item.and_then(|env| serde_json::to_string(&env).map_err(UiFfiError::serialization)));
+    let tail = obs.stream.into_box_stream().map(|item| {
+        item.and_then(|env| serde_json::to_string(&env).map_err(UiFfiError::serialization))
+    });
     Box::pin(stream::once(async move { initial }).chain(tail))
 }
 
@@ -287,9 +284,7 @@ impl TroveUiObservedStream {
     }
 
     /// Consume the non-coalescible fact stream beginning strictly after `initial.event_cursor`.
-    pub fn facts(
-        &self,
-    ) -> Result<BoxStream<'static, Result<UiFactEvent, UiFfiError>>, UiFfiError> {
+    pub fn facts(&self) -> Result<BoxStream<'static, Result<UiFactEvent, UiFfiError>>, UiFfiError> {
         self.facts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -441,8 +436,13 @@ impl CoordTopologyPublisher {
 
     fn observe(
         &self,
-    ) -> Result<(UiSnapshotEnvelope, BoxStream<'static, Result<UiSnapshotEnvelope, UiFfiError>>), UiFfiError>
-    {
+    ) -> Result<
+        (
+            UiSnapshotEnvelope,
+            BoxStream<'static, Result<UiSnapshotEnvelope, UiFfiError>>,
+        ),
+        UiFfiError,
+    > {
         if self.revoked.load(Ordering::Acquire) {
             return Err(UiFfiError::Closed);
         }
@@ -522,12 +522,14 @@ impl RevocablePublisher for CoordViewPane {
     }
 }
 
+type AdjacentTaskSlot = Arc<Mutex<Option<TaskHandle<Result<(), LibraryError>>>>>;
+
 #[derive(Clone)]
 struct CoordMediaPane {
     published: PublishedSession<MediaStageSession>,
     active_media: ActiveStageMedia,
     adjacent: Arc<Mutex<adjacent::Slot>>,
-    adjacent_task: Arc<Mutex<Option<TaskHandle<Result<(), LibraryError>>>>>,
+    adjacent_task: AdjacentTaskSlot,
     sequence_page_limit: Arc<AtomicU32>,
     bridge_cancel: CancellationToken,
     bridge_task: Arc<Mutex<Option<TaskHandle<()>>>>,
@@ -542,7 +544,10 @@ impl RevocablePublisher for CoordMediaPane {
     }
     fn revoke(&self) {
         self.bridge_cancel.cancel();
-        self.adjacent.lock().unwrap_or_else(|e| e.into_inner()).seal();
+        self.adjacent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .seal();
         self.published.revoke();
     }
     fn is_revoked(&self) -> bool {
@@ -682,12 +687,12 @@ impl CoordinatorDrainEndpoint {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .take();
-                        if let Some(task) = adjacent_task {
-                            if let Ok(Err(err)) = task.wait().await {
-                                report
-                                    .errors
-                                    .push(format!("media pane `{pane_id}` adjacent prefetch: {err}"));
-                            }
+                        if let Some(task) = adjacent_task
+                            && let Ok(Err(err)) = task.wait().await
+                        {
+                            report
+                                .errors
+                                .push(format!("media pane `{pane_id}` adjacent prefetch: {err}"));
                         }
                         let skipped = inner
                             .media_panes()
@@ -888,8 +893,8 @@ impl TroveUiCoordinatorHandle {
                 let path = drv_store_path.clone();
                 let writer = drv_writer.clone();
                 let persist_errors = drv_persist_errors.clone();
-                let revision = matches!(work, WorkspaceWork::PersistWorkspace { .. })
-                    .then(|| writer.issue());
+                let revision =
+                    matches!(work, WorkspaceWork::PersistWorkspace { .. }).then(|| writer.issue());
                 async move {
                     match work {
                         WorkspaceWork::DebounceTimer { slot, deadline } => {
@@ -1019,7 +1024,10 @@ impl TroveUiCoordinatorHandle {
         let topology = CoordTopologyPublisher::new(&inner)?;
         let topo_cancel = CancellationToken::new();
         {
-            let mut ws_obs = workspace.observe_initial_and_stream()?.stream.into_box_stream();
+            let mut ws_obs = workspace
+                .observe_initial_and_stream()?
+                .stream
+                .into_box_stream();
             let mut conn_obs = connection
                 .observe_initial_and_stream()?
                 .stream
@@ -1218,7 +1226,10 @@ impl TroveUiCoordinatorHandle {
             })
     }
 
-    fn inspector_pane(&self, pane_id: &str) -> Result<PublishedSession<InspectorSession>, UiFfiError> {
+    fn inspector_pane(
+        &self,
+        pane_id: &str,
+    ) -> Result<PublishedSession<InspectorSession>, UiFfiError> {
         self.inspector_panes
             .get(pane_id)
             .ok_or_else(|| UiFfiError::NotFound {
@@ -1226,16 +1237,14 @@ impl TroveUiCoordinatorHandle {
             })
     }
 
-    async fn reconcile_work_for<S>(
-        session: &PublishedSession<S>,
-    ) -> Result<UiWorkState, UiFfiError>
+    async fn reconcile_work_for<S>(session: &PublishedSession<S>) -> Result<UiWorkState, UiFfiError>
     where
         S: rust_state::RuntimeFeature,
     {
         if session.is_revoked() {
             return Err(UiFfiError::Closed);
         }
-        let _ = session
+        session
             .engine()
             .request(Command::Inspect, |_, _| ())
             .await?;
@@ -1576,7 +1585,9 @@ impl TroveUiCoordinatorHandle {
                             | MediaStageReply::SurfacesReleased { .. }
                     ))
                 },
-                private_slots: |work| usize::from(matches!(work, MediaStageWork::DrainReads { .. })),
+                private_slots: |work| {
+                    usize::from(matches!(work, MediaStageWork::DrainReads { .. }))
+                },
             },
             None,
             move |work| {
@@ -1907,12 +1918,11 @@ impl TroveUiCoordinatorHandle {
                                 == Some(binding)
                                 && current_ws_media.is_playing == is_playing
                                 && current_ws_media.position_ms == position_ms;
-                            if last_synced.as_ref() != Some(&next_sig) {
-                                if ws_already_matches {
-                                    last_synced = Some(next_sig);
-                                } else if bridge_ws.dispatch_decision(intent).await.is_ok() {
-                                    last_synced = Some(next_sig);
-                                }
+                            if last_synced.as_ref() != Some(&next_sig)
+                                && (ws_already_matches
+                                    || bridge_ws.dispatch_decision(intent).await.is_ok())
+                            {
+                                last_synced = Some(next_sig);
                             }
                         }
                     }
@@ -2086,7 +2096,10 @@ impl TroveUiCoordinatorHandle {
             return Err(MediaError::Stale);
         }
         if let Some(expected_gen) = expected_media_generation {
-            let view = pane.published.current_view().map_err(|_| MediaError::Closed)?;
+            let view = pane
+                .published
+                .current_view()
+                .map_err(|_| MediaError::Closed)?;
             if view.media_generation != expected_gen
                 || view.active_media_generation != Some(expected_gen)
             {
@@ -2509,8 +2522,7 @@ impl TroveUiCoordinatorHandle {
         expected_instance_id: String,
     ) -> Result<Arc<TroveUiObservedStream>, UiFfiError> {
         Ok(TroveUiObservedStream::from_full(
-            self.action_center
-                .recover_from_gap(&expected_instance_id)?,
+            self.action_center.recover_from_gap(&expected_instance_id)?,
         ))
     }
 
@@ -3073,11 +3085,7 @@ impl TroveUiCoordinatorHandle {
             .effective_spec
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = spec.clone();
-        let is_deferred_batch = pane
-            .published
-            .current_view()?
-            .view_id
-            .starts_with("batch:");
+        let is_deferred_batch = pane.published.current_view()?.view_id.starts_with("batch:");
         if !is_deferred_batch {
             let _ = pane
                 .published
@@ -3114,11 +3122,7 @@ impl TroveUiCoordinatorHandle {
             .effective_spec
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = spec.clone();
-        let is_deferred_batch = pane
-            .published
-            .current_view()?
-            .view_id
-            .starts_with("batch:");
+        let is_deferred_batch = pane.published.current_view()?.view_id.starts_with("batch:");
         if !is_deferred_batch {
             let _ = pane
                 .published
@@ -3205,7 +3209,11 @@ impl TroveUiCoordinatorHandle {
     // =========================================================================
 
     pub fn media_stage_instance_id(&self, pane_id: String) -> Result<String, UiFfiError> {
-        Ok(self.media_pane(&pane_id)?.published.instance_id().to_owned())
+        Ok(self
+            .media_pane(&pane_id)?
+            .published
+            .instance_id()
+            .to_owned())
     }
 
     pub fn media_stage_snapshot_json(&self, pane_id: String) -> Result<String, UiFfiError> {
@@ -3255,7 +3263,11 @@ impl TroveUiCoordinatorHandle {
     /// Never returns a previous/retiring generation's reader.
     pub fn active_media_for_pane(&self, pane_id: String) -> Option<Arc<TroveLibraryMedia>> {
         let pane = self.media_panes.get(&pane_id)?;
-        let active_gen = pane.published.current_view().ok()?.active_media_generation?;
+        let active_gen = pane
+            .published
+            .current_view()
+            .ok()?
+            .active_media_generation?;
         pane.active_media
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3537,9 +3549,7 @@ impl TroveUiCoordinatorHandle {
         pane_id: String,
     ) -> Result<Arc<TroveUiObservedStream>, UiFfiError> {
         let pane = self.inspector_pane(&pane_id)?;
-        Ok(TroveUiObservedStream::from_full(
-            pane.observe_with_facts()?,
-        ))
+        Ok(TroveUiObservedStream::from_full(pane.observe_with_facts()?))
     }
 
     pub fn recover_inspector_from_gap(
@@ -3719,11 +3729,8 @@ impl TroveUiCoordinatorHandle {
         work_title: Option<String>,
         new_rating100: Option<i64>,
     ) -> Result<String, UiFfiError> {
-        let summary = presentation::format_undo_summary(
-            &action_key,
-            work_title.as_deref(),
-            new_rating100,
-        );
+        let summary =
+            presentation::format_undo_summary(&action_key, work_title.as_deref(), new_rating100);
         serde_json::to_string(&summary).map_err(UiFfiError::serialization)
     }
 
@@ -3765,10 +3772,8 @@ impl TroveUiCoordinatorHandle {
     ) -> Result<String, UiFfiError> {
         let prefs: ListColumnPreferences =
             serde_json::from_str(&prefs_json).map_err(UiFfiError::invalid_json)?;
-        let normalized = presentation::normalize_list_column_preferences(
-            &prefs,
-            allowed_fields.as_deref(),
-        );
+        let normalized =
+            presentation::normalize_list_column_preferences(&prefs, allowed_fields.as_deref());
         serde_json::to_string(&normalized).map_err(UiFfiError::serialization)
     }
 
@@ -3825,7 +3830,8 @@ impl TroveUiCoordinatorHandle {
         target_segments: Vec<String>,
         max_depth: u32,
     ) -> Result<String, UiFfiError> {
-        let plan = presentation::plan_bounded_directory_restore(&target_segments, max_depth as usize);
+        let plan =
+            presentation::plan_bounded_directory_restore(&target_segments, max_depth as usize);
         serde_json::to_string(&plan).map_err(UiFfiError::serialization)
     }
 
@@ -3942,7 +3948,8 @@ impl TroveUiCoordinatorHandle {
             .is_some_and(|w| {
                 matches!(
                     w,
-                    WorkspaceWork::DrainTabResources { .. } | WorkspaceWork::DrainAllSessions { .. }
+                    WorkspaceWork::DrainTabResources { .. }
+                        | WorkspaceWork::DrainAllSessions { .. }
                 )
             })
         {

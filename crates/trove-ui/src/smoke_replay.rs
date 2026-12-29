@@ -20,8 +20,8 @@ use crate::{
     u64_decimal_serde::parse_canonical_u64,
 };
 use rust_state::recording::{
-    Continuity, FlightReplayable, Integrity, ReplayEnvError, ReplayEnvironment,
-    ReplayHostConfig, ReplayLimits, ReplayPlayer,
+    Continuity, FlightReplayable, Integrity, ReplayEnvError, ReplayEnvironment, ReplayHostConfig,
+    ReplayLimits, ReplayPlayer,
     bundle::{
         CausalDeliveryOutcome, CausalLink, ConsistencyMode, GlobalEventEntry, RsBundle,
         SessionSpan, project_a1_user_timeline, verify_causal_closure,
@@ -233,7 +233,10 @@ fn checked_bundle(bytes: &[u8]) -> Result<RsBundle, String> {
         .iter()
         .any(|s| s.evicted_prefix_events != 0)
     {
-        return Err("causal closure requires complete session histories (evicted_prefix_events must be 0)".into());
+        return Err(
+            "causal closure requires complete session histories (evicted_prefix_events must be 0)"
+                .into(),
+        );
     }
     // The library verifier checks sources only for targets inside the cut.
     for link in &bundle.causal_links {
@@ -479,13 +482,16 @@ pub fn verify_management_lifecycle_proof(
     if contains_secret_leak(proof_json) {
         return Err("management lifecycle proof leaked sensitive credential material".into());
     }
-    let proof: ManagementLifecycleProof = serde_json::from_str(proof_json)
-        .map_err(|_| "invalid management lifecycle proof JSON or non-canonical U64String".to_owned())?;
+    let proof: ManagementLifecycleProof = serde_json::from_str(proof_json).map_err(|_| {
+        "invalid management lifecycle proof JSON or non-canonical U64String".to_owned()
+    })?;
     if proof.schema_version != 1 {
         return Err("unsupported management lifecycle proof schema_version".into());
     }
     if proof.proof_class != "r3_sanitized_lifecycle" {
-        return Err("management lifecycle proof must declare proof_class = r3_sanitized_lifecycle".into());
+        return Err(
+            "management lifecycle proof must declare proof_class = r3_sanitized_lifecycle".into(),
+        );
     }
     if proof.integrity_verified_for_rst4 {
         return Err(
@@ -529,10 +535,16 @@ pub fn verify_management_lifecycle_proof(
         return Err("management lifecycle proof missing valid terminal receipt or status".into());
     }
     let flags = [
-        ("pending_zero_targets_verified", proof.pending_zero_targets_verified),
+        (
+            "pending_zero_targets_verified",
+            proof.pending_zero_targets_verified,
+        ),
         ("pagination_verified", proof.pagination_verified),
         ("unknown_enum_handled", proof.unknown_enum_handled),
-        ("replacement_retry_verified", proof.replacement_retry_verified),
+        (
+            "replacement_retry_verified",
+            proof.replacement_retry_verified,
+        ),
         ("late_progress_ignored", proof.late_progress_ignored),
         ("revocation_drained", proof.revocation_drained),
         ("redirect_rejected", proof.redirect_rejected),
@@ -568,17 +580,21 @@ pub fn correlate_strict(
         .map_err(|_| "invalid correlation envelope or non-canonical U64String".to_owned())?;
     envelope.validate_identity()?;
 
-    let report_val: serde_json::Value = serde_json::from_str(report_json)
-        .map_err(|_| "invalid smoke report JSON".to_owned())?;
+    let report_val: serde_json::Value =
+        serde_json::from_str(report_json).map_err(|_| "invalid smoke report JSON".to_owned())?;
 
     // Cross-check report identity fields when present in top-level or nested `correlation`.
     let report_corr = report_val.get("correlation").unwrap_or(&report_val);
-    if let Some(s) = report_corr.get("scenario").and_then(serde_json::Value::as_str)
+    if let Some(s) = report_corr
+        .get("scenario")
+        .and_then(serde_json::Value::as_str)
         && s != envelope.scenario.as_str()
     {
         return Err("correlation scenario mismatch with report".into());
     }
-    if let Some(r) = report_corr.get("run_id").and_then(serde_json::Value::as_str)
+    if let Some(r) = report_corr
+        .get("run_id")
+        .and_then(serde_json::Value::as_str)
         && r != envelope.run_id
     {
         return Err("correlation run_id mismatch with report".into());
@@ -588,12 +604,16 @@ pub fn correlate_strict(
     {
         return Err("correlation round mismatch with report".into());
     }
-    if let Some(p) = report_corr.get("platform").and_then(serde_json::Value::as_str)
+    if let Some(p) = report_corr
+        .get("platform")
+        .and_then(serde_json::Value::as_str)
         && p != envelope.platform
     {
         return Err("correlation platform mismatch with report".into());
     }
-    if let Some(l) = report_corr.get("launch").and_then(serde_json::Value::as_u64)
+    if let Some(l) = report_corr
+        .get("launch")
+        .and_then(serde_json::Value::as_u64)
         && l != u64::from(envelope.launch)
     {
         return Err("correlation launch mismatch with report".into());
@@ -719,11 +739,17 @@ pub fn correlate_strict(
 /// plus core roles) and user actions cannot be bypassed.
 pub fn correlate(report: &str, launch: u8, workspace: &str, bytes: &[u8]) -> Result<(), String> {
     if bytes.starts_with(b"RST4") {
-        return Err("standalone RST4 tapes are retired; expected an RSB1 coordinator bundle".into());
+        return Err(
+            "standalone RST4 tapes are retired; expected an RSB1 coordinator bundle".into(),
+        );
     }
     let scenario = serde_json::from_str::<serde_json::Value>(report)
         .ok()
-        .and_then(|v| v.get("scenario").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .and_then(|v| {
+            v.get("scenario")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
         .map(|raw| SmokeScenario::parse(&raw))
         .transpose()?
         .unwrap_or(SmokeScenario::SearchAndRate);
@@ -793,7 +819,9 @@ where
 /// checkpoint, unsupported schedule, or divergence) are explicitly REJECTED with `Err`.
 pub async fn verify_environment(bytes: &[u8]) -> Result<String, String> {
     if bytes.starts_with(b"RST4") {
-        return Err("standalone RST4 tapes are retired; expected an RSB1 coordinator bundle".into());
+        return Err(
+            "standalone RST4 tapes are retired; expected an RSB1 coordinator bundle".into(),
+        );
     }
     let mut sessions = Vec::new();
     let bundle = checked_bundle(bytes)?;
@@ -818,7 +846,12 @@ pub async fn verify_environment(bytes: &[u8]) -> Result<String, String> {
                 .await
             }
             "action_center" => {
-                Box::pin(scheduled_strict::<ActionCenter>("action_center", tape, None)).await
+                Box::pin(scheduled_strict::<ActionCenter>(
+                    "action_center",
+                    tape,
+                    None,
+                ))
+                .await
             }
             "thumbnails" => {
                 Box::pin(scheduled_strict::<ThumbnailWindowSession>(
@@ -838,7 +871,12 @@ pub async fn verify_environment(bytes: &[u8]) -> Result<String, String> {
                 .await
             }
             "inspector" => {
-                Box::pin(scheduled_strict::<InspectorSession>("inspector", tape, None)).await
+                Box::pin(scheduled_strict::<InspectorSession>(
+                    "inspector",
+                    tape,
+                    None,
+                ))
+                .await
             }
             _ => Err("unknown smoke session kind".into()),
         }
@@ -907,7 +945,7 @@ mod tests {
         },
     };
     use rust_state::{
-        Input, Store,
+        Feature, Input, Store,
         recording::{DispatchMeta, FlightConfig, FlightLog, TapeMeta},
     };
     use std::sync::Arc;
@@ -1042,18 +1080,59 @@ mod tests {
     }
 
     fn example_search_and_rate_launch2() -> RsBundle {
-        let mut view_store = Store::new(ViewSession::new("view-1", "recent_imports"));
-        let mut view_log = FlightLog::new_flight(&view_store, FlightConfig::default(), 5).unwrap();
-        let search_input = Input::Send(crate::ViewIntent::SubmitSearch {
-            query: "sunset".into(),
+        let rec = crate::coordinator_recording::CoordinatorRecording::new();
+        let mut conn_store = Store::new(ConnectionSession::new("local", "ui-smoke-test"));
+        let mut conn_log = FlightLog::new_flight(&conn_store, rec.config.clone(), 1).unwrap();
+        let conn_input = Input::Send(ConnectionIntent::UpdateCapabilities {
+            capabilities: Capabilities::all(),
         });
-        let search_step = view_store.step_at(1, &search_input);
+        let conn_step = conn_store.step_at(1, &conn_input);
+        conn_log
+            .record_input(
+                &conn_store,
+                0,
+                1,
+                1,
+                &conn_input,
+                &conn_step,
+                &conn_store.state().view(),
+                &DispatchMeta::user().with_action("test_capabilities"),
+            )
+            .unwrap();
+        let conn_tape = conn_log
+            .export_tape(&conn_store, None, TapeMeta::default())
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        let conn_session = Arc::new(
+            decode_tape_index::<ConnectionSession>(
+                1,
+                "connection",
+                0,
+                true,
+                false,
+                None,
+                conn_tape,
+                &ReplayLimits::default(),
+            )
+            .unwrap(),
+        );
+
+        let spec = trove_core::library::views::app_builtin_views()
+            .into_iter()
+            .find(|p| p.id == "recent_imports")
+            .unwrap()
+            .spec;
+        let mut view_store = Store::new(ViewSession::new("view-1", "recent_imports", spec));
+        let mut view_log = FlightLog::new_flight(&view_store, rec.config.clone(), 5).unwrap();
+        let search_input = Input::Send(crate::ViewIntent::SubmitSearch);
+        let search_step = view_store.step_at(2, &search_input);
         view_log
             .record_input(
                 &view_store,
                 0,
-                1,
-                1,
+                2,
+                2,
                 &search_input,
                 &search_step,
                 &view_store.state().view(),
@@ -1079,14 +1158,7 @@ mod tests {
             .unwrap(),
         );
         let sessions = vec![
-            session(
-                1,
-                "connection",
-                ConnectionSession::new("local", "ui-smoke-test"),
-                Some(ConnectionIntent::UpdateCapabilities {
-                    capabilities: Capabilities::all(),
-                }),
-            ),
+            conn_session,
             session(2, "workspace", WorkspaceSession::new("ui-smoke-test"), None),
             session(3, "action_center", ActionCenter::new(), None),
             session(
@@ -1188,7 +1260,10 @@ mod tests {
             .find(|s| s.kind == "thumbnails")
             .unwrap()
             .instance_id;
-        no_thumbs.manifest.sessions.retain(|s| s.kind != "thumbnails");
+        no_thumbs
+            .manifest
+            .sessions
+            .retain(|s| s.kind != "thumbnails");
         no_thumbs.session_tapes.remove(&thumb_id);
         let err = verify_bundle(&no_thumbs.to_bytes(1).unwrap()).unwrap_err();
         assert!(err.contains("thumbnails"), "unexpected error: {err}");
@@ -1231,32 +1306,42 @@ mod tests {
             "redirect_rejected": true,
             "no_ambient_credentials": true
         });
-        verify_management_lifecycle_proof(&valid.to_string(), "run-mgmt-1", 1, "web", "ui-smoke-mgmt")
-            .unwrap();
+        verify_management_lifecycle_proof(
+            &valid.to_string(),
+            "run-mgmt-1",
+            1,
+            "web",
+            "ui-smoke-mgmt",
+        )
+        .unwrap();
 
         // Reject faking RST4 integrity_verified
         let mut spoofed = valid.clone();
         spoofed["integrity_verified_for_rst4"] = json!(true);
-        assert!(verify_management_lifecycle_proof(
-            &spoofed.to_string(),
-            "run-mgmt-1",
-            1,
-            "web",
-            "ui-smoke-mgmt"
-        )
-        .is_err());
+        assert!(
+            verify_management_lifecycle_proof(
+                &spoofed.to_string(),
+                "run-mgmt-1",
+                1,
+                "web",
+                "ui-smoke-mgmt"
+            )
+            .is_err()
+        );
 
         // Reject secret leak in proof
         let mut leaked = valid.clone();
         leaked["terminal_receipt_id"] = json!("Bearer top-secret-token");
-        assert!(verify_management_lifecycle_proof(
-            &leaked.to_string(),
-            "run-mgmt-1",
-            1,
-            "web",
-            "ui-smoke-mgmt"
-        )
-        .is_err());
+        assert!(
+            verify_management_lifecycle_proof(
+                &leaked.to_string(),
+                "run-mgmt-1",
+                1,
+                "web",
+                "ui-smoke-mgmt"
+            )
+            .is_err()
+        );
 
         // Reject skipped required role in environment report
         let skipped = json!({
@@ -1265,6 +1350,8 @@ mod tests {
                 {"kind": "thumbnails", "result": {"verified": false, "skipped": "non-empty checkpoint"}}
             ]
         });
-        assert!(verify_environment_report(&skipped.to_string(), &["connection", "thumbnails"]).is_err());
+        assert!(
+            verify_environment_report(&skipped.to_string(), &["connection", "thumbnails"]).is_err()
+        );
     }
 }

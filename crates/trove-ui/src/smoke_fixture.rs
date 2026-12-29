@@ -163,10 +163,7 @@ fn decode_base64(input: &str) -> Vec<u8> {
             _ => None,
         }
     }
-    let bytes: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
     for chunk in bytes.chunks_exact(4) {
         let a = val(chunk[0]).expect("valid embedded base64") as u32;
@@ -206,7 +203,9 @@ pub fn fixture_png_bytes(tag: &str, rgb: [u8; 3]) -> Result<Vec<u8>, String> {
         for x in 0..W {
             let accent = seed[((x + y * 3) as usize) % seed.len()];
             let checker = (((x / 4) + (y / 4)) % 2) as u8;
-            let r = rgb[0].wrapping_add(checker * 28).wrapping_add(accent & 0x0f);
+            let r = rgb[0]
+                .wrapping_add(checker * 28)
+                .wrapping_add(accent & 0x0f);
             let g = rgb[1]
                 .wrapping_add(((x * 4) as u8) & 0x1f)
                 .wrapping_add((accent >> 4) & 0x0f);
@@ -827,7 +826,10 @@ async fn create_fixture_work(
     Ok((work_id, files))
 }
 
-fn find_blob<'a>(blobs: &'a [FixtureMediaBlob], filename: &str) -> Result<&'a FixtureMediaBlob, String> {
+fn find_blob<'a>(
+    blobs: &'a [FixtureMediaBlob],
+    filename: &str,
+) -> Result<&'a FixtureMediaBlob, String> {
     blobs
         .iter()
         .find(|b| b.filename == filename)
@@ -868,7 +870,8 @@ pub async fn seed_scenario(library: &Library, scenario: SmokeScenario) -> Result
                     })
                 })
                 .collect::<Result<_, _>>()?;
-            let (id, f) = create_fixture_work(library, "Gallery Album 01", None, &album_specs).await?;
+            let (id, f) =
+                create_fixture_work(library, "Gallery Album 01", None, &album_specs).await?;
             works.insert("Gallery Album 01".into(), id);
             files.extend(f);
 
@@ -954,9 +957,27 @@ pub async fn seed_scenario(library: &Library, scenario: SmokeScenario) -> Result
         SmokeScenario::RateUndoSaveAs => {
             let specs: [(&str, &str, &str, Option<i64>, Option<i64>); 4] = [
                 ("Rate Target 01", "rate-target-01.png", "image", None, None),
-                ("Rate Target 02", "rate-target-02.png", "image", Some(60), None),
-                ("Rate Target 03", "rate-clip-03.mp4", "video", Some(100), Some(1_500)),
-                ("Rate Control 01", "rate-control-01.png", "image", None, None),
+                (
+                    "Rate Target 02",
+                    "rate-target-02.png",
+                    "image",
+                    Some(60),
+                    None,
+                ),
+                (
+                    "Rate Target 03",
+                    "rate-clip-03.mp4",
+                    "video",
+                    Some(100),
+                    Some(1_500),
+                ),
+                (
+                    "Rate Control 01",
+                    "rate-control-01.png",
+                    "image",
+                    None,
+                    None,
+                ),
             ];
             for (idx, (title, fname, kind, rating, duration)) in specs.into_iter().enumerate() {
                 let art = [SeedArtifactSpec {

@@ -7,8 +7,7 @@
 
 use std::sync::Arc;
 use trove_ui::{
-    DualClassCommandJournal, InMemoryJournalStoragePort, JOURNAL_NS_ORDINARY,
-    OrdinaryJournalEntry,
+    DualClassCommandJournal, InMemoryJournalStoragePort, JOURNAL_NS_ORDINARY, OrdinaryJournalEntry,
 };
 
 /// Repro 6 (trove-ui): `OrdinaryJournalEntry` MUST NOT carry or accept `replay_intent`,
@@ -204,9 +203,9 @@ async fn p1_04_failed_media_pane_retirement_persists_across_second_reconcile_and
     use trove_ui::{
         ActionCenter, ActionReply, ConnectionPhase, ConnectionReply, ConnectionSession,
         InspectorReply, InspectorSession, MediaItemKind, MediaOpenTarget, MediaPaneBinding,
-        MediaStageReply, MediaStageSession, MediaStageWork, ResourceBudget,
-        ThumbnailWindowSession, TroveUiCoordinator, UiError, ViewReply, ViewSession,
-        WorkspaceIntent, WorkspaceReply, WorkspaceSession, WorkspaceWork,
+        MediaStageReply, MediaStageSession, MediaStageWork, ResourceBudget, ThumbnailWindowSession,
+        TroveUiCoordinator, UiError, ViewReply, ViewSession, WorkspaceIntent, WorkspaceReply,
+        WorkspaceSession, WorkspaceWork,
     };
 
     let cap = NonZeroUsize::new(64).unwrap();
@@ -261,10 +260,13 @@ async fn p1_04_failed_media_pane_retirement_persists_across_second_reconcile_and
             .unwrap(),
     );
     let thumbs = Arc::new(
-        Engine::builder(ThumbnailWindowSession::new("p1-04", ResourceBudget::default()))
-            .events(cap)
-            .start(|_, _, _| async { Err(ActorError::ExecutorStopped) })
-            .unwrap(),
+        Engine::builder(ThumbnailWindowSession::new(
+            "p1-04",
+            ResourceBudget::default(),
+        ))
+        .events(cap)
+        .start(|_, _, _| async { Err(ActorError::ExecutorStopped) })
+        .unwrap(),
     );
     let coord = TroveUiCoordinator::start(conn, Arc::clone(&ws), action, thumbs).unwrap();
 

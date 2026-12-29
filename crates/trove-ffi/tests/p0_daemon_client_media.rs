@@ -79,9 +79,12 @@ fn json_u64(v: &serde_json::Value) -> Option<u64> {
 }
 
 fn persist_coordinator_workspace_json(coord: &TroveUiCoordinatorHandle) -> String {
-    let ws: WorkspaceSnapshot =
-        serde_json::from_str(&coord.workspace_snapshot_json().expect("workspace_snapshot_json"))
-            .expect("decode coordinator WorkspaceSnapshot");
+    let ws: WorkspaceSnapshot = serde_json::from_str(
+        &coord
+            .workspace_snapshot_json()
+            .expect("workspace_snapshot_json"),
+    )
+    .expect("decode coordinator WorkspaceSnapshot");
     serde_json::to_string(&ws.view).expect("encode persisted WorkspaceSnapshot")
 }
 
@@ -89,7 +92,10 @@ async fn open_media_pane_in_coordinator(
     coord: &TroveUiCoordinatorHandle,
     binding: MediaPaneBinding,
 ) -> String {
-    let _ = coord.reconcile_panes_json().await.expect("reconcile initial panes");
+    let _ = coord
+        .reconcile_panes_json()
+        .await
+        .expect("reconcile initial panes");
     let ws: WorkspaceSnapshot =
         serde_json::from_str(&coord.workspace_snapshot_json().unwrap()).unwrap();
     // Pick an independent single-pane view tab so DoubleClickMedia always spawns a fresh split media pane.
@@ -528,10 +534,7 @@ async fn read_full_media_bytes(media: &TroveLibraryMedia, total_size: u64) -> Ve
     out
 }
 
-async fn drive_coord_media_pane_close_with_acks(
-    coord: &TroveUiCoordinatorHandle,
-    pane_id: &str,
-) {
+async fn drive_coord_media_pane_close_with_acks(coord: &TroveUiCoordinatorHandle, pane_id: &str) {
     let mut states = coord
         .media_stage_states_json(pane_id.to_owned())
         .expect("media_stage_states_json");
@@ -1503,7 +1506,8 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         alias_occurrence: None,
         media_kind: MediaItemKind::Image,
     };
-    let bad_pane = open_media_pane_in_coordinator(&coord, MediaPaneBinding::from(&bad_target)).await;
+    let bad_pane =
+        open_media_pane_in_coordinator(&coord, MediaPaneBinding::from(&bad_target)).await;
     let mut bad_states = coord
         .media_stage_states_json(bad_pane.clone())
         .expect("bad stage states");
@@ -2794,9 +2798,12 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
         )
         .await
         .expect("SetViewport before facts subscription");
-    let pending_decode: serde_json::Value =
-        serde_json::from_str(&coord.thumbnails_pending_work_json().expect("pending_work_json"))
-            .unwrap();
+    let pending_decode: serde_json::Value = serde_json::from_str(
+        &coord
+            .thumbnails_pending_work_json()
+            .expect("pending_work_json"),
+    )
+    .unwrap();
     let decode_item = pending_decode
         .as_array()
         .unwrap()
@@ -3129,7 +3136,8 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
         alias_occurrence: None,
         media_kind: MediaItemKind::Image,
     };
-    let media_pane_id = open_media_pane_in_coordinator(&coord, MediaPaneBinding::from(&target1)).await;
+    let media_pane_id =
+        open_media_pane_in_coordinator(&coord, MediaPaneBinding::from(&target1)).await;
     let mut stage_states = coord
         .media_stage_states_json(media_pane_id.clone())
         .expect("stage states");
@@ -3146,15 +3154,10 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
         })
         .await;
     let gen1 = json_u64(&open1_val["active_media_generation"]).unwrap();
-    assert_eq!(
-        coord
-            .active_media_for_pane(media_pane_id.clone())
-            .unwrap()
-            .info()
-            .file
-            .hash,
-        png_manifest.hash
-    );
+    let prev_media = coord
+        .active_media_for_pane(media_pane_id.clone())
+        .expect("gen1 media active");
+    assert_eq!(prev_media.info().file.hash, png_manifest.hash);
 
     // Replace active gen 1 with target 2 -> MUST emit RetireNativeMedia { generation: gen1 }
     // and MUST STILL keep gen 1 open (not yet closed) until NativeMediaRetired arrives!
@@ -3165,9 +3168,12 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
         )
         .await
         .unwrap();
-    let retiring: serde_json::Value =
-        serde_json::from_str(&coord.media_stage_snapshot_json(media_pane_id.clone()).unwrap())
-            .unwrap();
+    let retiring: serde_json::Value = serde_json::from_str(
+        &coord
+            .media_stage_snapshot_json(media_pane_id.clone())
+            .unwrap(),
+    )
+    .unwrap();
     let gen2 = json_u64(&retiring["media_generation"]).unwrap();
     assert!(gen2 > gen1);
     assert!(retiring["active_media_generation"].is_null());
@@ -3187,15 +3193,18 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
         })
         .expect("RetireNativeMedia must be in pending_work before OpenMedia runs");
     let retire_task: UiTaskRef = serde_json::from_value(retire_item.clone()).unwrap();
-    assert_eq!(
-        coord
-            .active_media_for_pane(media_pane_id.clone())
-            .unwrap()
-            .info()
-            .file
-            .hash,
-        png_manifest.hash,
+    assert!(
+        coord.active_media_for_pane(media_pane_id.clone()).is_none(),
+        "active_media_for_pane must return None while active_media_generation is null (P1-07)"
+    );
+    assert_ne!(
+        prev_media.media().snapshot().phase,
+        MediaPhase::Closed,
         "prev_media MUST NOT be closed before NativeMediaRetired acknowledgement"
+    );
+    assert!(
+        read_media_slice(&prev_media, 0, 16).await.is_ok(),
+        "prev_media MUST remain readable before NativeMediaRetired acknowledgement"
     );
 
     // Acknowledge NativeMediaRetired -> OpenMedia runs prev_media.close() and opens target 2!
@@ -3394,15 +3403,20 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
         .open_coordinator(None, None)
         .await
         .expect("open coord2");
-    let _ = coord2.reconcile_panes_json().await.expect("reconcile coord2");
+    let _ = coord2
+        .reconcile_panes_json()
+        .await
+        .expect("reconcile coord2");
     let ws2: WorkspaceSnapshot =
         serde_json::from_str(&coord2.workspace_snapshot_json().unwrap()).unwrap();
     let mut view_pane_id = String::new();
-    ws2.tabs[&ws2.active_tab_id].root.for_each_pane(&mut |pane| {
-        if view_pane_id.is_empty() && matches!(pane.kind, PaneKind::View(_)) {
-            view_pane_id = pane.pane_id.clone();
-        }
-    });
+    ws2.tabs[&ws2.active_tab_id]
+        .root
+        .for_each_pane(&mut |pane| {
+            if view_pane_id.is_empty() && matches!(pane.kind, PaneKind::View(_)) {
+                view_pane_id = pane.pane_id.clone();
+            }
+        });
     assert!(!view_pane_id.is_empty());
 
     let mut custom_cols = trove_ui::ListColumnPreferences::default_works_list();
@@ -3444,7 +3458,9 @@ async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_vie
     drop(restored_states);
 
     // 4. Web P1 #14: ActionCenter rejects disguised category AND enforces read_only_ceiling!
-    let ac_obs = coord2.observe_action_center().expect("observe_action_center");
+    let ac_obs = coord2
+        .observe_action_center()
+        .expect("observe_action_center");
     let mut ac_facts = ac_obs.facts().expect("ac facts");
     coord2
         .dispatch_action_json(
@@ -6938,10 +6954,7 @@ async fn p1_connection_self_confirmation_persistence_and_remote_attach_race() {
 
     let ui_app =
         TroveUiApp::from_library(lib_a1.clone(), "mac-a".into(), None).expect("TroveUiApp");
-    let coord1 = ui_app
-        .open_coordinator(None, None)
-        .await
-        .expect("coord1");
+    let coord1 = ui_app.open_coordinator(None, None).await.expect("coord1");
 
     // Bug #3: connection_poll_remote_library_watermarks & attach_remote_sync_library MUST reject BOTH
     // the exact primary Arc<TroveLibrary> AND a second handle to the SAME backing daemon,
@@ -7307,7 +7320,12 @@ async fn p1_management_lifecycle_same_file_workspace_and_activity_close_drain() 
         )
         .await
         .expect("complete StartWatchJobProgress");
-    assert_eq!(pm_clean.acknowledge_activity_batch(vec![start_task]).unwrap(), 1);
+    assert_eq!(
+        pm_clean
+            .acknowledge_activity_batch(vec![start_task])
+            .unwrap(),
+        1
+    );
 
     let _ = pm_clean
         .dispatch_activity_json(serde_json::to_string(&trove_ui::ActivityIntent::Close).unwrap())
@@ -8661,7 +8679,9 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
 
     // 1st reconciliation attempt: transient Unavailable during pairing pre-check!
     mgmt_fault.store(UDS_FAULT_DROP_CONNECTION, Ordering::Release);
-    let ac_obs = coord.observe_action_center().expect("observe_action_center");
+    let ac_obs = coord
+        .observe_action_center()
+        .expect("observe_action_center");
     let mut ac_facts = ac_obs.facts().expect("ac facts");
     coord
         .dispatch_action_json(serde_json::to_string(&ActionIntent::ReconcilePending).unwrap())
@@ -8862,7 +8882,9 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
     drop(ed1_states);
     drop(editor1);
 
-    let journal = app.open_command_journal(None).expect("open_command_journal");
+    let journal = app
+        .open_command_journal(None)
+        .expect("open_command_journal");
     let ledger_json = journal
         .load_save_as_ledger_json(app.save_as_library_identity())
         .await
@@ -9014,7 +9036,11 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         .expect("init host");
     let owner = host.files().owner().clone();
     let lib_direct = Library::new(weft_core::client::Client::direct(owner.clone()), WS_P0);
-    lib_direct.catalog().initialize().await.expect("init catalog");
+    lib_direct
+        .catalog()
+        .initialize()
+        .await
+        .expect("init catalog");
     lib_direct
         .view_store()
         .initialize()
@@ -9059,7 +9085,10 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         .open_coordinator(None, None)
         .await
         .expect("open coordinator");
-    let _ = coord_init.reconcile_panes_json().await.expect("reconcile init");
+    let _ = coord_init
+        .reconcile_panes_json()
+        .await
+        .expect("reconcile init");
     let ws_init_snap: WorkspaceSnapshot =
         serde_json::from_str(&coord_init.workspace_snapshot_json().unwrap()).unwrap();
     let initial_tab_id = ws_init_snap.active_tab_id.clone();
@@ -9162,7 +9191,10 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         .open_coordinator(Some(persisted_ws_json.clone()), None)
         .await
         .expect("restore coord1");
-    let _ = coord1.reconcile_panes_json().await.expect("reconcile coord1");
+    let _ = coord1
+        .reconcile_panes_json()
+        .await
+        .expect("reconcile coord1");
     assert_eq!(read_ws_pos(&coord1), 83_000);
     let mut stage1_states = coord1
         .media_stage_states_json(media_pane_id.clone())
@@ -9185,7 +9217,10 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
                 && v["playback_state"]["state"] == "paused"
         })
         .await;
-    assert_eq!(json_u64(&opened1["restore_pending_position_ms"]), Some(83_000));
+    assert_eq!(
+        json_u64(&opened1["restore_pending_position_ms"]),
+        Some(83_000)
+    );
     assert_eq!(opened1["position_is_explicit"].as_bool(), Some(false));
     assert_eq!(json_u64(&opened1["position_ms"]), Some(83_000));
 
@@ -9202,11 +9237,17 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         )
         .await
         .expect("ObservePosition(0)");
-    let after_zero: serde_json::Value =
-        serde_json::from_str(&coord1.media_stage_snapshot_json(media_pane_id.clone()).unwrap())
-            .unwrap();
+    let after_zero: serde_json::Value = serde_json::from_str(
+        &coord1
+            .media_stage_snapshot_json(media_pane_id.clone())
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(json_u64(&after_zero["position_ms"]), Some(83_000));
-    assert_eq!(json_u64(&after_zero["restore_pending_position_ms"]), Some(83_000));
+    assert_eq!(
+        json_u64(&after_zero["restore_pending_position_ms"]),
+        Some(83_000)
+    );
     assert_eq!(read_ws_pos(&coord1), 83_000);
 
     // Exit before playback settles -> workspace MUST STILL retain 83_000 ms!
@@ -9220,7 +9261,10 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         .open_coordinator(Some(ws_after_stage1), None)
         .await
         .expect("open coord2");
-    let _ = coord2.reconcile_panes_json().await.expect("reconcile coord2");
+    let _ = coord2
+        .reconcile_panes_json()
+        .await
+        .expect("reconcile coord2");
     assert_eq!(read_ws_pos(&coord2), 83_000);
     let mut stage2_states = coord2
         .media_stage_states_json(media_pane_id.clone())
@@ -9254,7 +9298,10 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         .open_coordinator(Some(ws_after_stage2), None)
         .await
         .expect("open coord3");
-    let _ = coord3.reconcile_panes_json().await.expect("reconcile coord3");
+    let _ = coord3
+        .reconcile_panes_json()
+        .await
+        .expect("reconcile coord3");
     assert_eq!(read_ws_pos(&coord3), 83_000);
     let mut stage3_states = coord3
         .media_stage_states_json(media_pane_id.clone())
@@ -9282,7 +9329,8 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         .expect("media_stage_restore_position_settled");
     let (_, settled_val): (_, serde_json::Value) =
         wait_json_stream(&mut stage3_states, |v: &serde_json::Value| {
-            v["restore_pending_position_ms"].is_null() && json_u64(&v["position_ms"]) == Some(83_000)
+            v["restore_pending_position_ms"].is_null()
+                && json_u64(&v["position_ms"]) == Some(83_000)
         })
         .await;
     assert!(settled_val["restore_pending_position_ms"].is_null());
@@ -9314,7 +9362,10 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         .open_coordinator(Some(persisted_ws_json), None)
         .await
         .expect("open coord4");
-    let _ = coord4.reconcile_panes_json().await.expect("reconcile coord4");
+    let _ = coord4
+        .reconcile_panes_json()
+        .await
+        .expect("reconcile coord4");
     let mut stage4_states = coord4
         .media_stage_states_json(media_pane_id.clone())
         .expect("stage4 states");
@@ -9348,9 +9399,12 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         .media_stage_restore_position_settled(media_pane_id.clone(), 1, 83_000)
         .await
         .expect("late restore_position_settled");
-    let late_settled_val: serde_json::Value =
-        serde_json::from_str(&coord4.media_stage_snapshot_json(media_pane_id.clone()).unwrap())
-            .unwrap();
+    let late_settled_val: serde_json::Value = serde_json::from_str(
+        &coord4
+            .media_stage_snapshot_json(media_pane_id.clone())
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         json_u64(&late_settled_val["position_ms"]),
         Some(0),
@@ -9576,11 +9630,13 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
     let ws0: WorkspaceSnapshot =
         serde_json::from_str(&coord.workspace_snapshot_json().unwrap()).unwrap();
     let mut search_pane = String::new();
-    ws0.tabs[&ws0.active_tab_id].root.for_each_pane(&mut |pane| {
-        if search_pane.is_empty() && matches!(pane.kind, PaneKind::View(_)) {
-            search_pane = pane.pane_id.clone();
-        }
-    });
+    ws0.tabs[&ws0.active_tab_id]
+        .root
+        .for_each_pane(&mut |pane| {
+            if search_pane.is_empty() && matches!(pane.kind, PaneKind::View(_)) {
+                search_pane = pane.pane_id.clone();
+            }
+        });
     assert!(!search_pane.is_empty());
 
     let add_custom_pane = |tab_id: &str| {
@@ -10487,7 +10543,12 @@ async fn save_as_ledger_concurrent_editors_and_cross_library_isolation() {
     base_spec.name = "Concurrent Source".into();
     let src_created = core_a
         .view_store()
-        .create(uuid::Uuid::now_v7().to_string(), None, base_spec.clone(), false)
+        .create(
+            uuid::Uuid::now_v7().to_string(),
+            None,
+            base_spec.clone(),
+            false,
+        )
         .await
         .expect("create source view");
     let src_view_id = src_created.created_items[trove_core::library::views::CREATED_VIEW].clone();
@@ -10904,7 +10965,10 @@ async fn daemon_session_grants_are_owned_by_one_library_and_drained_on_failure()
         )
         .await
         .unwrap();
-    journal.commit_save_as_checkpoint_json(ticket).await.unwrap();
+    journal
+        .commit_save_as_checkpoint_json(ticket)
+        .await
+        .unwrap();
     let checkpoint = journal
         .load_save_as_ledger_json(lib_id.clone())
         .await
@@ -11341,7 +11405,11 @@ async fn adjacent_image_sequence(case: AdjacentCase) {
         ));
         let lease = image.reserve_input().unwrap().unwrap();
         if index == 1 && matches!(case, AdjacentCase::RevokeAfterProbe) {
-            assert!(coord.media_stage_adjacent_image_ready(pane_id.clone()).unwrap());
+            assert!(
+                coord
+                    .media_stage_adjacent_image_ready(pane_id.clone())
+                    .unwrap()
+            );
             assert!(host.revoke_file_grant(grant.as_ref().unwrap()));
             assert_eq!(
                 coord
@@ -11350,7 +11418,11 @@ async fn adjacent_image_sequence(case: AdjacentCase) {
                     .unwrap_err(),
                 MediaError::Io,
             );
-            assert!(!coord.media_stage_adjacent_image_ready(pane_id.clone()).unwrap());
+            assert!(
+                !coord
+                    .media_stage_adjacent_image_ready(pane_id.clone())
+                    .unwrap()
+            );
             drop(lease);
             image.close().await.unwrap();
             break;
@@ -11380,7 +11452,10 @@ async fn adjacent_image_sequence(case: AdjacentCase) {
         drop(data);
         drop(lease);
         tokio::time::timeout(DEADLINE, async {
-            while !coord.media_stage_adjacent_image_ready(pane_id.clone()).unwrap() {
+            while !coord
+                .media_stage_adjacent_image_ready(pane_id.clone())
+                .unwrap()
+            {
                 tokio::task::yield_now().await;
             }
         })
@@ -11392,8 +11467,14 @@ async fn adjacent_image_sequence(case: AdjacentCase) {
             break;
         }
         if index == 1 {
-            coord.media_stage_discard_adjacent_image(pane_id.clone()).unwrap();
-            assert!(!coord.media_stage_adjacent_image_ready(pane_id.clone()).unwrap());
+            coord
+                .media_stage_discard_adjacent_image(pane_id.clone())
+                .unwrap();
+            assert!(
+                !coord
+                    .media_stage_adjacent_image_ready(pane_id.clone())
+                    .unwrap()
+            );
         }
         coord
             .dispatch_media_stage_json(
@@ -11409,9 +11490,12 @@ async fn adjacent_image_sequence(case: AdjacentCase) {
             Err(MediaError::Stale)
         ));
         image.close().await.unwrap();
-        let pending: serde_json::Value =
-            serde_json::from_str(&coord.media_stage_pending_work_json(pane_id.clone()).unwrap())
-                .unwrap();
+        let pending: serde_json::Value = serde_json::from_str(
+            &coord
+                .media_stage_pending_work_json(pane_id.clone())
+                .unwrap(),
+        )
+        .unwrap();
         let task: UiTaskRef = serde_json::from_value(
             pending
                 .as_array()
@@ -11436,11 +11520,19 @@ async fn adjacent_image_sequence(case: AdjacentCase) {
             .unwrap();
         let decision: UiDispatchDecision = serde_json::from_str(&res_json).unwrap();
         assert_eq!(decision.admission, "applied");
-        assert!(coord.acknowledge_media_stage_work(pane_id.clone(), task).unwrap());
+        assert!(
+            coord
+                .acknowledge_media_stage_work(pane_id.clone(), task)
+                .unwrap()
+        );
     }
     drop(states);
     drive_coord_media_pane_close_with_acks(&coord, &pane_id).await;
-    assert!(!coord.media_stage_adjacent_image_ready(pane_id.clone()).unwrap());
+    assert!(
+        !coord
+            .media_stage_adjacent_image_ready(pane_id.clone())
+            .unwrap()
+    );
     assert!(close_coordinator_with_acks(&coord).await.clean);
     assert!(app.close().await.clean);
     assert!(library.close().await.media_drained);
@@ -11526,7 +11618,10 @@ async fn adjacent_concurrent_close_drains_worker_for_all_callers() {
     lease.finish().unwrap();
     drop(lease);
     tokio::time::timeout(DEADLINE, async {
-        while !coord.media_stage_adjacent_image_ready(pane_id.clone()).unwrap() {
+        while !coord
+            .media_stage_adjacent_image_ready(pane_id.clone())
+            .unwrap()
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -11787,7 +11882,7 @@ async fn media_stage_playback_follows_set_playback_after_restore_seek_and_eof_re
 #[tokio::test]
 async fn automatic_view_route_reuses_live_mp4_reader_pane() {
     use serde_json::Value;
-    use trove_ui::{PaneReconcileSummary, WorkspaceSnapshot};
+    use trove_ui::PaneReconcileSummary;
 
     struct Clip {
         work: String,
@@ -11919,10 +12014,10 @@ async fn automatic_view_route_reuses_live_mp4_reader_pane() {
     let check = async |generation: u64, target: MediaOpenTarget, clip: &Clip| {
         let mut states = coord.media_stage_states_json(pane.to_owned()).unwrap();
         let (_, stage) = wait_json_stream(&mut states, |v: &Value| {
-            v["active_media_generation"] == generation
+            json_u64(&v["active_media_generation"]) == Some(generation)
         })
         .await;
-        assert_eq!(stage["media_generation"], generation);
+        assert_eq!(json_u64(&stage["media_generation"]), Some(generation));
         let active: MediaOpenTarget =
             serde_json::from_value(stage["current_target"].clone()).unwrap();
         assert_eq!(active, target);

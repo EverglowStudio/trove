@@ -222,10 +222,8 @@ fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    res.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
 
@@ -318,10 +316,7 @@ async fn handle_mock_mgmt(
             ))
         }
         "/trove.management.v1.ManagementService/GetJob" => {
-            let cmd = body
-                .get("commandId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let cmd = body.get("commandId").and_then(Value::as_str).unwrap_or("");
             if let Some(job) = state
                 .build_jobs()
                 .into_iter()
@@ -360,10 +355,7 @@ async fn handle_mock_mgmt(
             }
         }
         "/trove.management.v1.ManagementService/ListJobTargets" => {
-            let cmd = body
-                .get("commandId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let cmd = body.get("commandId").and_then(Value::as_str).unwrap_or("");
             let after = body
                 .get("afterTargetKey")
                 .and_then(Value::as_str)
@@ -459,10 +451,8 @@ async fn handle_mock_mgmt(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/connect+json"),
             );
-            res.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-store"),
-            );
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             Ok(res)
         }
         _ => Ok(json_response(
@@ -549,7 +539,12 @@ fn run_negative_self_check() -> Result<String, BoxErr> {
             ]
         }),
     ] {
-        if smoke_replay::verify_environment_report(&bad_env.to_string(), &["connection", "thumbnails"]).is_ok() {
+        if smoke_replay::verify_environment_report(
+            &bad_env.to_string(),
+            &["connection", "thumbnails"],
+        )
+        .is_ok()
+        {
             return Err("negative check failed: accepted skipped required role".into());
         }
     }
@@ -689,11 +684,7 @@ async fn main() -> Result<(), BoxErr> {
                 .as_str()
                 .ok_or("management proof missing platform")?;
             let mgmt = smoke_replay::verify_management_lifecycle_proof(
-                &proof_raw,
-                run_id,
-                round,
-                platform,
-                ws,
+                &proof_raw, run_id, round, platform, ws,
             )?;
             json!({
                 "bundle": summary_val,

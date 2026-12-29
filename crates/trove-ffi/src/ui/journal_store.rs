@@ -276,7 +276,9 @@ impl TroveUiCommandJournal {
     /// Atomically commit a previously prepared single-use Save-As checkpoint strictly by
     /// its opaque Rust-issued `token`.
     pub async fn commit_save_as_checkpoint_token(&self, token: String) -> Result<(), UiFfiError> {
-        self.inner.commit_save_as_checkpoint_by_token(&token).await?;
+        self.inner
+            .commit_save_as_checkpoint_by_token(&token)
+            .await?;
         Ok(())
     }
 

@@ -93,7 +93,11 @@ impl Feature for TestFeature {
         }
     }
 
-    fn reduce(&mut self, input: &Input<Self::Intent, Self::Reply>, cx: &mut Context<Self::Work, Self::Fact>) {
+    fn reduce(
+        &mut self,
+        input: &Input<Self::Intent, Self::Reply>,
+        cx: &mut Context<Self::Work, Self::Fact>,
+    ) {
         match input {
             Input::Send(TestIntent::Bump(label)) => {
                 self.counter += 1;
@@ -358,7 +362,11 @@ async fn out_of_commit_claim_one_and_two_phase_acknowledge_publish_on_redacted_a
     assert_eq!(f3.pending_revision, 3);
 
     // 4. Out-of-commit `acknowledge` retires the two-phase receipt and emits a monotonic update.
-    assert!(redacted.acknowledge(ui_task_ref.clone()).expect("acknowledge"));
+    assert!(
+        redacted
+            .acknowledge(ui_task_ref.clone())
+            .expect("acknowledge")
+    );
     let f4 = next_envelope(&mut obs.stream, "out-of-commit acknowledge").await;
     assert_eq!(f4.sequence, 2);
     assert_eq!(f4.view_revision, 2);
@@ -366,7 +374,11 @@ async fn out_of_commit_claim_one_and_two_phase_acknowledge_publish_on_redacted_a
     assert_eq!(f4.pending_revision, 4);
 
     // 5. Duplicate acknowledge is a no-op and emits nothing.
-    assert!(!redacted.acknowledge(ui_task_ref).expect("duplicate acknowledge"));
+    assert!(
+        !redacted
+            .acknowledge(ui_task_ref)
+            .expect("duplicate acknowledge")
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(60), obs.stream.next())
             .await
@@ -421,7 +433,10 @@ async fn out_of_commit_claim_one_and_two_phase_acknowledge_publish_on_redacted_a
         .await
         .expect("dispatch host two-phase work");
     let hf1 = next_envelope(&mut host_obs.stream, "host enqueued").await;
-    assert_eq!((hf1.sequence, hf1.revision, hf1.pending_revision), (1, 1, 1));
+    assert_eq!(
+        (hf1.sequence, hf1.revision, hf1.pending_revision),
+        (1, 1, 1)
+    );
 
     let host_task = UiTaskRef {
         instance_id: host_session.instance_id().to_owned(),
@@ -434,9 +449,16 @@ async fn out_of_commit_claim_one_and_two_phase_acknowledge_publish_on_redacted_a
         .await
         .expect("host complete_decision");
     let hf2 = next_envelope(&mut host_obs.stream, "host completed").await;
-    assert_eq!((hf2.sequence, hf2.revision, hf2.pending_revision), (2, 2, 2));
+    assert_eq!(
+        (hf2.sequence, hf2.revision, hf2.pending_revision),
+        (2, 2, 2)
+    );
 
-    assert!(host_session.acknowledge(host_task).expect("host acknowledge"));
+    assert!(
+        host_session
+            .acknowledge(host_task)
+            .expect("host acknowledge")
+    );
     let hf3 = next_envelope(&mut host_obs.stream, "host acknowledge").await;
     assert_eq!(hf3.sequence, 2);
     assert_eq!(hf3.view_revision, 2);
@@ -473,7 +495,10 @@ async fn reusing_pane_id_allocates_fresh_uuidv7_instance_id_and_terminates_old_s
     assert_eq!(obs1.initial.instance_id, id1);
 
     // Reusing the same `pane_id` with the SAME `instance_id` is rejected.
-    let dup_err = registry.install(pane_id, s1.clone()).err().expect("must reject same instance_id");
+    let dup_err = registry
+        .install(pane_id, s1.clone())
+        .err()
+        .expect("must reject same instance_id");
     assert!(matches!(dup_err, UiFfiError::FailedPrecondition { .. }));
 
     // Reopening the same `pane_id` allocates a fresh UUIDv7 `instance_id` and terminates s1's stream.
@@ -491,7 +516,10 @@ async fn reusing_pane_id_allocates_fresh_uuidv7_instance_id_and_terminates_old_s
             .get_version_num(),
         7
     );
-    assert_ne!(id1, id2, "reused pane_id must receive a fresh UUIDv7 instance_id");
+    assert_ne!(
+        id1, id2,
+        "reused pane_id must receive a fresh UUIDv7 instance_id"
+    );
     assert_eq!(s2.session_id(), pane_id);
 
     let replaced = registry
@@ -499,8 +527,14 @@ async fn reusing_pane_id_allocates_fresh_uuidv7_instance_id_and_terminates_old_s
         .expect("install replacement pane")
         .expect("prior pane returned for drain");
     assert_eq!(replaced.instance_id(), id1);
-    assert!(replaced.is_revoked(), "old instance must be revoked immediately on replacement");
-    assert_eq!(registry.active_instance_id(pane_id).as_deref(), Some(id2.as_str()));
+    assert!(
+        replaced.is_revoked(),
+        "old instance must be revoked immediately on replacement"
+    );
+    assert_eq!(
+        registry.active_instance_id(pane_id).as_deref(),
+        Some(id2.as_str())
+    );
 
     // Old stream and fact stream terminate immediately.
     assert!(
@@ -603,7 +637,10 @@ async fn revocation_halts_delivery_before_drain_and_gap_recovery_validates_insta
         .recover_from_gap(&live_id)
         .expect("gap recovery for active instance_id must succeed");
     assert_eq!(recovered.initial.instance_id, live_id);
-    assert_eq!(recovered.initial.event_cursor, session.counters().event_cursor);
+    assert_eq!(
+        recovered.initial.event_cursor,
+        session.counters().event_cursor
+    );
     assert!(
         matches!(
             session.recover_from_gap("00000000-0000-7000-8000-000000000000"),
@@ -667,7 +704,9 @@ fn coordinator_root_registry_state_machine_enforces_strict_single_root_lifecycle
     assert_eq!(registry.phase(ws_a), CoordinatorRootPhase::Idle);
 
     // 1. Idle -> Opening(id1); concurrent open during Opening MUST fail with FailedPrecondition.
-    let guard1 = registry.begin_open(ws_a).expect("begin_open Idle -> Opening");
+    let guard1 = registry
+        .begin_open(ws_a)
+        .expect("begin_open Idle -> Opening");
     let id1 = guard1.instance_id().to_owned();
     assert_eq!(
         registry.phase(ws_a),
@@ -681,7 +720,9 @@ fn coordinator_root_registry_state_machine_enforces_strict_single_root_lifecycle
     ));
 
     // Different workspace instance opens independently without conflict.
-    let guard_b = registry.begin_open(ws_b).expect("independent workspace opens");
+    let guard_b = registry
+        .begin_open(ws_b)
+        .expect("independent workspace opens");
     let root_b = Arc::new(FakeRoot { _name: "b" });
     let hook_b = guard_b.activate(&root_b).expect("activate ws-b");
     assert_eq!(
@@ -772,7 +813,9 @@ fn coordinator_root_registry_state_machine_enforces_strict_single_root_lifecycle
     );
 
     // 7. Subsequent open succeeds with a fresh instance_id.
-    let guard3 = registry.begin_open(ws_a).expect("open after rollback from Closed");
+    let guard3 = registry
+        .begin_open(ws_a)
+        .expect("open after rollback from Closed");
     let id3 = guard3.instance_id().to_owned();
     assert_ne!(id2, id3);
     let root3 = Arc::new(FakeRoot { _name: "a-3" });
@@ -794,11 +837,7 @@ async fn app_open_coordinator_enforces_single_root_rollback_and_reopen_after_clo
     }
 
     impl UiStoragePort for FailOnceStoragePort {
-        fn load(
-            &self,
-            _namespace: String,
-            _key: String,
-        ) -> Result<Option<String>, UiFfiError> {
+        fn load(&self, _namespace: String, _key: String) -> Result<Option<String>, UiFfiError> {
             if self.fail_load.load(Ordering::Acquire) {
                 Err(UiFfiError::Unavailable {
                     message: "injected journal load failure".into(),
@@ -846,7 +885,8 @@ async fn app_open_coordinator_enforces_single_root_rollback_and_reopen_after_clo
     assert_eq!(app.coordinator_root_phase(), CoordinatorRootPhase::Idle);
 
     assert!(matches!(
-        app.open_coordinator(Some("{not-valid-json".into()), None).await,
+        app.open_coordinator(Some("{not-valid-json".into()), None)
+            .await,
         Err(UiFfiError::InvalidInput { .. })
     ));
     assert_eq!(app.coordinator_root_phase(), CoordinatorRootPhase::Idle);
@@ -1087,7 +1127,8 @@ async fn p1_02_repeated_close_of_retired_coordinator_never_corrupts_replacement_
 
 #[cfg(unix)]
 #[tokio::test]
-async fn p1_03_dropping_coordinator_handle_without_close_still_drains_engines_and_barrier_on_app_close() {
+async fn p1_03_dropping_coordinator_handle_without_close_still_drains_engines_and_barrier_on_app_close()
+ {
     use trove_ffi::{TroveLibrary, TroveUiApp};
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1103,7 +1144,10 @@ async fn p1_03_dropping_coordinator_handle_without_close_still_drains_engines_an
         CoordinatorRootPhase::Active { instance_id } => instance_id,
         other => panic!("expected Active, got {other:?}"),
     };
-    coord.reconcile_panes_json().await.expect("reconcile initial panes");
+    coord
+        .reconcile_panes_json()
+        .await
+        .expect("reconcile initial panes");
 
     // Hold live observation streams to prove underlying engines actually stop on Drop + app.close()!
     let mut ws_stream = coord.workspace_states_json();

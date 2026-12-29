@@ -621,7 +621,10 @@ impl SmokeScenario {
     }
 
     /// Required A1 user-action groups; at least one action from every group MUST appear in `Origin::User`.
-    pub const fn required_user_action_groups(self, launch: u8) -> &'static [&'static [&'static str]] {
+    pub const fn required_user_action_groups(
+        self,
+        launch: u8,
+    ) -> &'static [&'static [&'static str]] {
         match (self, launch) {
             (Self::SearchAndRate, 1) => &[
                 &["search", "submit_search"],
@@ -921,11 +924,7 @@ struct MultiScenarioPlan {
     expected: serde_json::Value,
 }
 
-fn validate_plan_identity(
-    run_id: &str,
-    platform: &str,
-    workspace_id: &str,
-) -> Result<(), String> {
+fn validate_plan_identity(run_id: &str, platform: &str, workspace_id: &str) -> Result<(), String> {
     if run_id.trim().is_empty() || !matches!(platform, "web" | "electron" | "mac") {
         return Err("invalid smoke run identity".into());
     }
@@ -1688,7 +1687,12 @@ mod six_scenarios_tests {
         );
 
         // Reject non-canonical U64String and overflow U64String
-        for bad_u64 in [json!("01"), json!("+5"), json!("18446744073709551616"), json!(42)] {
+        for bad_u64 in [
+            json!("01"),
+            json!("+5"),
+            json!("18446744073709551616"),
+            json!(42),
+        ] {
             let mut bad = valid_crash.clone();
             bad["correlation"]["change_head"] = bad_u64;
             assert!(validate_scenario_report(&plan_json, &fixture_json, &bad.to_string()).is_err());

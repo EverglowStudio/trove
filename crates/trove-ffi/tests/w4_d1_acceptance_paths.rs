@@ -50,9 +50,8 @@ use trove_ui::{
     ActionCenterSnapshot, ActionIntent, InspectorIntent, InspectorPhase, InspectorSnapshot,
     InspectorTarget, MediaItemKind, MediaPaneBinding, MediaSequenceSource, MediaStageIntent,
     MediaStageReply, MediaStageSnapshot, PageRequestDirection, Pane, PaneKind, PaneNode,
-    ViewEditorIntent,
-    ViewEditorPhase, ViewEditorSnapshot, ViewIntent, ViewPhase, ViewSnapshot, WorkRatingInput,
-    WorkspaceIntent, WorkspaceReply, WorkspaceSnapshot, WorkspaceWork,
+    ViewEditorIntent, ViewEditorPhase, ViewEditorSnapshot, ViewIntent, ViewPhase, ViewSnapshot,
+    WorkRatingInput, WorkspaceIntent, WorkspaceReply, WorkspaceSnapshot, WorkspaceWork,
 };
 use weft_core::{
     files::Manifest,

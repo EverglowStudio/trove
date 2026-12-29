@@ -196,17 +196,17 @@ pub fn validate_management_endpoint(raw_url: &str) -> Result<String, UiError> {
 fn validate_secret_token(raw: &str) -> Result<&str, UiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(UiError::unauthenticated(
-            static_management_error_message(UiErrorCode::Unauthenticated),
-        ));
+        return Err(UiError::unauthenticated(static_management_error_message(
+            UiErrorCode::Unauthenticated,
+        )));
     }
     if trimmed
         .bytes()
         .any(|b| b <= 0x20 || b == 0x7F || !b.is_ascii())
     {
-        return Err(UiError::invalid_argument(
-            static_management_error_message(UiErrorCode::InvalidArgument),
-        ));
+        return Err(UiError::invalid_argument(static_management_error_message(
+            UiErrorCode::InvalidArgument,
+        )));
     }
     Ok(trimmed)
 }
@@ -214,9 +214,9 @@ fn validate_secret_token(raw: &str) -> Result<&str, UiError> {
 fn validate_scope_id(raw: &str) -> Result<String, UiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || contains_control_chars(trimmed) {
-        return Err(UiError::invalid_argument(
-            static_management_error_message(UiErrorCode::InvalidArgument),
-        ));
+        return Err(UiError::invalid_argument(static_management_error_message(
+            UiErrorCode::InvalidArgument,
+        )));
     }
     Ok(trimmed.to_owned())
 }
@@ -409,9 +409,9 @@ impl RestrictedManagementFetchConfig {
             .parse()
             .map_err(|_| UiError::invalid_argument("invalid management endpoint configuration"))?;
         let origin_scheme = parsed.scheme().to_owned();
-        let host = parsed
-            .host()
-            .ok_or_else(|| UiError::invalid_argument("invalid management endpoint configuration"))?;
+        let host = parsed.host().ok_or_else(|| {
+            UiError::invalid_argument("invalid management endpoint configuration")
+        })?;
         let origin_host = canonical_host_key(&host);
         let origin_port = parsed.port_or_known_default();
         let base_path = parsed.path().trim_end_matches('/').to_owned();
@@ -427,11 +427,18 @@ impl RestrictedManagementFetchConfig {
             ));
         }
 
-        let mut bearer_header = HeaderValue::from_str(&format!("Bearer {bearer}"))
-            .map_err(|_| UiError::invalid_argument(static_management_error_message(UiErrorCode::InvalidArgument)))?;
+        let mut bearer_header =
+            HeaderValue::from_str(&format!("Bearer {bearer}")).map_err(|_| {
+                UiError::invalid_argument(static_management_error_message(
+                    UiErrorCode::InvalidArgument,
+                ))
+            })?;
         bearer_header.set_sensitive(true);
-        let mut management_header = HeaderValue::from_str(mgmt)
-            .map_err(|_| UiError::invalid_argument(static_management_error_message(UiErrorCode::InvalidArgument)))?;
+        let mut management_header = HeaderValue::from_str(mgmt).map_err(|_| {
+            UiError::invalid_argument(static_management_error_message(
+                UiErrorCode::InvalidArgument,
+            ))
+        })?;
         management_header.set_sensitive(true);
 
         let auth = ManagementAuthHandle::new(target_node_id.clone(), workspace_id.clone())?;
@@ -775,9 +782,9 @@ impl<T> RestrictedManagementTransport<T> {
         if config.target_node_id() != auth.target_node_id()
             || config.workspace_id() != auth.workspace_id()
         {
-            return Err(UiError::permission_denied(
-                static_management_error_message(UiErrorCode::PermissionDenied),
-            ));
+            return Err(UiError::permission_denied(static_management_error_message(
+                UiErrorCode::PermissionDenied,
+            )));
         }
         Ok(Self {
             config: Arc::new(config),
@@ -881,7 +888,8 @@ where
             // 6. Redact non-2xx upstream responses: inspect ONLY a bounded Connect JSON `"code"`
             //    field and drop the raw upstream body so secrets/stack traces NEVER propagate.
             if !status.is_success() {
-                let bytes = read_bounded_body(response.into_body(), MAX_ERROR_CODE_INSPECT_BYTES).await;
+                let bytes =
+                    read_bounded_body(response.into_body(), MAX_ERROR_CODE_INSPECT_BYTES).await;
                 let connect_code = bytes
                     .as_deref()
                     .and_then(extract_connect_error_code_from_json);
@@ -1188,15 +1196,13 @@ mod wasm_fetch {
             }
         }
 
-        let reader: Option<web_sys::ReadableStreamDefaultReader> = match response.body() {
-            Some(stream) => Some(
-                stream
-                    .get_reader()
-                    .dyn_into()
-                    .map_err(|_: js_sys::Object| redacted_fetch_io_error(&auth, bound_generation))?,
-            ),
-            None => None,
-        };
+        let reader: Option<web_sys::ReadableStreamDefaultReader> =
+            match response.body() {
+                Some(stream) => Some(stream.get_reader().dyn_into().map_err(
+                    |_: js_sys::Object| redacted_fetch_io_error(&auth, bound_generation),
+                )?),
+                None => None,
+            };
 
         let handed_off_abort_id = guard.abort_id.take();
         let handed_off_controller = guard.controller.take().unwrap_or(controller);
@@ -1445,7 +1451,8 @@ mod tests {
             call_count: calls.clone(),
             mode: MockMode::OkJson("{}"),
         };
-        let transport = RestrictedManagementTransport::new(cfg.clone(), auth.clone(), mock).unwrap();
+        let transport =
+            RestrictedManagementTransport::new(cfg.clone(), auth.clone(), mock).unwrap();
         let req = http::Request::builder()
             .method(http::Method::POST)
             .uri("http://127.0.0.1:19280/trove.management.v1.ManagementService/ListRoutes")
@@ -1458,7 +1465,7 @@ mod tests {
             .unwrap();
         let resp = transport.send(req).await.expect("ok response");
         assert_eq!(resp.status(), StatusCode::OK);
-        let headers = &captured.lock().unwrap()[0];
+        let headers = captured.lock().unwrap()[0].clone();
         assert!(headers.get(COOKIE).is_none());
         assert!(headers.get(PROXY_AUTHORIZATION).is_none());
         assert!(headers.get(REFERER).is_none());
@@ -1469,7 +1476,11 @@ mod tests {
             "Bearer BEARER_SECRET_111"
         );
         assert_eq!(
-            headers.get(MANAGEMENT_HEADER_NAME).unwrap().to_str().unwrap(),
+            headers
+                .get(MANAGEMENT_HEADER_NAME)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "MGMT_SECRET_222"
         );
 
@@ -1508,8 +1519,8 @@ mod tests {
                 call_count: Arc::new(AtomicU64::new(0)),
                 mode: MockMode::Redirect(status, "https://attacker.invalid/?steal=SECRET_LOC"),
             };
-            let t = RestrictedManagementTransport::new(cfg.clone(), auth.clone(), redir_mock)
-                .unwrap();
+            let t =
+                RestrictedManagementTransport::new(cfg.clone(), auth.clone(), redir_mock).unwrap();
             let req = http::Request::builder()
                 .method(http::Method::POST)
                 .uri("http://127.0.0.1:19280/trove.management.v1.ManagementService/ListRoutes")
@@ -1530,7 +1541,8 @@ mod tests {
                 r#"{"code":"permission_denied","message":"LEAKED_UPSTREAM BEARER_SECRET_111"}"#,
             ),
         };
-        let t_err = RestrictedManagementTransport::new(cfg.clone(), auth.clone(), err_mock).unwrap();
+        let t_err =
+            RestrictedManagementTransport::new(cfg.clone(), auth.clone(), err_mock).unwrap();
         let req = http::Request::builder()
             .method(http::Method::POST)
             .uri("http://127.0.0.1:19280/trove.management.v1.ManagementService/ListRoutes")

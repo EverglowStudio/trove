@@ -251,7 +251,10 @@ pub(super) fn discard_slot(slot: &Arc<Mutex<Slot>>) {
 }
 
 pub(super) fn slot_ready(slot: &Arc<Mutex<Slot>>) -> bool {
-    slot.lock().unwrap_or_else(|e| e.into_inner()).ready.is_some()
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ready
+        .is_some()
 }
 
 pub(super) fn image_input_target_for_stage(

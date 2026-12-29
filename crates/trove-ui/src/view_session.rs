@@ -522,8 +522,12 @@ pub enum RefreshNotice {
         #[serde(with = "crate::item_read_version_serde")]
         version: ItemReadVersion,
     },
-    DefinitionUpdated { view_id: String },
-    SeedUpdated { scope: Vec<String> },
+    DefinitionUpdated {
+        view_id: String,
+    },
+    SeedUpdated {
+        scope: Vec<String>,
+    },
     CursorInvalidated,
 }
 

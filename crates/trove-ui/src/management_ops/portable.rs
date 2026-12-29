@@ -42,6 +42,13 @@ const PORTABLE_EVENT_CAPACITY: usize = 256;
 /// Portable trusted wall-clock sampler returning Unix milliseconds on BOTH Native and WASM.
 pub type PortableClockFn = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
+/// Atomic observation cut returned by `observe_published_with_facts`.
+pub type PortableObservedStreams = (
+    PortablePublishedSnapshot,
+    BoxStream<'static, Result<PortablePublishedSnapshot, UiError>>,
+    BoxStream<'static, Event<PortableManagementFactEvent>>,
+);
+
 /// Default portable trusted wall-clock sample in Unix milliseconds (`web_time::SystemTime`).
 pub fn default_portable_unix_ms() -> Option<u64> {
     web_time::SystemTime::now()
@@ -713,7 +720,11 @@ impl CorePublicationState {
             let guard = self.auth.lock().unwrap_or_else(|e| e.into_inner());
             (guard.effective(), !closed && guard.can_manage())
         };
-        let node_id = self.node_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let node_id = self
+            .node_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut activity = self.act_view.clone();
         apply_live_auth_to_activity(&mut activity, can_manage);
         PortableManagementSnapshot {
@@ -1636,9 +1647,13 @@ impl PortableManagementCore {
                             sanitize_management_error(&mut err);
                             return Ok(activity_error_reply(&work, err));
                         }
-                        let mut reply =
-                            crate::driver::execute_activity_work(&*b, lib.as_ref(), slot.get(), work)
-                                .await;
+                        let mut reply = crate::driver::execute_activity_work(
+                            &*b,
+                            lib.as_ref(),
+                            slot.get(),
+                            work,
+                        )
+                        .await;
                         sanitize_activity_reply(&mut reply);
                         Ok(reply)
                     }
@@ -1912,16 +1927,7 @@ impl PortableManagementCore {
 
     /// Atomic observation cut returning `(initial_frame, strictly_subsequent_stream, facts_stream)`
     /// from the single-writer publication lock (covering Store commits AND pure-pending updates).
-    pub fn observe_published_with_facts(
-        &self,
-    ) -> Result<
-        (
-            PortablePublishedSnapshot,
-            BoxStream<'static, Result<PortablePublishedSnapshot, UiError>>,
-            BoxStream<'static, Event<PortableManagementFactEvent>>,
-        ),
-        UiError,
-    > {
+    pub fn observe_published_with_facts(&self) -> Result<PortableObservedStreams, UiError> {
         if self.is_closed() {
             return Err(UiError::new(UiErrorCode::Closed, "management closed"));
         }
@@ -2011,7 +2017,8 @@ impl PortableManagementCore {
                             unack: usize|
          -> DomainLifecycleProof {
             let zero_eviction = !d.eviction_detected;
-            let cursor_aligned = d.pending_revision == meta.revision && d.pending_cursor <= meta.cursor;
+            let cursor_aligned =
+                d.pending_revision == meta.revision && d.pending_cursor <= meta.cursor;
             let terminal_receipts_settled = unsettled == 0 && unack == 0;
             DomainLifecycleProof {
                 domain: domain.to_owned(),
@@ -2031,8 +2038,20 @@ impl PortableManagementCore {
         };
 
         let domains = vec![
-            build_domain("subscriptions", &st.sub, &sub_meta, sub_unsettled, sub_unack),
-            build_domain("routes", &st.route, &route_meta, route_unsettled, route_unack),
+            build_domain(
+                "subscriptions",
+                &st.sub,
+                &sub_meta,
+                sub_unsettled,
+                sub_unack,
+            ),
+            build_domain(
+                "routes",
+                &st.route,
+                &route_meta,
+                route_unsettled,
+                route_unack,
+            ),
             build_domain("activity", &st.act, &act_meta, act_unsettled, act_unack),
         ];
         let sequence_monotonic = domains.iter().all(|d| d.sequence_monotonic);
@@ -2042,7 +2061,11 @@ impl PortableManagementCore {
             && self.in_flight_settlements.load(Ordering::Acquire) == 0;
 
         let revoked = self.auth.lock().unwrap_or_else(|e| e.into_inner()).revoked;
-        let node_id = self.node_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let node_id = self
+            .node_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         PortableManagementLifecycleProof {
             proof_kind: "r3_sanitized_lifecycle_proof".into(),
             recording_policy: "metadata_only".into(),

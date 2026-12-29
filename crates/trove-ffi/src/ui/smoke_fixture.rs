@@ -73,7 +73,9 @@ pub(super) async fn fixture_works(
 /// Verify that `library` contains one of the 6 exact isolated synthetic UI smoke fixtures
 /// with EVERY work tagged `source_provider = "fixture"`, strictly rejecting empty or
 /// production libraries.
-pub(super) async fn verify_any_smoke_fixture(library: &Library) -> Result<SmokeScenario, UiFfiError> {
+pub(super) async fn verify_any_smoke_fixture(
+    library: &Library,
+) -> Result<SmokeScenario, UiFfiError> {
     let page = library
         .query_page(ItemQueryPageRequest {
             query: ItemQuery {
@@ -137,7 +139,8 @@ impl crate::TroveLibrary {
         use std::{collections::BTreeSet, io::Write, path::Path};
         use weft_core::items::LocalFileStatus;
 
-        let scenario = SmokeScenario::parse(scenario_name).map_err(|_| LibraryError::InvalidInput)?;
+        let scenario =
+            SmokeScenario::parse(scenario_name).map_err(|_| LibraryError::InvalidInput)?;
         if scenario == SmokeScenario::SearchAndRate {
             return crate::library::smoke::seed_native(root, workspace_id).await;
         }

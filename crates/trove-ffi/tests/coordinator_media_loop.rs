@@ -23,7 +23,7 @@
 #![cfg(unix)]
 
 use futures::StreamExt;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -43,9 +43,9 @@ use trove_ffi::{
 };
 use trove_ui::{
     DirectiveKind, DropEdge, MediaItemKind, MediaOpenTarget, MediaSequence, MediaStageIntent,
-    MediaStageReply, ThumbnailDerivationKind, ThumbnailIntent, ThumbnailKey,
-    ThumbnailPixelTier, ThumbnailReply, ThumbnailRequest, ViewIntent, WorkspaceIntent,
-    WorkspaceReply, WorkspaceSnapshot, u64_decimal_serde::parse_canonical_u64,
+    MediaStageReply, ThumbnailDerivationKind, ThumbnailIntent, ThumbnailKey, ThumbnailPixelTier,
+    ThumbnailReply, ThumbnailRequest, ViewIntent, WorkspaceIntent, WorkspaceReply,
+    WorkspaceSnapshot, u64_decimal_serde::parse_canonical_u64,
 };
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -58,7 +58,7 @@ fn generate_real_png(width: u32, height: u32, seed: u8) -> Vec<u8> {
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().expect("png header");
         let mut pixels = vec![0u8; (width * height * 4) as usize];
-        for (idx, chunk) in pixels.chunks_exact_mut(4).enumerate() {
+        for (idx, chunk) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             chunk[0] = ((idx as u8).wrapping_add(seed)) % 251;
             chunk[1] = (((idx * 3) as u8).wrapping_add(seed)) % 251;
             chunk[2] = (((idx * 7) as u8).wrapping_add(seed)) % 251;
@@ -69,6 +69,7 @@ fn generate_real_png(width: u32, height: u32, seed: u8) -> Vec<u8> {
     buf
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn seed_media_file(
     library: &Arc<TroveLibrary>,
     core: &Library,
@@ -173,10 +174,7 @@ fn parse_ws_snapshot(raw: &str) -> WorkspaceSnapshot {
     serde_json::from_value(val).expect("parse WorkspaceSnapshot")
 }
 
-async fn settle_retire_native_media(
-    coord: &trove_ffi::TroveUiCoordinatorHandle,
-    pane_id: &str,
-) {
+async fn settle_retire_native_media(coord: &trove_ffi::TroveUiCoordinatorHandle, pane_id: &str) {
     let pending: Value = serde_json::from_str(
         &coord
             .media_stage_pending_work_json(pane_id.to_owned())
@@ -242,10 +240,9 @@ async fn drive_media_pane_5phase_close(
                             error: None,
                         }),
                         Some("retire_native_media") => {
-                            let media_generation = parse_canonical_u64(
-                                item["work"]["generation"].as_str().unwrap(),
-                            )
-                            .unwrap();
+                            let media_generation =
+                                parse_canonical_u64(item["work"]["generation"].as_str().unwrap())
+                                    .unwrap();
                             Some(MediaStageReply::NativeMediaRetired {
                                 generation: media_generation,
                                 error: None,
@@ -276,25 +273,29 @@ async fn drive_media_pane_5phase_close(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_delayed_thumbnail_close()
-{
+ {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().join("lib-media-loop");
     let staging = dir.path().join("staging");
     std::fs::create_dir_all(&staging).unwrap();
 
-    let library = TroveLibrary::initialize_local(
-        root.display().to_string(),
-        "ws-media-loop".into(),
-    )
-    .await
-    .expect("initialize local library");
+    let library =
+        TroveLibrary::initialize_local(root.display().to_string(), "ws-media-loop".into())
+            .await
+            .expect("initialize local library");
     let owner = library.native_host().unwrap().files().owner();
     let core = Library::local(owner, "ws-media-loop");
 
     let img1_bytes = generate_real_png(24, 24, 11);
     let img2_bytes = generate_real_png(32, 32, 73);
-    let clip1_bytes = vec![0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2', 0, 0, 0, 0, b'i', b's', b'o', b'm', b'm', b'p', b'4', b'2'];
-    let clip2_bytes = vec![0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0, 0, 0, 0, b'i', b's', b'o', b'm', b'a', b'v', b'c', b'1'];
+    let clip1_bytes = vec![
+        0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2', 0, 0, 0, 0, b'i',
+        b's', b'o', b'm', b'm', b'p', b'4', b'2',
+    ];
+    let clip2_bytes = vec![
+        0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0, 0, 0, 0, b'i',
+        b's', b'o', b'm', b'a', b'v', b'c', b'1',
+    ];
 
     let (img1_target, _) = seed_media_file(
         &library,
@@ -347,7 +348,10 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
         .open_coordinator(None, None)
         .await
         .expect("open coordinator");
-    coord.reconcile_panes_json().await.expect("initial reconcile");
+    coord
+        .reconcile_panes_json()
+        .await
+        .expect("initial reconcile");
 
     // Smoke-check coordinator layout & presentation helpers (no host fallback needed).
     let layout_val: Value = serde_json::from_str(
@@ -356,10 +360,18 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
             .expect("compute_layout_json"),
     )
     .unwrap();
-    assert!(layout_val["panes"].as_object().is_some_and(|p| !p.is_empty()));
+    assert!(
+        layout_val["panes"]
+            .as_object()
+            .is_some_and(|p| !p.is_empty())
+    );
     let video_controls: Value = serde_json::from_str(
         &coord
-            .presentation_media_stage_controls_json(serde_json::to_string(&MediaItemKind::Video).unwrap(), false, true)
+            .presentation_media_stage_controls_json(
+                serde_json::to_string(&MediaItemKind::Video).unwrap(),
+                false,
+                true,
+            )
             .expect("presentation_media_stage_controls_json"),
     )
     .unwrap();
@@ -625,7 +637,10 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
     }
     impl OrderedMediaConsumer {
         fn apply(&mut self, env: &UiSnapshotEnvelope) -> bool {
-            if env.instance_id != self.instance_id || env.revision <= self.rev || env.sequence < self.seq {
+            if env.instance_id != self.instance_id
+                || env.revision <= self.rev
+                || env.sequence < self.seq
+            {
                 return false;
             }
             self.rev = env.revision;
@@ -738,7 +753,10 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
     );
     let image1_sess = TroveImageSession::open(active_img1.media()).expect("open image1 session");
     image1_sess.probe().await.expect("probe image1");
-    let lease1 = image1_sess.reserve_input().unwrap().expect("reserve lease1");
+    let lease1 = image1_sess
+        .reserve_input()
+        .unwrap()
+        .expect("reserve lease1");
 
     // Wrong instance_id MUST be rejected fail-closed with `MediaError::Stale`!
     assert_eq!(
@@ -778,7 +796,10 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
         .await
         .expect("take adjacent on img1 arms img2 prefetch");
     assert_eq!(first_adj.receipt.media_generation, img1_gen);
-    assert!(first_adj.bytes.is_empty(), "first item has no prior prefetch");
+    assert!(
+        first_adj.bytes.is_empty(),
+        "first item has no prior prefetch"
+    );
     lease1.finish().unwrap();
     drop(lease1);
     image1_sess.close().await.unwrap();
@@ -842,7 +863,10 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
         .expect("active media for img2");
     let image2_sess = TroveImageSession::open(active_img2.media()).expect("open image2 session");
     image2_sess.probe().await.expect("probe image2");
-    let lease2 = image2_sess.reserve_input().unwrap().expect("reserve lease2");
+    let lease2 = image2_sess
+        .reserve_input()
+        .unwrap()
+        .expect("reserve lease2");
     let second_adj = coord
         .media_stage_take_adjacent_image(
             pane_1.clone(),
@@ -900,7 +924,10 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
         .await
         .expect("spawn second split tab with pane_2")
         .expect("pane_2 id");
-    coord.reconcile_panes_json().await.expect("reconcile pane_2");
+    coord
+        .reconcile_panes_json()
+        .await
+        .expect("reconcile pane_2");
     let pane_2_instance_id = coord
         .media_stage_instance_id(pane_2.clone())
         .expect("pane_2 instance_id");
@@ -989,7 +1016,10 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
                 .expect("complete workspace directive");
         }
     }
-    assert!(saw_apply_pane_1, "expected ApplyAudioState for pane_1: {pending_ws_1}");
+    assert!(
+        saw_apply_pane_1,
+        "expected ApplyAudioState for pane_1: {pending_ws_1}"
+    );
 
     // Now switch exclusive audio ownership to `pane_2`!
     let _ = coord
@@ -1012,7 +1042,9 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
         let task = parse_task_ref(item);
         assert_eq!(task.instance_id, ws_instance_id);
         match item["work"]["kind"].as_str() {
-            Some("mute_audio_pane") if item["work"]["pane_id"].as_str() == Some(pane_1.as_str()) => {
+            Some("mute_audio_pane")
+                if item["work"]["pane_id"].as_str() == Some(pane_1.as_str()) =>
+            {
                 saw_mute_pane_1 = true;
                 let _ = coord
                     .complete_workspace_work_json(
@@ -1048,8 +1080,14 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
             _ => {}
         }
     }
-    assert!(saw_mute_pane_1, "expected MuteAudioPane for pane_1: {pending_ws_2}");
-    assert!(saw_apply_pane_2, "expected ApplyAudioState for pane_2: {pending_ws_2}");
+    assert!(
+        saw_mute_pane_1,
+        "expected MuteAudioPane for pane_1: {pending_ws_2}"
+    );
+    assert!(
+        saw_apply_pane_2,
+        "expected ApplyAudioState for pane_2: {pending_ws_2}"
+    );
 
     // Verify coordinator bridge updated BOTH media panes' exclusive audio ownership!
     tokio::time::timeout(DEADLINE, async {
@@ -1084,7 +1122,10 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
         .await
         .expect("spawn pane_3")
         .expect("pane_3 id");
-    coord.reconcile_panes_json().await.expect("reconcile pane_3");
+    coord
+        .reconcile_panes_json()
+        .await
+        .expect("reconcile pane_3");
     let retired_pane_3_instance = coord
         .media_stage_instance_id(pane_3.clone())
         .expect("pane_3 instance_id");
@@ -1339,12 +1380,10 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
 async fn coordinator_close_timeout_reports_exact_unreturned_resource_identities() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().join("lib-timeout-diag");
-    let library = TroveLibrary::initialize_local(
-        root.display().to_string(),
-        "ws-timeout-diag".into(),
-    )
-    .await
-    .expect("init local library");
+    let library =
+        TroveLibrary::initialize_local(root.display().to_string(), "ws-timeout-diag".into())
+            .await
+            .expect("init local library");
     let app = TroveUiApp::from_library(library.clone(), "node-timeout".into(), None).unwrap();
     let coord = app.open_coordinator(None, None).await.unwrap();
     coord.reconcile_panes_json().await.unwrap();
@@ -1517,10 +1556,8 @@ async fn coordinator_media_loop_rsb1_recording_certifies_m2_causal_closed_all_se
         .unwrap();
     let _ = coord
         .dispatch_thumbnails_json(
-            serde_json::to_string(&ThumbnailIntent::RemovePaneViewport {
-                pane_id: home_view,
-            })
-            .unwrap(),
+            serde_json::to_string(&ThumbnailIntent::RemovePaneViewport { pane_id: home_view })
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -1543,7 +1580,10 @@ async fn coordinator_media_loop_rsb1_recording_certifies_m2_causal_closed_all_se
         )
         .await
         .unwrap();
-    assert_eq!(coord.acknowledge_thumbnail_batch(vec![rel_task]).unwrap(), 1);
+    assert_eq!(
+        coord.acknowledge_thumbnail_batch(vec![rel_task]).unwrap(),
+        1
+    );
 
     // Wait briefly for any in-flight media open failure / view search settle to become quiescent
     // so the bundle cut is strictly quiescent (`M2CausalClosed`).
