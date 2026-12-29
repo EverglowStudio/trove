@@ -74,6 +74,30 @@ CLANG_TARGETS = {
 }
 
 
+def compile_cap(env: dict) -> int:
+    cpus = os.cpu_count() or 1
+    value = env.get("WEFT_MAX_COMPILE_JOBS", "").strip()
+    if not value:
+        return cpus
+    if not value.isdecimal() or int(value) < 1:
+        raise ValueError("invalid WEFT_MAX_COMPILE_JOBS")
+    return min(cpus, int(value))
+
+
+def xcode_jobs(env: dict) -> str:
+    cap = compile_cap(env)
+    cargo = env.get("CARGO_BUILD_JOBS", "").strip()
+    requested = env.get("WEFT_XCODE_JOBS", "").strip()
+    if not requested or env.get("WEFT_RELEASE_ISOLATED") == "1":
+        if cargo.isdecimal() and int(cargo):
+            cap = min(cap, int(cargo))
+    if requested:
+        if not requested.isdecimal() or int(requested) < 1:
+            raise ValueError("invalid WEFT_XCODE_JOBS")
+        cap = min(cap, int(requested))
+    return str(cap)
+
+
 def native_environment() -> dict:
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("ERIKA_", "BINDGEN_EXTRA_CLANG_ARGS")) and k != "SDKROOT"}
@@ -365,7 +389,7 @@ def build(args, evidence: Path, env: dict) -> None:
     sdk_args = [] if catalyst else ["-sdk", TARGET_SDKS[target]]
     run(["xcodebuild", "-workspace", APP / "Trove.xcworkspace", "-scheme", scheme,
          "-configuration", "Release", *sdk_args,
-         "-destination", destination, "-derivedDataPath", derived, "-jobs", "2",
+         "-destination", destination, "-derivedDataPath", derived, "-jobs", xcode_jobs(env),
          "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGNING_ALLOWED=NO",
          "CODE_SIGNING_REQUIRED=NO", "build"], evidence, "xcodebuild", env=env, cwd=APP)
     suffix = "maccatalyst" if catalyst else TARGET_SDKS[target]
@@ -419,7 +443,7 @@ def main() -> None:
         return
     evidence = OUT / "evidence" / f"{time.time_ns()}-{args.command}"
     evidence.mkdir(parents=True)
-    env.update(CARGO_BUILD_JOBS=env.get("CARGO_BUILD_JOBS", "2"), CARGO_INCREMENTAL="0",
+    env.update(CARGO_BUILD_JOBS=env.get("CARGO_BUILD_JOBS", "").strip() or str(compile_cap(env)), CARGO_INCREMENTAL="0",
                IPHONEOS_DEPLOYMENT_TARGET="16.0", IPHONESIMULATOR_DEPLOYMENT_TARGET="16.0",
                TVOS_DEPLOYMENT_TARGET="16.0")
     if args.offline:

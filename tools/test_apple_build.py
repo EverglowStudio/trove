@@ -31,6 +31,30 @@ class AppleBuildTests(unittest.TestCase):
                 after = apple.apple_inputs({}, artifacts, env={})
             self.assertEqual(apple.changes(before, after), ["consumer/TV/Main.swift"])
 
+    def test_binding_jobs_use_host_and_budget_without_replacing_explicit_cargo_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+            apple, OUT=Path(tmp), bindgen_environment=Mock(), bindings=Mock()
+        ), patch.object(sys, "argv", ["apple.py", "bindings"]), patch.object(os, "cpu_count", return_value=12):
+            for env, expected in [
+                ({}, "12"),
+                ({"WEFT_MAX_COMPILE_JOBS": "5"}, "5"),
+                ({"CARGO_BUILD_JOBS": "7", "WEFT_XCODE_JOBS": "4", "WEFT_MAX_COMPILE_JOBS": "3"}, "7"),
+            ]:
+                with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                    apple.main()
+                    self.assertEqual(apple.bindings.call_args.args[2]["CARGO_BUILD_JOBS"], expected)
+
+    def test_xcode_quota(self):
+        with patch.object(os, "cpu_count", return_value=12):
+            self.assertEqual(apple.xcode_jobs({}), "12")
+            self.assertEqual(apple.xcode_jobs({"CARGO_BUILD_JOBS": "3"}), "3")
+            env = {"CARGO_BUILD_JOBS": "3", "WEFT_XCODE_JOBS": "8", "WEFT_MAX_COMPILE_JOBS": "6"}
+            self.assertEqual(apple.xcode_jobs(env), "6")
+            self.assertEqual(apple.xcode_jobs(dict(env, WEFT_RELEASE_ISOLATED="1")), "3")
+            for key in ("WEFT_XCODE_JOBS", "WEFT_MAX_COMPILE_JOBS"):
+                with self.assertRaisesRegex(ValueError, key):
+                    apple.xcode_jobs({key: "0"})
+
     def test_platform_products(self):
         for platform, suffix, name, executable in (
             ("tvos", "appletvos", "TroveTV", "TroveTV"),
@@ -48,7 +72,7 @@ class AppleBuildTests(unittest.TestCase):
                 inputs = {"native_dependencies": {"sha": "123"}, "consumer": {}}
                 run = Mock(return_value="trove_ffiFFI.framework/trove_ffiFFI")
                 check = Mock()
-                env = {}
+                env = {"WEFT_XCODE_JOBS": "4"}
                 with patch.multiple(
                     apple, APP=root, OUT=root, PACKAGE=root / "package", REPORT=report,
                     sources=Mock(return_value={}), check_package=Mock(return_value=artifacts),
@@ -59,6 +83,7 @@ class AppleBuildTests(unittest.TestCase):
                 commands = {call.args[2]: call.args[0] for call in run.call_args_list}
                 command = commands["xcodebuild"]
                 self.assertEqual(command[command.index("-scheme") + 1], name)
+                self.assertEqual(command[command.index("-jobs") + 1], str(min(os.cpu_count() or 1, 4)))
                 self.assertIn("CODE_SIGNING_ALLOWED=NO", command)
                 self.assertIn("CODE_SIGNING_REQUIRED=NO", command)
                 if platform != "catalyst":
