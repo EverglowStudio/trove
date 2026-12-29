@@ -20,6 +20,20 @@ python3 tools/apple.py bindings --target aarch64-apple-ios aarch64-apple-tvos aa
 python3 tools/apple.py build --target aarch64-apple-ios aarch64-apple-tvos aarch64-apple-tvos-sim
 ```
 
+For a fresh Debug Catalyst checkout, try
+`python3 tools/apple.py --offline build --platform catalyst --compilation-cache`
+after restoring the bindings. Xcode keeps DerivedData local to each checkout.
+It shares a local CAS under `$XDG_CACHE_HOME/trove/xcode-cas` (by default
+`~/.cache/trove/xcode-cas`) with a 1 GiB limit and no remote service.
+Check `CompilationCacheMetrics` in `xcodebuild.log` for actual hits.
+
+This option uses prefix mapping. The first edit after a cache hit can
+recompile the app module. For command-line debugging, omit the flag or
+map the source prefix in the current LLDB session with
+`settings set target.source-map /^src "/absolute/path/to/trove/apps/apple"`.
+Xcode writes the per-target mappings in `compilation-prefix-map.json`
+under DerivedData. Tests, smoke builds and other platforms keep their usual settings.
+
 For a Release build, request the same profile on both commands. For example,
 to build only Catalyst with dependencies already cached, run
 

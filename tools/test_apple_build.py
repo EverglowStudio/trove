@@ -60,7 +60,25 @@ class AppleBuildTests(unittest.TestCase):
         for profile in ("debug", "release"):
             self.check_platform_products(profile)
 
-    def check_platform_products(self, profile):
+    def test_compilation_cache_is_opt_in_for_debug_catalyst_only(self):
+        for cache in ("relative", str(apple.ROOT / "target")):
+            with self.assertRaisesRegex(RuntimeError, "CAS"):
+                apple.compilation_cache_settings(apple.APP / ".build", {"XDG_CACHE_HOME": cache})
+        self.check_platform_products("debug", compilation_cache=True)
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(apple, OUT=Path(tmp), build=Mock()):
+            command = ["apple.py", "build", "--compilation-cache"]
+            for selection in (["--platform", "catalyst"], ["--target", apple.TARGETS[1]]):
+                with patch.object(sys, "argv", command + selection):
+                    apple.main()
+                    self.assertTrue(apple.build.call_args.args[0].compilation_cache)
+            apple.build.reset_mock()
+            for selection in (["--platform", "catalyst", "--release"], ["--platform", "simulator"],
+                              ["--target", *apple.TARGETS]):
+                with patch.object(sys, "argv", command + selection), self.assertRaises(SystemExit):
+                    apple.main()
+            apple.build.assert_not_called()
+
+    def check_platform_products(self, profile, *, compilation_cache=False):
         for platform, suffix, name, executable in (
             ("tvos", "appletvos", "TroveTV", "TroveTV"),
             ("tvos-simulator", "appletvsimulator", "TroveTV", "TroveTV"),
@@ -68,7 +86,9 @@ class AppleBuildTests(unittest.TestCase):
             ("simulator", "iphonesimulator", "Trove", "Trove"),
             ("catalyst", "maccatalyst", "Trove", "Contents/MacOS/Trove"),
         ):
-            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
+            if compilation_cache and platform != "catalyst":
+                continue
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory(prefix="apple test ") as tmp:
                 root = Path(tmp)
                 artifacts = {"libraries": [{"SupportedPlatform": "tvos"}]}
                 report = root / "bindings.json"
@@ -78,14 +98,15 @@ class AppleBuildTests(unittest.TestCase):
                 inputs = {"native_dependencies": {"sha": "123"}, "consumer": {}}
                 run = Mock(return_value="@rpath/trove_ffiFFI.framework/trove_ffiFFI (version)")
                 check = Mock()
-                env = {"WEFT_XCODE_JOBS": "4"}
+                env = {"WEFT_XCODE_JOBS": "4", "XDG_CACHE_HOME": str(root / "cache")}
                 with patch.multiple(
                     apple, APP=root, OUT=root, PACKAGE=root / "package", REPORT=report,
                     sources=Mock(return_value={}), check_package=Mock(return_value=artifacts),
                     apple_inputs=Mock(return_value=inputs), hashes=Mock(return_value={}),
                     run=run, check_binary=check,
                 ):
-                    apple.build(argparse.Namespace(platform=platform, offline=True, profile=profile), root, env)
+                    apple.build(argparse.Namespace(platform=platform, offline=True, profile=profile,
+                                                   compilation_cache=compilation_cache), root, env)
                 commands = {call.args[2]: call.args[0] for call in run.call_args_list}
                 command = commands["xcodebuild"]
                 self.assertEqual(command[command.index("-scheme") + 1], name)
@@ -95,6 +116,19 @@ class AppleBuildTests(unittest.TestCase):
                 if platform != "catalyst":
                     self.assertEqual(command[command.index("-sdk") + 1], suffix)
                 derived = root / f".build/DerivedData-{platform}"
+                if compilation_cache:
+                    self.assertIn("COMPILATION_CACHE_ENABLE_CACHING=YES", command)
+                    self.assertIn(f"COMPILATION_CACHE_CAS_PATH={root / 'cache/trove/xcode-cas'}", command)
+                    self.assertIn("COMPILATION_CACHE_REMOTE_SERVICE_PATH=", command)
+                    for language in ("CLANG", "SWIFT"):
+                        self.assertIn(f"{language}_ENABLE_PROJECT_PREFIX_MAPPING=YES", command)
+                        prefix = f"{language}_OTHER_PREFIX_MAPPINGS="
+                        maps, = (shlex.split(arg[len(prefix):]) for arg in command if str(arg).startswith(prefix))
+                        self.assertIn(f"{derived}=/^data", maps)
+                        self.assertIn(f"{apple.ROOT}=/^trove", maps)
+                else:
+                    self.assertFalse(any("COMPILATION_CACHE" in str(arg) or "PREFIX_MAPPING" in str(arg)
+                                         for arg in command))
                 self.assertEqual(command[command.index("-configuration") + 1], profile.capitalize())
                 product = derived / f"Build/Products/{profile.capitalize()}-{suffix}/{name}.app"
                 result = json.loads((root / "result.json").read_text())
@@ -222,6 +256,7 @@ class AppleBuildTests(unittest.TestCase):
             with patch.object(sys, "argv", ["apple.py", "build", "--platform", "catalyst"]):
                 apple.main()
                 self.assertEqual(apple.build.call_args.args[0].profile, "debug")
+                self.assertFalse(apple.build.call_args.args[0].compilation_cache)
                 apple.build.reset_mock()
             selected = ["aarch64-apple-ios", *apple.TV_TARGETS]
             for action in ("bindings", "build"):

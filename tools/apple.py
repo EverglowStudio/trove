@@ -383,6 +383,22 @@ def build(args, evidence: Path, env: dict) -> None:
         build_app(args, evidence, env, receipt)
 
 
+def compilation_cache_settings(derived: Path, env: dict) -> list[str]:
+    cache = Path(env.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "trove/xcode-cas"
+    if not cache.is_absolute() or cache.resolve().is_relative_to(ROOT):
+        raise RuntimeError("Xcode CAS 需要检出目录之外的绝对缓存路径")
+    mappings = shlex.join([f"{derived}/Build/Intermediates.noindex=/^obj",
+                           f"{derived}/Build/Products=/^products", f"{derived}=/^data", f"{ROOT}=/^trove"])
+    settings = ["COMPILATION_CACHE_ENABLE_CACHING=YES", f"COMPILATION_CACHE_CAS_PATH={cache}",
+                "COMPILATION_CACHE_KEEP_CAS_DIRECTORY=YES", "COMPILATION_CACHE_LIMIT_SIZE=1G",
+                "COMPILATION_CACHE_REMOTE_SERVICE_PATH=", "COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES",
+                "CLANG_MODULES_BUILD_SESSION_FILE="]
+    for language in ("CLANG", "SWIFT"):
+        settings.extend([f"{language}_ENABLE_PREFIX_MAPPING=YES", f"{language}_ENABLE_PROJECT_PREFIX_MAPPING=YES",
+                         f"{language}_OTHER_PREFIX_MAPPINGS={mappings}"])
+    return settings
+
+
 def build_app(args, evidence: Path, env: dict, receipt: dict) -> None:
     target, platform = DESTINATIONS[args.platform]
     scheme = "TroveTV" if target in TV_TARGETS else "Trove"
@@ -421,11 +437,12 @@ def build_app(args, evidence: Path, env: dict, receipt: dict) -> None:
     # A global -sdk macosx override made the Aster host link Release/*.o while
     # SwiftPM emitted Release-maccatalyst/*.o with this same invocation.
     sdk_args = [] if catalyst else ["-sdk", TARGET_SDKS[target]]
+    cache_args = compilation_cache_settings(derived, env) if args.compilation_cache else []
     run(["xcodebuild", "-workspace", APP / "Trove.xcworkspace", "-scheme", scheme,
          "-configuration", configuration, *sdk_args,
          "-destination", destination, "-derivedDataPath", derived, "-jobs", xcode_jobs(env),
          "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGNING_ALLOWED=NO",
-         "CODE_SIGNING_REQUIRED=NO", "build"], evidence, "xcodebuild", env=env, cwd=APP)
+         "CODE_SIGNING_REQUIRED=NO", *cache_args, "build"], evidence, "xcodebuild", env=env, cwd=APP)
     suffix = "maccatalyst" if catalyst else TARGET_SDKS[target]
     product = derived / f"Build/Products/{configuration}-{suffix}/{scheme}.app"
     binary = product / (f"Contents/MacOS/{scheme}" if catalyst else scheme)
@@ -470,6 +487,8 @@ def main() -> None:
         sub.add_parser("smoke-project", help="Validate bindings and generate the isolated UI test project").set_defaults(platform="catalyst")
     else:
         app = sub.add_parser("build", help="Tuist 生成工程并编译所选平台；运行必须另行验证")
+        app.add_argument("--compilation-cache", action="store_true",
+                         help="Debug Catalyst 跨工作树复用本机 Xcode CAS，命令行 LLDB 需加载源码映射")
         for command in (binding, app):
             command.add_argument("--release", dest="profile", action="store_const", const="release",
                                  default="debug", help="使用 Release 构建（默认 Debug）")
@@ -482,6 +501,10 @@ def main() -> None:
         return
     if args.command != "smoke-project":
         args.target = list(dict.fromkeys(args.target or defaults))
+    if args.command == "build" and args.compilation_cache:
+        targets = [DESTINATIONS[args.platform][0]] if args.platform else args.target
+        if args.profile != "debug" or targets != [TARGETS[1]]:
+            parser.error("--compilation-cache 仅支持单独构建 Debug Catalyst")
     env = native_environment()
     if args.command == "dependencies":
         facts = sources(args.offline)
