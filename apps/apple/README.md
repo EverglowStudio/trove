@@ -90,11 +90,13 @@ an existing read. This is a stat observation, not a cryptographic content versio
 
 ## Central build
 
-Run from the integrated Trove root with the pinned Weft revision and prepared
-native dependencies. Generate the Rust package before building the app.
+Run from the Trove root with the pinned Weft revision and prepared native
+dependencies. Generate the Rust package before building the app. Both steps
+default to Debug. For a managed worktree, use the [workspace invocation and
+output paths](../../tools/apple.md#reuse-and-outputs) and leave the Cargo
+target directory to the task.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target"
 export CARGO_INCREMENTAL=0
 export CARGO_BUILD_JOBS=2
 cargo test --locked -p trove-ffi -j 2
@@ -104,20 +106,17 @@ python3 tools/apple.py --offline build --platform simulator
 python3 tools/apple.py --offline build --platform catalyst
 ```
 
-Run these from the Trove root, serialized with other builds using this cache.
-`bindings` builds the actual Weft `tools/weft-bindgen`, then invokes `artifacts
-build --target apple --release --cargo-feature apple-bindings --managed-layout` for `aarch64-apple-ios-sim` and
-`aarch64-apple-ios-macabi`. Supply one `--target` per requested slice, including aarch64-apple-ios for physical iOS.
-Offline mode uses only cached dependencies; it never installs a missing target.
-The generator is not copied or replaced by a prebuilt probe. Web host Web generation
-imports the same `tools/apple_sources.py` resolver.
+By default, `bindings` restores a verified package or builds the iOS simulator
+and Catalyst slices with the resolved Weft generator and the `apple-bindings`
+feature. Supply `--target aarch64-apple-ios` for physical iOS. Offline mode
+requires cached dependencies and installed targets.
 
-Apple bindings explicitly select the Rust release profile for all generated
-slices. The generator executable's own debug profile and the Xcode app/XCTest
-configuration are independent: a Debug XCTest host can use the same release
-Rust package, and choosing Xcode Release does not rebuild Rust libraries.
-Regenerate bindings before rebuilding consumers after changing the Rust profile;
-keep earlier receipts labeled with the profile they actually used.
+When validation requires Release, run `python3 tools/apple.py --offline bindings --release`
+followed by `python3 tools/apple.py --offline build --release --platform catalyst`
+or the equivalent command for your destination. The Rust package profile in
+`.artifacts/apple/bindings.json` must match the Xcode configuration. Regenerate
+bindings without `--release` to return to Debug. The validation commands below
+use Debug products. For Release, use the path printed by `build`.
 
 The generated package is `.artifacts/apple/bindings/artifacts/apple`, staged as a
 symlink at `apps/apple/.build/RustPackage`. Source receipts check the actual Cargo
@@ -133,7 +132,8 @@ XCFramework slices and app/embedded framework Mach-O platforms must match
 the selected destination. Linked-library inspection must find
 `trove_ffiFFI.framework`. Successful compilation is distinct from actual runtime:
 the script never signs, installs or launches and reports `runtime: not run`.
-Evidence is `.artifacts/apple/evidence/`; generated artifacts never enter Git.
+Build evidence goes to `.artifacts/apple/evidence/` for standalone builds and
+`$WEFT_TASK_OUTPUT/apple/evidence/` for registered development tasks.
 
 Catalyst relies on its `generic/platform=macOS,variant=Mac Catalyst` destination
 to select the SDK variant. It does not add a global `-sdk macosx` override: that
@@ -151,7 +151,7 @@ commands are prepared for the coordinator; they are not execution evidence.
 ```sh
 TROVE_SIMULATOR='<installed simulator UDID>'
 TROVE_FIXTURE="m04-$(date +%Y%m%d%H%M%S)"
-TROVE_APP="$PWD/apps/apple/.build/DerivedData-simulator/Build/Products/Release-iphonesimulator/Trove.app"
+TROVE_APP="$PWD/apps/apple/.build/DerivedData-simulator/Build/Products/Debug-iphonesimulator/Trove.app"
 xcrun simctl boot "$TROVE_SIMULATOR"
 xcrun simctl bootstatus "$TROVE_SIMULATOR" -b
 codesign --force --deep --sign - "$TROVE_APP"
@@ -193,7 +193,7 @@ sim-use tap --id trove.open --device "$TROVE_SIMULATOR" --json
 sim-use ui --device "$TROVE_SIMULATOR" --no-raw --json
 xcrun simctl launch --terminate-running-process "$TROVE_SIMULATOR" studio.everglow.trove -trove-fixture "$TROVE_FIXTURE"
 sim-use ui --device "$TROVE_SIMULATOR" --no-raw --json
-sim-use screenshot --device "$TROVE_SIMULATOR" --output .artifacts/apple/simulator-reopened.png --json
+sim-use screenshot --device "$TROVE_SIMULATOR" --output "${WEFT_TASK_OUTPUT:-.artifacts/apple}/simulator-reopened.png" --json
 ```
 
 Close must reach Closed, close result Success and zero budgets. Both reopen paths
@@ -208,7 +208,7 @@ locate the sample for a separately recorded hash; do not modify it while open.
 After the independent Catalyst compile:
 
 ```sh
-TROVE_CATALYST_APP="$PWD/apps/apple/.build/DerivedData-catalyst/Build/Products/Release-maccatalyst/Trove.app"
+TROVE_CATALYST_APP="$PWD/apps/apple/.build/DerivedData-catalyst/Build/Products/Debug-maccatalyst/Trove.app"
 TROVE_CATALYST_FIXTURE="m04-catalyst-$(date +%Y%m%d%H%M%S)"
 codesign --force --deep --sign - "$TROVE_CATALYST_APP"
 open -n "$TROVE_CATALYST_APP" --args -trove-fixture "$TROVE_CATALYST_FIXTURE"

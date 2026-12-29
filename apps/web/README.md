@@ -139,12 +139,14 @@ in-flight cancellation.
 Run from the Trove repository root with the checked-in Cargo and Bun lockfiles.
 The source resolver uses the exact Weft revision selected by Cargo, including
 the matching UniFFI runtime, macros and generator. Required Rust/WASM tools,
-Bun and Chrome must already be installed. Set `TROVE_WEB_TARGET` to an absolute
-Cargo target directory and `TROVE_MEDIA_CORPUS` to a prepared media corpus
-containing `manifest.json`. The corpus is not included in this repository;
-its required identities and checks are described in
+Bun and Chrome must already be installed. Set `TROVE_MEDIA_CORPUS` to a prepared
+media corpus containing `manifest.json`. Supply the corpus separately using the
+fixture identities and checks in
 [`e2e/fixtures.ts`](e2e/fixtures.ts). Tests reject missing or mismatched inputs.
-Do not write to the same Cargo cache from concurrent builds.
+Use separate Cargo target directories for concurrent builds. By default the
+resolver uses the checkout's Cargo configuration or its assigned task build
+root. For a standalone build, `build --target-dir "$PWD/target"` explicitly
+selects a checkout-local directory.
 
 The full Chrome suite also needs these inputs before starting the build.
 
@@ -160,10 +162,9 @@ ticket expiry and fails if any required input is missing.
 ```sh
 export CARGO_BUILD_JOBS=2
 export CARGO_INCREMENTAL=0
-export TROVE_WEB_TARGET="$PWD/target"
 : "${TROVE_MEDIA_CORPUS:?Set the prepared media corpus directory}"
 python3 tools/web-bindings.py sources
-python3 tools/web-bindings.py build --target-dir "$TROVE_WEB_TARGET"
+python3 tools/web-bindings.py build
 bun install --frozen-lockfile
 python3 tools/web-bindings.py --offline check
 bun run web:typecheck
@@ -177,15 +178,59 @@ The initial host validation passed 18 Chrome contracts on 2026-09-20, including
 active-file replacement, type checking and contract/production builds. That
 historical run does not establish the current full media matrix.
 
-`tools/web-bindings.py build` explicitly passes `--release` to the artifact
-generator. This builds both the native library used for UniFFI metadata and the
-generated WASM host with Rust's release profile. The generator executable's own
-debug profile and Vite's development/production mode do not select the Rust
-profile. Regenerate the real bindings before optimized scale and media-performance measurements;
-earlier remote-derivation Web results retain their original debug provenance.
+### Choosing the Rust profile
 
-After those preparation steps, the selected P1 contracts and existing
-media/HTTP regression entry are:
+Regular and UI smoke bindings default to Debug, including the native library
+used for UniFFI metadata and the WASM host. Vite production mode keeps that
+default. For optimized measurements, explicitly select Release for generation,
+verification and each consumer.
+
+```sh
+python3 tools/web-bindings.py --offline build --release
+python3 tools/web-bindings.py --offline check --release
+TROVE_WEB_RELEASE=1 bun run web:typecheck
+TROVE_WEB_RELEASE=1 bun run web:build
+```
+
+Vite and the video type checker run `--offline check` and append `--release`
+only when `TROVE_WEB_RELEASE=1`. Set it for preview, contract builds and
+browser tests that use the Release package too. The Python CLI takes the
+profile from its flags. A mismatched check fails. To resume Debug work, run
+`build` and `check` without `--release` and leave `TROVE_WEB_RELEASE` unset.
+For UI smoke, set `TROVE_UI_SMOKE=1` on both Python commands and use Vite's
+`--mode ui-smoke`.
+
+### Reusing a package in another worktree
+
+Run `--offline check` to verify an existing local package. In a fresh worktree
+with cached dependencies, run `--offline build`. In a managed workspace,
+set `TASK` to your registered task name and run each step directly from the
+workspace root. The task selects its assigned Cargo build root.
+
+```sh
+just wf run "$TASK" webbindings --repo trove -- python3 -B tools/web-bindings.py --offline build
+just wf run "$TASK" webcheck --repo trove -- python3 -B tools/web-bindings.py --offline check
+```
+
+When the package directory is absent, `build` looks up the whole package by
+source and generator inputs, toolchain, Cargo configuration, target, profile
+and features. It checks independent provenance and the full file inventory,
+copies the package into the receiving checkout, then verifies the browser
+exports, WASM, host manifest, lockfile and locked dependency graph against
+the local sources. A hit skips generator and native compilation and writes
+a fresh local receipt. A miss, rejected entry or existing output directory
+uses the generator. Once stored, the package can be reused after the
+original worktree is retired.
+
+The cache defaults to `~/.cache/trove/web-bindings` and private provenance
+to `~/.local/state/trove/web-bindings-provenance`, respecting `XDG_CACHE_HOME`
+and `XDG_STATE_HOME`. Use `TROVE_WEB_BINDINGS_CACHE_DIR` and
+`TROVE_WEB_BINDINGS_PROVENANCE_DIR` to override them with separate directories.
+
+### Browser contracts
+
+After building the contract app, run the selected P1 contracts and media/HTTP
+regressions with the following command.
 
 ```sh
 bun run --cwd apps/web test:browser e2e/error-fields.spec.ts e2e/source-errors.spec.ts e2e/media.spec.ts e2e/switching.spec.ts
@@ -211,12 +256,20 @@ contracts. Production hosting must serve `.wasm` as `application/wasm`.
 
 ## Evidence and limits
 
-`tools/web-bindings.py` invalidates the previous receipt before generating,
-checks the actual generated host's FFI/media/UniFFI dependencies, hashes its
-JS/declarations/WASM/host manifests, and rejects source changes during generation.
-The receipt is `.artifacts/web/bindings.json`; build logs and source evidence
-remain in the adjacent ignored artifact directory. This proves artifact origin,
-not successful playback. No credentials or media bytes are recorded there.
+`build` invalidates the previous receipt and rejects source changes during
+generation or restore. The package and receipt stay in the checkout.
+
+| Mode | Package | Receipt |
+| --- | --- | --- |
+| Regular | `target/bindings/wasm` | `.artifacts/web/bindings.json` |
+| UI smoke | `target/bindings/ui-smoke-wasm` | `.artifacts/ui-smoke-wasm/bindings.json` |
+
+The receipt records `plan.profile`, `cache_key`, `cache_hit` and the path to
+the evidence directory. In registered worktrees with an assigned build root,
+find `sources.json`, `cache.json` and any generator logs under
+`$WEFT_TASK_OUTPUT/web/bindings-<ns>/`
+or `$WEFT_TASK_OUTPUT/ui-smoke-wasm/bindings-<ns>/`. Standalone builds put
+`bindings-<ns>/` beside the receipt. Browser playback requires separate validation.
 
 Chrome contracts use the actual application and installed `chrome` channel,
 one worker, no retries, and no build/install in the runner. A separate
@@ -246,10 +299,12 @@ and release the reservation only after drain. This is deterministic platform
 fault injection, not evidence of a physical disk failure. The existing real
 HTTP slow-response contract separately checks this adapter's fetch abort.
 
-Reports, traces and desktop/320px screenshots are written under
-`.artifacts/web/`. Ordinary app builds have no fixture proxy. No account, NAS,
-external CDN, codec matrix, reliable browser RSS or long-video renewal result is
-claimed. The 2026-09-20 central run passed generation, type checking, 18 installed-Chrome
+Playwright writes `browser-report.json` and a `browser/` directory with failure
+traces and screenshots under `$WEFT_TASK_OUTPUT/web/$WEFT_RUN_ID/` for each
+managed run. Without a run ID it uses `web/playwright/` under the task output.
+Standalone runs use `.artifacts/web/`. Ordinary app builds have no fixture proxy.
+No account, NAS, external CDN, codec matrix, reliable browser RSS or long-video
+renewal result is claimed. The 2026-09-20 central run passed generation, type checking, 18 installed-Chrome
 contracts and production build. Computer-use verification additionally opened a
 local image, replaced the active image directly with a video, observed actual
 playback, and closed the session. These checks do not establish the deferred

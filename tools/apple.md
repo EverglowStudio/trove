@@ -6,9 +6,10 @@ and pkg-config. The host build uses macOS and Homebrew FFmpeg. Each mobile
 slice uses its own SDK and the native libraries verified by the resolved
 Weft checkout's `apple/Liberika/native.py`.
 
-By default `bindings` generates the iOS simulator and Catalyst slices. Pass
+`bindings` and `build` default to Debug for everyday development and worktree
+validation. The default package covers the iOS simulator and Catalyst. Pass
 one or more Rust triples to select the entire package. Repeating `--target`
-also works. Each successful invocation replaces the checkout's bindings.
+also works. Each successful `bindings` invocation replaces the checkout's package.
 
 ```sh
 python3 tools/apple.py sources
@@ -18,6 +19,19 @@ python3 tools/apple.py build --platform catalyst
 python3 tools/apple.py bindings --target aarch64-apple-ios aarch64-apple-tvos aarch64-apple-tvos-sim
 python3 tools/apple.py build --target aarch64-apple-ios aarch64-apple-tvos aarch64-apple-tvos-sim
 ```
+
+For a Release build, request the same profile on both commands. For example,
+to build only Catalyst with dependencies already cached, run
+
+```sh
+python3 tools/apple.py --offline bindings --release --target aarch64-apple-ios-macabi
+python3 tools/apple.py --offline build --release --platform catalyst
+```
+
+`build` checks the requested profile and slice against
+`.artifacts/apple/bindings.json` before starting Tuist. Run `bindings` again
+when switching profiles. UI smoke (`TROVE_UI_SMOKE=1`) uses Debug only,
+with a separate Catalyst package under `.artifacts/ui-smoke-apple`.
 
 | Build platform | Rust target |
 | --- | --- |
@@ -34,7 +48,32 @@ on cache hits. To check them separately, run
 `python3 tools/apple.py --offline dependencies verify --target aarch64-apple-ios`.
 Place `--offline` before the subcommand to use cached dependencies.
 
-Build checks the full package's native hashes against the bindings receipt.
-Rebuild bindings if those inputs change. A build produces unsigned Release
-apps under `apps/apple/.build` and logs under `.artifacts/apple/evidence`
-with one subdirectory per platform for multi-target builds. It does not sign, install or run the apps.
+## Reuse and outputs
+
+`bindings` can restore a verified package across worktrees. The cache key
+includes the requested slices, profile, features, toolchain, Cargo configuration,
+source files and native inputs. A hit still verifies the package inventory,
+independent provenance and native hashes. Use `bindings --no-cache` to skip
+both reading and writing the shared cache. Regenerate bindings if `build`
+reports changed inputs.
+
+In a managed workspace, set `TASK` to your registered task name. Run each
+command directly from the workspace root and leave Cargo output paths unset
+so the task can select its assigned build root.
+
+```sh
+just wf run "$TASK" applebindings --repo trove -- python3 -B tools/apple.py --offline bindings
+just wf run "$TASK" appleapp --repo trove -- python3 -B tools/apple.py --offline build --platform catalyst
+```
+
+The package and receipt stay in the checkout. Registered task builds write
+logs to `$WEFT_TASK_OUTPUT/apple/evidence/<timestamp>-<command>/` or
+`$WEFT_TASK_OUTPUT/ui-smoke-apple/evidence/<timestamp>-<command>/`.
+Standalone and isolated release runs keep evidence under the corresponding
+`.artifacts/<name>/evidence/` directory. Multi-platform builds create one
+subdirectory per platform.
+
+`build` prints the unsigned app path under
+`apps/apple/.build/DerivedData-<platform>/Build/Products/`. The configuration
+selects the directory prefix, for example `Debug-maccatalyst` or
+`Release-maccatalyst`. Signing, installation and launch are separate steps.
