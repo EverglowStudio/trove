@@ -9888,3 +9888,4 @@ async fn inventory_list_persisted_rules_keyset_pagination_returns_all_rules_acro
 
 mod artifact_pins;
 mod target_overrides;
+mod identity_proof;

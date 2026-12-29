@@ -31,18 +31,7 @@ pub(super) async fn account(
     account_id: Uuid,
 ) -> Result<(api::Account, u64)> {
     let (mut account, revision) = registered_account(tx, account_id).await?;
-    // Paired credentials keep their original binding. Only inventory requests
-    // and receipts refer to the separately confirmed provider login.
-    if let Some(state) =
-        crate::store::records::read_account_identity_state_in(tx, &account.id).await?
-    {
-        if state.provider_id != account.provider || state.account_id != account.id {
-            return Err(Error::Conflict);
-        }
-        if let Some(verified) = state.bound_remote_id {
-            account.remote_id = verified;
-        }
-    }
+    account.remote_id = ManagementStore::inventory_remote_id_in(tx, &account).await?;
     Ok((account, revision))
 }
 

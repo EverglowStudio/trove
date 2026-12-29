@@ -805,6 +805,23 @@ impl ManagementStore {
         Ok((account_revision, *account, view))
     }
 
+    /// Inventory requests and execution proofs share the confirmed login.
+    /// Private credential binding still uses the registered account unchanged.
+    pub(crate) async fn inventory_remote_id_in(
+        tx: &DatabaseTransaction,
+        account: &Account,
+    ) -> Result<String> {
+        if let Some(state) = records::read_account_identity_state_in(tx, &account.id).await? {
+            if state.provider_id != account.provider || state.account_id != account.id {
+                return Err(Error::Conflict);
+            }
+            if let Some(verified) = state.bound_remote_id {
+                return Ok(verified);
+            }
+        }
+        Ok(account.remote_id.clone())
+    }
+
     /// Bind a local subscription's revision to the exact private view used by its attempt.
     /// Missing/deleted/conflicting views also have a revision, captured before checking readiness.
     pub(crate) async fn attempt_credentials(
@@ -858,7 +875,8 @@ impl ManagementStore {
                         command_id: command.to_owned(),
                         account_id: account_record.id.clone(),
                         credential_revision: view.revision,
-                        remote_account_key: account_record.remote_id.clone(),
+                        remote_account_key: Self::inventory_remote_id_in(&tx, &account_record)
+                            .await?,
                     });
                     records::upsert_subscription_ext_in(&tx, &ext).await?;
                 }
