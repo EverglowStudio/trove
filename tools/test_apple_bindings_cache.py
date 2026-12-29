@@ -330,6 +330,7 @@ class AppleBindingsCacheTests(unittest.TestCase):
         self.assertEqual(builds, [1])
         self.assertEqual(gen_a, 1)
         self.assertFalse(receipt_a["cache_hit"])
+        self.assertTrue(json.loads((ev_a / "cache.json").read_text())["stored"])
         self.assertEqual(receipt_a["sources"]["cargo_target_directory"], str(root_a / "target"))
 
         # Verify cache identity contains ZERO local checkout or target absolute paths.
@@ -390,7 +391,8 @@ class AppleBindingsCacheTests(unittest.TestCase):
         self.assertFalse(receipt_b["cache_hit"])
         self.assertIn("tampered:", stderr_b)
         self.assertTrue(json.loads((ev_b / "cache.json").read_text())["status"].startswith("tampered:"))
-        self.assertTrue(json.loads((ev_b / "cache.json").read_text())["stored"])
+        self.assertFalse(json.loads((ev_b / "cache.json").read_text())["stored"])
+        self.assertEqual(cached_bin.read_bytes(), b"TAMPERED")
 
         # Case 2: Escaping symlink added to cache entry -> rejected cleanly.
         escape = entry_dir / "bindings/escape"
@@ -958,7 +960,7 @@ class AppleSmokeTargetsTests(unittest.TestCase):
         prov_dir = tmp / "shared-provenance"
         targets = ["aarch64-apple-ios-sim", "aarch64-apple-ios-macabi"]
         gen_sha = "a" * 64
-        keys = [f"{i:064x}" for i in range(1, 6)]
+        keys = [apple_sources.shareable_cache_key({"idx": idx}) for idx in range(5)]
 
         def make_src(idx: int) -> tuple[Path, dict]:
             src = tmp / f"src-{idx}"
@@ -1003,7 +1005,7 @@ class AppleSmokeTargetsTests(unittest.TestCase):
             )
             self.assertTrue((cache_dir / "entries" / keys[1]).is_dir())
             pruned_busy = apple_sources.prune_apple_bindings_cache(
-                cache_dir, keep_entries=3, provenance_dir=prov_dir, apply=True,
+                cache_dir, keep_entries=3, provenance_dir=prov_dir, apply=True, is_protected=lambda _: False,
             )
             self.assertEqual([b["key"] for b in pruned_busy["busy"]], [keys[1]])
             self.assertTrue(stage_dir.is_dir() and stale_dir.is_dir())
@@ -1011,7 +1013,7 @@ class AppleSmokeTargetsTests(unittest.TestCase):
             os.close(fd)
 
         pruned = apple_sources.prune_apple_bindings_cache(
-            cache_dir, keep_entries=3, provenance_dir=prov_dir, apply=True,
+            cache_dir, keep_entries=3, provenance_dir=prov_dir, apply=True, is_protected=lambda _: False,
         )
         self.assertEqual([r["key"] for r in pruned["removed"]], [keys[1]])
         self.assertFalse((cache_dir / "entries" / keys[1]).exists())
@@ -1054,7 +1056,7 @@ class AppleSmokeTargetsTests(unittest.TestCase):
 
         with patch.object(apple_sources.fcntl, "flock", side_effect=bump_on_lock):
             pruned_raced = apple_sources.prune_apple_bindings_cache(
-                cache_dir, keep_entries=1, provenance_dir=prov_dir, apply=True,
+                cache_dir, keep_entries=1, provenance_dir=prov_dir, apply=True, is_protected=lambda _: False,
             )
         self.assertEqual(pruned_raced["removed"], [])
         self.assertTrue(any(s["reason"] == "changed_or_touched" for s in pruned_raced["skipped"]))

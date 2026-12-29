@@ -164,13 +164,6 @@ def cache_identity(origin, release):
         profile="release" if release else "debug", cargo_features=("ui-smoke",) if SMOKE else ())
 
 
-def cache_dirs():
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    return (Path(os.environ.get("TROVE_WEB_BINDINGS_CACHE_DIR") or cache / "trove/web-bindings"),
-            Path(os.environ.get("TROVE_WEB_BINDINGS_PROVENANCE_DIR") or state / "trove/web-bindings-provenance"))
-
-
 def run(argv: list[str], evidence: Path, env: dict[str, str], origin: dict) -> dict:
     log_path = evidence / "bindings.log"
     print(f"执行 bindings；日志：{log_path}", file=sys.stderr, flush=True)
@@ -232,7 +225,7 @@ def build(args: argparse.Namespace) -> None:
         env["CARGO_NET_OFFLINE"] = "true"
     identity = cache_identity(origin, args.release)
     key = apple_sources.shareable_cache_key(identity)
-    cache, provenance = cache_dirs()
+    cache, provenance = apple_sources.default_web_cache_dirs()
 
     def verify_copy(package, sealed):
         graph = host_graph(package, args.offline)

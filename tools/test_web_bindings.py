@@ -2,6 +2,7 @@
 import argparse
 from contextlib import contextmanager
 from copy import deepcopy
+import fcntl
 import importlib
 import json
 import os
@@ -365,25 +366,114 @@ class WebPackageCache(unittest.TestCase):
             (root / ".cargo/config.toml").write_text("[build]")
             self.assertNotEqual(debug, web.cache_identity(origin, False))
 
-    def test_missing_provenance_extra_file_and_changed_graph_never_hit(self):
-        with self.tree("source"):
+    def seed_cache(self, name):
+        self.tools.return_value = {"cargo": name}
+        with self.tree("source-" + name):
             web.build(self.args)
             key = json.loads(web.RECEIPT.read_text())["cache_key"]
-        entry = self.cache / "entries" / key
-        for problem in ("provenance", "extra", "graph", "plan"):
-            with self.subTest(problem=problem), self.tree(problem):
+        return self.cache / "entries" / key, self.provenance / f"{key}.json"
+
+    def test_default_web_cache_dirs_use_the_same_overrides_as_maintenance(self):
+        self.assertEqual(apple_sources.default_web_cache_dirs(), (self.cache, self.provenance))
+        with patch.dict(os.environ, clear=True, XDG_CACHE_HOME=str(self.cache), XDG_STATE_HOME=str(self.provenance)):
+            self.assertEqual(apple_sources.default_web_cache_dirs(),
+                             (self.cache / "trove/web-bindings", self.provenance / "trove/web-bindings-provenance"))
+
+    def test_rejected_entry_survives_cold_rebuild(self):
+        for problem in ("provenance", "extra", "sibling", "tampered", "graph", "plan"):
+            with self.subTest(problem=problem):
+                entry, proof = self.seed_cache(problem)
                 if problem == "provenance":
-                    (self.provenance / f"{key}.json").unlink()
-                elif problem == "extra":
-                    (entry / "bindings/extra").touch()
+                    proof.unlink()
+                elif problem in ("extra", "sibling"):
+                    parent = entry / "bindings" if problem == "extra" else entry
+                    (parent / "unsaved-notes.txt").write_text("keep me")
+                elif problem == "tampered":
+                    (entry / "bindings/src/ffi/browser/index.js").write_text("modified")
                 elif problem == "graph":
                     self.features.append("other")
                 else:
                     meta = json.loads((entry / "entry.json").read_text())
                     meta["artifacts_sha256"]["plan"]["manifest_path"] = "/fake/Cargo.toml"
                     web.write(entry / "entry.json", meta)
-                web.build(self.args)
-                self.assertFalse(json.loads(web.RECEIPT.read_text())["cache_hit"])
-                web.check(True)
-                self.features.clear()
-        self.assertEqual(self.compiler.call_count, 5)
+                original = apple_sources.hashes(entry)
+                inode = entry.stat().st_ino
+                provenance = proof.read_bytes() if proof.exists() else None
+                with self.tree(problem):
+                    web.build(self.args)
+                    receipt = json.loads(web.RECEIPT.read_text())
+                    self.assertEqual(receipt["cache_key"], entry.name)
+                    self.assertFalse(receipt["cache_hit"])
+                    web.check(True)
+                if problem != "graph":
+                    report = apple_sources.prune_apple_bindings_cache(
+                        self.cache, keep_entries=0, apply=True, provenance_dir=self.provenance,
+                        is_protected=lambda path: path != entry and path != proof)
+                    self.assertEqual(report["removed"], [])
+                    self.assertIn(entry.name, [row["name"] for row in report["skipped"]])
+                self.assertEqual(entry.stat().st_ino, inode)
+                self.assertEqual(apple_sources.hashes(entry), original)
+                self.assertEqual(proof.read_bytes() if proof.exists() else None, provenance)
+            self.features.clear()
+        self.assertEqual(self.compiler.call_count, 12)
+
+    def test_publishing_another_key_never_evicts_unverified_or_pinned_entries(self):
+        mixed, proof = self.seed_cache("mixed")
+        notes = mixed / "bindings/unsaved-notes.txt"
+        notes.write_text("not a cache file")
+        pinned, pinned_proof = self.seed_cache("pinned")
+        missing, missing_proof = self.seed_cache("missing")
+        missing_proof.unlink()
+        for index in range(3):
+            self.seed_cache(str(index))
+        self.assertEqual(notes.read_text(), "not a cache file")
+        self.assertTrue(proof.exists() and pinned.exists() and pinned_proof.exists() and missing.exists())
+        for apply in (False, True):
+            report = apple_sources.prune_apple_bindings_cache(
+                self.cache, keep_entries=0, apply=apply, provenance_dir=self.provenance,
+                is_protected=lambda path: path == pinned_proof)
+            self.assertEqual({row["key"] for row in report["kept"]}, {pinned.name})
+            self.assertEqual({row["name"] for row in report["skipped"]}, {mixed.name, missing.name})
+            self.assertEqual(len(report["removed" if apply else "removable"]), 3)
+        self.assertEqual(notes.read_text(), "not a cache file")
+        self.assertTrue(proof.exists() and pinned.exists() and pinned_proof.exists() and missing.exists())
+        self.assertFalse(missing_proof.exists())
+
+    def test_maintenance_rechecks_proof_lock_and_late_pin(self):
+        entry, proof = self.seed_cache("late-pin")
+        unguarded = apple_sources.prune_apple_bindings_cache(
+            self.cache, keep_entries=0, apply=True, provenance_dir=self.provenance)
+        self.assertEqual(unguarded["removed"], [])
+        self.assertTrue(entry.exists() and proof.exists())
+        checks = []
+
+        def protected(path):
+            checks.append(path)
+            return path == proof and checks.count(proof) > 1
+
+        def prune():
+            return apple_sources.prune_apple_bindings_cache(
+                self.cache, keep_entries=0, apply=True, provenance_dir=self.provenance, is_protected=protected)
+
+        with (self.provenance / "locks" / f"{entry.name}.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            self.assertEqual([row["key"] for row in prune()["busy"]], [entry.name])
+        checks.clear()
+        self.assertEqual([row["key"] for row in prune()["kept"]], [entry.name])
+        self.assertEqual(checks, [entry, proof, entry, proof])
+        self.assertTrue(entry.exists() and proof.exists())
+
+    def test_forged_inventory_is_preserved_by_maintenance(self):
+        entry, proof = self.seed_cache("forged")
+        notes = entry / "bindings/unsaved-notes.txt"
+        notes.write_text("keep me")
+        doc = json.loads((entry / "entry.json").read_text())
+        doc["files"], _, _ = apple_sources._bundle_inventory(entry / "bindings")
+        web.write(entry / "entry.json", doc)
+        for apply in (False, True):
+            report = apple_sources.prune_apple_bindings_cache(
+                self.cache, keep_entries=0, apply=apply, provenance_dir=self.provenance,
+                is_protected=lambda _: False)
+            self.assertEqual([row["name"] for row in report["skipped"]], [entry.name])
+        self.assertEqual(notes.read_text(), "keep me")
+        self.assertTrue(proof.exists())

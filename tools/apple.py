@@ -323,11 +323,10 @@ def bindings(args, evidence: Path, env: dict) -> None:
             if cache_status == "hit":
                 print(f"Reused cached Apple bindings ({cache_key[:12]})", file=sys.stderr, flush=True)
             elif not args.no_cache:
-                store_apple_bindings_cache(
+                stored = store_apple_bindings_cache(
                     cache_dir, cache_key, cache_identity, targets, staged_bindings, artifacts, digest(generator),
                     provenance_dir=provenance_dir,
-                )
-                stored = True
+                ) is not None
             write(evidence / "cache.json", {"cache_key": cache_key, "status": cache_status, "stored": stored})
             # Atomically publish the verified package and receipt while holding the checkout lock.
             atomic_replace_dir(staged_bindings, OUT / "bindings")
