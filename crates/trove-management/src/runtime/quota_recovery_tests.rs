@@ -1419,8 +1419,15 @@ async fn exercise_production_deadlock_recovery(url: &str, root: &Path) {
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let usage = jobs.quota_usage(JobBudget::default()).await.unwrap();
-            let remaining_settled = count_jobs_by_details(jobs, JobDetailsState::SettledFull).await;
-            if remaining_settled == 0 && usage.archived_rows <= ARCHIVE_TARGET_ROWS {
+            // Poll only for existence. Walking thousands of rows on the single
+            // writer connection competes with the scheduler we are observing.
+            if usage.archived_rows <= ARCHIVE_TARGET_ROWS
+                && jobs
+                    .list_jobs_by_details("trove", JobDetailsState::SettledFull, "", 1)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1811,7 +1818,11 @@ async fn exercise_production_deadlock_recovery(url: &str, root: &Path) {
         );
     }
     plugin_stop.cancel();
-    let _ = plugin_task.await;
+    plugin_task.await.unwrap();
+    host.close().await.unwrap();
+    routes.close().await.unwrap();
+    files.close().await.unwrap();
+    logging.close().await.unwrap();
 
     // Final offline integrity checks pass 100%!
     weft_ingest::offline::check(platform.connection(), None)
