@@ -690,6 +690,17 @@ impl Harness {
         self.root.close().unwrap();
         error
     }
+    // Prepare the workspace before holding provider gates or starting concurrent
+    // publication. A schema install writes through the independent owner pool.
+    #[allow(dead_code)] // Shared by capture and delegated placement contracts.
+    pub async fn initialize_catalog(&self, workspace: &str) {
+        trove_core::library::Library::local(self.route_owner.clone(), workspace)
+            .catalog()
+            .initialize()
+            .await
+            .unwrap();
+    }
+
     pub async fn open() -> Self {
         Self::database(None).await
     }

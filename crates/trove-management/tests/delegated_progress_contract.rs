@@ -2061,6 +2061,7 @@ impl PlacementProcessor for NoopPlacementProcessor {
 async fn server_authoritative_capabilities_cover_placement_recovery_disabled_subscriptions_and_digest_parity()
  {
     let h = Harness::open().await;
+    h.initialize_catalog(WORKSPACE).await;
     let nas_node = h.platform.identity().await.unwrap();
     let client = rpc::connect(&h.socket).await.unwrap();
 

@@ -855,6 +855,7 @@ async fn single_entry_directory_capture_expands_children_and_honors_selected_ass
     }
 
     let h = Harness::open().await;
+    h.initialize_catalog("capture-contract").await;
     let provider = "trove.provider-a";
     let sock_path = h.root.path().join(format!("{}.sock", id()));
     let listener = UnixListener::bind(&sock_path).unwrap();
@@ -2540,6 +2541,7 @@ async fn repair_pending_projections_recovers_unprojected_targets_without_redownl
     }
 
     let h = Harness::open().await;
+    h.initialize_catalog("capture-contract").await;
     let sock = h.root.path().join(format!("{}.sock", id()));
     let listener = UnixListener::bind(&sock).unwrap();
     let stop = CancellationToken::new();
