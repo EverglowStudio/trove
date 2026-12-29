@@ -152,12 +152,16 @@ impl Management {
             self.wake_subscription_scheduler();
             self.store.inventory_wake.notify_one();
         }
-        let (running, queued) = timeout_at(deadline, self.store.drain_counts())
+        let (counts, queued_imports) = timeout_at(deadline, self.store.drain_counts())
             .await
             .map_err(|_| Error::Conflict)??;
+        let queued = counts.queued + queued_imports;
         let ingest = self.ingest.active_attempts() as u64;
         let mut admission = self.admission.lock().expect("management admission");
-        let active = before.max(admission.active()).max(ingest).max(running);
+        let active = before
+            .max(admission.active())
+            .max(ingest)
+            .max(counts.active);
         let routes = self.routes_runtime().map_or(0, |runtime| {
             let status = runtime.status();
             let state = status.borrow();
@@ -171,6 +175,11 @@ impl Management {
             let now = Instant::now();
             let lease = admission.lease(&token, now)?;
             if matches!(action, Action::Renew) {
+                // A pending import needs a new NAS scan. Once admitted work
+                // settles, only resuming admission can let that scan start.
+                if active == 0 && queued_imports != 0 {
+                    return Err(Error::Conflict);
+                }
                 lease.deadline = now + lease.interval;
             }
             (lease.deadline - now).as_nanos().div_ceil(1_000_000) as u64

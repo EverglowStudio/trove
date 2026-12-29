@@ -161,6 +161,7 @@ async fn detached_submit_fences_seal_through_binding_queue_and_cancel() {
     .await
     .unwrap();
     assert_eq!(m.job(&command).await.unwrap().state, "pending");
+    assert!(m.renew_drain(status.token.clone()).await.unwrap().renewed);
     assert!(matches!(
         m.start(direct(&command)).await,
         Err(Error::Conflict)
@@ -477,11 +478,25 @@ async fn accepted_episode_blocks_seal_between_nas_scans_until_revoked() {
     .await
     .unwrap();
     assert_eq!((drain.active, drain.queued, drain.ready), (0, 1, false));
+    let processing = m.continue_work().unwrap();
+    assert!(m.renew_drain(drain.token.clone()).await.unwrap().renewed);
+    drop(processing);
+    assert!(matches!(
+        m.renew_drain(drain.token.clone()).await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(m.admit_work(), Err(Error::Conflict)));
+    let observed = m.drain_status(drain.token.clone()).await.unwrap();
+    assert_eq!(
+        (observed.active, observed.queued, observed.ready),
+        (0, 1, false)
+    );
     assert!(matches!(
         m.seal_drain(drain.token.clone()).await,
         Err(Error::Conflict)
     ));
     m.resume_drain(drain.token).await.unwrap();
+    assert!(m.admit_work().is_ok());
     assert_eq!(candidates().await.unwrap()[0].state, ImportState::Pending);
     schedule.set_rss_imports(false).await.unwrap();
     schedule.set_rss_imports(true).await.unwrap();
