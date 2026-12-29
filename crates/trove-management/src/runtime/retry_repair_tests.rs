@@ -49,7 +49,7 @@ impl MiniHarness {
             .unwrap();
         let platform = Arc::new(Store::open(&db_url).await.unwrap());
         let mut store = ManagementStore::open(&platform).await.unwrap();
-        let route_owner = Owner::open(&db_url).await.unwrap();
+        let route_owner = Owner::open_existing(&db_url).await.unwrap();
         store.attach_owner(&route_owner);
         let logs = root.path().join("logs");
         store.attach_host_operations(logs.clone(), cas_dir.clone());
@@ -251,6 +251,17 @@ fn public_capture(suffix: &str) -> Capture {
     }
 }
 
+// Install the real schema before the ingest and projection workers compete for
+// the same SQLite writer. The retry windows start with a ready workspace.
+async fn prepare_catalog(management: &Management, workspace: &str) {
+    let store = &management.store;
+    let library = store.library(workspace).unwrap();
+    store
+        .ensure_catalog_initialized(&library, "retry_repair_fixture")
+        .await
+        .unwrap();
+}
+
 async fn submit_and_fail_capture(
     h: &MiniHarness,
     ws: &str,
@@ -359,6 +370,7 @@ async fn run_disconnect_window_case(window: &str) {
         },
     )
     .await;
+    prepare_catalog(&h.management, "ws-p1-1").await;
     let cap = public_capture(window);
     let (_, cmd_a) = submit_and_fail_capture(&h, "ws-p1-1", &cap, "v1").await;
     assert!(h.management.job(&cmd_a).await.unwrap().can_retry);
@@ -506,6 +518,7 @@ async fn p1_1_restart_recovers_unstarted_replacement_and_adopt_does_not_create_t
         )
         .await;
         let cap = public_capture("crash-recovery");
+        prepare_catalog(&h.management, "ws-rec").await;
         let (src, cmd_a) = submit_and_fail_capture(&h, "ws-rec", &cap, "v1").await;
         let binding_a = h.management.store.binding(&cmd_a).await.unwrap();
         let replay = binding_a.capture_replay.clone().expect("replay persisted");
@@ -812,6 +825,7 @@ async fn p1_4_concurrent_global_and_single_repair_over_16_targets_never_double_p
     let db_url = format!("sqlite:{}", dir.path().join("data.db").display());
     let cas_dir = dir.path().join("cas");
     let h = MiniHarness::open_with_db(db_url, cas_dir).await;
+    prepare_catalog(&h.management, "ws-p1-4").await;
     let srv = RegisteredPluginServer::start(&h, "trove.gallery20", "v1", Gallery20Plugin).await;
 
     let source = Source {
@@ -955,7 +969,7 @@ async fn p1_11_12_pre_claim_scratch_failure_withdraws_replacement_and_clears_bot
         .unwrap();
     let platform = Arc::new(Store::open(&db_url).await.unwrap());
     let mut store = ManagementStore::open(&platform).await.unwrap();
-    let route_owner = Owner::open(&db_url).await.unwrap();
+    let route_owner = Owner::open_existing(&db_url).await.unwrap();
     store.attach_owner(&route_owner);
     let logs = root.path().join("logs");
     store.attach_host_operations(logs.clone(), cas_dir.clone());
@@ -1892,7 +1906,7 @@ async fn rolling_fencing_retry_standby_handoff_no_third_command_and_secret_free(
         .promote_writer_epoch(None, "host-a")
         .await
         .unwrap();
-    let owner_a = Owner::open(&db_url).await.unwrap();
+    let owner_a = Owner::open_existing(&db_url).await.unwrap();
     set_owner_fence(
         &owner_a,
         WriterFence::Active {
@@ -1962,6 +1976,7 @@ async fn rolling_fencing_retry_standby_handoff_no_third_command_and_secret_free(
         .await
         .unwrap();
 
+    prepare_catalog(&mgmt_a, ws).await;
     // Part 1a: a capture carrying secret auth/cookie/tokenized URL fails without
     // persisting ANY replay spec or secret material into SQL or logs.
     let secret_token = "SECRET_RETRY_BEARER_TOKEN_XYZ987";
@@ -2121,7 +2136,7 @@ async fn rolling_fencing_retry_standby_handoff_no_third_command_and_secret_free(
     //    `retry_job` + `repair_pending_projections` with `Error::Fenced`.
     let platform_b = Arc::new(Store::open(&db_url).await.unwrap());
     platform_b.set_writer_fence(WriterFence::ReadOnly);
-    let owner_b = Owner::open(&db_url).await.unwrap();
+    let owner_b = Owner::open_existing(&db_url).await.unwrap();
     set_owner_fence(&owner_b, WriterFence::ReadOnly).await;
     let mut store_b = ManagementStore::open_standby(platform_b.clone(), 64)
         .await
@@ -2804,6 +2819,7 @@ async fn p1_3_retry_execution_rejected_when_handoff_pauses_admission_before_work
     .await;
 
     let cap_a = public_capture("p1-3-handoff");
+    prepare_catalog(&h.management, "ws-p1-3").await;
     let (_, cmd_a) = submit_and_fail_capture(&h, "ws-p1-3", &cap_a, "v1").await;
     let cap_a2 = public_capture("p1-3-paused-only");
     let (_, cmd_a2) = submit_and_fail_capture(&h, "ws-p1-3", &cap_a2, "v1").await;
@@ -3119,7 +3135,7 @@ async fn p1_4_claimed_capture_replacement_paused_by_handoff_recovers_without_thi
         .promote_writer_epoch(None, "host-a")
         .await
         .unwrap();
-    let owner_a = Owner::open(&db_url).await.unwrap();
+    let owner_a = Owner::open_existing(&db_url).await.unwrap();
     set_owner_fence(
         &owner_a,
         WriterFence::Active {
@@ -3161,6 +3177,7 @@ async fn p1_4_claimed_capture_replacement_paused_by_handoff_recovers_without_thi
         logging_a.clone(),
     );
 
+    prepare_catalog(&mgmt_a, ws).await;
     // Fail capture A on v1 so it retains a validated durable `capture_replay`.
     let sock_v1 = dir.path().join("v1.sock");
     let listener_v1 = UnixListener::bind(&sock_v1).unwrap();
@@ -3326,7 +3343,7 @@ async fn p1_4_claimed_capture_replacement_paused_by_handoff_recovers_without_thi
     //    recovers and completes replacement B by reusing B (NEVER creating a 3rd command C).
     let platform_b = Arc::new(Store::open(&db_url).await.unwrap());
     platform_b.set_writer_fence(WriterFence::ReadOnly);
-    let owner_b = Owner::open(&db_url).await.unwrap();
+    let owner_b = Owner::open_existing(&db_url).await.unwrap();
     set_owner_fence(&owner_b, WriterFence::ReadOnly).await;
     let mut store_b = ManagementStore::open_standby(platform_b.clone(), 64)
         .await
