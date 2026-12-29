@@ -7,6 +7,8 @@ use tokio::time::{Instant, timeout_at};
 pub struct DrainStatus {
     pub token: String,
     pub remaining_ms: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub renewed: bool,
     /// High-water mark across live work, ingest attempts and durable activity.
     /// An in-flight admission may already have produced a queued job.
     pub active: u64,
@@ -18,39 +20,49 @@ pub struct DrainStatus {
 pub(super) struct Lease {
     token: String,
     deadline: Instant,
-    abandoned: CancellationToken,
+    interval: Duration,
+    cancelled: CancellationToken,
 }
 
 enum Action {
     Observe,
+    Renew,
     Resume,
     Seal,
 }
 
-impl Admission {
-    fn live_drain(&self) -> Option<&Lease> {
-        self.drain
-            .as_ref()
-            .filter(|lease| !lease.abandoned.is_cancelled() && Instant::now() < lease.deadline)
+impl Lease {
+    fn live(&self, now: Instant) -> bool {
+        !self.cancelled.is_cancelled() && now < self.deadline
     }
+}
 
+impl Admission {
     pub(crate) fn require_open(&self) -> Result<()> {
         if self.closed {
             Err(Error::Closed)
-        } else if self.paused || self.live_drain().is_some() {
+        } else if self.paused
+            || self
+                .drain
+                .as_ref()
+                .is_some_and(|lease| lease.live(Instant::now()))
+        {
             Err(Error::Conflict)
         } else {
             Ok(())
         }
     }
 
-    fn deadline(&self, token: &str) -> Result<Instant> {
+    fn lease(&mut self, token: &str, now: Instant) -> Result<&mut Lease> {
         if self.closed {
             return Err(Error::Closed);
         }
-        self.live_drain()
-            .filter(|lease| lease.token == token)
-            .map(|lease| lease.deadline)
+        if self.paused {
+            return Err(Error::Conflict);
+        }
+        self.drain
+            .as_mut()
+            .filter(|lease| lease.token == token && lease.live(now))
             .ok_or(Error::Conflict)
     }
 
@@ -87,16 +99,19 @@ impl Management {
             return Err(Error::Invalid("drain timeout must be 1..=900000 ms"));
         }
         let token = uuid::Uuid::now_v7().to_string();
-        // An interrupted first snapshot must not strand a lease with no owner.
-        let abandoned = CancellationToken::new();
-        let rollback = abandoned.clone().drop_guard();
+        // Neither a cancelled first snapshot nor a later ownership epoch may
+        // inherit a live fence. Dropping the guard only cancels this child.
+        let cancelled = self.owner_epoch_token().child_token();
+        let rollback = cancelled.clone().drop_guard();
+        let interval = Duration::from_millis(timeout_ms);
         {
             let mut admission = self.admission.lock().expect("management admission");
             admission.require_open()?;
             admission.drain = Some(Lease {
                 token: token.clone(),
-                deadline: Instant::now() + Duration::from_millis(timeout_ms),
-                abandoned,
+                deadline: Instant::now() + interval,
+                interval,
+                cancelled,
             });
         }
         let status = self.drain_status(token).await?;
@@ -106,6 +121,10 @@ impl Management {
 
     pub async fn drain_status(&self, token: String) -> Result<DrainStatus> {
         self.drain_snapshot(token, Action::Observe).await
+    }
+
+    pub async fn renew_drain(&self, token: String) -> Result<DrainStatus> {
+        self.drain_snapshot(token, Action::Renew).await
     }
 
     pub async fn resume_drain(&self, token: String) -> Result<DrainStatus> {
@@ -121,7 +140,7 @@ impl Management {
         // during the query. In that case require a fresh, quiescent sample.
         let (deadline, before) = {
             let mut admission = self.admission.lock().expect("management admission");
-            let deadline = admission.deadline(&token)?;
+            let deadline = admission.lease(&token, Instant::now())?.deadline;
             // Resumption cannot depend on a successful database query or a
             // connected caller. Never clear a later operator's lease on return.
             if matches!(action, Action::Resume) {
@@ -147,13 +166,14 @@ impl Management {
         let remaining_ms = if matches!(action, Action::Resume) {
             0
         } else {
-            let remaining = admission
-                .deadline(&token)?
-                .saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(Error::Conflict);
+            // Validate again after the query, then renew from the same instant.
+            // Early heartbeats must not accumulate extra time after owner loss.
+            let now = Instant::now();
+            let lease = admission.lease(&token, now)?;
+            if matches!(action, Action::Renew) {
+                lease.deadline = now + lease.interval;
             }
-            remaining.as_nanos().div_ceil(1_000_000) as u64
+            (lease.deadline - now).as_nanos().div_ceil(1_000_000) as u64
         };
         let ready = remaining_ms != 0 && active == 0 && queued == 0 && routes == 0;
         if matches!(action, Action::Seal) {
@@ -168,6 +188,7 @@ impl Management {
         Ok(DrainStatus {
             token,
             remaining_ms,
+            renewed: matches!(action, Action::Renew),
             active,
             queued,
             routes,

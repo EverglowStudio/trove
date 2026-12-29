@@ -20,6 +20,44 @@ async fn ready(manager: &Management, token: &str) {
 }
 
 #[tokio::test]
+async fn heartbeats_keep_admission_fenced_only_while_the_owner_is_live() {
+    let f = Fixture::local().await;
+    let m = &f.manager;
+    let token = m.begin_drain(600_000).await.unwrap().token;
+    for _ in 0..2 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(500)).await;
+        tokio::time::resume();
+        assert!(matches!(m.admit_work(), Err(Error::Conflict)));
+        let status = m.drain_status(token.clone()).await.unwrap();
+        assert!(!status.renewed && status.remaining_ms <= 100_000);
+        let renewed = m.renew_drain(token.clone()).await.unwrap();
+        assert!(renewed.renewed);
+        assert_eq!(renewed.remaining_ms, 600_000);
+    }
+    m.resume_drain(token.clone()).await.unwrap();
+    assert!(m.admit_work().is_ok());
+    assert!(m.renew_drain(token).await.is_err());
+
+    let lost = m.begin_drain(30_000).await.unwrap().token;
+    m.renew_drain(lost.clone()).await.unwrap();
+    let db = m.store.begin().await.unwrap();
+    let mut late = Box::pin(m.renew_drain(lost.clone()));
+    assert!(futures::poll!(late.as_mut()).is_pending());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::time::resume();
+    db.commit().await.unwrap();
+    assert!(late.await.is_err());
+    assert!(m.admit_work().is_ok());
+    let current = m.begin_drain(30_000).await.unwrap().token;
+    assert!(m.renew_drain(lost).await.is_err());
+    m.demote_owner().await.unwrap();
+    assert!(m.renew_drain(current).await.is_err());
+    f.close().await;
+}
+
+#[tokio::test]
 async fn deadline_reopens_admission_and_fences_stale_operators() {
     let f = Fixture::local().await;
     let m = &f.manager;
@@ -78,12 +116,21 @@ async fn deadline_reopens_admission_and_fences_stale_operators() {
 
     let last = m.begin_drain(30_000).await.unwrap();
     let db = m.store.begin().await.unwrap();
+    let mut renewal = Box::pin(m.renew_drain(last.token.clone()));
+    assert!(futures::poll!(renewal.as_mut()).is_pending());
     let mut resume = Box::pin(m.resume_drain(last.token.clone()));
     assert!(futures::poll!(resume.as_mut()).is_pending());
     drop(resume);
     assert!(m.admit_work().is_ok());
     assert!(m.seal_drain(last.token).await.is_err());
+    let mut replacement = Box::pin(m.begin_drain(60_000));
+    assert!(futures::poll!(replacement.as_mut()).is_pending());
     db.commit().await.unwrap();
+    let (renewal, replacement) = tokio::join!(renewal, replacement);
+    assert!(matches!(renewal, Err(Error::Conflict)));
+    let replacement = replacement.unwrap();
+    assert!(replacement.remaining_ms > 30_000);
+    m.resume_drain(replacement.token).await.unwrap();
     f.close().await;
 }
 
@@ -128,6 +175,10 @@ async fn detached_submit_fences_seal_through_binding_queue_and_cancel() {
     drop(tail);
     let sealed = m.seal_drain(status.token.clone()).await.unwrap();
     assert!(sealed.ready);
+    assert!(matches!(
+        m.renew_drain(status.token.clone()).await,
+        Err(Error::Closed)
+    ));
     assert!(!m.stop.is_cancelled());
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(31)).await;

@@ -74,10 +74,15 @@ trove-nas --config /srv/trove-p19/private/nas.json run
 
 The running owner accepts rollout commands only through its private `platform.sock`.
 Use `trove-nas --config PATH rollout drain-begin TIMEOUT_MS` with 1 to 900000 ms
-to pause admission of new jobs. The JSON result contains `token`, `remaining_ms`,
-`active`, `queued`, `routes` and `ready`. Pass the token to `rollout drain-status`
-to poll or `rollout drain-resume` to abandon the drain. Expiry resumes admission
-and invalidates the token.
+as the interval for detecting a lost owner. The JSON result contains `token`,
+`remaining_ms`, `active`, `queued`, `routes` and `ready`. A maintenance owner
+can keep admission paused for as long as needed by calling
+`rollout drain-status --renew TOKEN` before each expiry. Check for `renewed: true`
+and the same token. Each acknowledgement resets the original interval.
+`rollout drain-status TOKEN` only observes. Use `rollout drain-resume TOKEN`
+to release immediately when finished. Expiry releases the drain and invalidates
+the token. A sealed or demoted owner cannot renew it. Host prepare and demote
+commands retain their separate per-call deadlines.
 
 With the container restart policy disabled, `rollout drain-seal TOKEN` rechecks
 the token and idle state, then signals the owner's normal shutdown path on success.

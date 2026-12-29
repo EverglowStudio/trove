@@ -449,6 +449,7 @@ impl api::Rollout for Control {
         let management = self.management();
         let status = match operation {
             Drain::BeginTimeoutMs(timeout_ms) => management.begin_drain(timeout_ms).await,
+            Drain::Renew(token) => management.renew_drain(token).await,
             Drain::Status(token) => management.drain_status(token).await,
             Drain::Resume(token) => management.resume_drain(token).await,
             // Signal the owning supervisor in the same poll as a successful seal.
@@ -658,13 +659,18 @@ pub enum Command {
     Select { plugin_id: String, artifact: String },
     #[command(name = "plugin-retire")]
     Retire { plugin_id: String, artifact: String },
-    /// Pause new jobs for up to 900000 milliseconds.
+    /// Pause new jobs with a renewable lease of 1 to 900000 milliseconds.
     DrainBegin {
         #[arg(value_parser = clap::value_parser!(u64).range(1..=900_000))]
         timeout_ms: u64,
     },
     /// Report remaining time and work for the current drain.
-    DrainStatus { token: String },
+    DrainStatus {
+        /// Reset the current lease to its original interval.
+        #[arg(long)]
+        renew: bool,
+        token: String,
+    },
     /// Resume admission before the drain expires.
     DrainResume { token: String },
     /// Seal an idle drain and request graceful shutdown. Verify host exit separately.
@@ -914,13 +920,20 @@ impl Command {
             Ok(Output::Plugins(response.into_owned().try_into()?))
         };
         let drain = async |operation| {
+            let renew = matches!(operation, Drain::Renew(_));
             let response = client
                 .drain(api::DrainRequest {
                     operation: Some(operation),
                     ..Default::default()
                 })
                 .await?;
-            Ok(Output::Drain(response.into_owned().into()))
+            let status = response.into_owned();
+            if renew && !status.renewed {
+                return Err(ConnectError::failed_precondition(
+                    "NAS drain renewal not acknowledged",
+                ));
+            }
+            Ok(Output::Drain(status.into()))
         };
         let executors = async |operation| {
             let response = client
@@ -968,7 +981,14 @@ impl Command {
                 artifact,
             } => plugins(Operation::Retire(key(plugin_id, artifact).into())).await,
             Self::DrainBegin { timeout_ms } => drain(Drain::BeginTimeoutMs(timeout_ms)).await,
-            Self::DrainStatus { token } => drain(Drain::Status(token)).await,
+            Self::DrainStatus { token, renew } => {
+                drain(if renew {
+                    Drain::Renew(token)
+                } else {
+                    Drain::Status(token)
+                })
+                .await
+            }
             Self::DrainResume { token } => drain(Drain::Resume(token)).await,
             Self::DrainSeal { token } => drain(Drain::Seal(token)).await,
             Self::ExecutorActivate { version } => executors(Executor::Activate(version)).await,
@@ -1193,6 +1213,7 @@ impl From<DrainStatus> for api::DrainStatus {
             queued: value.queued,
             routes: value.routes,
             ready: value.ready,
+            renewed: value.renewed,
             ..Default::default()
         }
     }
@@ -1207,6 +1228,7 @@ impl From<api::DrainStatus> for DrainStatus {
             queued: value.queued,
             routes: value.routes,
             ready: value.ready,
+            renewed: value.renewed,
         }
     }
 }
@@ -1642,6 +1664,7 @@ fn drain_json_preserves_numeric_counts_and_false_after_wire_round_trip() {
     let status = DrainStatus {
         token: "current".into(),
         remaining_ms: 900_000,
+        renewed: false,
         active: u64::MAX,
         queued: 0,
         routes: 2,
@@ -1851,6 +1874,22 @@ async fn missing_executor_release_leaves_builtin_serving() {
     .await;
 }
 
+#[test]
+fn drain_owner_can_request_renewal() {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Rollout {
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    let parsed = Rollout::try_parse_from(["rollout", "drain-status", "--renew", "token"]).unwrap();
+    assert!(
+        matches!(parsed.command, Command::DrainStatus { renew: true, token } if token == "token")
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_successful_local_seal_signals_host_shutdown() {
     with_local_control(async |socket, stop| {
@@ -1876,9 +1915,11 @@ async fn only_a_successful_local_seal_signals_host_shutdown() {
         let next = call(begin()).await.unwrap();
         assert_ne!(first.token, next.token);
         assert!(
-            call(Command::DrainSeal { token: first.token })
-                .await
-                .is_err()
+            call(Command::DrainSeal {
+                token: first.token.clone()
+            })
+            .await
+            .is_err()
         );
 
         for header in ["x-weft-remote", "x-weft-pair"] {
@@ -1902,12 +1943,23 @@ async fn only_a_successful_local_seal_signals_host_shutdown() {
             assert_eq!(error.code, connectrpc::ErrorCode::PermissionDenied);
         }
 
+        let renew = |token| Command::DrainStatus { token, renew: true };
+        assert!(call(renew(first.token)).await.is_err());
+        let renewed = call(renew(next.token.clone())).await.unwrap();
+        assert_eq!(renewed.token, next.token);
+        assert_eq!(renewed.remaining_ms, 900_000);
+        assert_eq!(
+            serde_json::to_value(Output::Drain(renewed)).unwrap()["renewed"],
+            true
+        );
         let status = call(Command::DrainStatus {
+            renew: false,
             token: next.token.clone(),
         })
         .await
         .unwrap();
         assert_eq!(status.token, next.token);
+        assert!(!status.renewed);
         assert!((1..=900_000).contains(&status.remaining_ms));
         assert_eq!((status.active, status.queued, status.routes), (0, 0, 0));
         assert!(status.ready);

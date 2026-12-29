@@ -19,6 +19,7 @@ message DrainRequest {
     string status = 2;
     string resume = 3;
     string seal = 4;
+    string renew = 5;
   }
 }
 
@@ -29,6 +30,7 @@ message DrainStatus {
   uint64 queued = 4;
   uint64 routes = 5;
   bool ready = 6;
+  bool renewed = 7;
 }
 
 message Status {}
