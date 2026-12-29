@@ -1,7 +1,11 @@
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, devices } from "playwright/test";
 
-const artifacts = fileURLToPath(new URL("../../.artifacts/web", import.meta.url));
+// Each managed retry keeps its own report and failure attachments outside the checkout.
+const artifacts = process.env.WEFT_TASK_OUTPUT
+  ? join(process.env.WEFT_TASK_OUTPUT, "web", process.env.WEFT_RUN_ID ?? "playwright")
+  : fileURLToPath(new URL("../../.artifacts/web", import.meta.url));
 
 export default defineConfig({
   testDir: "./e2e",

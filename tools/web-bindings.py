@@ -13,6 +13,7 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
+import apple_sources  # noqa: E402
 from apple_sources import (  # noqa: E402
     APPLE_MEDIA_DTS_SYMBOLS, ROOT, binding_check_inputs, binding_sources, build_generator,
     check_smoke_exports, digest, hashes, metadata, output, owned_target,
@@ -170,7 +171,11 @@ def smoke_library(manifest: Path, target: Path, env: dict[str, str]) -> Path:
 def build(args: argparse.Namespace) -> None:
     RECEIPT.unlink(missing_ok=True)
     origin = binding_sources(__file__, args.offline)
-    evidence = RECEIPT.parent / f"bindings-{time.time_ns()}"
+    evidence_root = RECEIPT.parent
+    task_output = os.environ.get("WEFT_TASK_OUTPUT")
+    if task_output and apple_sources._task_assigned_build_root(ROOT) is not None:
+        evidence_root = Path(task_output) / RECEIPT.parent.name
+    evidence = evidence_root / f"bindings-{time.time_ns()}"
     evidence.mkdir(parents=True)
     write(evidence / "sources.json", origin)
     target = owned_target(args.target_dir or origin["cargo_target_directory"])

@@ -3,6 +3,7 @@ import argparse
 from copy import deepcopy
 import importlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -45,6 +46,24 @@ class WebBindings(unittest.TestCase):
     def build(self):
         web.build(argparse.Namespace(target_dir=None, offline=True))
         return self.generator.call_args.args[0]
+
+    def test_task_keeps_generation_evidence_outside_checkout_and_receipt_local(self):
+        output = web.ROOT / "output"
+        for smoke, name in ((False, "web"), (True, "ui-smoke-wasm")):
+            receipt = web.ROOT / ".artifacts" / name / "bindings.json"
+            for assigned in (None, web.ROOT / "target"):
+                with (self.subTest(smoke=smoke, assigned=assigned),
+                      patch.multiple(web, SMOKE=smoke, RECEIPT=receipt),
+                      patch.dict(os.environ, WEFT_TASK_OUTPUT=str(output)),
+                      patch.object(apple_sources, "_task_assigned_build_root", return_value=assigned)):
+                    self.build()
+                    original = receipt.read_bytes()
+                    evidence = Path(json.loads(original)["evidence"])
+                    self.assertEqual(evidence.parent, output / name if assigned else receipt.parent)
+                    self.assertTrue((evidence / "sources.json").is_file())
+                    self.assertEqual(self.generator.call_args.args[1], evidence)
+                    web.check(True)
+                    self.assertEqual(receipt.read_bytes(), original)
 
     def test_check_reuses_only_revision_change_without_rewriting_receipt(self):
         for smoke in (True, False):
