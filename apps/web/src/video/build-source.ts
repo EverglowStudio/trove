@@ -8,7 +8,8 @@ export const repository = fileURLToPath(new URL("../../../..", import.meta.url))
 
 /** Resolve code and declarations from the same checked Cargo source as WASM. */
 export function videoBuildSources(smoke = false) {
-  execFileSync("python3", ["tools/web-bindings.py", "--offline", "check"], {
+  const profile = process.env.TROVE_WEB_RELEASE === "1" ? ["--release"] : [];
+  execFileSync("python3", ["tools/web-bindings.py", "--offline", "check", ...profile], {
     cwd: repository,
     stdio: "inherit",
     env: { ...process.env, TROVE_UI_SMOKE: smoke ? "1" : "0" },

@@ -537,7 +537,7 @@ def toolchain_identity(targets: list[str] | tuple[str, ...], env: dict[str, str]
         "rustc": output(["rustc", "-vV"], env=env),
         "cargo": output(["cargo", "-Vv"], env=env),
     }
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" and "wasm32-unknown-unknown" not in targets:
         info["swiftc"] = output(["xcrun", "swiftc", "--version"], env=env)
         host = dict(env)
         if "PKG_CONFIG_PATH_aarch64-apple-darwin" in env:
@@ -914,6 +914,12 @@ def store_apple_bindings_cache(
     *,
     provenance_dir: Path | None = None,
 ) -> Path:
+    return store_bindings_cache(cache_dir, cache_key, identity, targets, bindings_dir, artifacts, generator_sha256,
+                                provenance_dir=provenance_dir, ignore=_ignore_real_swiftpm_dir)
+
+
+def store_bindings_cache(cache_dir: Path, cache_key: str, identity: dict, targets, bindings_dir: Path,
+                         artifacts: dict, generator_sha256: str, *, provenance_dir: Path, ignore=None) -> Path:
     """Atomically store SHA-256-sealed bindings and seal independent private build provenance."""
     if not _CACHE_KEY_RE.fullmatch(cache_key):
         raise RuntimeError("Invalid cache key")
@@ -933,7 +939,7 @@ def store_apple_bindings_cache(
             bindings_dir,
             stage / "bindings",
             symlinks=True,
-            ignore=_ignore_real_swiftpm_dir,
+            ignore=ignore,
         )
         _strip_group_other_write(stage / "bindings")
         files, symlinks, directories = _bundle_inventory(stage / "bindings", require_single_link=True)
@@ -1143,6 +1149,13 @@ def restore_apple_bindings_cache(
     *,
     provenance_dir: Path | None = None,
 ) -> tuple[dict | None, str]:
+    return restore_bindings_cache(cache_dir, cache_key, targets, dest_bindings,
+                                  lambda root, _: check_package_fn(root / "artifacts/apple"),
+                                  provenance_dir=provenance_dir)
+
+
+def restore_bindings_cache(cache_dir: Path, cache_key: str, targets, dest_bindings: Path,
+                           check_bundle, *, provenance_dir: Path) -> tuple[dict | None, str]:
     """Restore bindings verified against both cache payload inventory and independent private provenance."""
     if not _CACHE_KEY_RE.fullmatch(cache_key):
         return None, "tampered:invalid_key"
@@ -1168,19 +1181,19 @@ def restore_apple_bindings_cache(
             dest_bindings.parent.mkdir(parents=True, exist_ok=True)
             stage = Path(tempfile.mkdtemp(prefix=".restore-bindings-", dir=dest_bindings.parent))
             try:
-                staged_bindings = stage / "bindings"
-                shutil.copytree(entry_dir / "bindings", staged_bindings, symlinks=True)
-                files, symlinks, directories = _bundle_inventory(staged_bindings, require_single_link=True)
+                # Stage beside the final package so relative Cargo dependencies resolve identically.
+                shutil.copytree(entry_dir / "bindings", stage, symlinks=True, dirs_exist_ok=True)
+                files, symlinks, directories = _bundle_inventory(stage, require_single_link=True)
                 if (files != entry["files"] or symlinks != entry["symlinks"] or directories != entry["dirs"]
                         or _provenance_digest(files, symlinks, directories) != provenance["inventory_sha256"]):
                     raise RuntimeError("Restored copy inventory mismatch")
-                restored_artifacts = check_package_fn(staged_bindings / "artifacts/apple")
+                restored_artifacts = check_bundle(stage, entry["artifacts_sha256"])
                 if (restored_artifacts.get("sha256") != entry["artifacts_sha256"]
                         or restored_artifacts.get("libraries") != entry["libraries"]
                         or _json_sha256(restored_artifacts["sha256"]) != provenance["artifacts_sha256"]
                         or _json_sha256(restored_artifacts["libraries"]) != provenance["libraries_sha256"]):
                     raise RuntimeError("Restored package SHA-256 or libraries mismatch")
-                atomic_replace_dir(staged_bindings, dest_bindings)
+                atomic_replace_dir(stage, dest_bindings)
                 try:
                     os.utime(entry_dir / "entry.json", None)
                 except OSError:

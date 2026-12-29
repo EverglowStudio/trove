@@ -1,5 +1,6 @@
 """Exercise Web generation with Cargo and weft-bindgen stubbed out."""
 import argparse
+from contextlib import contextmanager
 from copy import deepcopy
 import importlib
 import json
@@ -41,10 +42,15 @@ class WebBindings(unittest.TestCase):
         self.real_artifacts = web.artifacts
         self.enterContext(patch.object(web, "artifacts", return_value={}))
         self.generator = self.enterContext(patch.object(web, "run", return_value={}))
+        self.enterContext(patch.object(web, "cache_identity", return_value={}))
+        self.enterContext(patch.object(web, "cache_artifacts", return_value={}))
+        self.enterContext(patch.object(web, "digest", return_value="f" * 64))
+        self.enterContext(patch.object(apple_sources, "restore_bindings_cache", return_value=(None, "miss")))
+        self.enterContext(patch.object(apple_sources, "store_bindings_cache"))
         self.cargo = self.enterContext(patch.object(web, "output", return_value=json.dumps(self.message)))
 
-    def build(self):
-        web.build(argparse.Namespace(target_dir=None, offline=True))
+    def build(self, release=False):
+        web.build(argparse.Namespace(target_dir=None, offline=True, release=release))
         return self.generator.call_args.args[0]
 
     def test_task_keeps_generation_evidence_outside_checkout_and_receipt_local(self):
@@ -131,7 +137,7 @@ class WebBindings(unittest.TestCase):
 
     def test_check_rejects_other_mode_after_revision_change(self):
         self.generator.return_value = {
-            "schema_version": 1, "target": "wasm", "rust_target": web.TARGET, "profile": "release",
+            "schema_version": 1, "target": "wasm", "rust_target": web.TARGET, "profile": "debug",
             "crate": "trove_ffi", "package_dir": str(web.PACKAGE), "manifest_path": str(self.manifest),
             "config": None, "metadata_no_deps": False, "javascript_support_dir": None,
             "wasm_platform_exports": [], "host_manifest_path": str(web.HOST), "cargo_features": ["ui-smoke"],
@@ -170,7 +176,8 @@ class WebBindings(unittest.TestCase):
         command = self.build()
         self.assertIn("--library-path", command)
         self.assertEqual(command[command.index("--library-path") + 1], str(self.library))
-        self.assertEqual(command[1:5], ["artifacts", "build", "--plan-json", "--release"])
+        self.assertEqual(command[1:4], ["artifacts", "build", "--plan-json"])
+        self.assertNotIn("--release", command)
         self.assertEqual(command[command.index("--cargo-feature") + 1], "ui-smoke")
         argv = self.cargo.call_args.args[0]
         self.assertEqual(argv, ["cargo", "build", "--locked", "--manifest-path", str(self.manifest),
@@ -211,12 +218,22 @@ class WebBindings(unittest.TestCase):
             self.build()
         self.cargo.assert_not_called()
 
+    def test_release_uses_matching_native_and_browser_profiles(self):
+        for smoke in (False, True):
+            with self.subTest(smoke=smoke), patch.object(web, "SMOKE", smoke):
+                command = self.build(release=True)
+                self.assertIn("--release", command)
+                self.assertEqual("--cargo-feature" in command, smoke)
+                self.assertNotIn("--library-path", command)
+                self.cargo.assert_not_called()
+
     def test_regular_web(self):
         with patch.object(web, "SMOKE", False):
             command = self.build()
         self.assertEqual(self.generator.call_args.args[2]["WEFT_CARGO_CONSUMER_TARGET"], str(web.PACKAGE.parent))
         self.cargo.assert_not_called()
-        self.assertEqual(command[1:5], ["artifacts", "build", "--plan-json", "--release"])
+        self.assertEqual(command[1:4], ["artifacts", "build", "--plan-json"])
+        self.assertNotIn("--release", command)
         self.assertNotIn("--library-path", command)
         self.assertNotIn("--cargo-feature", command)
 
@@ -234,3 +251,139 @@ class WebBindings(unittest.TestCase):
                                "TroveMetalPresenter", "TroveDisplayCriteria", "MediaRenderReport"):
                     with self.subTest(smoke=smoke, symbol=symbol), self.assertRaisesRegex(RuntimeError, symbol):
                         web.check_web_exports(f"{api} {symbol}")
+
+
+class WebPackageCache(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.cache, self.provenance = self.base / "cache", self.base / "provenance"
+        self.enterContext(patch.dict(os.environ, TROVE_WEB_BINDINGS_CACHE_DIR=str(self.cache),
+                                     TROVE_WEB_BINDINGS_PROVENANCE_DIR=str(self.provenance)))
+        self.enterContext(patch.multiple(web, SMOKE=False, HOST_FEATURES=[]))
+        self.enterContext(patch.object(web, "metadata"))
+        self.enterContext(patch.object(web, "host_graph", side_effect=self.graph))
+        self.enterContext(patch.object(apple_sources, "sources", side_effect=self.origin))
+        self.tools = self.enterContext(patch.object(apple_sources, "toolchain_identity", return_value={"cargo": "A"}))
+        self.compiler = self.enterContext(patch.object(web, "build_generator", return_value=Path(__file__)))
+        self.generator = self.enterContext(patch.object(web, "run", side_effect=self.generate))
+        self.features = []
+        self.args = argparse.Namespace(offline=True, target_dir=None, release=False)
+
+    @contextmanager
+    def tree(self, name):
+        root = self.base / name / "trove"
+        for file in ("tools/apple_sources.py", "tools/web-bindings.py", "crates/trove-ffi/uniffi.toml",
+                     "../weft/tools/weft-bindgen/Cargo.toml"):
+            (root / file).parent.mkdir(parents=True, exist_ok=True)
+            (root / file).write_text(file)
+        with (patch.object(apple_sources, "ROOT", root),
+              patch.multiple(web, ROOT=root, RECEIPT=root / ".artifacts/web/bindings.json",
+                             PACKAGE=root / "target/bindings/wasm")):
+            yield root
+
+    def origin(self, offline):
+        platform = web.ROOT.parent / "weft"
+        return {"trove": {"root": str(web.ROOT), "revision": "a" * 40},
+                "platform": {"root": str(platform), "revision": "b" * 40}, "platform_source": None,
+                "runtime": {}, "uniffi_gitlink": "c" * 40, "uniffi": {"root": str(platform / "uniffi-rs")},
+                "generator_manifest": str(platform / "tools/weft-bindgen/Cargo.toml"), "generator_lock": "lock",
+                "trove_inputs": {}, "cargo_target_directory": str(web.ROOT / "target")}
+
+    def graph(self, package, offline):
+        platform = web.ROOT.parent / "weft"
+        paths = {"trove-ffi": web.ROOT / "crates/trove-ffi", "weft-media": platform / "crates/weft-media"}
+        for name in ("uniffi", "uniffi_core", "uniffi_macros", "uniffi_pipeline"):
+            paths[name] = platform / "uniffi-rs" / name
+        packages = [dict(name=n, id="path+" + p.as_uri() + "#1.0.0", source=None,
+                         manifest_path=str(p / "Cargo.toml")) for n, p in paths.items()]
+        dep = packages[0]["id"]
+        return {"packages": packages, "resolve": {"root": "<generated-host>", "nodes": [
+            {"id": "<generated-host>", "dependencies": [dep], "deps": [{"pkg": dep, "name": "ffi"}],
+             "features": list(self.features)}]}}
+
+    def generate(self, argv, evidence, env, origin):
+        package = web.PACKAGE
+        wasm = "artifacts/browser/pkg/trove_ffi_uniffi_js_host_bg.wasm"
+        for name in ("index.js", "index.d.ts", "platform.js", "platform.d.ts"):
+            file = package / "src/ffi/browser" / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("binding")
+        declarations = package / "src/ffi/components/trove_ffi/index.d.ts"
+        declarations.parent.mkdir(parents=True, exist_ok=True)
+        declarations.write_text("TroveLibrary TroveUiApp")
+        (package / wasm).parent.mkdir(parents=True, exist_ok=True)
+        (package / wasm).write_bytes(b"\0asm\x01\0\0\0")
+        manifest = package / web.HOST
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text('[dependencies]\ntrove_ffi = { path = "../../../../../../crates/trove-ffi" }')
+        manifest.with_name("Cargo.lock").write_text("lock")
+        return dict(schema_version=1, target="wasm", rust_target=web.TARGET, crate="trove_ffi",
+                    profile="release" if "--release" in argv else "debug", package_dir=str(package),
+                    manifest_path=str(web.ROOT / "crates/trove-ffi/Cargo.toml"), config=None,
+                    metadata_no_deps=False, javascript_support_dir=None, wasm_platform_exports=[],
+                    host_manifest_path=str(web.HOST), cargo_features=[], host_feature_args=[],
+                    wasm_bindgen_target="web", artifact=wasm, host_manifest=manifest.read_text(),
+                    host_lock="lock", host_metadata=self.graph(package, True))
+
+    def test_cross_checkout_hit_localizes_verified_graph_and_never_builds(self):
+        with self.tree("first tree") as first:
+            web.build(self.args)
+            original = web.RECEIPT.read_bytes()
+            files = apple_sources.hashes(web.PACKAGE)
+        with self.tree("second") as second:
+            web.build(self.args)
+            receipt = json.loads(web.RECEIPT.read_text())
+            self.assertTrue(receipt["cache_hit"])
+            self.compiler.assert_called_once()
+            self.generator.assert_called_once()
+            self.assertNotIn(str(first), str(receipt))
+            self.assertIn(str(second), receipt["plan"]["manifest_path"])
+            self.assertEqual(receipt["plan"]["host_metadata"], self.graph(web.PACKAGE, True))
+            self.assertEqual(apple_sources.hashes(web.PACKAGE), files)
+            web.check(True)
+            with self.assertRaisesRegex(RuntimeError, "profile"):
+                web.check(True, True)
+            (web.PACKAGE / "unknown").touch()
+            with self.assertRaises(RuntimeError):
+                web.check(True)
+        self.assertEqual((first / ".artifacts/web/bindings.json").read_bytes(), original)
+        self.assertEqual(apple_sources.hashes(first / "target/bindings/wasm"), files)
+
+    def test_identity_separates_profiles_features_toolchain_and_configs(self):
+        with self.tree("identity") as root:
+            origin = self.origin(True)
+            debug = web.cache_identity(origin, False)
+            self.assertNotEqual(debug, web.cache_identity(origin, True))
+            with patch.object(web, "SMOKE", True):
+                self.assertNotEqual(debug, web.cache_identity(origin, False))
+            with patch.dict(os.environ, CARGO_PROFILE_DEV_DEBUG="2"):
+                self.assertNotEqual(debug, web.cache_identity(origin, False))
+            self.tools.return_value = {"cargo": "B"}
+            self.assertNotEqual(debug, web.cache_identity(origin, False))
+            self.tools.return_value = {"cargo": "A"}
+            (root / ".cargo").mkdir()
+            (root / ".cargo/config.toml").write_text("[build]")
+            self.assertNotEqual(debug, web.cache_identity(origin, False))
+
+    def test_missing_provenance_extra_file_and_changed_graph_never_hit(self):
+        with self.tree("source"):
+            web.build(self.args)
+            key = json.loads(web.RECEIPT.read_text())["cache_key"]
+        entry = self.cache / "entries" / key
+        for problem in ("provenance", "extra", "graph", "plan"):
+            with self.subTest(problem=problem), self.tree(problem):
+                if problem == "provenance":
+                    (self.provenance / f"{key}.json").unlink()
+                elif problem == "extra":
+                    (entry / "bindings/extra").touch()
+                elif problem == "graph":
+                    self.features.append("other")
+                else:
+                    meta = json.loads((entry / "entry.json").read_text())
+                    meta["artifacts_sha256"]["plan"]["manifest_path"] = "/fake/Cargo.toml"
+                    web.write(entry / "entry.json", meta)
+                web.build(self.args)
+                self.assertFalse(json.loads(web.RECEIPT.read_text())["cache_hit"])
+                web.check(True)
+                self.features.clear()
+        self.assertEqual(self.compiler.call_count, 5)
