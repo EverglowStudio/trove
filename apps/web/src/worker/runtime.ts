@@ -1491,10 +1491,13 @@ export class TroveWorkerRuntime {
         drainedSessions.push("library");
         if (libReport) {
           if (smoke) {
+            // Web owns neither a native cache nor a Host. Match the Rust OPFS close contract.
             smoke.library_clean =
-              libReport.firstError == null &&
+              libReport.firstError === null &&
               libReport.cleanupErrors?.length === 0 &&
-              libReport.cacheClosed === true &&
+              libReport.mediaDrained === true &&
+              libReport.clientLocalDrained === true &&
+              libReport.cacheClosed === false &&
               libReport.hostClosed === null &&
               libReport.clientCleanupAcknowledged === true;
             smoke.ack = libReport.clientCleanupAcknowledged === true;

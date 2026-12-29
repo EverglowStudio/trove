@@ -295,11 +295,16 @@ function makeFullAppleParityBackend(options: {
       const library = trackHandle({
         beginClose: () => {},
         close: async (): Promise<WorkerLibraryCloseReport> => ({
-          clean: options.libraryCloseReport?.clean ?? true,
-          firstError: options.libraryCloseReport?.firstError ?? null,
-          errors: options.libraryCloseReport?.errors ?? [],
-          mediaDrained: options.libraryCloseReport?.mediaDrained ?? true,
-          clientLocalDrained: options.libraryCloseReport?.clientLocalDrained ?? true,
+          clean: true,
+          firstError: null,
+          errors: [],
+          cleanupErrors: [],
+          mediaDrained: true,
+          clientLocalDrained: true,
+          clientCleanupAcknowledged: true,
+          cacheClosed: false,
+          hostClosed: null,
+          ...options.libraryCloseReport,
         }),
       });
 
@@ -1777,6 +1782,42 @@ describe("Worker hardening: host-only intent rejection, 16ms batch coalescing, s
     const closeReport = await client.close();
     expect(closeReport.clean).toBe(true);
     expect(harness.getLeakedHandleCount()).toBe(0);
+  });
+
+  it("reports a clean OPFS smoke close only after both drains and the cleanup acknowledgement", async () => {
+    const close = async (libraryCloseReport: WorkerLibraryCloseReport) => {
+      const harness = makeFullAppleParityBackend({ libraryCloseReport });
+      const { transport } = createInMemoryWorkerTransport(harness.backend);
+      const client = new TroveUiWorkerClient(transport);
+      const workspaceId = "ui-smoke-opfs-close";
+      await client.connectOpfsLocal({ workspaceId, storageKey: workspaceId, create: false });
+
+      const previousMode = process.env.MODE;
+      try {
+        process.env.MODE = "ui-smoke";
+        const report = await client.close();
+        expect(report.wasmClosed).toBe(true);
+        expect(report.drainedSessions).toContain("library");
+        expect(harness.getLeakedHandleCount()).toBe(0);
+        return report.smoke;
+      } finally {
+        if (previousMode === undefined) delete process.env.MODE;
+        else process.env.MODE = previousMode;
+      }
+    };
+
+    expect(await close({})).toMatchObject({ ui_clean: true, library_clean: true, ack: true });
+    for (const failure of [
+      { mediaDrained: false },
+      { clientLocalDrained: false },
+      { clientCleanupAcknowledged: false },
+      { cacheClosed: true },
+      { hostClosed: true },
+      { firstError: "failed" },
+      { cleanupErrors: ["failed"] },
+    ]) {
+      expect((await close(failure))?.library_clean).toBe(false);
+    }
   });
 
   it("Review regressions (#14, #15, #18): drains coordinator thumbnail work and rejects stale row targets", async () => {
