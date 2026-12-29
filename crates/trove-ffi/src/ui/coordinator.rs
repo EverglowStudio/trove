@@ -4104,7 +4104,7 @@ mod reconcile_tests {
         assert!(!c.inner.view_panes().contains(&pane));
         let second: trove_ui::PaneReconcileSummary =
             serde_json::from_str(&c.reconcile_panes_json().await.unwrap()).unwrap();
-        assert_eq!(second.spawned_view_panes, [pane.clone()]);
+        assert_eq!(second.spawned_view_panes, std::slice::from_ref(&pane));
         assert!(second.retirement_errors.is_empty());
         let snapshot: Value = serde_json::from_str(&c.view_snapshot_json(pane).unwrap()).unwrap();
         assert_eq!(snapshot["view_id"], "recent_imports");
