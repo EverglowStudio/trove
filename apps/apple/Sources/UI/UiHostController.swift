@@ -1053,7 +1053,7 @@ final class UiHostController {
     private var thumbnailStreams: [Task<Void, Never>] = []
     private var coreTasks: [Task<Void, Never>] = []
     #if TROVE_UI_SMOKE
-    private var smokeRecordingStart: Task<Bool, Never>?
+    private var smokeRecording: SmokeLaunch?
     #endif
     private var isBackgrounded = false
 
@@ -1421,6 +1421,10 @@ final class UiHostController {
             workspaceStorePath: workspaceStorePath,
             deferConnectionBootstrap: true
         )
+        #if TROVE_UI_SMOKE
+        // Connection verification publishes facts. Start recording while their cursors are still zero.
+        await controller.startSmokeRecording()
+        #endif
         await controller.completeInitialBootstrap(reloadCatalog: true)
         return controller
     }
@@ -6441,25 +6445,23 @@ final class UiHostController {
 #if TROVE_UI_SMOKE
 extension UiHostController {
     // Record unified RSB1 bundles through the single Rust coordinator handle.
-    func observeSmokeWindow() {
-        guard let launch = SmokeLaunch.current, smokeRecordingStart == nil else { return }
+    private func startSmokeRecording() async {
+        guard let launch = SmokeLaunch.current else { return }
         guard launch.workspace == launchConfiguration?.workspaceId else {
             launch.save("error", ["reason": "Mismatched smoke workspace configuration"])
             return
         }
-        let coordinator = coordinatorDriver
-        let start = Task { @MainActor in
-            do {
-                try await coordinator.startUiSmokeRecording()
-                return true
-            } catch {
-                launch.save("error", ["reason": "Coordinator smoke recording start failed: \(error)"])
-                return false
-            }
+        do {
+            try await coordinatorDriver.startUiSmokeRecording()
+            smokeRecording = launch
+        } catch {
+            launch.save("error", ["reason": "Coordinator smoke recording start failed: \(error)"])
         }
-        smokeRecordingStart = start
+    }
+
+    func observeSmokeWindow() {
+        guard let launch = smokeRecording else { return }
         coreTasks.append(Task { @MainActor [weak self] in
-            guard await start.value else { return }
             var previous: String?
             while let self, !self.isClosed, !Task.isCancelled {
                 do {
@@ -6481,8 +6483,8 @@ extension UiHostController {
     }
 
     private func finishSmokeRecording() async {
-        guard let launch = SmokeLaunch.current, let start = smokeRecordingStart,
-              await start.value else { return }
+        guard let launch = smokeRecording else { return }
+        smokeRecording = nil
         do {
             let bytes = try await coordinatorDriver.finishUiSmokeRecording()
             let output = launch.root.appendingPathComponent("launch-\(launch.launch).rsb1")
