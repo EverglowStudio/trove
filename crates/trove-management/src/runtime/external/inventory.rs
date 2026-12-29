@@ -1427,10 +1427,71 @@ impl Worker {
                 .stage_inventory_page(id, &session.access, page.rows)
                 .await?;
             if page.next.is_none() {
+                if proof.is_some() {
+                    Box::pin(self.verify_remaining_access(id, session, route)).await?;
+                }
                 return Ok(proof.is_some());
             }
             after = page.next;
         }
+    }
+
+    // A complete list of recurring plans can omit paid access that outlives
+    // renewal. Only keep a previously present contract on fresh, bounded proof.
+    async fn verify_remaining_access(
+        &self,
+        id: Uuid,
+        session: &Session,
+        route: &RouteChoice,
+    ) -> Result<()> {
+        if !matches!(
+            session
+                .client
+                .descriptor()
+                .capability(wire::Capability::AccountInventory)?,
+            wire::CapabilitySpec::AccountInventory {
+                cancellation: true,
+                ..
+            }
+        ) {
+            return Ok(());
+        }
+        let prior = self
+            .store
+            .missing_paid_memberships(id, &session.access)
+            .await?;
+        let mut retained = vec![];
+        for old in prior {
+            let result = self
+                .observe_inventory(
+                    session,
+                    InventoryAction::Verify {
+                        key: old.key.clone(),
+                    },
+                    route,
+                )
+                .await?;
+            if let InventoryResult::Verify(wire::CancellationVerification::RenewalOff {
+                membership,
+            }) = result
+                && membership.key == old.key
+                && membership.state == wire::MembershipState::Active
+                && membership.paid == Some(true)
+                && membership.renews == Some(false)
+                && membership.renews_at_ms.is_none()
+                && let Some(end) = membership.expires_at_ms
+                && end > self.store.now_ms()
+                && old.expires_at_ms.is_none_or(|previous| end <= previous)
+            {
+                retained.push(wire::InventoryObservation::Membership { membership });
+            }
+        }
+        if !retained.is_empty() {
+            self.store
+                .stage_inventory_page(id, &session.access, retained)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn candidates(

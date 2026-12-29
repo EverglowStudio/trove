@@ -649,3 +649,81 @@ async fn partial_inventory_keeps_the_separately_authorized_settlement_pull() {
     );
     host.close().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn missing_paid_memberships_require_fresh_bounded_access_proof() {
+    let now = base_time_ms();
+    let clock = VirtualClock::new(now);
+    let mut host = VirtualHost::open(clock.clone()).await;
+    let state = Arc::new(Mutex::new(MockState::new(PROVIDER, ARTIFACT, false)));
+    host.attach_provider(state.clone(), None).await;
+    let account = host
+        .create_account(PROVIDER, "subscriber", "Subscriber")
+        .await;
+    host.save_credential(account, 0, "sid=one").await;
+    let mut rule = host.build_rule(account, ReconciliationMode::Conservative, None, None);
+    rule.paid_only = true;
+    set_paid_rule(&host, account, 0, rule).await;
+    let mut rows = vec![];
+    for (name, expiry) in [
+        ("remaining", Some(now + 60_000)),
+        ("expired", Some(now)),
+        ("unbounded", None),
+        ("pending", None),
+    ] {
+        let target = format!("creator/{name}");
+        let mut membership =
+            active_membership(&target, name, name, Some(now + 60_000), None, false);
+        rows.push(p::InventoryObservation::Membership {
+            membership: membership.clone(),
+        });
+        if name != "pending" {
+            membership.renews = Some(false);
+            membership.renews_at_ms = None;
+            membership.expires_at_ms = expiry;
+            state.lock().await.verify_queue.insert(
+                ("subscriber".into(), target, name.into()),
+                VecDeque::from([Ok(p::CancellationVerification::RenewalOff { membership })]),
+            );
+        }
+    }
+    state
+        .lock()
+        .await
+        .set_page("subscriber", COLLECTION_MEMBERSHIPS, rows, true);
+    assert_eq!(
+        host.refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+            .await
+            .observed,
+        4
+    );
+    state
+        .lock()
+        .await
+        .set_page("subscriber", COLLECTION_MEMBERSHIPS, vec![], true);
+    let next = host
+        .refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+        .await;
+    assert!(next.complete);
+    assert_eq!(next.observed, 1);
+    let rows = host
+        .management
+        .store
+        .list_inventory(account, COLLECTION_MEMBERSHIPS, None, 32)
+        .await
+        .unwrap();
+    assert_eq!(rows.rows.iter().filter(|r| r.present).count(), 1);
+    assert!(rows.rows.iter().any(|row| row.present && matches!(&row.value, p::InventoryObservation::Membership {membership}
+        if membership.key.target.key=="creator/remaining" && membership.renews==Some(false) && membership.expires_at_ms==Some(now+60_000))));
+    assert_eq!(state.lock().await.verify_calls.len(), 4);
+    clock.advance_ms(60_000).await;
+    assert_eq!(
+        host.refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+            .await
+            .observed,
+        0
+    );
+    assert!(state.lock().await.cancel_calls.is_empty());
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}

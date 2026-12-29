@@ -377,6 +377,64 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
+    pub(crate) async fn missing_paid_memberships(
+        &self,
+        id: Uuid,
+        access: &p::AccountAccess,
+    ) -> Result<Vec<p::Membership>> {
+        let tx = self.begin().await?;
+        let result = async {
+            let row = batch::Entity::find_by_id(id.to_string())
+                .one(&tx)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let receipt = batch_receipt(&row)?;
+            check_batch_access(&row, &receipt, access)?;
+            let owner = receipt.account_id.to_string();
+            let Some(rule) =
+                super::publication::read_rule(&tx, receipt.account_id, &receipt.collection)
+                    .await?
+                    .filter(|r| r.rule.enabled && r.rule.paid_only)
+            else {
+                return Ok(Vec::new());
+            };
+            if receipt.finished
+                || receipt.rule_revision != rule.revision
+                || revision(&tx, &owner, &receipt.collection).await? != receipt.base_revision
+            {
+                return Err(Error::Conflict);
+            }
+            let (_, staged) = read_staged(&tx, &receipt).await?;
+            let mut targets = std::collections::BTreeSet::new();
+            let mut plans = std::collections::BTreeSet::new();
+            for value in staged.values() {
+                targets.insert(&value.target().key);
+                if let p::InventoryObservation::Membership { membership } = value {
+                    plans.insert(&membership.key.plan.key);
+                }
+            }
+            let now = self.now_ms();
+            let mut missing = Vec::new();
+            for old in read_current(&tx, &owner, &receipt.collection)
+                .await?
+                .into_values()
+            {
+                if old.present
+                    && super::admission::paid_until(&old.value).is_some_and(|end| end > now)
+                    && let p::InventoryObservation::Membership { membership } = old.value
+                    && rule.rule.selects(&membership.key.target.key)
+                    && !targets.contains(&membership.key.target.key)
+                    && !plans.contains(&membership.key.plan.key)
+                {
+                    missing.push(membership);
+                }
+            }
+            Ok(missing)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
     pub(crate) async fn seal_inventory(
         &self,
         id: Uuid,
