@@ -19,6 +19,7 @@ from apple_sources import (
     APPLE_BINDING_FEATURE,
     ROOT,
     TARGET_SDKS,
+    _task_assigned_build_root,
     atomic_replace_dir,
     build_generator,
     checkout_bindings_lock,
@@ -411,6 +412,15 @@ def build(args, evidence: Path, env: dict) -> None:
     print(product)
 
 
+def evidence_root(env: dict) -> Path:
+    output = Path(env.get("WEFT_TASK_OUTPUT", ""))
+    if (OUT.parent == ROOT / ".artifacts" and output.is_absolute() and env.get("WEFT_TASK_ID", "").strip()
+            and env.get("WEFT_RELEASE_ISOLATED") != "1" and env.get("WEFT_RUN_ENTRY") != "release"
+            and _task_assigned_build_root(ROOT, env) is not None):
+        return output / OUT.name / "evidence"
+    return OUT / "evidence"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Trove Apple 正式来源生成与构建（不安装、不启动 App）")
     parser.add_argument("--offline", action="store_true", help="仅使用已缓存依赖")
@@ -441,7 +451,7 @@ def main() -> None:
         facts = sources(args.offline)
         print(json.dumps(native_dependencies(facts, args.target, env, args.offline, args.action), indent=2, ensure_ascii=False))
         return
-    evidence = OUT / "evidence" / f"{time.time_ns()}-{args.command}"
+    evidence = evidence_root(env) / f"{time.time_ns()}-{args.command}"
     evidence.mkdir(parents=True)
     env.update(CARGO_BUILD_JOBS=env.get("CARGO_BUILD_JOBS", "").strip() or str(compile_cap(env)), CARGO_INCREMENTAL="0",
                IPHONEOS_DEPLOYMENT_TARGET="16.0", IPHONESIMULATOR_DEPLOYMENT_TARGET="16.0",

@@ -150,6 +150,18 @@ class AppleBuildTests(unittest.TestCase):
                                      "-isysroot", sysroot, "-resource-dir", "/clang-resources",
                                      "-isystem", sysroot + "/usr/include/c++/v1"])
 
+    def test_evidence_uses_task_output_only_for_assigned_workspace(self):
+        env = {"WEFT_TASK_OUTPUT": "/task/output", "WEFT_TASK_ID": "apple"}
+        with patch.object(apple, "_task_assigned_build_root", return_value=Path("/build")) as assigned:
+            for name in ("apple", "ui-smoke-apple"):
+                with patch.object(apple, "OUT", apple.ROOT / ".artifacts" / name):
+                    self.assertEqual(apple.evidence_root(env), Path("/task/output") / name / "evidence")
+                    assigned.assert_called_with(apple.ROOT, env)
+            for overrides in ({"WEFT_TASK_ID": ""}, {"WEFT_TASK_OUTPUT": "relative"},
+                              {"WEFT_RELEASE_ISOLATED": "1"}, {"WEFT_RUN_ENTRY": "release"}):
+                self.assertEqual(apple.evidence_root(env | overrides), apple.OUT / "evidence")
+        self.assertEqual(apple.evidence_root(env), apple.OUT / "evidence")
+
     def test_target_selection(self):
         with tempfile.TemporaryDirectory() as tmp, patch.multiple(
             apple, OUT=Path(tmp), bindgen_environment=Mock(), bindings=Mock(), build=Mock()
