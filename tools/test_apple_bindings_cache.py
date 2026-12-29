@@ -185,7 +185,7 @@ class AppleBindingsCacheTests(unittest.TestCase):
 
     def _run_bindings(self, root: Path, facts: dict, *, no_cache: bool = False, extra_env: dict | None = None,
                       build_counter: list[int] | None = None, payload: bytes = b"macho-v1",
-                      native_sha: str = "native", verified_sha: str | None = None):
+                      native_sha: str = "native", verified_sha: str | None = None, profile: str = "debug"):
         out = root / ".artifacts/apple"
         package = out / "bindings/artifacts/apple"
         report = out / "bindings.json"
@@ -202,7 +202,8 @@ class AppleBindingsCacheTests(unittest.TestCase):
             "IPHONESIMULATOR_DEPLOYMENT_TARGET": "16.0",
             **(extra_env or {}),
         }
-        args = argparse.Namespace(offline=True, target=[apple.TARGETS[1]] if apple.SMOKE else list(apple.TARGETS), no_cache=no_cache)
+        args = argparse.Namespace(offline=True, target=[apple.TARGETS[1]] if apple.SMOKE else list(apple.TARGETS),
+                                  no_cache=no_cache, profile=profile)
 
         def fake_run(argv, ev, name, *, env, cwd=root):
             self.assertEqual(name, "bindings")
@@ -217,7 +218,7 @@ class AppleBindingsCacheTests(unittest.TestCase):
                 build_counter.append(1)
             pkg_dir = Path(argv[argv.index("--package-dir") + 1])
             _write_fake_apple_bundle(pkg_dir, payload=payload)
-            self.assertEqual("--release" in argv, not apple.SMOKE)
+            self.assertEqual("--release" in argv, profile == "release")
             self.assertEqual(argv[argv.index("--cargo-feature") + 1],
                              "apple-bindings,ui-smoke" if apple.SMOKE else "apple-bindings")
             if apple.SMOKE:
@@ -273,6 +274,19 @@ class AppleBindingsCacheTests(unittest.TestCase):
         (host / "debug").symlink_to(self.tmp)
         with patch.object(apple, "SMOKE", True), self.assertRaisesRegex(RuntimeError, "outside"):
             self._run_bindings(root, facts, no_cache=True)
+
+    def test_regular_debug_and_release_bindings_never_share_an_entry(self):
+        root, facts = self._make_worktree("profiles", revision="a" * 40)
+        keys = {}
+        for profile in ("debug", "release", "debug", "release"):
+            with self.subTest(profile=profile):
+                receipt, evidence, calls, _ = self._run_bindings(root, facts, profile=profile)
+                self.assertEqual(receipt["profile"], profile)
+                self.assertEqual(receipt["cache_hit"], profile in keys)
+                self.assertEqual(calls, int(profile not in keys))
+                self.assertEqual(json.loads((evidence / "cache-identity.json").read_text())["identity"]["profile"], profile)
+                self.assertEqual(keys.setdefault(profile, receipt["cache_key"]), receipt["cache_key"])
+        self.assertNotEqual(keys["debug"], keys["release"])
 
     def test_smoke_uses_debug_and_checks_profile_inputs_separately(self):
         root, facts = self._make_worktree("smoke", revision="a" * 40)
@@ -550,7 +564,7 @@ class AppleBindingsCacheTests(unittest.TestCase):
         def worker(idx: int):
             ev = out / f"evidence/conc-{idx}"
             ev.mkdir(parents=True, exist_ok=True)
-            args = argparse.Namespace(offline=True, target=list(apple.TARGETS), no_cache=False)
+            args = argparse.Namespace(offline=True, target=list(apple.TARGETS), no_cache=False, profile="debug")
             try:
                 apple.bindings(args, ev, dict(env))
                 results.append(json.loads(report.read_text()))
@@ -890,6 +904,10 @@ class AppleSmokeTargetsTests(unittest.TestCase):
             with patch.object(sys, "argv", ["apple.py", "bindings"]):
                 apple.main()
             self.assertEqual(apple.bindings.call_args.args[0].target, [apple.TARGETS[1]])
+            self.assertEqual(apple.bindings.call_args.args[0].profile, "debug")
+            with patch.object(sys, "argv", ["apple.py", "bindings", "--release"]), \
+                    patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+                apple.main()
             for target in (apple.TARGETS[0], *apple.TV_TARGETS, "aarch64-apple-ios"):
                 with self.subTest(target=target), patch.object(sys, "stderr"), patch.object(
                     sys, "argv", ["apple.py", "bindings", "--target", target]

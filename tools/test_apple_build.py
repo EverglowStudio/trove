@@ -1,6 +1,7 @@
 """Exercise the Apple build command and product checks without invoking Xcode."""
 import argparse
 import importlib
+import json
 import os
 import plistlib
 import shlex
@@ -56,6 +57,10 @@ class AppleBuildTests(unittest.TestCase):
                     apple.xcode_jobs({key: "0"})
 
     def test_platform_products(self):
+        for profile in ("debug", "release"):
+            self.check_platform_products(profile)
+
+    def check_platform_products(self, profile):
         for platform, suffix, name, executable in (
             ("tvos", "appletvos", "TroveTV", "TroveTV"),
             ("tvos-simulator", "appletvsimulator", "TroveTV", "TroveTV"),
@@ -67,10 +72,11 @@ class AppleBuildTests(unittest.TestCase):
                 root = Path(tmp)
                 artifacts = {"libraries": [{"SupportedPlatform": "tvos"}]}
                 report = root / "bindings.json"
-                apple.write(report, {"sources": {}, "artifacts": artifacts, "targets": [apple.DESTINATIONS[platform][0]],
+                apple.write(report, {"build": "passed", "package": str(root / "package"), "profile": profile,
+                                     "sources": {}, "artifacts": artifacts, "targets": [apple.DESTINATIONS[platform][0]],
                                      "native_dependencies": {"sha": "123"}})
                 inputs = {"native_dependencies": {"sha": "123"}, "consumer": {}}
-                run = Mock(return_value="trove_ffiFFI.framework/trove_ffiFFI")
+                run = Mock(return_value="@rpath/trove_ffiFFI.framework/trove_ffiFFI (version)")
                 check = Mock()
                 env = {"WEFT_XCODE_JOBS": "4"}
                 with patch.multiple(
@@ -79,7 +85,7 @@ class AppleBuildTests(unittest.TestCase):
                     apple_inputs=Mock(return_value=inputs), hashes=Mock(return_value={}),
                     run=run, check_binary=check,
                 ):
-                    apple.build(argparse.Namespace(platform=platform, offline=True), root, env)
+                    apple.build(argparse.Namespace(platform=platform, offline=True, profile=profile), root, env)
                 commands = {call.args[2]: call.args[0] for call in run.call_args_list}
                 command = commands["xcodebuild"]
                 self.assertEqual(command[command.index("-scheme") + 1], name)
@@ -89,9 +95,51 @@ class AppleBuildTests(unittest.TestCase):
                 if platform != "catalyst":
                     self.assertEqual(command[command.index("-sdk") + 1], suffix)
                 derived = root / f".build/DerivedData-{platform}"
-                product = derived / f"Build/Products/Release-{suffix}/{name}.app"
+                self.assertEqual(command[command.index("-configuration") + 1], profile.capitalize())
+                product = derived / f"Build/Products/{profile.capitalize()}-{suffix}/{name}.app"
+                result = json.loads((root / "result.json").read_text())
+                self.assertEqual((result["profile"], result["app"]), (profile, str(product)))
                 check.assert_any_call(product / executable, apple.DESTINATIONS[platform][0])
                 self.assertEqual(commands["linked-libraries"][-1], product / executable)
+
+    def test_wrong_or_missing_profile_rejected_before_build(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+            apple, OUT=Path(tmp), REPORT=Path(tmp) / "bindings.json", sources=Mock(), run=Mock()
+        ):
+            for profile, requested in (("release", "debug"), ("debug", "release"), (None, "debug")):
+                receipt = {"build": "passed", "package": str(apple.PACKAGE)}
+                if profile:
+                    receipt["profile"] = profile
+                apple.write(apple.REPORT, receipt)
+                args = argparse.Namespace(platform="catalyst", offline=True, profile=requested)
+                with self.subTest(profile=profile, requested=requested), self.assertRaisesRegex(RuntimeError, "profile"):
+                    apple.build(args, Path(tmp), {})
+            apple.sources.assert_not_called()
+            apple.run.assert_not_called()
+
+    def test_debug_ffi_requires_an_unbroken_chain(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(apple, "check_binary") as check:
+            frameworks = Path(tmp) / "Frameworks"
+            binary = Path(tmp) / "MacOS/Trove"
+            host = binary.with_name("Trove.debug.dylib")
+            package = frameworks / "TroveFfiApple_123_PackageProduct.framework"
+            swift = package / package.stem
+            target = apple.TARGETS[1]
+            edges = {binary: "@rpath/Trove.debug.dylib (version)",
+                     host: f"@rpath/{package.name}/Versions/A/{package.stem} (version)",
+                     swift: "@rpath/trove_ffiFFI.framework/Versions/A/trove_ffiFFI (version)"}
+            package.mkdir(parents=True)
+            inspect = lambda path, name: edges[path]
+            apple.check_ffi_linkage(binary, frameworks, target, debug=True, inspect=inspect)
+            check.assert_any_call(host, target)
+            check.assert_any_call(swift, target)
+            with self.assertRaises(RuntimeError):
+                apple.check_ffi_linkage(binary, frameworks, target, debug=False, inspect=inspect)
+            for broken in edges:
+                with self.subTest(broken=broken), patch.dict(edges, {broken: ""}), self.assertRaises(RuntimeError):
+                    apple.check_ffi_linkage(binary, frameworks, target, debug=True, inspect=inspect)
+            with patch.dict(edges, {host: edges[swift]}):
+                apple.check_ffi_linkage(binary, frameworks, target, debug=True, inspect=inspect)
 
     def test_stale_native_dependency_stops_before_tuist(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -99,7 +147,8 @@ class AppleBuildTests(unittest.TestCase):
             report = root / "bindings.json"
             artifacts = {"libraries": [{"SupportedPlatform": "tvos"}, {"SupportedPlatform": "ios"}], "sha256": {}}
             targets = ["aarch64-apple-tvos", "aarch64-apple-ios"]
-            apple.write(report, {"sources": {}, "artifacts": artifacts, "targets": targets,
+            apple.write(report, {"build": "passed", "package": str(apple.PACKAGE), "profile": "debug",
+                                 "sources": {}, "artifacts": artifacts, "targets": targets,
                                  "native_dependencies": {"sha": "old"}})
             with patch.multiple(
                 apple, OUT=root, REPORT=report, sources=Mock(return_value={}),
@@ -107,7 +156,7 @@ class AppleBuildTests(unittest.TestCase):
                 run=Mock(),
             ):
                 with self.assertRaisesRegex(RuntimeError, "native_dependencies"):
-                    apple.build(argparse.Namespace(platform="tvos", offline=True), root, {})
+                    apple.build(argparse.Namespace(platform="tvos", offline=True, profile="debug"), root, {})
                 apple.run.assert_not_called()
                 apple.native_dependencies.assert_called_once()
                 self.assertEqual(apple.native_dependencies.call_args.args[1], targets)
@@ -169,11 +218,18 @@ class AppleBuildTests(unittest.TestCase):
             with patch.object(sys, "argv", ["apple.py", "bindings"]):
                 apple.main()
                 self.assertEqual(apple.bindings.call_args.args[0].target, list(apple.TARGETS))
+                self.assertEqual(apple.bindings.call_args.args[0].profile, "debug")
+            with patch.object(sys, "argv", ["apple.py", "build", "--platform", "catalyst"]):
+                apple.main()
+                self.assertEqual(apple.build.call_args.args[0].profile, "debug")
+                apple.build.reset_mock()
             selected = ["aarch64-apple-ios", *apple.TV_TARGETS]
             for action in ("bindings", "build"):
-                with patch.object(sys, "argv", ["apple.py", action, "--target", selected[0],
+                with patch.object(sys, "argv", ["apple.py", action, "--release", "--target", selected[0],
                                                 "--target", *selected[1:]]):
                     apple.main()
+            self.assertEqual(apple.bindings.call_args.args[0].profile, "release")
+            self.assertEqual(apple.build.call_args.args[0].profile, "release")
             self.assertEqual(apple.bindings.call_args.args[0].target, selected)
             self.assertEqual([c.args[1].name for c in apple.build.call_args_list],
                              ["device", "tvos", "tvos-simulator"])

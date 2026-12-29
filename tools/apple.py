@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
@@ -271,7 +272,7 @@ def bindings(args, evidence: Path, env: dict) -> None:
             target = str(owned_target(before["cargo_target_directory"]))
             env.update(CARGO_TARGET_DIR=target, WEFT_CARGO_CONSUMER_ROOT=str(ROOT), WEFT_CARGO_CONSUMER_TARGET=target)
             features = (APPLE_BINDING_FEATURE, "ui-smoke") if SMOKE else (APPLE_BINDING_FEATURE,)
-            profile = "debug" if SMOKE else "release"
+            profile = args.profile
             cache_identity = shareable_cache_identity(before, targets, env, profile=profile, cargo_features=features)
             cache_identity["native_dependencies"] = native
             cache_key = shareable_cache_key(cache_identity)
@@ -300,7 +301,7 @@ def bindings(args, evidence: Path, env: dict) -> None:
                     raise RuntimeError("未安装 Rust target；请由主 agent 协调：" + ", ".join(sorted(missing)))
                 generator = build_generator(before, env)
                 write(evidence / "generator.json", {"manifest": before["generator_manifest"], "executable": str(generator)})
-                command = [generator, "artifacts", "build", *([] if SMOKE else ["--release"]),
+                command = [generator, "artifacts", "build", *(["--release"] if profile == "release" else []),
                            "--manifest-path", ROOT / "crates/trove-ffi/Cargo.toml", "--target", "apple",
                            "--cargo-feature", ",".join(features),
                            "--managed-layout", "--package-dir", staged_bindings, "--no-format", "--crate", "trove_ffi"]
@@ -330,7 +331,7 @@ def bindings(args, evidence: Path, env: dict) -> None:
             write(evidence / "cache.json", {"cache_key": cache_key, "status": cache_status, "stored": stored})
             # Atomically publish the verified package and receipt while holding the checkout lock.
             atomic_replace_dir(staged_bindings, OUT / "bindings")
-            write_atomic(REPORT, {"package": str(PACKAGE), "sources": before, "artifacts": artifacts,
+            write_atomic(REPORT, {"package": str(PACKAGE), "profile": profile, "sources": before, "artifacts": artifacts,
                                   "evidence": str(evidence), "cache_key": cache_key,
                                   "targets": targets, "native_dependencies": native,
                                   "cache_hit": cache_status == "hit", "build": "passed", "runtime": "not run"})
@@ -344,18 +345,54 @@ def bindings(args, evidence: Path, env: dict) -> None:
                 shutil.rmtree(stage_root, ignore_errors=True)
 
 
+def check_ffi_linkage(binary: Path, frameworks: Path, target: str, *, debug: bool,
+                      inspect: Callable[[Path, str], str]) -> None:
+    """Follow the executable's actual load commands, including Xcode's Debug host and SwiftPM product."""
+    def dependencies(path: Path, name: str) -> set[str]:
+        return {line.strip().split(" (")[0] for line in inspect(path, name).splitlines()}
+
+    def linked(name: str) -> bool:
+        return any(f"@rpath/{name}.framework/{prefix}{name}" in libraries for prefix in ("", "Versions/A/"))
+
+    libraries = dependencies(binary, "linked-libraries")
+    if debug:
+        host = binary.with_name(f"{binary.name}.debug.dylib")
+        if f"@rpath/{host.name}" in libraries:
+            check_binary(host, target)
+            libraries = dependencies(host, "linked-debug-host")
+        for package in frameworks.glob("TroveFfiApple_*_PackageProduct.framework"):
+            if linked(package.stem):
+                product = package / package.stem
+                check_binary(product, target)
+                libraries = dependencies(product, "linked-swift-package")
+                break
+    if not linked("trove_ffiFFI"):
+        raise RuntimeError("App 未链接实际生成的 Trove framework")
+
+
 def build(args, evidence: Path, env: dict) -> None:
-    target, platform = DESTINATIONS[args.platform]
-    scheme = "TroveTV" if target in TV_TARGETS else "Trove"
+    # Keep the checked profile and package active until Xcode and the link checks finish.
     with checkout_bindings_lock(OUT, exclusive=False):
         if not REPORT.is_file():
             raise RuntimeError("请先用 bindings 子命令生成并核验正式来源制品")
         receipt = json.loads(REPORT.read_text())
-        before = sources(args.offline)
-        if target not in receipt["targets"]:
-            raise RuntimeError(f"请先用 bindings --target {target} 生成对应切片")
-        artifacts = check_package(PACKAGE, receipt["targets"])
-        inputs = apple_inputs(before, artifacts, env=env, offline=args.offline)
+        if receipt.get("build") != "passed" or receipt.get("package") != str(PACKAGE):
+            raise RuntimeError("当前 Swift 包回执无效；需重新生成 bindings")
+        if receipt.get("profile") != args.profile:
+            option = " --release" if args.profile == "release" else ""
+            raise RuntimeError(f"Swift 包 profile 不匹配（需要 {args.profile}）；需重新生成 bindings{option}")
+        build_app(args, evidence, env, receipt)
+
+
+def build_app(args, evidence: Path, env: dict, receipt: dict) -> None:
+    target, platform = DESTINATIONS[args.platform]
+    scheme = "TroveTV" if target in TV_TARGETS else "Trove"
+    configuration = args.profile.capitalize()
+    before = sources(args.offline)
+    if target not in receipt["targets"]:
+        raise RuntimeError(f"请先用 bindings --target {target} 生成对应切片")
+    artifacts = check_package(PACKAGE, receipt["targets"])
+    inputs = apple_inputs(before, artifacts, env=env, offline=args.offline)
     write(evidence / "sources.json", before)
     stale = changes({"rust": rust_inputs(receipt["sources"]), "artifacts": receipt["artifacts"],
                      "native_dependencies": receipt["native_dependencies"]},
@@ -386,26 +423,25 @@ def build(args, evidence: Path, env: dict) -> None:
     # SwiftPM emitted Release-maccatalyst/*.o with this same invocation.
     sdk_args = [] if catalyst else ["-sdk", TARGET_SDKS[target]]
     run(["xcodebuild", "-workspace", APP / "Trove.xcworkspace", "-scheme", scheme,
-         "-configuration", "Release", *sdk_args,
+         "-configuration", configuration, *sdk_args,
          "-destination", destination, "-derivedDataPath", derived, "-jobs", xcode_jobs(env),
          "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGNING_ALLOWED=NO",
          "CODE_SIGNING_REQUIRED=NO", "build"], evidence, "xcodebuild", env=env, cwd=APP)
     suffix = "maccatalyst" if catalyst else TARGET_SDKS[target]
-    product = derived / f"Build/Products/Release-{suffix}/{scheme}.app"
+    product = derived / f"Build/Products/{configuration}-{suffix}/{scheme}.app"
     binary = product / (f"Contents/MacOS/{scheme}" if catalyst else scheme)
     check_binary(binary, target)
     frameworks = product / ("Contents/Frameworks" if catalyst else "Frameworks")
     check_binary(frameworks / "trove_ffiFFI.framework/trove_ffiFFI", target)
-    linked = run(["xcrun", "otool", "-L", binary], evidence, "linked-libraries", env=env)
-    if "trove_ffiFFI.framework/" not in linked:
-        raise RuntimeError("App 未链接实际生成的 Trove framework")
+    check_ffi_linkage(binary, frameworks, target, debug=args.profile == "debug",
+                      inspect=lambda path, name: run(["xcrun", "otool", "-L", path], evidence, name, env=env))
     after = sources(args.offline)
     write(evidence / "sources-after.json", after)
     final = apple_inputs(after, {**artifacts, "sha256": hashes(PACKAGE)}, env=env, offline=args.offline)
     require_unchanged(inputs, final, evidence)
     write(evidence / "result.json", {"build": "passed", "runtime": "not run", "app": str(product),
         "sources": before, "artifacts": artifacts, "consumer_sha256": inputs["consumer"],
-        "app_sha256": hashes(product), "platform": args.platform})
+        "app_sha256": hashes(product), "platform": args.platform, "profile": args.profile})
     print(product)
 
 
@@ -421,6 +457,7 @@ def evidence_root(env: dict) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Trove Apple 正式来源生成与构建（不安装、不启动 App）")
     parser.add_argument("--offline", action="store_true", help="仅使用已缓存依赖")
+    parser.set_defaults(profile="debug")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("sources", help="核验并输出实际 Cargo/UniFFI/生成器来源")
     dependency = sub.add_parser("dependencies", help="调用实际 Cargo Weft 来源的固定原生依赖入口")
@@ -434,6 +471,9 @@ def main() -> None:
         sub.add_parser("smoke-project", help="Validate bindings and generate the isolated UI test project").set_defaults(platform="catalyst")
     else:
         app = sub.add_parser("build", help="Tuist 生成工程并编译所选平台；运行必须另行验证")
+        for command in (binding, app):
+            command.add_argument("--release", dest="profile", action="store_const", const="release",
+                                 default="debug", help="使用 Release 构建（默认 Debug）")
         selection = app.add_mutually_exclusive_group(required=True)
         selection.add_argument("--platform", choices=DESTINATIONS)
         selection.add_argument("--target", choices=TARGET_SDKS, action="extend", nargs="+", help="依次无签名编译，可重复")
