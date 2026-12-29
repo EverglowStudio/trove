@@ -1293,7 +1293,10 @@ impl Worker {
             }
         };
         let Some(terms) = observed else {
-            return ReviewCheck::Revoke("membership_not_renewable");
+            // An unavailable quote does not distinguish missing billing evidence
+            // from a stopped contract. Explicit removal or non-renewal in
+            // inventory still revokes the reservation before this review.
+            return ReviewCheck::Incomplete;
         };
         match terms.membership.billing_charge_at_ms() {
             Some(charge_ms) if charge_ms != reservation.billing_cycle_at_ms => {

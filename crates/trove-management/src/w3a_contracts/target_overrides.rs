@@ -470,6 +470,20 @@ async fn w3a_auto_cancel_waits_for_fresh_billing_date_before_sending() {
         AutoCancelState::Scheduled
     );
 
+    // A provider unable to quote a date can also withhold the review entirely.
+    state.lock().await.set_review(REMOTE, KEEP, "a", None);
+    let unavailable = host
+        .management
+        .run_auto_cancel_tick(Some(account))
+        .await
+        .unwrap();
+    assert_eq!((unavailable.cancels_sent, unavailable.revoked), (0, 0));
+    assert_eq!(
+        host.list_auto_cancels(account).await[0].state,
+        AutoCancelState::Scheduled
+    );
+    assert!(state.lock().await.cancel_calls.is_empty());
+
     // Only the provider has recovered. The cached inventory still has no date.
     page(&state, cycle, &[(KEEP, "a")]).await;
     let retry = host
