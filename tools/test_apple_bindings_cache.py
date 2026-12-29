@@ -1001,6 +1001,46 @@ class AppleSmokeTargetsTests(unittest.TestCase):
         for k in (keys[0], keys[2], keys[3]):
             self.assertTrue((cache_dir / "entries" / k).is_dir())
 
+        # Invalid entry without entry.json is skipped; protected entry is kept; mtime bump skips eviction.
+        bad_key = f"{99:064x}"
+        (cache_dir / "entries" / bad_key).mkdir(parents=True)
+        src5, arts5 = make_src(4)
+        apple_sources.store_apple_bindings_cache(
+            cache_dir, keys[4], {"idx": 4}, targets, src5, arts5, gen_sha,
+            provenance_dir=prov_dir,
+        )
+        # Protect oldest valid key via is_protected callback -> kept instead of evicted!
+        remaining_keys = [k for k in keys if (cache_dir / "entries" / k).is_dir()]
+        oldest_key = min(remaining_keys, key=lambda k: (cache_dir / "entries" / k / "entry.json").lstat().st_mtime_ns)
+        pruned_pin = apple_sources.prune_apple_bindings_cache(
+            cache_dir, keep_entries=1, provenance_dir=prov_dir, apply=False,
+            is_protected=lambda p: p.name == oldest_key,
+        )
+        self.assertIn(oldest_key, [k["key"] for k in pruned_pin["kept"]])
+        self.assertIn(bad_key, [s["name"] for s in pruned_pin["skipped"] if s["reason"] == "missing_or_invalid_entry_json"])
+
+        # Concurrent entry.json touch after scan but before delete skips removal cleanly.
+        orig_flock = apple_sources.fcntl.flock
+        touched = [False]
+
+        def bump_on_lock(fd, op):
+            res = orig_flock(fd, op)
+            if not touched[0] and (op & fcntl.LOCK_EX):
+                touched[0] = True
+                for k in remaining_keys:
+                    m = cache_dir / "entries" / k / "entry.json"
+                    if m.exists():
+                        now_ts = time.time() + 100.0
+                        os.utime(m, (now_ts, now_ts))
+            return res
+
+        with patch.object(apple_sources.fcntl, "flock", side_effect=bump_on_lock):
+            pruned_raced = apple_sources.prune_apple_bindings_cache(
+                cache_dir, keep_entries=1, provenance_dir=prov_dir, apply=True,
+            )
+        self.assertEqual(pruned_raced["removed"], [])
+        self.assertTrue(any(s["reason"] == "changed_or_touched" for s in pruned_raced["skipped"]))
+
 
 if __name__ == "__main__":
     unittest.main()

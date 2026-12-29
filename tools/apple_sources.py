@@ -1021,6 +1021,7 @@ def prune_apple_bindings_cache(
     max_bytes: int = 2 * 1024 ** 3,
     provenance_dir: Path | None = None,
     apply: bool = False,
+    is_protected=None,
 ) -> dict:
     """Prune stale Apple binding cache entries using per-key non-blocking exclusive locks."""
     entries_dir = cache_dir / "entries"
@@ -1037,7 +1038,7 @@ def prune_apple_bindings_cache(
     }
     if not entries_dir.is_dir() or entries_dir.is_symlink():
         return result
-    candidates: list[tuple[int, str, Path, int]] = []
+    candidates: list[tuple[int, str, Path, int, int, int, int]] = []
     for child in sorted(entries_dir.iterdir()):
         name = child.name
         if name.startswith((".stage-", ".stale-")) or child.is_symlink() or not child.is_dir():
@@ -1047,30 +1048,41 @@ def prune_apple_bindings_cache(
             result["skipped"].append({"name": name, "reason": "invalid_key"})
             continue
         try:
-            dir_mtime = child.lstat().st_mtime_ns
+            dir_st = child.lstat()
             meta = child / "entry.json"
-            meta_mtime = meta.lstat().st_mtime_ns if meta.is_file() and not meta.is_symlink() else dir_mtime
-            rank_ns = max(dir_mtime, meta_mtime)
+            meta_st = meta.lstat()
+            if stat.S_ISLNK(meta_st.st_mode) or not stat.S_ISREG(meta_st.st_mode):
+                result["skipped"].append({"name": name, "reason": "missing_or_invalid_entry_json"})
+                continue
+            meta_doc = json.loads(meta.read_text(encoding="utf-8"))
+            if not isinstance(meta_doc, dict) or meta_doc.get("schema") != 1 or meta_doc.get("cache_key") != name:
+                result["skipped"].append({"name": name, "reason": "missing_or_invalid_entry_json"})
+                continue
+            rank_ns = max(dir_st.st_mtime_ns, meta_st.st_mtime_ns)
             alloc = _dir_allocated_bytes(child)
-        except OSError:
-            result["skipped"].append({"name": name, "reason": "stat_failed"})
+        except (OSError, ValueError):
+            result["skipped"].append({"name": name, "reason": "missing_or_invalid_entry_json"})
             continue
-        candidates.append((rank_ns, name, child, alloc))
+        candidates.append((rank_ns, name, child, alloc, dir_st.st_dev, dir_st.st_ino, meta_st.st_mtime_ns))
     candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
     kept_bytes = 0
-    evict: list[tuple[str, Path, int]] = []
-    for _, key, path, alloc in candidates:
+    evict: list[tuple[str, Path, int, int, int, int]] = []
+    for _, key, path, alloc, d_dev, d_ino, m_mtime in candidates:
+        if is_protected is not None and is_protected(path):
+            result["kept"].append({"key": key, "allocated_bytes": alloc, "reason": "protected_pin"})
+            kept_bytes += alloc
+            continue
         if len(result["kept"]) < keep_entries and (not result["kept"] or kept_bytes + alloc <= max_bytes):
             result["kept"].append({"key": key, "allocated_bytes": alloc})
             kept_bytes += alloc
         else:
-            evict.append((key, path, alloc))
+            evict.append((key, path, alloc, d_dev, d_ino, m_mtime))
     if not apply:
-        for key, path, alloc in evict:
+        for key, path, alloc, _, _, _ in evict:
             result["removable"].append({"key": key, "path": str(path), "allocated_bytes": alloc})
         return result
     _ensure_private_dir(locks_dir)
-    for key, path, alloc in evict:
+    for key, path, alloc, d_dev, d_ino, m_mtime in evict:
         lock_fd = _open_lock_fd(locks_dir, f"{key}.lock")
         try:
             try:
@@ -1080,13 +1092,40 @@ def prune_apple_bindings_cache(
                 continue
             if not path.exists() or path.is_symlink() or not path.is_dir():
                 continue
+            try:
+                cur_dir = path.lstat()
+                cur_meta = (path / "entry.json").lstat()
+            except OSError:
+                result["skipped"].append({"name": key, "reason": "changed_or_touched"})
+                continue
+            if (stat.S_ISLNK(cur_dir.st_mode) or not stat.S_ISDIR(cur_dir.st_mode)
+                    or cur_dir.st_dev != d_dev or cur_dir.st_ino != d_ino
+                    or stat.S_ISLNK(cur_meta.st_mode) or not stat.S_ISREG(cur_meta.st_mode)
+                    or cur_meta.st_mtime_ns != m_mtime):
+                result["skipped"].append({"name": key, "reason": "changed_or_touched"})
+                continue
+            if is_protected is not None and is_protected(path):
+                result["kept"].append({"key": key, "allocated_bytes": alloc, "reason": "protected_pin"})
+                continue
             stale = entries_dir / f".stale-{key[:12]}-{os.getpid()}-{os.urandom(4).hex()}"
             path.rename(stale)
             shutil.rmtree(stale, ignore_errors=True)
             try:
                 prov_file = prov_dir / f"{key}.json"
                 if prov_file.is_file() and not prov_file.is_symlink():
-                    prov_file.unlink()
+                    prov_locks = prov_dir / "locks"
+                    if prov_locks.is_dir() and not prov_locks.is_symlink():
+                        plock_fd = _open_lock_fd(prov_locks, f"{key}.lock", strict_mode=True)
+                        try:
+                            fcntl.flock(plock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            if prov_file.is_file() and not prov_file.is_symlink():
+                                prov_file.unlink()
+                        except BlockingIOError:
+                            pass
+                        finally:
+                            os.close(plock_fd)
+                    else:
+                        prov_file.unlink()
             except OSError:
                 pass
             result["removed"].append({"key": key, "path": str(path), "allocated_bytes": alloc})
