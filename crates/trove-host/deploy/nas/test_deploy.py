@@ -1078,6 +1078,21 @@ class Ownership(unittest.TestCase):
         self.assertEqual(self.events[-4:], ["no", ("r1", "drain-seal"), "unless-stopped", ("r1", "up")])
         self.assertNotIn("lease-id", json.dumps(self.ns["facts"]))
 
+    def test_first_drain_snapshot_charges_query_latency_once(self):
+        original = self.ns["drain_rpc"]
+
+        def slow_snapshot(cid, command, value, timeout):
+            reply = original(cid, command, value, timeout)
+            if command == "drain-begin":
+                self.clock += 3
+                return json.dumps(dict(json.loads(reply), remaining_ms=2000))
+            return reply
+
+        self.ns["drain_rpc"] = slow_snapshot
+        self.ns["activate"]("r1", drain_timeout=5)
+        self.assertIn(("r1", "drain-seal"), self.events)
+        self.assertTrue(self.accepting)
+
     def test_long_drain_renews_the_original_lease_and_requires_acknowledgement(self):
         self.pending = [{"ready": False}, {"renewed": False}]
         with self.assertRaisesRegex(self.refused, "invalid_drain_response"):

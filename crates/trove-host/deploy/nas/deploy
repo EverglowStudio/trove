@@ -3322,7 +3322,9 @@ class Drain:
         facts["drain"] = {k: result[k] for k in (*counts, "remaining_ms", "ready")}
         check(not result["ready"] or not any(result[k] for k in counts), "jobs_or_routes_active")
         time_left(deadline)
-        deadline = started + result["remaining_ms"] / 1000
+        remaining = result["remaining_ms"] / 1000
+        # Begin already charged the first snapshot. A renewal resets the interval.
+        deadline = started + remaining if renewing else min(deadline, time.monotonic() + remaining)
         time_left(deadline)
         if renewing:
             # Leading JSON whitespace signals progress and detects a lost SSH reader.
