@@ -3291,8 +3291,51 @@ def inspect_host(host, timeout=5):
 
 
 def drain_rpc(cid, command, argument, timeout):
+    flags = ("--renew",) if command == "drain-status" else ()
     return docker("exec", cid, "trove-nas", "--config", "/config/nas.json", "rollout",
-                  command, argument, timeout=timeout)
+                  command, *flags, argument, timeout=timeout)
+
+
+class Drain:
+    def __init__(self, cid, timeout):
+        self.cid, self.timeout, self.token = cid, timeout, None
+
+    def poll(self, deadline):
+        # Subtract RPC time. Never extend on a read-only or late reply.
+        started = time.monotonic()
+        renewing = self.token is not None
+        command, arg = ("drain-status", self.token) if renewing else ("drain-begin", self.timeout * 1000)
+        try:
+            result = json.loads(drain_rpc(self.cid, command, arg, time_left(deadline)))
+        except subprocess.CalledProcessError:
+            time_left(deadline)
+            raise Refused("drain_status_failed" if renewing else "drain_unavailable") from None
+        except ValueError:
+            raise Refused("invalid_drain_response") from None
+        check(isinstance(result, dict) and isinstance(result.get("token"), str) and result["token"]
+              and (not renewing or self.token == result["token"]), "invalid_drain_response")
+        self.token = result["token"]
+        counts = ("active", "queued", "routes")
+        check(type(result.get("ready")) is bool and all(type(result.get(k)) is int and result[k] >= 0
+              for k in (*counts, "remaining_ms")) and result["remaining_ms"] <= self.timeout * 1000
+              and (not renewing or result.get("renewed") is True), "invalid_drain_response")
+        facts["drain"] = {k: result[k] for k in (*counts, "remaining_ms", "ready")}
+        check(not result["ready"] or not any(result[k] for k in counts), "jobs_or_routes_active")
+        time_left(deadline)
+        deadline = started + result["remaining_ms"] / 1000
+        time_left(deadline)
+        if renewing:
+            # Leading JSON whitespace signals progress and detects a lost SSH reader.
+            print(" ", end="", flush=True)
+        return deadline
+
+    def resume(self):
+        if self.token is not None:
+            try:
+                drain_rpc(self.cid, "drain-resume", self.token, 5)
+                facts["drain_resumed"] = True
+            except (OSError, subprocess.SubprocessError):
+                facts["drain_resumed"] = False
 
 
 def update_policy(cid, policy, timeout):
@@ -3343,31 +3386,14 @@ def drain_host(release, host, timeout):
     cid = host["Id"]
     started = time.monotonic()
     deadline = started + timeout
-    token = None
+    drain = Drain(cid, timeout)
     sealing = False
     try:
         while True:
-            try:
-                command, argument = ("drain-status", token) if token else ("drain-begin", timeout * 1000)
-                result = json.loads(drain_rpc(cid, command, argument, time_left(deadline)))
-            except subprocess.CalledProcessError:
-                time_left(deadline)
-                raise Refused("drain_status_failed" if token else "drain_unavailable") from None
-            except ValueError:
-                raise Refused("invalid_drain_response") from None
-            check(isinstance(result, dict) and isinstance(result.get("token"), str) and result["token"]
-                  and (token is None or token == result["token"]), "invalid_drain_response")
-            token = result["token"]
-            counts = ("active", "queued", "routes")
-            check(type(result.get("ready")) is bool and all(type(result.get(k)) is int and result[k] >= 0
-                  for k in (*counts, "remaining_ms")) and result["remaining_ms"] <= timeout * 1000,
-                  "invalid_drain_response")
-            facts["drain"] = {k: result[k] for k in (*counts, "remaining_ms", "ready")}
-            deadline = min(deadline, time.monotonic() + result["remaining_ms"] / 1000)
-            if result["ready"]:
-                check(not any(result[k] for k in counts), "jobs_or_routes_active")
+            deadline = drain.poll(deadline)
+            if facts["drain"]["ready"]:
                 break
-            time.sleep(min(0.5, time_left(deadline)))
+            time.sleep(min(0.5, time_left(deadline) / 2))
 
         verify_idle(cid, time_left(deadline))
         # Recheck project boundaries after the wait, including late external analyzers.
@@ -3375,23 +3401,18 @@ def drain_host(release, host, timeout):
         check(current and current["Id"] == cid and current["State"]["Running"]
               and current["State"]["StartedAt"] == host["State"]["StartedAt"], "drain_host_changed")
         sealing = True
-        stopped = seal_host(current, token, deadline)
+        stopped = seal_host(current, drain.token, deadline)
         if session:
             # An external bind can block all further project operations even while PG stays up.
             session["sealed_host"] = dict(session=session["session"], release=release,
                                           image=host["Image"], container=stop_signature([stopped])[0])
             save_session()
     except BaseException as error:
-        if token:
-            try:
-                drain_rpc(cid, "drain-resume", token, 5)
-                facts["drain_resumed"] = True
-            except (OSError, subprocess.SubprocessError):
-                # An expired token already reopens admission. A sealed host may have exited.
-                facts["drain_resumed"] = False
-                if sealing and not inspect_host(host)["State"]["Running"]:
-                    docker("start", cid, timeout=30)
-                    facts["host_restarted"] = True
+        drain.resume()
+        # An expired lease reopens admission. A sealed host may have exited.
+        if sealing and not facts["drain_resumed"] and not inspect_host(host)["State"]["Running"]:
+            docker("start", cid, timeout=30)
+            facts["host_restarted"] = True
         if isinstance(error, subprocess.TimeoutExpired):
             raise Refused("drain_timeout") from None
         raise
@@ -3467,24 +3488,22 @@ def drain_stop(timeout=DEFAULT_DRAIN_TIMEOUT):
             supervisors = [c for svc in SUPERVISOR_SERVICES
                            if (c := next((x for x in selected if labels(x).get("com.docker.compose.service") == svc), None))
                            and c["State"]["Running"]]
-            drain_token = None
-            demoted = False
+            drain = Drain(active_host["Id"], timeout) if active_host else None
             drained_supervisors = []
             try:
-                if active_host is not None:
-                    try:
-                        beg = json.loads(drain_rpc(active_host["Id"], "drain-begin", timeout * 1000, time_left(deadline)))
-                    except subprocess.CalledProcessError:
-                        time_left(deadline)
-                        raise Refused("drain_unavailable") from None
-                    except ValueError:
-                        raise Refused("invalid_drain_response") from None
-                    check(isinstance(beg, dict) and isinstance(beg.get("token"), str) and beg["token"]
-                          and type(beg.get("ready")) is bool
-                          and all(type(beg.get(k)) is int and beg[k] >= 0 for k in ("active", "queued", "routes", "remaining_ms"))
-                          and beg["remaining_ms"] <= timeout * 1000, "invalid_drain_response")
-                    drain_token = beg["token"]
-                    deadline = min(deadline, time.monotonic() + beg["remaining_ms"] / 1000)
+                while True:
+                    if drain:
+                        deadline = drain.poll(deadline)
+                    else:
+                        facts["drain"] = {}
+                    transfers = sum(validate_transfer_status(
+                        rollout_exec(sup["Id"], "transfer-status", timeout=min(5, time_left(deadline)))
+                    )["active_transfers"] for sup in supervisors)
+                    facts["drain"]["active_transfers"] = transfers
+                    if facts["drain"].get("ready", True) and not transfers:
+                        break
+                    time.sleep(min(0.5, time_left(deadline) / (2 if drain else 1)))
+                # Supervisor drain is not leased. Fence only at the final empty check.
                 for sup in supervisors:
                     rem = min(5, time_left(deadline))
                     drained_supervisors.append(sup)
@@ -3494,48 +3513,15 @@ def drain_stop(timeout=DEFAULT_DRAIN_TIMEOUT):
                     except subprocess.CalledProcessError:
                         time_left(deadline)
                         raise Refused("worker_supervisor_drain_failed") from None
-                while True:
-                    host_ready = True
-                    host_counts = {}
-                    if active_host is not None:
-                        try:
-                            res = json.loads(drain_rpc(active_host["Id"], "drain-status", drain_token, time_left(deadline)))
-                        except subprocess.CalledProcessError:
-                            time_left(deadline)
-                            raise Refused("drain_status_failed") from None
-                        except ValueError:
-                            raise Refused("invalid_drain_response") from None
-                        check(isinstance(res, dict) and res.get("token") == drain_token and type(res.get("ready")) is bool
-                              and all(type(res.get(k)) is int and res[k] >= 0 for k in ("active", "queued", "routes", "remaining_ms"))
-                              and res["remaining_ms"] <= timeout * 1000, "invalid_drain_response")
-                        deadline = min(deadline, time.monotonic() + res["remaining_ms"] / 1000)
-                        host_ready = res["ready"] and not any(res[k] for k in ("active", "queued", "routes"))
-                        if res["ready"]:
-                            check(host_ready, "jobs_or_routes_active")
-                        host_counts = {k: res[k] for k in ("active", "queued", "routes", "remaining_ms", "ready")}
-                    total_transfers = 0
-                    for sup in supervisors:
-                        ts = validate_transfer_status(
-                            rollout_exec(sup["Id"], "transfer-status", timeout=min(5, time_left(deadline))))
-                        total_transfers += ts["active_transfers"]
-                    facts["drain"] = {**host_counts, "active_transfers": total_transfers}
-                    if host_ready and total_transfers == 0:
-                        break
-                    time.sleep(min(0.5, time_left(deadline)))
                 for sup in supervisors:
                     ts = validate_transfer_status(
                         rollout_exec(sup["Id"], "transfer-status", timeout=min(5, time_left(deadline))))
                     check(ts["active_transfers"] == 0, "drain_timeout")
                 if active_host is not None:
-                    rem = max(5, min(HANDOFF_TIMEOUT, time_left(deadline)))
+                    rem = min(HANDOFF_TIMEOUT, time_left(deadline))
                     check(prove_old_demoted(active_host, active_status, rem) is not None, "old_writer_unproven")
-                    demoted = True
             except BaseException as error:
                 facts["drained"] = False
-                if active_host is not None and drain_token:
-                    with contextlib.suppress(OSError, subprocess.SubprocessError):
-                        drain_rpc(active_host["Id"], "drain-resume", drain_token, 5)
-                        facts["drain_resumed"] = True
                 if drained_supervisors:
                     resumed_sups = []
                     for sup in drained_supervisors:
@@ -3543,9 +3529,8 @@ def drain_stop(timeout=DEFAULT_DRAIN_TIMEOUT):
                             rollout_exec(sup["Id"], "worker-supervisor-resume", timeout=5)
                             resumed_sups.append(sup["Id"])
                     facts["supervisors_resumed"] = resumed_sups
-                if demoted and active_host is not None:
-                    with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
-                        rollout_exec(active_host["Id"], "host-resume", timeout=5)
+                if drain:
+                    drain.resume()
                 if isinstance(error, subprocess.TimeoutExpired):
                     raise Refused("drain_timeout") from None
                 raise
@@ -6583,7 +6568,7 @@ def main():
     parser.add_argument("--allow-formal-profile", action="store_true")
     parser.add_argument("--force-when-stopped", action="store_true")
     parser.add_argument("--drain-timeout", type=int, default=DEFAULT_DRAIN_TIMEOUT,
-                        help="Seconds to wait for jobs and routes before abandoning the switch (1-900, default 30)")
+                        help="Drain lease in seconds (1-900, default 30). Active host drains renew automatically")
     parser.add_argument("--keep", type=int, default=2)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")

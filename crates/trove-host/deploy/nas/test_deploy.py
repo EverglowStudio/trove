@@ -647,14 +647,22 @@ class Ownership(unittest.TestCase):
         if args[2] == "trove":
             return json.dumps({"workload": {}, "routes": {}})
         self.assertEqual(args[2:6], ("trove-nas", "--config", "/config/nas.json", "rollout"))
-        command, arg = args[6:]
+        command, arg = args[6], args[-1]
         self.events.append((self.active, command))
+        if command == "drain-status":
+            self.assertEqual(args[7:], ("--renew", "lease-id"))
+            if self.status.get("simulate_loss"):
+                self.clock = self.expires
+                raise subprocess.CalledProcessError(1, args)
+            self.assertLess(self.clock, self.expires)
+            self.expires = self.clock + self.interval
         if command == "drain-begin":
             if self.failure == "legacy":
                 raise subprocess.CalledProcessError(1, args)
             self.assertTrue(self.accepting)
             self.accepting = False
-            self.expires = self.clock + arg / 1000
+            self.interval = arg / 1000
+            self.expires = self.clock + self.interval
         else:
             self.assertEqual(arg, "lease-id")
             if self.started == "new-process":
@@ -672,7 +680,7 @@ class Ownership(unittest.TestCase):
                 self.active = None
             if self.failure == "lost":
                 raise subprocess.CalledProcessError(1, args)
-        status = dict(token="lease-id", active=0, queued=0, routes=0, ready=True,
+        status = dict(token="lease-id", renewed=command == "drain-status", active=0, queued=0, routes=0, ready=True,
                       remaining_ms=int(1000 * (self.expires - self.clock)))
         status.update(self.pending.pop(0) if self.pending else self.status)
         return json.dumps(status)
@@ -983,7 +991,7 @@ class Ownership(unittest.TestCase):
         self.up_exit = 1
         self.healthy_at = self.ns["STARTUP_TIMEOUT"] + 1
         self.pending = [{}, {}]
-        self.status = {"queued": 1, "ready": False}
+        self.status = {"queued": 1, "ready": False, "simulate_loss": True}
         with self.assertRaisesRegex(self.refused, "drain_timeout"):
             self.ns["activate"]("r2", drain_timeout=1)
         self.assertEqual(self.ns["facts"]["handshake_elapsed_s"], self.ns["STARTUP_TIMEOUT"])
@@ -1002,7 +1010,7 @@ class Ownership(unittest.TestCase):
         self.free = self.ns["SCRATCH_MIN_FREE_BYTES"]
         self.stage()
         self.assertFalse((self.root / "releases/r2/plugins").exists())
-        self.status = {"active": 1, "ready": False}
+        self.status = {"active": 1, "ready": False, "simulate_loss": True}
         with self.assertRaisesRegex(self.refused, "drain_timeout"):
             self.ns["activate"]("r2", drain_timeout=1)
         self.assertTrue(self.accepting)
@@ -1070,6 +1078,19 @@ class Ownership(unittest.TestCase):
         self.assertEqual(self.events[-4:], ["no", ("r1", "drain-seal"), "unless-stopped", ("r1", "up")])
         self.assertNotIn("lease-id", json.dumps(self.ns["facts"]))
 
+    def test_long_drain_renews_the_original_lease_and_requires_acknowledgement(self):
+        self.pending = [{"ready": False}, {"renewed": False}]
+        with self.assertRaisesRegex(self.refused, "invalid_drain_response"):
+            self.ns["activate"]("r1")
+        self.assertTrue(self.accepting)
+        self.assertNotIn("no", self.events)
+        self.pending = [{"ready": False, "active": 1}] * 1802
+        self.ns["activate"]("r1", drain_timeout=30)
+        self.assertGreater(self.clock, 900)
+        self.assertEqual(self.events.count(("r1", "drain-begin")), 2)
+        self.assertEqual(self.events[-2:], ["unless-stopped", ("r1", "up")])
+        self.assertTrue(self.accepting)
+
     def test_legacy_and_malformed_drains_never_stop_the_host(self):
         for self.failure, self.status, code in (
             ("drain-seal", {}, "drain_unsupported_image"), ("legacy", {}, "drain_unavailable"),
@@ -1116,7 +1137,7 @@ class Ownership(unittest.TestCase):
         self.stage()
         self.failure = "r2"
         self.pending = [{}, {}]
-        self.status = {"queued": 1, "ready": False}
+        self.status = {"queued": 1, "ready": False, "simulate_loss": True}
         with self.assertRaisesRegex(self.refused, "drain_timeout"):
             self.ns["activate"]("r2", drain_timeout=1)
         self.assertFalse(self.ns["facts"]["rolled_back"])
@@ -1880,14 +1901,20 @@ class RollingHostUpgrade(unittest.TestCase):
                 return json.dumps(meta).encode()
             if cmd == "drain-begin":
                 self.drain_active = True
-                self.drain_expires = self.clock + int(rest[0]) / 1000.0
+                self.drain_interval = int(rest[0]) / 1000.0
+                self.drain_expires = self.clock + self.drain_interval
                 return json.dumps({"token": "tok-roll", "active": 0, "queued": 0, "routes": 0,
                                    "ready": self.drain_ready, "remaining_ms": int(rest[0])}).encode()
             if cmd == "drain-status":
                 self.assertTrue(self.drain_active)
-                self.assertEqual(rest[0], "tok-roll")
-                rem_ms = max(0, int((self.drain_expires - self.clock) * 1000))
-                return json.dumps({"token": "tok-roll", "active": 0 if self.drain_ready else 1,
+                self.assertEqual(tuple(rest), ("--renew", "tok-roll"))
+                if self.faults.get("lost_renewal"):
+                    self.clock = self.drain_expires
+                    raise subprocess.CalledProcessError(1, args)
+                self.assertLess(self.clock, self.drain_expires)
+                self.drain_expires = self.clock + self.drain_interval
+                rem_ms = int(self.drain_interval * 1000)
+                return json.dumps({"token": "tok-roll", "renewed": True, "active": 0 if self.drain_ready else 1,
                                    "queued": 0, "routes": 0, "ready": self.drain_ready, "remaining_ms": rem_ms}).encode()
             if cmd == "drain-resume":
                 self.assertEqual(rest[0], "tok-roll")
@@ -3523,7 +3550,8 @@ class RollingHostUpgrade(unittest.TestCase):
     def test_rolling_stop_refuses_and_resumes_when_transfers_active_and_stops_when_zero(self):
         # Remove analyzer so destructive stop is allowed.
         self.containers.pop("analyzer-1")
-        # 1. Active detached transfers > 0 -> drain_stop MUST time out, call drain-resume, and NOT stop containers!
+        # Losing the host lease during a transfer must not stop any containers.
+        self.faults["lost_renewal"] = True
         self.sup_transfers["test-worker-supervisor-1"] = [2]
         self.ns["facts"].clear()
         self.events.clear()
@@ -3532,19 +3560,21 @@ class RollingHostUpgrade(unittest.TestCase):
         self.assertFalse(self.ns["facts"]["drained"])
         self.assertTrue(self.ns["facts"]["drain_resumed"])
         self.assertFalse(self.drain_active)
-        self.assertTrue(any(ev[:2] == ("worker-supervisor-drain", "test-worker-supervisor-1") for ev in self.events))
-        self.assertTrue(any(ev[:2] == ("worker-supervisor-resume", "test-worker-supervisor-1") for ev in self.events))
-        self.assertFalse(self.sup_draining["test-worker-supervisor-1"])
+        self.assertFalse(any(ev[0] == "worker-supervisor-drain" for ev in self.events))
         self.assertTrue(any(ev[:2] == ("drain-resume", "test-nas-blue-1") for ev in self.events))
         self.assertFalse(any(ev[0] == "compose-stop" for ev in self.events))
         self.assertTrue(self.containers["test-worker-supervisor-1"]["State"]["Running"])
         self.assertTrue(self.containers["test-nas-blue-1"]["State"]["Running"])
 
-        # 2. Active transfers drain down to 0 -> drain_stop succeeds with drained=True!
-        self.sup_transfers["test-worker-supervisor-1"] = [2, 1, 0]
+        # An idle host must stay fenced throughout a long transfer.
+        self.faults.pop("lost_renewal")
+        self.sup_transfers["test-worker-supervisor-1"] = [2] * 1801 + [1, 0]
+        before = self.clock
         self.ns["facts"].clear()
         self.events.clear()
-        self.ns["drain_stop"](timeout=5)
+        self.ns["drain_stop"](timeout=30)
+        self.assertGreater(self.clock - before, 900)
+        self.assertEqual(sum(ev[0] == "drain-begin" for ev in self.events), 1)
         self.assertTrue(self.ns["facts"]["drained"])
         self.assertTrue(any(ev[0] == "compose-stop" for ev in self.events))
         self.assertFalse(self.containers["test-worker-supervisor-1"]["State"]["Running"])
@@ -3991,8 +4021,9 @@ class RollingHostUpgrade(unittest.TestCase):
         self.containers["test-worker-supervisor-next-1"] = self._mk_container(
             "test-worker-supervisor-next-1", "worker-supervisor-next", self.sup_img2)
         self.networks[0]["Containers"]["test-worker-supervisor-next-1"] = {}
-        self.sup_transfers["test-worker-supervisor-1"] = [1]
-        self.sup_transfers["test-worker-supervisor-next-1"] = [2]
+        # A transfer raced the final fence after the first empty snapshot.
+        self.sup_transfers["test-worker-supervisor-1"] = [0, 1]
+        self.sup_transfers["test-worker-supervisor-next-1"] = [0, 2]
         self.ns["facts"].clear()
         self.events.clear()
         with self.assertRaisesRegex(self.refused, "drain_timeout"):
@@ -4003,6 +4034,8 @@ class RollingHostUpgrade(unittest.TestCase):
             self.assertIn(("worker-supervisor-drain", sup_cid), self.events)
             self.assertIn(("worker-supervisor-resume", sup_cid), self.events)
             self.assertFalse(self.sup_draining[sup_cid])
+            self.assertLess(self.events.index(("worker-supervisor-resume", sup_cid)),
+                            self.events.index(("drain-resume", "test-nas-blue-1", "tok-roll")))
             self.assertTrue(self.containers[sup_cid]["State"]["Running"])
         self.assertEqual(set(self.ns["facts"]["supervisors_resumed"]),
                          {"test-worker-supervisor-1", "test-worker-supervisor-next-1"})
@@ -4709,8 +4742,9 @@ class LegacyToRollingTransition(unittest.TestCase):
                 return json.dumps({"token": "tok-cand", "active": 0, "queued": 0, "routes": 0,
                                    "ready": True, "remaining_ms": int(rest[0])}).encode()
             if cmd == "drain-status":
-                return json.dumps({"token": "tok-cand", "active": 0, "queued": 0, "routes": 0,
-                                   "ready": True, "remaining_ms": 30000}).encode()
+                self.assertEqual(tuple(rest), ("--renew", "tok-cand"))
+                return json.dumps({"token": "tok-cand", "renewed": True, "active": 0, "queued": 0,
+                                   "routes": 0, "ready": True, "remaining_ms": 30000}).encode()
             if cmd == "drain-resume":
                 return json.dumps({"token": rest[0], "resumed": True}).encode()
             if cmd == "host-epoch":

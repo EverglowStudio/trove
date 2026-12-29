@@ -130,9 +130,15 @@ Restoring the original artifact is required to finish jobs pinned to it.
 ### Owner maintenance
 
 `deploy`, `rollback` and `stop` require a host that supports the private drain
-commands. Use `--drain-timeout SECONDS` (1 to 900, default 30). A new image is
-verified before admission pauses. Expiry reopens admission. A sealed owner
-shuts down gracefully with automatic restart disabled. Replacement and shared
+commands. `--drain-timeout SECONDS` (1 to 900, default 30) bounds a single
+lease interval. The driver renews the same host token while waiting for jobs,
+routes or transfers, even after the host is idle. Each acknowledged renewal
+also refreshes the SSH inactivity timeout. A lost owner cannot revive its lease.
+Before handoff, expiry reopens admission. Sealing or handing off ownership
+prevents a stale token from reopening the writer. Startup, ingress holds and
+writer transitions retain their separate deadlines. A new image is verified
+before admission pauses. A sealed owner shuts down gracefully with automatic
+restart disabled. Replacement and shared
 ownership changes require verified exit and exclusive access to the mounts.
 Retry an expired deployment with the same release ID and identical inputs.
 Keep persistent data after a failed first startup that may have accepted work.
