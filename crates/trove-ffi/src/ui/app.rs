@@ -1487,3 +1487,77 @@ impl TroveUiApp {
         Ok(handle)
     }
 }
+
+#[cfg(all(test, unix))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn view_editor_reopens_pending_save_as_on_swift_worker_stack() {
+    use trove_core::library::views::{VIEW_SPEC_VERSION, ViewLayout, ViewPresentation, ViewSource};
+    use trove_ui::{PendingSaveAsCommand, PendingSaveAsKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    let library = TroveLibrary::initialize_local(
+        dir.path().join("library").display().to_string(),
+        "ws-p101".into(),
+    )
+    .await
+    .unwrap();
+    let app = TroveUiApp::from_library(
+        library.clone(),
+        "node-p101".into(),
+        Some(dir.path().join("journal.sqlite").display().to_string()),
+    )
+    .unwrap();
+    let journal = app.open_command_journal(None).unwrap();
+    let key = PendingSaveAsKey::new("ws-p101", Some("builtin:recent_imports".into()));
+    let command = PendingSaveAsCommand {
+        command_id: "cmd-p101-unapplied-001".into(),
+        source_item_id: None,
+        new_name: "P1-01 Unapplied Copy".into(),
+        spec: ViewSpec {
+            version: VIEW_SPEC_VERSION,
+            name: "P1-01 Unapplied Copy".into(),
+            source: ViewSource::Works,
+            query: Default::default(),
+            presentation: ViewPresentation {
+                layout: ViewLayout::List,
+                fields: Vec::new(),
+                inspector: Vec::new(),
+            },
+            actions: Vec::new(),
+            mount: None,
+        },
+        awaiting_reconcile: true,
+        reason: Some("timeout_before_reopen".into()),
+    };
+    let ticket = journal
+        .prepare_save_as_checkpoint_json(
+            app.save_as_library_identity(),
+            "tok-p101".into(),
+            serde_json::to_string(&key).unwrap(),
+            serde_json::to_string(&command).unwrap(),
+        )
+        .await
+        .unwrap();
+    journal
+        .commit_save_as_checkpoint_json(ticket)
+        .await
+        .unwrap();
+
+    // Poll the full factory on a foreign worker, including the initial published snapshot.
+    let runtime = tokio::runtime::Handle::current();
+    let worker_app = app.clone();
+    let editor = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            runtime.block_on(worker_app.open_view_editor(Some("recent_imports".into()), false))
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+    let snapshot = editor.session.current_view().unwrap();
+    assert_eq!(snapshot.pending_save_as, Some(command));
+    assert!(editor.close().await.clean);
+    assert!(app.close().await.clean);
+    assert_eq!(library.close().await.first_error, None);
+}

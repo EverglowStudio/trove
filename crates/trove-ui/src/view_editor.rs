@@ -798,10 +798,11 @@ struct MountPreviewProof {
 pub struct ViewEditorSession {
     is_new: bool,
     original_item_id: Option<String>,
-    original_spec: ViewSpec,
+    // The engine builder moves the whole session by value on the Swift polling stack.
+    original_spec: Box<ViewSpec>,
     original_enabled: bool,
     expected_version: Option<ItemVersion>,
-    draft: ViewSpec,
+    draft: Box<ViewSpec>,
     permissions: EditorPermissions,
     read_only_ceiling: bool,
     phase: ViewEditorPhase,
@@ -832,10 +833,10 @@ impl ViewEditorSession {
         let mut session = Self {
             is_new: false,
             original_item_id: Some(record.item_id.clone()),
-            original_spec: record.spec.clone(),
+            original_spec: Box::new(record.spec.clone()),
             original_enabled: record.enabled,
             expected_version,
-            draft: record.spec.clone(),
+            draft: Box::new(record.spec.clone()),
             permissions,
             read_only_ceiling: false,
             phase: ViewEditorPhase::Editing,
@@ -866,10 +867,10 @@ impl ViewEditorSession {
         let mut session = Self {
             is_new: true,
             original_item_id: None,
-            original_spec: spec.clone(),
+            original_spec: Box::new(spec.clone()),
             original_enabled: true,
             expected_version: None,
-            draft: spec,
+            draft: Box::new(spec),
             permissions,
             read_only_ceiling: false,
             phase: ViewEditorPhase::Editing,
@@ -1150,7 +1151,7 @@ impl ViewEditorSession {
             &mut self.preview_slot,
             ViewEditorWork::RunIsolatedPreview {
                 original_item_id: self.original_item_id.clone(),
-                draft: Box::new(self.draft.clone()),
+                draft: self.draft.clone(),
             },
         );
         self.in_flight_preview = Some(InFlightPreview {
@@ -1204,7 +1205,7 @@ impl ViewEditorSession {
                 command_id,
                 item_id: self.original_item_id.clone(),
                 expected_version: self.expected_version.clone(),
-                spec: Box::new(self.draft.clone()),
+                spec: self.draft.clone(),
                 enabled: self.original_enabled,
             },
         );
@@ -1212,7 +1213,7 @@ impl ViewEditorSession {
     }
 
     fn build_save_as_spec(&self, new_name: String) -> ViewSpec {
-        let mut copy = self.draft.clone();
+        let mut copy = (*self.draft).clone();
         copy.name = new_name;
         // Preserve read-only directory reference when stripping self-mount (matching `ViewStore::save_as`).
         if let ViewSource::Directory { view_id, subroot } = &mut copy.source
@@ -1455,7 +1456,7 @@ impl Feature for ViewEditorSession {
         ViewEditorSnapshot {
             original_item_id: self.original_item_id.clone(),
             phase: self.phase.clone(),
-            draft: self.draft.clone(),
+            draft: (*self.draft).clone(),
             dirty: self.is_new || self.draft != self.original_spec,
             permissions: self.effective_permissions(),
             validation_errors: self.validation_errors.clone(),
@@ -1829,9 +1830,9 @@ impl Feature for ViewEditorSession {
                     let remote_record = (*resolution.current_remote).clone();
                     let next_expected = resolution.remote_version.clone();
                     self.is_new = false;
-                    self.original_spec = remote_record.spec;
+                    *self.original_spec = remote_record.spec;
                     self.original_enabled = remote_record.enabled;
-                    self.draft = (**resolved_spec).clone();
+                    self.draft.clone_from(resolved_spec);
                     self.expected_version = Some(next_expected);
                     cx.cancel_slot(&mut self.preview_slot);
                     self.in_flight_preview = None;
@@ -1972,7 +1973,7 @@ impl Feature for ViewEditorSession {
                         self.save_slot.is_some() && self.pending_save_as_command.is_some();
                     cx.cancel_slot(&mut self.preview_slot);
                     cx.cancel_slot(&mut self.save_slot);
-                    self.draft = self.original_spec.clone();
+                    self.draft.clone_from(&self.original_spec);
                     self.preview = None;
                     self.in_flight_preview = None;
                     self.last_successful_preview = None;
@@ -2053,8 +2054,8 @@ impl Feature for ViewEditorSession {
                     self.save_slot = None;
                     self.is_new = false;
                     self.original_item_id = Some(record.item_id.clone());
-                    self.original_spec = record.spec.clone();
-                    self.draft = record.spec.clone();
+                    *self.original_spec = record.spec.clone();
+                    *self.draft = record.spec.clone();
                     self.expected_version = Some(new_version.clone());
                     self.mount_plan_changed = false;
                     self.confirmed_mount = None;
@@ -2080,7 +2081,7 @@ impl Feature for ViewEditorSession {
                         resolution: Box::new(ConflictResolution {
                             current_remote: current_remote.clone(),
                             remote_version: remote_version.clone(),
-                            local_draft: Box::new(self.draft.clone()),
+                            local_draft: self.draft.clone(),
                         }),
                     };
                 }
