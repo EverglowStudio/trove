@@ -257,7 +257,11 @@ async fn inventory_and_billing_follow_dispatch_owners_across_rollout_rollback_an
         .run_auto_cancel_tick(Some(account))
         .await
         .unwrap();
-    assert_eq!(report.cancels_sent, 1);
+    // A lost acknowledgement is not a confirmed dispatch. The plugin saw
+    // one call and the fence must survive the restart until verification.
+    assert_eq!(report.cancels_sent, 0);
+    assert_eq!(first.lock().await.cancel_calls.len(), 1);
+    assert_eq!(next.lock().await.cancel_calls.len(), 1);
     let pending = host.list_auto_cancels(account).await;
     assert_eq!(pending.len(), 2);
     assert!(
