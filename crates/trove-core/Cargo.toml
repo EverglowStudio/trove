@@ -32,6 +32,7 @@ weft-ui.workspace = true
 rust-state.workspace = true
 futures.workspace = true
 web-time = "1"
+tokio.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 getrandom = "0.2"

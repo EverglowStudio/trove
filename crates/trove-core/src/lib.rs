@@ -1,5 +1,6 @@
 //! Item document sessions backed by the shared Weft runtime.
 
+pub mod command_journal;
 pub mod library;
 pub mod scoped_calls;
 

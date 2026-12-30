@@ -38,10 +38,8 @@ trove-management = { path = "../trove-management" }
 trove-ui = { path = "../trove-ui" }
 connectrpc.workspace = true
 http = "1"
-sea-query = { version = "=1.0.2", default-features = false, features = ["backend-sqlite"] }
 url = "2"
 weft-core.workspace = true
-weft-storage.workspace = true
 weft-host-logging.workspace = true
 weft-media.workspace = true
 weft-archive.workspace = true
@@ -58,11 +56,7 @@ web-time = "1"
 blake3 = { version = "1", optional = true }
 png = { version = "=0.18.1", optional = true }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-sea-orm = { version = "=2.0.4", default-features = false, features = ["macros", "sqlx-sqlite", "runtime-tokio", "sqlite-use-returning-for-3_35"] }
-
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-sea-orm-sync = { version = "=2.0.4", default-features = false, features = ["sync", "macros", "rusqlite", "sqlite-use-returning-for-3_35"] }
 js-sys = { version = "0.3", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }

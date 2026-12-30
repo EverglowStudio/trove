@@ -906,12 +906,11 @@ async fn read_only_directory_and_corrupt_sqlite_file_fail_closed_never_in_memory
     // 2. Existing directory passed as SQLite file path MUST fail closed.
     let dir_as_file = dir.path().join("actually-a-dir.sqlite");
     std::fs::create_dir(&dir_as_file).unwrap();
-    assert!(
-        SqliteJournalStoragePort::open_native(&dir_as_file)
-            .await
-            .is_err(),
-        "directory path must fail closed"
-    );
+    let path_err = SqliteJournalStoragePort::open_native(&dir_as_file)
+        .await
+        .err()
+        .expect("directory path must fail closed");
+    assert_eq!(path_err.code, UiErrorCode::InvalidArgument);
 
     // 3. Read-only directory and read-only SQLite file MUST fail closed (never in-memory!).
     #[cfg(unix)]
@@ -950,18 +949,16 @@ async fn read_only_directory_and_corrupt_sqlite_file_fail_closed_never_in_memory
             .expect("initial write");
         std::fs::set_permissions(&file_ro_path, std::fs::Permissions::from_mode(0o444)).unwrap();
         let write_err = port.save("ns", "k2", Some("v2")).await;
-        assert!(
-            write_err.is_err(),
-            "read-only SQLite file MUST reject writes fail-closed: {write_err:?}"
-        );
+        assert_eq!(write_err.unwrap_err().code, UiErrorCode::PermissionDenied);
         let cas_err = port
             .compare_and_swap("ns", "k1", Some("v1"), Some("v1-next"))
             .await;
-        assert!(
-            cas_err.is_err(),
-            "read-only SQLite file MUST reject CAS fail-closed: {cas_err:?}"
-        );
+        assert_eq!(cas_err.unwrap_err().code, UiErrorCode::PermissionDenied);
         std::fs::set_permissions(&file_ro_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        port.close().await.unwrap();
+        port.close().await.unwrap();
+        assert_eq!(port.load("ns", "k1").await.unwrap().as_deref(), Some("v1"));
+        assert_eq!(port.load("ns", "k2").await.unwrap(), None);
         port.close().await.unwrap();
     }
 
