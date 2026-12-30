@@ -16,14 +16,14 @@ sea-orm = { version = "=2.0.4", default-features = false, features = ["sqlx-post
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "b3fa81ad8e2b9046edaf107a2c3e2fc53352e921", features = ["postgres"] }
-weft-ingest = { git = "https://github.com/EverglowStudio/weft.git", rev = "b3fa81ad8e2b9046edaf107a2c3e2fc53352e921", features = ["postgres"] }
-weft-storage = { git = "https://github.com/EverglowStudio/weft.git", rev = "b3fa81ad8e2b9046edaf107a2c3e2fc53352e921", features = ["postgres"] }
+weft-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "5ab6df59f60de7551b15f92bfbb6dcc452d82a99", features = ["postgres"] }
+weft-ingest = { git = "https://github.com/EverglowStudio/weft.git", rev = "5ab6df59f60de7551b15f92bfbb6dcc452d82a99", features = ["postgres"] }
+weft-storage = { git = "https://github.com/EverglowStudio/weft.git", rev = "5ab6df59f60de7551b15f92bfbb6dcc452d82a99", features = ["postgres"] }
 
 [patch.crates-io]
-sea-query-rusqlite = { git = "https://github.com/EverglowStudio/weft.git", rev = "b3fa81ad8e2b9046edaf107a2c3e2fc53352e921" }
-tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "b3fa81ad8e2b9046edaf107a2c3e2fc53352e921" }
-generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "b3fa81ad8e2b9046edaf107a2c3e2fc53352e921" }
+sea-query-rusqlite = { git = "https://github.com/EverglowStudio/weft.git", rev = "5ab6df59f60de7551b15f92bfbb6dcc452d82a99" }
+tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "5ab6df59f60de7551b15f92bfbb6dcc452d82a99" }
+generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "5ab6df59f60de7551b15f92bfbb6dcc452d82a99" }
 
 [profile.release]
 strip = "debuginfo"
