@@ -328,6 +328,7 @@ pub(super) struct State {
     directory: Hub<Directory>,
     pub(super) media: Vec<MediaSlot>,
     pub(super) reserved: usize,
+    slot_released: watch::Sender<()>,
     selection: Option<Arc<Selection>>,
     disconnect: Option<LibraryError>,
     failure: Option<LibraryError>,
@@ -380,11 +381,25 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if self.pending {
-            self.shared.lock().reserved -= 1;
+            let mut state = self.shared.lock();
+            state.reserved -= 1;
+            state.slot_released.send_replace(());
             self.shared.wake.notify_one();
         }
     }
 }
+pub(super) enum TargetUse {
+    Foreground,
+    Adjacent,
+    Cover,
+}
+
+enum TargetAdmission {
+    Foreground,
+    Adjacent(CancellationToken),
+    Cover(Reservation),
+}
+
 enum Command {
     #[cfg(unix)]
     Capture {
@@ -405,7 +420,7 @@ enum Command {
         reply: oneshot::Sender<Result<Arc<TroveLibraryMedia>>>,
     },
     OpenTarget {
-        adjacent: Option<CancellationToken>,
+        admission: TargetAdmission,
         entry: LibraryEntry,
         reply: oneshot::Sender<Result<Arc<TroveLibraryMedia>>>,
     },
@@ -809,7 +824,7 @@ impl Runtime {
     pub async fn open_media_target(
         &self,
         target: super::LibraryMediaOpenTarget,
-        adjacent: bool,
+        purpose: TargetUse,
     ) -> Result<Arc<TroveLibraryMedia>> {
         if target.item_id.is_empty() || target.expected_hash.is_empty() {
             return Err(LibraryError::InvalidInput);
@@ -827,15 +842,57 @@ impl Runtime {
         };
         // Dropping the waiter interrupts only pre-resource checks. The worker
         // still owns any cache open, registration and late delivery cleanup.
-        let guard = adjacent.then(|| CancellationToken::new().drop_guard());
+        let guard;
+        let admission = match purpose {
+            TargetUse::Foreground => TargetAdmission::Foreground,
+            TargetUse::Adjacent => {
+                guard = CancellationToken::new().drop_guard();
+                TargetAdmission::Adjacent(guard.token().clone())
+            }
+            TargetUse::Cover => return self.open_cover(entry).await,
+        };
         self.submit(|_, reply| {
             Ok(Command::OpenTarget {
                 entry,
-                adjacent: guard.as_ref().map(|guard| guard.token().clone()),
+                admission,
                 reply,
             })
         })
         .await
+    }
+
+    // Wait outside the serial worker. An old viewport can still be draining
+    // when the new viewport arrives. Keep the final slot for foreground opens.
+    async fn open_cover(&self, entry: LibraryEntry) -> Result<Arc<TroveLibraryMedia>> {
+        let (reply, receive) = oneshot::channel();
+        loop {
+            let permit = self.tx.reserve().await.map_err(|_| LibraryError::Closed)?;
+            let mut released = {
+                let mut state = self.shared.lock();
+                state.ensure_open()?;
+                state.prune();
+                if state.media.len() + state.reserved + 1 < LIBRARY_MAX_MEDIA {
+                    state.reserved += 1;
+                    let admission = TargetAdmission::Cover(Reservation {
+                        shared: self.shared.clone(),
+                        pending: true,
+                    });
+                    permit.send(Command::OpenTarget {
+                        entry,
+                        admission,
+                        reply,
+                    });
+                    break;
+                }
+                state.slot_released.subscribe()
+            };
+            drop(permit);
+            tokio::select! {
+                _ = self.shared.stop.cancelled() => return Err(LibraryError::Closed),
+                result = released.changed() => result.map_err(|_| LibraryError::Closed)?,
+            }
+        }
+        receive.await.map_err(|_| LibraryError::Worker)?
     }
 
     async fn submit<T>(
@@ -1036,6 +1093,7 @@ impl Shared {
             directory: Hub::new(Directory::default()),
             media: Vec::new(),
             reserved: 0,
+            slot_released: watch::channel(()).0,
             selection: None,
             disconnect: None,
             failure: None,
@@ -1337,6 +1395,7 @@ impl State {
     }
 
     pub(super) fn prune(&mut self) {
+        let previous = self.media.len();
         let mut errors = Vec::new();
         self.media.retain(
             |slot| match slot.media.session.inner.snapshot().close_result {
@@ -1349,6 +1408,9 @@ impl State {
                 None => true,
             },
         );
+        if self.media.len() < previous {
+            self.slot_released.send_replace(());
+        }
         for error in errors {
             self.record(error);
             self.media_close_failed = true;

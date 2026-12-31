@@ -961,7 +961,7 @@ final class UiHostController {
         !pendingToolbarSaveAsSourceViewIds.isEmpty || hasPendingNewViewSaveAs
     }
 
-    /// Optional injectable thumbnail decoder for tests (production decodes via `TroveLibrary.openMediaTarget` + `AppleImagePipeline`).
+    /// Optional injectable thumbnail decoder for tests (production decodes via `TroveLibrary.openThumbnailTarget` + `AppleImagePipeline`).
     var thumbnailDecoder: (@Sendable (ThumbnailRequest) async throws -> (CGImage, UInt64))?
 
     /// Whether the current workspace/user is permitted to publish Finder directory mounts in the View Editor.
@@ -4688,39 +4688,48 @@ final class UiHostController {
         case .medium: maxEdge = 320
         case .large: maxEdge = 640
         }
+        let video = request.key.derivationKind == .videoPoster
         let openTarget = LibraryMediaOpenTarget(
             itemId: request.fileId,
             entryId: request.fileId,
             displayName: request.fileId,
             expectedHash: request.key.fileHash,
             expectedSize: request.expectedSize,
-            mediaType: "image/*"
+            mediaType: video ? "video/*" : "image/*"
         )
-        let libMedia = try await library.openMediaTarget(target: openTarget)
-        do {
+        try Task.checkCancellation()
+        let libMedia = try await library.openThumbnailTarget(target: openTarget)
+        @MainActor func decode() async throws -> CGImage {
+            try Task.checkCancellation()
+            if video {
+                return try await VideoPosterDecoder.decode(media: libMedia.media(), maxEdge: maxEdge)
+            }
+            let image: CGImage
             let pipeline = try AppleImagePipeline(media: libMedia.media())
             do {
                 try await pipeline.setView(
                     ImageViewport(width: maxEdge, height: maxEdge, zoom: 1, centerX: 0.5, centerY: 0.5)
                 )
-                guard let cgImage = pipeline.imageView.image?.cgImage else {
-                    try? await pipeline.close()
-                    try? await libMedia.close()
+                guard let raster = pipeline.imageView.image?.cgImage else {
                     throw UiError(code: .unsupported, message: "Thumbnail decode produced no raster surface")
                 }
-                let bytes = UInt64(cgImage.bytesPerRow * cgImage.height)
-                try? await pipeline.close()
-                try? await libMedia.close()
-                return (cgImage, bytes)
+                image = raster
             } catch {
-                try? await pipeline.close()
-                try? await libMedia.close()
+                try await pipeline.close()
                 throw error
             }
+            try await pipeline.close()
+            return image
+        }
+        let image: CGImage
+        do {
+            image = try await decode()
         } catch {
-            try? await libMedia.close()
+            try await libMedia.close()
             throw error
         }
+        try await libMedia.close()
+        return (image, UInt64(image.bytesPerRow) * UInt64(image.height))
     }
 
     @discardableResult

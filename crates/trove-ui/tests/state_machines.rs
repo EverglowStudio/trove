@@ -2892,7 +2892,7 @@ fn thumbnails_dedup_priority_empty_cancel_late_lease_and_pressure_budget() {
     let budget = ResourceBudget {
         max_active_players: 2,
         max_concurrent_decodes: 2,
-        max_decoded_pixel_bytes: 1000,
+        max_decoded_pixel_bytes: 3 * 160 * 160 * 4,
         max_visible_output_leases: 4,
         max_cache_bytes: 1000,
         cache_low_watermark_bytes: 400,
@@ -4919,10 +4919,11 @@ fn view_session_media_open_waits_for_live_resolution_and_checks_generation() {
 
 #[test]
 fn thumbnails_enforce_pixel_budget_stop_prefetch_thrash_and_cap_failures() {
+    const TILE_BYTES: u64 = 160 * 160 * 4;
     let budget = ResourceBudget {
         max_active_players: 2,
         max_concurrent_decodes: 4,
-        max_decoded_pixel_bytes: 800,
+        max_decoded_pixel_bytes: 2 * TILE_BYTES,
         max_visible_output_leases: 4,
         max_cache_bytes: 10_000_000,
         cache_low_watermark_bytes: 5_000_000,
@@ -4939,7 +4940,7 @@ fn thumbnails_enforce_pixel_budget_stop_prefetch_thrash_and_cap_failures() {
     };
 
     // (a) Even though max_concurrent_decodes == 4 and max_visible_output_leases == 4,
-    // decoded pixel byte budget (800 = 2 * 400) caps scheduled decodes to 2!
+    // two small RGBA outputs exhaust the pixel budget.
     let s1 = store.send(ThumbnailIntent::SetViewport {
         viewport_id: "vp-budget".into(),
         generation: 1,
@@ -4952,7 +4953,7 @@ fn thumbnails_enforce_pixel_budget_stop_prefetch_thrash_and_cap_failures() {
         "decoded pixel byte budget MUST cap scheduled decodes to 2!"
     );
 
-    // Complete v1 and p1 -> pixel byte budget is now saturated (800 / 800 bytes).
+    // Complete v1 and p1 -> pixel byte budget is now saturated.
     let t_v1 = match &s1.step.effects[0] {
         Effect::Run { id, .. } => *id,
         _ => panic!("expected v1"),
@@ -4967,7 +4968,7 @@ fn thumbnails_enforce_pixel_budget_stop_prefetch_thrash_and_cap_failures() {
             key: req("v1").key,
             generation: 1,
             lease_id: "lease-v1".into(),
-            decoded_bytes: 400,
+            decoded_bytes: TILE_BYTES,
             cache_bytes: 4096,
         },
     );
@@ -4977,7 +4978,7 @@ fn thumbnails_enforce_pixel_budget_stop_prefetch_thrash_and_cap_failures() {
             key: req("p1").key,
             generation: 1,
             lease_id: "lease-p1".into(),
-            decoded_bytes: 400,
+            decoded_bytes: TILE_BYTES,
             cache_bytes: 4096,
         },
     );
@@ -4986,7 +4987,7 @@ fn thumbnails_enforce_pixel_budget_stop_prefetch_thrash_and_cap_failures() {
         d_p1.step.effects.is_empty(),
         "saturated prefetch must stop scheduling instead of evicting & thrashing!"
     );
-    assert_eq!(d_p1.view.decoded_pixel_bytes, 800);
+    assert_eq!(d_p1.view.decoded_pixel_bytes, 2 * TILE_BYTES);
     assert_eq!(d_p1.view.ready_leases.len(), 2);
 
     // (c) Permanent decode failure (`retryable == false`) MUST NOT loop infinitely within the same generation!

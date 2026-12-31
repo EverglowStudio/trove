@@ -143,7 +143,19 @@ impl TroveLibrary {
         &self,
         target: LibraryMediaOpenTarget,
     ) -> Result<Arc<TroveLibraryMedia>, LibraryError> {
-        self.inner.open_media_target(target, false).await
+        self.inner
+            .open_media_target(target, runtime::TargetUse::Foreground)
+            .await
+    }
+
+    /// Wait for background capacity without taking the last interactive slot.
+    pub async fn open_thumbnail_target(
+        &self,
+        target: LibraryMediaOpenTarget,
+    ) -> Result<Arc<TroveLibraryMedia>, LibraryError> {
+        self.inner
+            .open_media_target(target, runtime::TargetUse::Cover)
+            .await
     }
 
     /// Request a fixed whole-image preview from this Original's authenticated source host.
@@ -235,7 +247,9 @@ impl TroveLibrary {
         &self,
         target: LibraryMediaOpenTarget,
     ) -> Result<Arc<TroveLibraryMedia>, LibraryError> {
-        self.inner.open_media_target(target, true).await
+        self.inner
+            .open_media_target(target, runtime::TargetUse::Adjacent)
+            .await
     }
 
     pub(crate) fn media_stop(&self) -> weft_core::CancellationToken {

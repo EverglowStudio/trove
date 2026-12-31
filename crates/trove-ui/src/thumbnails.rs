@@ -23,8 +23,10 @@ pub struct PaneThumbnailViewport {
 
 /// Default maximum protected foreground heavy media players (§07).
 pub const DEFAULT_MAX_ACTIVE_PLAYERS: usize = 2;
-/// Default visible thumbnail output leases (List baseline from §07, tunable by measurement).
-pub const DEFAULT_VISIBLE_OUTPUT_LEASES: usize = 4;
+/// Bound lease metadata even for tiny outputs. Size the default window for a
+/// full pixel budget of gallery tiles, independent of decoder concurrency.
+pub const DEFAULT_VISIBLE_OUTPUT_LEASES: usize =
+    (DEFAULT_MAX_DECODED_PIXEL_BYTES / ThumbnailPixelTier::Medium.rgba_bytes()) as usize;
 /// Default max concurrent thumbnail decodes.
 pub const DEFAULT_MAX_CONCURRENT_DECODES: usize = 4;
 /// Default decoded pixel byte budget (64 MiB).
@@ -55,6 +57,19 @@ pub enum ThumbnailPixelTier {
     Large,
 }
 
+impl ThumbnailPixelTier {
+    /// Reserve a square RGBA surface at the host's target edge until the
+    /// decoder reports the actual row stride and height via decoded_bytes.
+    const fn rgba_bytes(self) -> u64 {
+        let edge = match self {
+            Self::Small => 160,
+            Self::Medium => 320,
+            Self::Large => 640,
+        };
+        edge * edge * 4
+    }
+}
+
 /// Canonical deduplication key: `(file_hash, derivation_kind, pixel_tier)`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,6 +85,7 @@ pub struct ThumbnailKey {
 pub struct ThumbnailRequest {
     pub key: ThumbnailKey,
     pub file_id: String,
+    /// Original file size for the media reader, independent of pixel storage.
     pub expected_size: u64,
 }
 
@@ -634,15 +650,7 @@ impl ThumbnailWindowSession {
             .collect();
 
         for key in candidates {
-            let projected_leases = self
-                .reserved_lease_count()
-                .saturating_add(extra_leases_needed);
-            let projected_bytes = self
-                .reserved_decoded_bytes()
-                .saturating_add(extra_bytes_needed);
-            let over_budget = projected_leases > self.budget.max_visible_output_leases
-                || projected_bytes > self.budget.max_decoded_pixel_bytes;
-            if !force_all_offscreen && !over_budget {
+            if !force_all_offscreen && self.fits_budget(extra_leases_needed, extra_bytes_needed) {
                 break;
             }
             if self.release_lease_by_key(&key, cx) {
@@ -655,14 +663,28 @@ impl ThumbnailWindowSession {
         evicted
     }
 
-    fn can_fit_decode_budget(&self, expected_bytes: u64) -> bool {
-        if self.budget.max_visible_output_leases == 0 || self.budget.max_decoded_pixel_bytes == 0 {
+    fn fits_budget(&self, leases: usize, bytes: u64) -> bool {
+        self.reserved_lease_count().saturating_add(leases) <= self.budget.max_visible_output_leases
+            && self
+                .reserved_decoded_bytes()
+                .checked_add(bytes)
+                .is_some_and(|total| total <= self.budget.max_decoded_pixel_bytes)
+    }
+
+    fn make_room_for_output(
+        &mut self,
+        key: &ThumbnailKey,
+        bytes: u64,
+        cx: &mut Context<ThumbnailWork, ThumbnailFact>,
+    ) -> bool {
+        if self.fits_budget(1, bytes) {
+            return true;
+        }
+        if !self.visible_set.contains(key) || bytes > self.budget.max_decoded_pixel_bytes {
             return false;
         }
-        let next_leases = self.reserved_lease_count().saturating_add(1);
-        let next_bytes = self.reserved_decoded_bytes().saturating_add(expected_bytes);
-        next_leases <= self.budget.max_visible_output_leases
-            && next_bytes <= self.budget.max_decoded_pixel_bytes
+        self.evict_offscreen_leases_for_budget(false, 1, bytes, cx);
+        self.fits_budget(1, bytes)
     }
 
     fn reclaim_cache_to_watermark(
@@ -711,10 +733,8 @@ impl ThumbnailWindowSession {
             {
                 continue;
             }
-            if !self.can_fit_decode_budget(req.expected_size) {
-                let _ = self.evict_offscreen_leases_for_budget(false, 1, req.expected_size, cx);
-            }
-            if !self.can_fit_decode_budget(req.expected_size) {
+            let reserved_bytes = req.key.pixel_tier.rgba_bytes();
+            if !self.make_room_for_output(&req.key, reserved_bytes, cx) {
                 continue;
             }
             let task_id = cx.run(ThumbnailWork::DecodeThumbnail {
@@ -727,7 +747,7 @@ impl ThumbnailWindowSession {
                 req.key.clone(),
                 InFlightDecode {
                     task_id,
-                    reserved_bytes: req.expected_size,
+                    reserved_bytes,
                     request: req,
                     priority: ThumbnailPriority::Visible,
                     generation: self.generation,
@@ -765,7 +785,8 @@ impl ThumbnailWindowSession {
             }
             // Stop scheduling prefetch as soon as retained output lease count or decoded
             // pixel byte budget is saturated — NEVER evict a prefetch lease just to re-decode!
-            if !self.can_fit_decode_budget(req.expected_size) {
+            let reserved_bytes = req.key.pixel_tier.rgba_bytes();
+            if !self.fits_budget(1, reserved_bytes) {
                 break;
             }
             let task_id = cx.run(ThumbnailWork::DecodeThumbnail {
@@ -778,7 +799,7 @@ impl ThumbnailWindowSession {
                 req.key.clone(),
                 InFlightDecode {
                     task_id,
-                    reserved_bytes: req.expected_size,
+                    reserved_bytes,
                     request: req,
                     priority: ThumbnailPriority::Prefetch,
                     generation: self.generation,
@@ -1142,8 +1163,19 @@ impl Feature for ThumbnailWindowSession {
                         return;
                     }
 
-                    // Replace any older lease for the same key.
-                    let _ = self.release_lease_by_key(key, cx);
+                    // The actual surface may exceed the reservation. Reclaim
+                    // offscreen outputs for visible work, but never displace
+                    // visible leases or spend another decode's reservation.
+                    if !self.make_room_for_output(key, *decoded_bytes, cx) {
+                        self.failed_keys.insert(key.clone());
+                        self.releasing.insert(lease_id.clone());
+                        cx.run(ThumbnailWork::ReleaseLease {
+                            lease_id: lease_id.clone(),
+                            key: key.clone(),
+                        });
+                        self.schedule_pending(cx);
+                        return;
+                    }
                     self.ready_leases.insert(
                         key.clone(),
                         OutputLease {
@@ -1165,15 +1197,6 @@ impl Feature for ThumbnailWindowSession {
                         self.touch_cache_lru(key);
                     }
 
-                    // Enforce output lease and pixel/cache watermarks without harming active players.
-                    let _ = self.evict_offscreen_leases(false, cx);
-                    if !self.visible_set.contains(key)
-                        && (self.ready_leases.len() > self.budget.max_visible_output_leases
-                            || self.decoded_pixel_bytes > self.budget.max_decoded_pixel_bytes)
-                        && self.release_lease_by_key(key, cx)
-                    {
-                        self.evicted_prefetch_keys.insert(key.clone());
-                    }
                     self.enforce_cache_budget(cx);
 
                     self.schedule_pending(cx);
@@ -1203,5 +1226,130 @@ impl Feature for ThumbnailWindowSession {
                 ThumbnailReply::CacheEvicted { .. } => {}
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_state::{Effect, Store};
+
+    fn gallery(generation: u64, range: std::ops::Range<usize>) -> ThumbnailIntent {
+        ThumbnailIntent::SetViewport {
+            viewport_id: "gallery".into(),
+            generation,
+            visible: range
+                .map(|i| ThumbnailRequest {
+                    key: ThumbnailKey {
+                        file_hash: i.to_string(),
+                        derivation_kind: ThumbnailDerivationKind::VideoPoster,
+                        pixel_tier: ThumbnailPixelTier::Medium,
+                    },
+                    file_id: i.to_string(),
+                    expected_size: if i % 2 == 0 { 1 } else { 1 << 32 },
+                })
+                .collect(),
+            prefetch: vec![],
+        }
+    }
+
+    fn decoded(job: &InFlightDecode, decoded_bytes: u64) -> ThumbnailReply {
+        ThumbnailReply::Decoded {
+            key: job.request.key.clone(),
+            generation: job.generation,
+            lease_id: format!("lease-{}", job.request.file_id),
+            decoded_bytes,
+            cache_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn gallery_drains_in_bounded_batches_independent_of_source_size() {
+        for count in [5, 8, 15, 32] {
+            let mut store = Store::new(ThumbnailWindowSession::default());
+            let first = store.send(gallery(1, 0..count));
+            assert_eq!(first.view.in_flight_visible, 4);
+            let actual = 320 * 180 * 4;
+            for completed in 1..=count {
+                let job = store.state().in_flight.values().next().unwrap().clone();
+                let result = store.receive(job.task_id, decoded(&job, actual));
+                assert_eq!(result.view.ready_leases.len(), completed);
+                assert_eq!(result.view.in_flight_visible, (count - completed).min(4));
+                assert_eq!(result.view.decoded_pixel_bytes, completed as u64 * actual);
+            }
+            assert!(store.pending().is_empty());
+        }
+    }
+
+    #[test]
+    fn gallery_prefetch_reserves_its_own_tier_until_actual_bytes_are_known() {
+        let small = 160 * 160 * 4;
+        let large = 640 * 640 * 4;
+        let budget = ResourceBudget {
+            max_decoded_pixel_bytes: large + small,
+            ..ResourceBudget::default()
+        };
+        let mut store = Store::new(ThumbnailWindowSession::new("gallery", budget));
+        let mut intent = gallery(1, 0..3);
+        let ThumbnailIntent::SetViewport {
+            visible, prefetch, ..
+        } = &mut intent
+        else {
+            unreachable!()
+        };
+        *prefetch = visible.split_off(1);
+        visible[0].key.pixel_tier = ThumbnailPixelTier::Large;
+        for request in prefetch {
+            request.key.pixel_tier = ThumbnailPixelTier::Small;
+        }
+        let initial = store.send(intent);
+        assert_eq!(initial.view.in_flight_visible, 1);
+        assert_eq!(initial.view.in_flight_prefetch, 1);
+        assert_eq!(store.state().reserved_decoded_bytes(), large + small);
+
+        let job = store.state().in_flight.values().next().unwrap().clone();
+        let result = store.receive(job.task_id, decoded(&job, large - small));
+        assert_eq!(result.view.in_flight_prefetch, 2);
+        assert_eq!(store.state().reserved_decoded_bytes(), large + small);
+    }
+
+    #[test]
+    fn gallery_accounts_for_reservations_and_reclaims_offscreen_leases() {
+        let tile = 320 * 320 * 4;
+        let budget = ResourceBudget {
+            max_decoded_pixel_bytes: 2 * tile,
+            ..ResourceBudget::default()
+        };
+        let mut store = Store::new(ThumbnailWindowSession::new("gallery", budget));
+        assert_eq!(store.send(gallery(1, 0..4)).view.in_flight_visible, 2);
+        for _ in 0..2 {
+            let job = store.state().in_flight.values().next().unwrap().clone();
+            let result = store.receive(job.task_id, decoded(&job, tile));
+            assert!(result.step.effects.is_empty());
+            assert_eq!(store.state().reserved_decoded_bytes(), 2 * tile);
+        }
+
+        let scroll = store.send(gallery(2, 1..3));
+        assert_eq!(scroll.view.in_flight_visible, 1);
+        assert_eq!(scroll.view.ready_leases.len(), 1);
+        assert!(scroll.step.effects.iter().any(|effect| matches!(effect,
+            Effect::Run { work: ThumbnailWork::ReleaseLease { lease_id, .. }, .. }
+                if lease_id == "lease-0"
+        )));
+        let job = store.state().in_flight.values().next().unwrap().clone();
+        let oversized = store.receive(job.task_id, decoded(&job, tile + 1));
+        assert_eq!(oversized.view.decoded_pixel_bytes, tile);
+        assert_eq!(oversized.view.in_flight_visible, 0);
+        assert!(matches!(oversized.step.effects.as_slice(),
+            [Effect::Run { work: ThumbnailWork::ReleaseLease { lease_id, .. }, .. }]
+                if lease_id == "lease-2"
+        ));
+        let retry = store.send(ThumbnailIntent::RetryFailed);
+        assert_eq!(retry.view.in_flight_visible, 1);
+        let id = store.state().in_flight.values().next().unwrap().task_id;
+        let empty = store.send(gallery(3, 0..0));
+        assert!(empty.step.effects.contains(&Effect::Cancel { id }));
+        assert!(empty.view.ready_leases.is_empty());
+        assert_eq!(store.state().reserved_decoded_bytes(), 0);
     }
 }

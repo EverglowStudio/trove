@@ -266,7 +266,7 @@ async fn dispatch(
         }
         Command::OpenTarget {
             entry,
-            adjacent,
+            admission,
             reply,
         } => {
             let result = async {
@@ -276,11 +276,15 @@ async fn dispatch(
                 }
                 // Speculation cannot evict thumbnails or take the last foreground slot.
                 let _foreground;
-                let reservation = if adjacent.is_some() {
-                    shared.reserve_with_headroom(1)?
-                } else {
-                    _foreground = shared.foreground(&shared.stop).await?;
-                    shared.reserve_foreground().await?
+                let (reservation, adjacent) = match admission {
+                    TargetAdmission::Adjacent(cancel) => {
+                        (shared.reserve_with_headroom(1)?, Some(cancel))
+                    }
+                    TargetAdmission::Cover(reservation) => (reservation, None),
+                    TargetAdmission::Foreground => {
+                        _foreground = shared.foreground(&shared.stop).await?;
+                        (shared.reserve_foreground().await?, None)
+                    }
                 };
                 let mut media = backing
                     .open_item(&client, library.space(), entry, adjacent.as_ref())

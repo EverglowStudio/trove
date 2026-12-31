@@ -145,6 +145,47 @@ fn metadata() -> ImageSourceMetadata {
 }
 
 #[tokio::test]
+async fn cover_admission_waits_for_release_preserves_foreground_and_stops_on_close() {
+    let fixture = Fixture::open(None).await;
+    let library = fixture.product.clone();
+    let target = crate::LibraryMediaOpenTarget {
+        item_id: fixture.item.clone(),
+        entry_id: String::new(),
+        display_name: "cover".into(),
+        expected_hash: fixture.file.hash.clone(),
+        expected_size: fixture.file.size,
+        media_type: fixture.file.media_type.clone(),
+    };
+
+    let mut covers = Vec::new();
+    for _ in 1..crate::library::LIBRARY_MAX_MEDIA {
+        covers.push(library.open_thumbnail_target(target.clone()).await.unwrap());
+    }
+    let mut waiting = Box::pin(library.open_thumbnail_target(target.clone()));
+    assert!(poll!(&mut waiting).is_pending());
+    let main = tokio::time::timeout(WAIT, library.open_media_target(target.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    covers.pop().unwrap().close().await.unwrap();
+    assert!(poll!(&mut waiting).is_pending());
+    main.close().await.unwrap();
+    covers.push(tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap());
+
+    let mut abandoned = Box::pin(library.open_thumbnail_target(target.clone()));
+    assert!(poll!(&mut abandoned).is_pending());
+    drop(abandoned);
+    let mut waiting = Box::pin(library.open_thumbnail_target(target));
+    assert!(poll!(&mut waiting).is_pending());
+    let (report, stopped) =
+        tokio::time::timeout(WAIT, async { tokio::join!(fixture.close(), waiting) })
+            .await
+            .unwrap();
+    assert!(matches!(stopped, Err(LibraryError::Closed)));
+    assert!(report.media_drained);
+}
+
+#[tokio::test]
 async fn capture_requires_live_same_original_but_survives_its_close() {
     let fixture = Fixture::open(None).await;
     let foreign = Fixture::open(None).await; // An independent cache writer, not a second Library on one Host.
