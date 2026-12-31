@@ -1464,6 +1464,15 @@ impl MediaStageSession {
         self.user_muted || !self.audio_owner || self.muted_by_coordinator
     }
 
+    fn arm_restore_position(&mut self, position_ms: u64) {
+        self.restore_pending_position_ms = (position_ms > 0).then_some(position_ms);
+        self.restore_seek_dispatched_generation = None;
+        self.position_is_explicit = false;
+        if position_ms > 0 {
+            self.position_ms = position_ms;
+        }
+    }
+
     fn target_position_ms(&self) -> u64 {
         self.pending_explicit_seek_target_ms
             .or(self.restore_pending_position_ms)
@@ -2136,10 +2145,20 @@ impl Feature for MediaStageSession {
                     target,
                     position_ms,
                 } => {
-                    // Workspace restoration initializes an empty pane. Its binding
-                    // can arrive after the coordinator has already opened a live
-                    // target, even when both refer to exactly the same file.
-                    if self.current_target.is_some() {
+                    // A late workspace binding must not reopen a live target or
+                    // replace its neighbors. Only the exact opening clip can
+                    // still adopt its saved position before playback or a seek.
+                    if let Some(current) = &self.current_target {
+                        if current == target
+                            && target.media_kind.supports_audio()
+                            && *position_ms > 0
+                            && self.position_ms == 0
+                            && !self.position_is_explicit
+                            && !self.first_frame_rendered
+                            && self.playback_intent == PlaybackIntent::Paused
+                        {
+                            self.arm_restore_position(*position_ms);
+                        }
                         return;
                     }
                     let restore_pos = (*position_ms > 0).then_some(*position_ms);
@@ -2223,13 +2242,7 @@ impl Feature for MediaStageSession {
                     }
                 }
                 MediaStageIntent::ArmRestorePosition { position_ms } => {
-                    let restore_pos = (*position_ms > 0).then_some(*position_ms);
-                    self.restore_pending_position_ms = restore_pos;
-                    self.restore_seek_dispatched_generation = None;
-                    self.position_is_explicit = false;
-                    if let Some(ms) = restore_pos {
-                        self.position_ms = ms;
-                    }
+                    self.arm_restore_position(*position_ms);
                 }
                 MediaStageIntent::RestorePositionSettled {
                     media_generation,

@@ -2289,6 +2289,50 @@ fn delayed_workspace_restore_never_supersedes_a_direct_open() {
 }
 
 #[test]
+fn exact_video_restore_arms_the_open_reader_without_replacing_its_neighbors() {
+    let mut stage = Store::new(MediaStageSession::new("video"));
+    let target = sample_media_target("clip", Some("work"), MediaItemKind::Video);
+    let opened = stage.send(MediaStageIntent::OpenTarget {
+        target: target.clone(),
+    });
+    let generation = opened.view.media_generation;
+    let restore = |target| MediaStageIntent::RestoreTarget {
+        target,
+        position_ms: 42_000,
+    };
+    let mut stale_target = target.clone();
+    stale_target.query_generation += 1;
+    let stale = stage.send(restore(stale_target));
+    assert_eq!(stale.view.restore_pending_position_ms, None);
+
+    let restored = stage.send(restore(target.clone()));
+    assert!(restored.step.effects.is_empty());
+    assert_eq!(restored.view.media_generation, generation);
+    assert!(restored.view.needs_sequence);
+    assert_eq!(restored.view.target_position_ms, 42_000);
+    assert_eq!(restored.view.restore_pending_position_ms, Some(42_000));
+    let ready = stage.send(MediaStageIntent::ObserveBackendReady {
+        media_generation: generation,
+        duration_ms: Some(60_000),
+    });
+    assert!(ready.step.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Run {
+            work: MediaStageWork::SeekMedia {
+                target_ms: 42_000,
+                ..
+            },
+            ..
+        }
+    )));
+    let _ = stage.send(MediaStageIntent::Seek { target_ms: 0 });
+    let late = stage.send(restore(target));
+    assert_eq!(late.view.target_position_ms, 0);
+    assert_eq!(late.view.restore_pending_position_ms, None);
+    assert!(late.step.effects.is_empty());
+}
+
+#[test]
 fn direct_open_reuses_only_an_exact_anchor_in_the_same_query() {
     let first = sample_media_target("first", Some("work"), MediaItemKind::Image);
     let next = sample_media_target("next", Some("work"), MediaItemKind::Image);
