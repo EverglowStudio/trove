@@ -2307,6 +2307,7 @@ mod tests {
                     media_kind: MediaItemKind::Video,
                 }),
                 next_image: None,
+                previous_image: None,
                 needs_sequence: false,
                 group_index: Some(0),
                 member_index: Some(0),

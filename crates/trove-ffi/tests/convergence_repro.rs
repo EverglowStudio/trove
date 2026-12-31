@@ -740,6 +740,7 @@ async fn repro3_u64_wire_payloads_must_encode_canonical_decimal_strings_includin
             active_media_generation: Some(value),
             current_target: None,
             next_image: None,
+            previous_image: None,
             needs_sequence: false,
             group_index: None,
             member_index: None,

@@ -7,7 +7,7 @@ import XCTest
 /// Run alone after workspace_fixture seed-images NEW_ROOT, using the isolated
 /// InteractiveQueryContracts launch arguments, TROVE_E03_PLATFORM_SOCK and the
 /// printed TROVE_E03_EPOCH. TROVE_E03_IMAGES=diagnostic measures demand opens.
-/// TROVE_E03_IMAGES=prefetch uses the production single-neighbor handoff.
+/// TROVE_E03_IMAGES=prefetch uses the production bidirectional handoff.
 @MainActor
 final class ImageSwitchContracts: XCTestCase {
     func testE03ImageSwitchDemandBaseline() async throws {
@@ -69,6 +69,8 @@ final class ImageSwitchContracts: XCTestCase {
 
         // Use a fixed sequence, including every miss. Do not wait for prefetch readiness.
         let switchCount = 300
+        let reverseCount = 25
+        var reverseHits = 0
         var generations = Set<UInt64>()
         var originals = Set<String>()
         var switches = [Double]()
@@ -83,17 +85,21 @@ final class ImageSwitchContracts: XCTestCase {
         }
         defer {
             let unknown = switches.count - hits.count - misses.count
-            let accepted = prefetch && switches.count == switchCount && unknown == 0
+            let accepted = prefetch && reverseHits > 0 && generations.count == switchCount + reverseCount + 1
+                && switches.count == switchCount && unknown == 0
                 && Self.acceptsHitSample(count: hits.count, p95: p95(hits))
             print("E03 images switches=\(switches.count) missing=\(switchCount - switches.count) "
                 + "demandP95Ms=\(metric(prefetch ? [] : switches)) prefetchHits=\(hits.count) "
                 + "prefetchMisses=\(misses.count) unclassified=\(unknown) missP95Ms=\(metric(misses)) "
-                + "hitP95Ms=\(metric(hits)) thresholdMs=150 accepted=\(accepted)")
+                + "reverseHits=\(reverseHits) hitP95Ms=\(metric(hits)) thresholdMs=150 accepted=\(accepted)")
         }
-        for ordinal in 0...switchCount {
+        for step in 0...(switchCount + reverseCount) {
+            let reversing = step > switchCount
+            let ordinal = reversing ? 2 * switchCount - step : step
             let start = CACurrentMediaTime()
             if let stage {
-                stage.performNavigateNextItem()
+                if reversing { stage.performNavigatePrevItem() }
+                else { stage.performNavigateNextItem() }
             } else {
                 pane.openOrPreviewSelectedRow()
             }
@@ -102,7 +108,7 @@ final class ImageSwitchContracts: XCTestCase {
                       let snapshot = current.currentSnapshot,
                       let generation = snapshot.activeMediaGeneration, generation == snapshot.mediaGeneration,
                       !generations.contains(generation), let target = snapshot.currentTarget,
-                      target.mediaKind == .image, !originals.contains(target.expectedHash),
+                      target.mediaKind == .image, originals.contains(target.expectedHash) == reversing,
                       let info = current.libraryMedia?.info(), info.representation == .original,
                       info.itemId == target.fileId, let pipeline = current.imagePresentation?.pipeline,
                       self.presented(pipeline, target: target, ordinal: ordinal)
@@ -116,7 +122,8 @@ final class ImageSwitchContracts: XCTestCase {
             if ordinal == 0 {
                 print("E03 images firstPresentationMs=\(elapsed)")
             } else {
-                switches.append(elapsed)
+                // Keep the 300-switch forward benchmark independent of the return trip.
+                if !reversing { switches.append(elapsed) }
                 if prefetch {
                     guard let pipeline = stage?.imagePresentation?.pipeline,
                           let receipt = pipeline.inputReceipt,
@@ -127,17 +134,20 @@ final class ImageSwitchContracts: XCTestCase {
                           receipt.prefetchedBytes == 0 || receipt.prefetchedBytes == target.expectedSize
                     else { throw Failure("Missing or mismatched Rust input receipt at switch \(ordinal)") }
                     let hit = receipt.prefetchedBytes > 0
-                    if hit { hits.append(elapsed) } else { misses.append(elapsed) }
-                    print("E03 images switch=\(ordinal) elapsedMs=\(elapsed) hit=\(hit) prefetchedBytes=\(receipt.prefetchedBytes)")
+                    if reversing {
+                        if hit { reverseHits += 1 }
+                    } else if hit { hits.append(elapsed) } else { misses.append(elapsed) }
+                    print("E03 images switch=\(step) reverse=\(reversing) elapsedMs=\(elapsed) hit=\(hit) prefetchedBytes=\(receipt.prefetchedBytes)")
                 } else {
                     XCTAssertNil(stage?.imagePresentation?.pipeline.inputReceipt)
-                    print("E03 images switch=\(ordinal) demandMs=\(elapsed) prefetch=disabled")
+                    print("E03 images switch=\(step) reverse=\(reversing) demandMs=\(elapsed) prefetch=disabled")
                 }
             }
         }
         XCTAssertEqual(switches.count, switchCount)
         XCTAssertEqual(originals.count, switchCount + 1)
         if prefetch {
+            XCTAssertGreaterThan(reverseHits, 0, "No verified previous-image handoff in the return trip")
             XCTAssertEqual(hits.count + misses.count, switchCount)
             XCTAssertTrue(Self.acceptsHitSample(count: hits.count, p95: p95(hits)),
                           "Need at least 100 verified hits within the P95 limit, got \(hits.count) hits")

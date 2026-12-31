@@ -1,7 +1,8 @@
-//! A single stage-owned handoff of charged Weft read buffers. The foreground
+//! Stage-owned handoffs of charged Weft read buffers. The foreground
 //! always opens its own fixed target and probes it through the authorized source.
 use super::*;
 use crate::{Representation, SourceIdentity, TroveImageSession, TroveMediaBuffer, WorkPriority};
+use weft_media::images::MAX_IMAGE_INPUT_BYTES;
 
 const CHUNK: u64 = weft_media::READ_BLOCK_BYTES as u64;
 
@@ -79,18 +80,78 @@ async fn read(media: &TroveLibraryMedia, target: &MediaOpenTarget) -> Result<Buf
     Ok(buffers)
 }
 
-pub(super) struct Slot {
-    generation: u64,
+struct Candidate {
     plan: watch::Sender<Option<Plan>>,
     ready: Option<Buffers>,
-    closed: bool,
-    suppressed: bool,
 }
 
-impl Slot {
+impl Candidate {
     fn clear(&mut self) {
         self.ready = None;
         self.plan.send_replace(None);
+    }
+
+    fn matches(&self, view: &MediaStageSnapshot) -> bool {
+        self.ready.is_some()
+            && self.plan.borrow().as_ref().is_some_and(|plan| {
+                plan.matches(view.media_generation, view.current_target.as_ref())
+            })
+    }
+}
+
+pub(super) struct Slot {
+    generation: u64,
+    candidates: [Candidate; 2],
+    closed: bool,
+    suppressed: bool,
+    consumed: bool,
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            candidates: std::array::from_fn(|_| Candidate {
+                plan: watch::channel(None).0,
+                ready: None,
+            }),
+            closed: false,
+            suppressed: false,
+            consumed: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        for candidate in &mut self.candidates {
+            candidate.clear();
+        }
+    }
+
+    fn schedule(&mut self, view: &MediaStageSnapshot) {
+        if self.closed
+            || self.suppressed
+            || matches!(view.playback_state, PlaybackState::Error { .. })
+        {
+            return;
+        }
+        let targets = [view.next_image.as_ref(), view.previous_image.as_ref()];
+        for (candidate, target) in self.candidates.iter_mut().zip(targets) {
+            let target = target.filter(|t| (1..=MAX_IMAGE_INPUT_BYTES).contains(&t.expected_size));
+            let unchanged = match (&*candidate.plan.borrow(), target) {
+                (Some(plan), Some(target)) => {
+                    plan.generation == self.generation && &plan.target == target
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if !unchanged {
+                candidate.ready = None;
+                candidate.plan.send_replace(target.map(|target| Plan {
+                    generation: self.generation,
+                    target: target.clone(),
+                }));
+            }
+        }
     }
 
     pub(super) fn observe(&mut self, view: &MediaStageSnapshot) {
@@ -99,23 +160,21 @@ impl Slot {
         } else if matches!(view.playback_state, PlaybackState::Error { .. }) {
             self.clear();
         } else if self.generation != view.media_generation {
-            // Freeze eligibility at navigation, before native retirement or open.
-            let hit = self.ready.is_some()
-                && self.plan.borrow().as_ref().is_some_and(|p| {
-                    p.matches(view.media_generation, view.current_target.as_ref())
-                });
-            if !hit {
-                self.clear();
+            // Freeze one completed handoff before retiring the old foreground.
+            let mut retained = false;
+            for candidate in &mut self.candidates {
+                if !retained && candidate.matches(view) {
+                    retained = true;
+                } else {
+                    candidate.clear();
+                }
             }
             self.generation = view.media_generation;
             self.suppressed = false;
-        } else {
-            let superseded = self.plan.borrow().as_ref().is_some_and(|plan| {
-                plan.generation == self.generation && view.next_image.as_ref() != Some(&plan.target)
-            });
-            if superseded {
-                self.clear();
-            }
+            self.consumed = false;
+        } else if self.consumed {
+            // Direct opens can acquire their sequence after the foreground input.
+            self.schedule(view);
         }
     }
 
@@ -124,17 +183,14 @@ impl Slot {
         self.clear();
     }
 
-    fn has_candidate(&self, view: &MediaStageSnapshot) -> Result<bool, MediaError> {
+    fn candidate(&self, view: &MediaStageSnapshot) -> Result<Option<usize>, MediaError> {
         if self.closed || self.generation != view.media_generation {
             return Err(MediaError::Stale);
         }
-        let hit = self.ready.is_some()
-            && self
-                .plan
-                .borrow()
-                .as_ref()
-                .is_some_and(|p| p.matches(self.generation, view.current_target.as_ref()));
-        Ok(hit)
+        Ok(self
+            .candidates
+            .iter()
+            .position(|candidate| candidate.matches(view)))
     }
 
     fn consume(
@@ -144,23 +200,14 @@ impl Slot {
     ) -> Result<AdjacentImageInput, MediaError> {
         let current = view.current_target.as_ref().ok_or(MediaError::Stale)?;
         let hit = !bytes.is_empty();
-        if self.has_candidate(view)? != hit {
+        if self.candidate(view)?.is_some() != hit {
             return Err(MediaError::Stale);
         }
         if hit && bytes.len() as u64 != current.expected_size {
             return Err(MediaError::Integrity);
         }
-        self.clear();
-        if let Some(target) = &view.next_image
-            && !self.suppressed
-            && target.expected_size > 0
-            && !matches!(view.playback_state, PlaybackState::Error { .. })
-        {
-            self.plan.send_replace(Some(Plan {
-                generation: self.generation,
-                target: target.clone(),
-            }));
-        }
+        self.consumed = true;
+        self.schedule(view);
         Ok(AdjacentImageInput {
             receipt: ImageInputReceipt {
                 media_generation: self.generation,
@@ -176,72 +223,85 @@ impl Slot {
 pub(super) fn start(
     library: Arc<TroveLibrary>,
 ) -> (Arc<Mutex<Slot>>, TaskHandle<Result<(), LibraryError>>) {
-    let (plan, mut rx) = watch::channel(None);
-    let slot = Arc::new(Mutex::new(Slot {
-        generation: 0,
-        plan,
-        ready: None,
-        closed: false,
-        suppressed: false,
-    }));
+    let slot = Arc::new(Mutex::new(Slot::new()));
+    let [next, previous] = slot
+        .lock()
+        .unwrap()
+        .candidates
+        .each_ref()
+        .map(|c| c.plan.subscribe());
     let weak = Arc::downgrade(&slot);
-    let stop = library.media_stop();
     let handle = rust_runtime::spawn(async move {
-        let mut result = Ok(());
-        loop {
-            tokio::select! {
-                biased;
-                _ = stop.cancelled() => break,
-                changed = rx.changed() => if changed.is_err() { break; },
-            }
-            let plan = rx.borrow_and_update().clone();
-            let Some(plan) = plan else {
-                if weak.upgrade().is_none_or(|s| s.lock().unwrap().closed) {
-                    break;
-                }
-                continue;
-            };
-            // Dropping the waiter cancels preflight. Library owns late resources.
-            let media = tokio::select! {
-                biased;
-                _ = stop.cancelled() => break,
-                _ = rx.changed() => { rx.mark_changed(); continue; },
-                opened = library.open_adjacent(open_target(&plan.target)) => match opened {
-                    Ok(media) => media,
-                    Err(_) => continue,
-                },
-            };
-            let admission = rx.clone();
-            let fill = async {
-                let Ok(buffers) = read(&media, &plan.target).await else {
-                    return;
-                };
-                {
-                    let Some(slot) = weak.upgrade() else { return };
-                    let mut slot = slot.lock().unwrap();
-                    if !matches!(admission.has_changed(), Ok(false)) {
-                        return;
-                    }
-                    slot.ready = Some(buffers);
-                }
-                std::future::pending::<()>().await;
-            };
-            tokio::select! {
-                biased;
-                _ = stop.cancelled() => {},
-                _ = rx.changed() => rx.mark_changed(),
-                _ = fill => {},
-            }
-            if let Some(slot) = weak.upgrade() {
-                slot.lock().unwrap().ready = None;
-            }
-            if let Err(error) = media.close().await {
-                result = Err(error);
-            }
-        }
-        result
+        // Always drain both workers, even when one media close fails.
+        let (next, previous) = tokio::join!(
+            run(&library, &weak, 0, next),
+            run(&library, &weak, 1, previous),
+        );
+        next.and(previous)
     });
     (slot, handle)
+}
+
+async fn run(
+    library: &TroveLibrary,
+    weak: &std::sync::Weak<Mutex<Slot>>,
+    index: usize,
+    mut rx: watch::Receiver<Option<Plan>>,
+) -> Result<(), LibraryError> {
+    let stop = library.media_stop();
+    let mut result = Ok(());
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            changed = rx.changed() => if changed.is_err() { break; },
+        }
+        let plan = rx.borrow_and_update().clone();
+        let Some(plan) = plan else {
+            if weak.upgrade().is_none_or(|s| s.lock().unwrap().closed) {
+                break;
+            }
+            continue;
+        };
+        // Dropping the waiter cancels preflight. Library owns late resources.
+        let media = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            _ = rx.changed() => { rx.mark_changed(); continue; },
+            opened = library.open_adjacent(open_target(&plan.target)) => match opened {
+                Ok(media) => media,
+                Err(_) => continue,
+            },
+        };
+        let admission = rx.clone();
+        let fill = async {
+            let Ok(buffers) = read(&media, &plan.target).await else {
+                return;
+            };
+            {
+                let Some(slot) = weak.upgrade() else { return };
+                let mut slot = slot.lock().unwrap();
+                if !matches!(admission.has_changed(), Ok(false)) {
+                    return;
+                }
+                slot.candidates[index].ready = Some(buffers);
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {},
+            _ = rx.changed() => rx.mark_changed(),
+            _ = fill => {},
+        }
+        if let Some(slot) = weak.upgrade() {
+            slot.lock().unwrap().candidates[index].ready = None;
+        }
+        if let Err(error) = media.close().await {
+            result = Err(error);
+        }
+    }
+    result
 }
 
 pub(super) fn discard_slot(slot: &Arc<Mutex<Slot>>) {
@@ -253,8 +313,9 @@ pub(super) fn discard_slot(slot: &Arc<Mutex<Slot>>) {
 pub(super) fn slot_ready(slot: &Arc<Mutex<Slot>>) -> bool {
     slot.lock()
         .unwrap_or_else(|e| e.into_inner())
-        .ready
-        .is_some()
+        .candidates
+        .iter()
+        .any(|c| c.ready.is_some())
 }
 
 pub(super) fn image_input_target_for_stage(
@@ -280,7 +341,10 @@ pub(super) fn image_input_target_for_stage(
         || info.item_id != target.file_id
         || info.file.hash != target.expected_hash
         || info.file.size != target.expected_size
-        || state.phase != crate::ImagePhase::AwaitingMetadata
+        || !matches!(
+            state.phase,
+            crate::ImagePhase::AwaitingMetadata | crate::ImagePhase::DerivativeRequired
+        )
         || state.header.is_none()
         || state.error.is_some()
         || state.source.representation != Representation::Original
@@ -301,16 +365,23 @@ pub(super) async fn take_adjacent_for_stage(
 ) -> Result<AdjacentImageInput, MediaError> {
     let (view, media) =
         image_input_target_for_stage(current_view()?, active_media, library_closed(), &image)?;
+    let target = view.current_target.as_ref().ok_or(MediaError::Stale)?;
+    if target.expected_size > MAX_IMAGE_INPUT_BYTES {
+        // Range previews have no whole-input lease. Only arm eligible neighbors.
+        return adjacent
+            .lock()
+            .map_err(|_| MediaError::Worker)?
+            .consume(&view, Vec::new());
+    }
     let lease = image.claim_adjacent_input()?;
     lease.ensure_current()?;
-    let admission = {
+    let (index, admission) = {
         let mut slot = adjacent.lock().map_err(|_| MediaError::Worker)?;
-        if !slot.has_candidate(&view)? {
+        let Some(index) = slot.candidate(&view)? else {
             return slot.consume(&view, Vec::new());
-        }
-        slot.plan.subscribe()
+        };
+        (index, slot.candidates[index].plan.subscribe())
     };
-    let target = view.current_target.as_ref().ok_or(MediaError::Stale)?;
     let cancel = lease.cancellation()?;
     let generation = lease.generation()?;
     let mut changed = admission.clone();
@@ -332,7 +403,7 @@ pub(super) async fn take_adjacent_for_stage(
         if !matches!(admission.has_changed(), Ok(false)) {
             break;
         }
-        let buffer = slot
+        let buffer = slot.candidates[index]
             .ready
             .as_ref()
             .and_then(|buffers| buffers.get(offset / CHUNK as usize))
@@ -379,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn next_image_follows_navigation_across_empty_groups_without_skipping_video() {
+    fn adjacent_images_follow_navigation_across_empty_groups_without_skipping_video() {
         let group = |id: &str, members| WorkMediaGroup {
             work_id: id.into(),
             title: id.into(),
@@ -393,19 +464,127 @@ mod tests {
             .send(MediaStageIntent::OpenSequence {
                 sequence: MediaSequence::Works {
                     groups: vec![
-                        group("one", vec![image("a")]),
+                        group("one", vec![image("e"), image("a")]),
                         group("empty", vec![]),
                         group("two", vec![image("b"), video, image("d")]),
                     ],
                 },
                 group_index: 0,
-                member_index: 0,
+                member_index: 1,
             })
             .view;
         assert_eq!(first.next_image, Some(image("b")));
         let second = store.send(MediaStageIntent::NavigateNextItem).view;
         assert_eq!(second.current_target, first.next_image);
         assert!(second.next_image.is_none());
+        assert_eq!(second.previous_image, Some(image("a")));
+        let back = store.send(MediaStageIntent::NavigatePrevItem).view;
+        assert_eq!(back.current_target, second.previous_image);
+        let start = store.send(MediaStageIntent::NavigatePrevItem).view;
+        assert_eq!(start.current_target, first.previous_image);
+        assert!(start.previous_image.is_none());
+    }
+
+    #[test]
+    fn late_neighbors_freeze_only_the_completed_navigation_target_and_drain_on_close() {
+        for forward in [false, true] {
+            let mut store = Store::new(MediaStageSession::new("images"));
+            let mut slot = Slot::new();
+            let direct = store
+                .send(MediaStageIntent::OpenTarget { target: image("b") })
+                .view;
+            slot.observe(&direct);
+            slot.consume(&direct, Vec::new()).unwrap();
+            let middle = store
+                .send(MediaStageIntent::AttachSequenceWindow {
+                    media_generation: direct.media_generation,
+                    window: Box::new(trove_ui::MediaSequenceWindow::from_sequence(
+                        MediaSequence::Flat {
+                            items: vec![image("a"), image("b"), image("c")],
+                        },
+                    )),
+                })
+                .view;
+            slot.observe(&middle);
+            let signals = slot.candidates.each_ref().map(|c| c.plan.subscribe());
+            for (candidate, expected) in slot.candidates.iter_mut().zip(["c", "a"]) {
+                assert_eq!(
+                    candidate.plan.borrow().as_ref().unwrap().target,
+                    image(expected)
+                );
+                candidate.ready = Some(Vec::new());
+            }
+            let edge = store
+                .send(if forward {
+                    MediaStageIntent::NavigateNextItem
+                } else {
+                    MediaStageIntent::NavigatePrevItem
+                })
+                .view;
+            slot.observe(&edge);
+            let index = usize::from(!forward);
+            assert_eq!(slot.candidate(&edge).unwrap(), Some(index));
+            assert!(!signals[index].has_changed().unwrap());
+            assert!(signals[1 - index].has_changed().unwrap());
+            assert!(slot.candidate(&middle).is_err());
+            let input = slot.consume(&edge, vec![1; 10]).unwrap();
+            assert_eq!(input.receipt.prefetched_bytes, 10);
+            assert!(signals[index].has_changed().unwrap());
+            assert_eq!(
+                slot.candidates
+                    .iter()
+                    .filter(|c| c.plan.borrow().is_some())
+                    .count(),
+                1
+            );
+            let close = slot.candidates.each_ref().map(|c| c.plan.subscribe());
+            slot.seal();
+            assert!(
+                close
+                    .iter()
+                    .all(|rx| rx.has_changed().unwrap() && rx.borrow().is_none())
+            );
+            assert!(slot.consume(&edge, Vec::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn input_limit_and_pressure_apply_to_both_directions() {
+        let mut store = Store::new(MediaStageSession::new("images"));
+        for reverse in [false, true] {
+            let mut items = vec![
+                MediaOpenTarget {
+                    expected_size: MAX_IMAGE_INPUT_BYTES,
+                    ..image("a")
+                },
+                image("b"),
+                MediaOpenTarget {
+                    expected_size: MAX_IMAGE_INPUT_BYTES + 1,
+                    ..image("c")
+                },
+            ];
+            if reverse {
+                items.reverse();
+            }
+            let view = store
+                .send(MediaStageIntent::OpenSequence {
+                    sequence: MediaSequence::Flat { items },
+                    group_index: 0,
+                    member_index: 1,
+                })
+                .view;
+            let mut slot = Slot::new();
+            slot.observe(&view);
+            slot.consume(&view, Vec::new()).unwrap();
+            let eligible = usize::from(!reverse);
+            assert!(slot.candidates[eligible].plan.borrow().is_some());
+            assert!(slot.candidates[1 - eligible].plan.borrow().is_none());
+            let shared = Arc::new(Mutex::new(slot));
+            discard_slot(&shared);
+            let mut slot = shared.lock().unwrap();
+            slot.observe(&view);
+            assert!(slot.candidates.iter().all(|c| c.plan.borrow().is_none()));
+        }
     }
 
     #[test]

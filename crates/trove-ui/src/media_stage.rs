@@ -197,6 +197,15 @@ impl MediaSequence {
             .map(|g| (g, 0))
     }
 
+    fn previous_item(&self, group: usize, member: usize) -> Option<(usize, usize)> {
+        if member > 0 {
+            return Some((group, member - 1));
+        }
+        (0..group)
+            .rev()
+            .find_map(|g| self.member_count(g).checked_sub(1).map(|m| (g, m)))
+    }
+
     /// Locate a target by exact identity first, falling back to `(work_id, file_id)` or `file_id`.
     pub fn locate(&self, target: &MediaOpenTarget) -> Option<(usize, usize)> {
         let g_count = self.group_count();
@@ -766,6 +775,8 @@ pub struct MediaStageSnapshot {
     /// Internal read plan only. Never expose an unopened target to the host.
     #[serde(skip)]
     pub next_image: Option<MediaOpenTarget>,
+    #[serde(skip)]
+    pub previous_image: Option<MediaOpenTarget>,
     /// The direct open can paint immediately while the view supplies its neighbors.
     #[serde(skip)]
     pub needs_sequence: bool,
@@ -1716,21 +1727,11 @@ impl MediaStageSession {
                 cx,
             );
         } else {
-            if cur_m > 0
-                && let Some(target) = self.sequence.get(cur_g, cur_m - 1).cloned()
+            if let Some((g, m)) = self.sequence.previous_item(cur_g, cur_m)
+                && let Some(target) = self.sequence.get(g, m).cloned()
             {
-                self.switch_to_target(target, Some(cur_g), Some(cur_m - 1), false, cx);
+                self.switch_to_target(target, Some(g), Some(m), false, cx);
                 return;
-            }
-            // Wrap to previous group's LAST member!
-            for prev_g in (0..cur_g).rev() {
-                let len = self.sequence.member_count(prev_g);
-                if len > 0
-                    && let Some(target) = self.sequence.get(prev_g, len - 1).cloned()
-                {
-                    self.switch_to_target(target, Some(prev_g), Some(len - 1), false, cx);
-                    return;
-                }
             }
             self.request_boundary_or_hit(
                 SequenceContinuationDirection::Prev,
@@ -1857,6 +1858,17 @@ impl Feature for MediaStageSession {
     type Metric = MediaStageMetric;
 
     fn view(&self) -> Self::View {
+        let cursor = self
+            .current_target
+            .as_ref()
+            .filter(|current| current.media_kind == MediaItemKind::Image)
+            .and_then(|_| self.effective_cursor());
+        let adjacent_image = |position: Option<(usize, usize)>| {
+            position
+                .and_then(|(g, m)| self.sequence.get(g, m))
+                .filter(|target| target.media_kind == MediaItemKind::Image)
+                .cloned()
+        };
         MediaStageSnapshot {
             pane_id: self.pane_id.clone(),
             media_generation: self.media_generation,
@@ -1869,15 +1881,9 @@ impl Feature for MediaStageSession {
             }),
             current_target: self.current_target.clone(),
             needs_sequence: matches!(self.direct_neighbors, DirectNeighbors::Pending(_)),
-            next_image: self
-                .current_target
-                .as_ref()
-                .filter(|current| current.media_kind == MediaItemKind::Image)
-                .and_then(|_| self.effective_cursor())
-                .and_then(|(g, m)| self.sequence.next_item(g, m))
-                .and_then(|(g, m)| self.sequence.get(g, m))
-                .filter(|target| target.media_kind == MediaItemKind::Image)
-                .cloned(),
+            next_image: cursor.and_then(|(g, m)| adjacent_image(self.sequence.next_item(g, m))),
+            previous_image: cursor
+                .and_then(|(g, m)| adjacent_image(self.sequence.previous_item(g, m))),
             group_index: self.group_index,
             member_index: self.member_index,
             playback_state: self.playback_state.clone(),
@@ -2947,6 +2953,7 @@ mod test_store_tests {
             active_media_generation: None,
             current_target: None,
             next_image: None,
+            previous_image: None,
             needs_sequence: false,
             group_index: None,
             member_index: None,

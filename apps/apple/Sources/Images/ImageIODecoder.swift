@@ -11,15 +11,84 @@ struct ImageIOFrame: @unchecked Sendable {
     let retainedBytes: UInt64
 }
 
+/// ImageIO can ask for an arbitrary byte range, including the entire image.
+/// Only the decoder thread waits. The Rust session bounds and cancels each read.
+private final class ImageRangeProvider {
+    private let input: TroveImageRangeInput
+    private let lock = NSLock()
+    private var failure: Error?
+
+    init(_ input: TroveImageRangeInput) {
+        self.input = input
+    }
+
+    func makeProvider(size: UInt64) throws -> CGDataProvider {
+        guard let length = off_t(exactly: size) else { throw MediaError.Unsupported }
+        var callbacks = CGDataProviderDirectCallbacks(version: 0, getBytePointer: nil,
+            releaseBytePointer: nil, getBytesAtPosition: { info, buffer, position, count in
+                guard let info, position >= 0 else { return 0 }
+                return Unmanaged<ImageRangeProvider>.fromOpaque(info).takeUnretainedValue()
+                    .copy(to: buffer, offset: UInt64(position), count: count)
+            }, releaseInfo: { info in
+                if let info { Unmanaged<ImageRangeProvider>.fromOpaque(info).release() }
+            })
+        let ref = Unmanaged.passRetained(self)
+        guard let provider = CGDataProvider(directInfo: ref.toOpaque(), size: length, callbacks: &callbacks) else {
+            ref.release()
+            throw MediaError.Backend
+        }
+        return provider
+    }
+
+    func check() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if let failure { throw failure }
+    }
+
+    private func copy(to buffer: UnsafeMutableRawPointer, offset: UInt64, count: Int) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard failure == nil else { return 0 }
+        var written = 0
+        do {
+            while written < count {
+                let data = try input.read(offset: offset + UInt64(written), length: UInt64(count - written))
+                guard !data.isEmpty else { break }
+                data.copyBytes(to: buffer.advanced(by: written).assumingMemoryBound(to: UInt8.self), count: data.count)
+                written += data.count
+            }
+        } catch {
+            failure = error
+            return 0
+        }
+        return written
+    }
+}
+
 /// Serial platform decoder. Cancellation is checked by the Rust work handle
 /// after ImageIO really returns; cancelling a Task never refunds its resources.
 actor ImageIODecoder {
     private var source: CGImageSource?
     private var metadata: ImageMetadata?
+    private var ranges: ImageRangeProvider?
 
     func open(_ data: Data, header: ImageHeader) throws -> ImageMetadata {
-        guard let source = CGImageSourceCreateWithData(data as CFData,
-            [kCGImageSourceShouldCache: false] as CFDictionary),
+        let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+        return try open(source, header: header)
+    }
+
+    func open(_ input: TroveImageRangeInput, size: UInt64, header: ImageHeader) throws -> ImageMetadata {
+        let ranges = ImageRangeProvider(input)
+        let provider = try ranges.makeProvider(size: size)
+        let source = CGImageSourceCreateWithDataProvider(provider, [kCGImageSourceShouldCache: false] as CFDictionary)
+        try ranges.check()
+        self.ranges = ranges
+        return try open(source, header: header)
+    }
+
+    private func open(_ source: CGImageSource?, header: ImageHeader) throws -> ImageMetadata {
+        guard let source,
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
             let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
             let height = properties[kCGImagePropertyPixelHeight] as? NSNumber else {
@@ -46,6 +115,7 @@ actor ImageIODecoder {
         let result = ImageMetadata(width: swapsAxes ? height.uint32Value : width.uint32Value,
             height: swapsAxes ? width.uint32Value : height.uint32Value,
             frameCount: frameCount, loopCount: loops)
+        try ranges?.check()
         self.source = source
         self.metadata = result
         return result
@@ -103,9 +173,10 @@ actor ImageIODecoder {
             // Includes thumbnail and both CGContext/surface ownerships while
             // alive. ImageIO caches and compositor/GPU allocation remain unknown.
             let bytes = UInt64(thumbnail.bytesPerRow * thumbnail.height + 2 * stride * height)
+            try ranges?.check()
             return ImageIOFrame(image: image, durationUs: duration, retainedBytes: bytes)
         }
     }
 
-    func close() { source = nil; metadata = nil }
+    func close() { source = nil; metadata = nil; ranges = nil }
 }

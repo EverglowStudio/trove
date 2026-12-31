@@ -61,18 +61,23 @@ impl TroveImageSession {
     pub fn reserve_preview_input(&self) -> Result<Arc<TroveMediaLease>, MediaError> {
         let state = self.inner.snapshot();
         preview_limits(&state)?;
+        if state.source.size > image::MAX_IMAGE_INPUT_BYTES {
+            return Err(MediaError::Unsupported);
+        }
         let bytes = state
             .source
             .size
             .checked_mul(3)
             .and_then(|size| size.checked_add(2 * weft_media::MAX_READ_BYTES as u64))
             .ok_or(MediaError::Busy)?;
-        self.media.reserve_resource(
+        let lease = self.media.reserve_resource(
             state.source_generation,
             crate::ResourceKind::Compressed,
             bytes,
             crate::WorkPriority::Visible,
-        )
+        )?;
+        *self.adjacent_input.lock().map_err(|_| MediaError::Worker)? = Arc::downgrade(&lease);
+        Ok(lease)
     }
 
     /// Apply zoom to an oriented, bounded thumbnail. No tile or source ROI is decoded.
@@ -153,6 +158,73 @@ impl TroveImageSession {
     }
     pub async fn close(&self) -> Result<(), MediaError> {
         self.inner.close().await.map_err(Into::into)
+    }
+}
+
+// ImageIO makes synchronous random-access callbacks on its decoder thread.
+// Keep the read and its FFI copy charged. Recheck access on every callback.
+#[cfg(feature = "apple-bindings")]
+#[derive(uniffi::Object)]
+pub struct TroveImageRangeInput {
+    media: Arc<TroveMediaSession>,
+    generation: u64,
+    size: u64,
+    scratch: Arc<TroveMediaLease>,
+}
+
+#[cfg(feature = "apple-bindings")]
+#[uniffi::export]
+impl TroveImageSession {
+    pub fn range_preview_input(&self) -> Result<Option<Arc<TroveImageRangeInput>>, MediaError> {
+        let state = self.inner.snapshot();
+        preview_limits(&state)?;
+        if state.source.size <= image::MAX_IMAGE_INPUT_BYTES {
+            return Ok(None);
+        }
+        let scratch = self.media.reserve_resource(
+            state.source_generation,
+            crate::ResourceKind::Compressed,
+            2 * weft_media::READ_BLOCK_BYTES as u64,
+            crate::WorkPriority::Visible,
+        )?;
+        scratch.finish()?;
+        Ok(Some(Arc::new(TroveImageRangeInput {
+            media: self.media.clone(),
+            generation: state.source_generation,
+            size: state.source.size,
+            scratch,
+        })))
+    }
+}
+
+#[cfg(feature = "apple-bindings")]
+#[uniffi::export]
+impl TroveImageRangeInput {
+    /// A direct provider may request the entire source. Return only the part
+    /// in one block, so no FFI copy is ever proportional to file size.
+    pub fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>, MediaError> {
+        self.scratch.ensure_current()?;
+        if offset > self.size {
+            return Err(MediaError::InvalidInput);
+        }
+        if offset == self.size || length == 0 {
+            return Ok(Vec::new());
+        }
+        let count = length
+            .min(self.size - offset)
+            .min(weft_media::READ_BLOCK_BYTES as u64) as usize;
+        let task = self.media.inner.read_at(
+            self.generation,
+            offset,
+            count,
+            weft_media::WorkPriority::Visible,
+        )?;
+        let data = futures::executor::block_on(task.wait())?;
+        let bytes = data.bytes()?;
+        if bytes.len() != count {
+            return Err(MediaError::Integrity);
+        }
+        Ok(bytes.to_vec())
     }
 }
 

@@ -96,6 +96,17 @@ final class AppleImagePipeline {
         do {
             let state = try await image.probe()
             let preview = state.phase == .derivativeRequired
+            guard let header = state.header else { throw MediaError.Integrity }
+            if preview, let ranges = try image.rangePreviewInput() {
+                if let adjacentSource {
+                    inputReceipt = try await adjacentSource.takeAdjacentImage(image: image).receipt
+                }
+                guard !isClosed else { throw MediaError.Cancelled }
+                let metadata = try await decoder.open(ranges, size: state.source.size, header: header)
+                guard !isClosed else { throw MediaError.Cancelled }
+                previewMetadata = metadata
+                return
+            }
             let lease: TroveMediaLease
             if preview {
                 lease = try image.reservePreviewInput()
@@ -104,9 +115,8 @@ final class AppleImagePipeline {
                 lease = original
             }
             inputLease = lease
-            guard let header = state.header else { throw MediaError.Integrity }
             var data = Data()
-            if !preview, let adjacentSource {
+            if let adjacentSource {
                 let adjacent = try await adjacentSource.takeAdjacentImage(image: image)
                 inputReceipt = adjacent.receipt
                 data = adjacent.bytes
