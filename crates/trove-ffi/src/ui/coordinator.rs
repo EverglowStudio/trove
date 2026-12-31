@@ -62,7 +62,7 @@ use std::{
 use tokio::sync::watch;
 use trove_core::{
     library::{
-        ItemVersion, Library,
+        ItemReadVersion, ItemVersion, Library,
         views::{
             ViewSourceKind, ViewSpec,
             presets::{AppBuiltinMountRefs, app_builtin_views_with_refs},
@@ -520,6 +520,67 @@ impl RevocablePublisher for CoordViewPane {
     fn is_revoked(&self) -> bool {
         self.published.is_revoked()
     }
+}
+
+/// A direct open owns its backend already. Resolve neighbors separately so a
+/// busy library cannot delay first paint or replace the file the user chose.
+async fn playback_neighbors(
+    library: &Library,
+    views: &PaneInstanceRegistry<CoordViewPane>,
+    target: &MediaOpenTarget,
+    media_generation: u64,
+    limit: u32,
+) -> Option<MediaStageIntent> {
+    let (origin, source) = views.entries().into_iter().find_map(|(_, pane)| {
+        let snapshot = pane.published.current_view().ok()?;
+        (snapshot.session_id == target.session_id && snapshot.generation == target.query_generation)
+            .then(|| (pane, snapshot.media_source))
+    })?;
+    let mut source = source?;
+    // Bind a new page at the current head of the same epoch. Only the exact
+    // file and content fingerprint below may anchor this independent query.
+    if let MediaSequenceSource::View {
+        read_version: Some(version),
+        ..
+    }
+    | MediaSequenceSource::Batch {
+        read_version: Some(version),
+        ..
+    } = source.as_mut()
+    {
+        let current = ItemReadVersion::from(&library.state().await.ok()?);
+        if current.epoch != version.epoch {
+            return None;
+        }
+        *version = current;
+    }
+    let resolved = resolve_media_sequence_for_source(
+        library,
+        &target.session_id,
+        target.query_generation,
+        *source,
+        Some(&target.row_id),
+        None,
+        Some(&target.file_id),
+        limit,
+    )
+    .await
+    .ok()?;
+    let anchor = resolved
+        .window
+        .sequence
+        .get(resolved.group_index, resolved.member_index)?;
+    if !anchor.same_identity(target)
+        || anchor.expected_hash != target.expected_hash
+        || anchor.expected_size != target.expected_size
+        || origin.published.current_view().ok()?.generation != target.query_generation
+    {
+        return None;
+    }
+    Some(MediaStageIntent::AttachSequenceWindow {
+        media_generation,
+        window: Box::new(resolved.window),
+    })
 }
 
 type AdjacentTaskSlot = Arc<Mutex<Option<TaskHandle<Result<(), LibraryError>>>>>;
@@ -1855,6 +1916,7 @@ impl TroveUiCoordinatorHandle {
         let bridge_session = published.clone();
         let bridge_ws = self.workspace.clone();
         let bridge_core = self.core_library.clone();
+        let bridge_views = Arc::clone(&self.view_panes);
         let bridge_coord = self.app_coordinator.clone();
         let bridge_limit = Arc::clone(&sequence_page_limit);
         let bridge_pane_id = pane_id.to_owned();
@@ -1862,6 +1924,7 @@ impl TroveUiCoordinatorHandle {
         let mut view_rx = published.subscribe_views();
         let bridge_task = rust_runtime::spawn(async move {
             let mut last_synced: Option<SyncedStageSignature> = None;
+            let mut requested_neighbors = None;
             loop {
                 tokio::select! {
                     biased;
@@ -1928,6 +1991,24 @@ impl TroveUiCoordinatorHandle {
                             {
                                 last_synced = Some(next_sig);
                             }
+                        }
+                    }
+                }
+                if view.needs_sequence
+                    && view.active_media_generation == Some(view.media_generation)
+                    && requested_neighbors != Some(view.media_generation)
+                    && let Some(target) = view.current_target.as_ref()
+                {
+                    requested_neighbors = Some(view.media_generation);
+                    if bridge_coord.verify_library_pairing_ui().await.is_ok() {
+                        let limit = bridge_limit.load(Ordering::Acquire).clamp(1, 128);
+                        let intent = tokio::select! {
+                            biased;
+                            _ = bridge_stop.cancelled() => break,
+                            intent = playback_neighbors(&bridge_core, &bridge_views, target, view.media_generation, limit) => intent,
+                        };
+                        if let Some(intent) = intent {
+                            let _ = bridge_session.dispatch_decision(intent).await;
                         }
                     }
                 }

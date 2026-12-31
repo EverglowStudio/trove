@@ -386,7 +386,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             videoSurfaceView.isHidden = true
             let adjacentSource = libraryMedia == nil ? nil : host.adjacentImageSource(for: paneId, expectedMediaGeneration: gen)
             let presentation = try ImagePresentation(media: opened, adjacentSource: adjacentSource) { [weak self] error in
-                self?.reportRuntimeError(error)
+                guard let self, self.expectedAttachGeneration == gen else { return }
+                self.reportRuntimeError(error, mediaGeneration: gen)
             }
             guard expectedAttachGeneration == gen, !Task.isCancelled else {
                 try? await presentation.close()

@@ -4,7 +4,7 @@
 
 use crate::{
     error::{MediaItemKind, UiDebounceDeadline, UiError, UiErrorCode, ViewSessionId},
-    media_stage::MediaOpenTarget,
+    media_stage::{MediaOpenTarget, MediaSequenceSource},
 };
 use rust_state::{Context, Feature, Input, TaskId};
 use serde::{Deserialize, Serialize};
@@ -1320,6 +1320,9 @@ pub struct ViewSnapshot {
     pub list_columns: ListColumnsLayoutSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_media: Option<MediaOpenTarget>,
+    /// Internal playback origin. Keep the query, scope and mount from the same snapshot.
+    #[serde(skip)]
+    pub media_source: Option<Box<MediaSequenceSource>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_error: Option<UiError>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2449,6 +2452,45 @@ impl ViewSession {
         spec
     }
 
+    fn playback_source(&self, spec: ViewSpec) -> Option<MediaSequenceSource> {
+        if self.pages.is_empty() || self.phase == ViewPhase::PermissionDenied {
+            return None;
+        }
+        let scope = self.scope.clone();
+        Some(if self.search.is_active {
+            MediaSequenceSource::Search {
+                query_text: self.search.query_text.clone(),
+                scope,
+            }
+        } else if let Some(context) = &self.batch_context {
+            MediaSequenceSource::Batch {
+                context: Box::new(context.clone()),
+                spec: Box::new(spec),
+                scope,
+                read_version: self.read_version.clone(),
+            }
+        } else if matches!(spec.source, ViewSource::Directory { .. }) {
+            let mount = self.directory_mount.as_ref()?;
+            MediaSequenceSource::Directory {
+                view_id: self.view_id.clone(),
+                mount: Box::new(mount.clone()),
+                directory_key: self
+                    .active_directory_key
+                    .clone()
+                    .unwrap_or_else(|| mount.effective_root.clone()),
+                scope,
+            }
+        } else {
+            MediaSequenceSource::View {
+                view_id: self.view_id.clone(),
+                spec: Box::new(spec),
+                scope,
+                read_version: self.read_version.clone(),
+                batch_member_ids: Vec::new(),
+            }
+        })
+    }
+
     fn cancel_page_slots(&mut self, cx: &mut Context<ViewWork, ViewFact>) {
         self.recovery = None;
         self.directory_retries = 0;
@@ -3096,6 +3138,7 @@ impl Feature for ViewSession {
             column_anchor_restore,
             list_columns,
             resolved_media: self.resolved_media.clone(),
+            media_source: self.playback_source(effective).map(Box::new),
             media_error: self.media_error.clone(),
             last_refresh_error: self.last_refresh_error.clone(),
             batch_context: self.batch_context.clone(),
@@ -4334,6 +4377,7 @@ mod test_store_tests {
             list_columns: ListColumnPreferences::for_spec(&spec)
                 .layout_for_spec_and_width(&spec, 1000.0),
             resolved_media: None,
+            media_source: None,
             media_error: None,
             last_refresh_error: None,
             batch_context: None,

@@ -2226,6 +2226,36 @@ fn view_editor_isolated_draft_validation_mount_confirm_occ_and_save_as() {
 // ============================================================================
 
 #[test]
+fn direct_image_open_attaches_neighbors_without_reopening_or_replacing_the_reader() {
+    let mut stage = Store::new(MediaStageSession::new("images"));
+    let first = sample_media_target("first", Some("work"), MediaItemKind::Image);
+    let next = sample_media_target("next", Some("work"), MediaItemKind::Image);
+    let opened = stage.send(MediaStageIntent::OpenTarget {
+        target: first.clone(),
+    });
+    assert!(opened.view.needs_sequence);
+    let generation = opened.view.media_generation;
+    let attach = |media_generation| MediaStageIntent::AttachSequenceWindow {
+        media_generation,
+        window: Box::new(MediaSequenceWindow::from_sequence(MediaSequence::Flat {
+            items: vec![first.clone(), next.clone()],
+        })),
+    };
+    let stale = stage.send(attach(generation + 1));
+    assert!(stale.view.next_image.is_none());
+    let ready = stage.send(attach(generation));
+    assert!(ready.step.effects.is_empty());
+    assert_eq!(ready.view.current_target.as_ref(), Some(&first));
+    assert_eq!(ready.view.next_image.as_ref(), Some(&next));
+    assert!(!ready.view.needs_sequence);
+    let advanced = stage.send(MediaStageIntent::NavigateNextItem);
+    assert_eq!(advanced.view.current_target.as_ref(), Some(&next));
+    let late = stage.send(attach(generation));
+    assert_eq!(late.view.current_target.as_ref(), Some(&next));
+    assert_eq!(late.view.media_generation, advanced.view.media_generation);
+}
+
+#[test]
 fn media_open_without_duration_publishes_the_confirmed_reader_once() {
     let mut stage = rust_state::Hub::new(MediaStageSession::new("opening"));
     let opening = stage.apply(
@@ -4467,21 +4497,28 @@ fn view_session_permission_denied_clears_published_snapshot_and_columns() {
         Effect::Run { id, .. } => *id,
         _ => panic!("expected LoadColumnPage"),
     };
-    let next_req = store.send(ViewIntent::RequestPage {
-        direction: PageRequestDirection::Next,
-    });
-    let next_tid = match &next_req.step.effects[0] {
-        Effect::Run { id, .. } => *id,
-        _ => panic!("expected QueryPage Next"),
+    // The next cursor belongs to the parent column, never to the loading child.
+    let next_req = store.send(ViewIntent::ColumnRequestPage { column_index: 0 });
+    let (next_tid, column_generation) = match &next_req.step.effects[0] {
+        Effect::Run {
+            id,
+            work:
+                ViewWork::LoadColumnPage {
+                    column_generation,
+                    direction: PageRequestDirection::Next,
+                    ..
+                },
+        } => (*id, *column_generation),
+        _ => panic!("expected the next parent page"),
     };
     let gen_before = store.state().view().generation;
 
-    // PermissionDenied on Next page -> MUST purge ALL rows, selection, anchor, columns, cancel col_tid, and bump generation!
+    // Denial on the parent must also purge and cancel its pending child.
     let denied = store.receive(
         next_tid,
-        ViewReply::Failed {
-            generation: gen_before,
-            direction: Some(PageRequestDirection::Next),
+        ViewReply::ColumnFailed {
+            column_index: 0,
+            column_generation,
             error: UiError::permission_denied("access revoked"),
         },
     );

@@ -2385,6 +2385,111 @@ async fn seed_located_work_file(
 }
 
 #[tokio::test]
+async fn live_sidebar_uses_published_import_root_and_unregistered_source_group() {
+    use trove_core::library::views::{
+        Node, Operation,
+        names::{NameTemplate, NameToken},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "sidebar-mounts").await;
+    seed_located_work_file(
+        &library,
+        "Photo",
+        "local",
+        DAY_TODAY_MS,
+        None,
+        ("photo.jpg", "image/jpeg"),
+        Some(("Trips", "Trips/photo.jpg")),
+    )
+    .await;
+    seed_located_work_file(
+        &library,
+        "Archive",
+        "stash",
+        DAY_TODAY_MS,
+        None,
+        ("archive.jpg", "image/jpeg"),
+        Some(("set", "set/archive.jpg")),
+    )
+    .await;
+
+    let native = presets::native();
+    let matching = presets::registry().unwrap().compile(&native.query).unwrap();
+    library
+        .view_store()
+        .create(
+            new_id(),
+            None,
+            ViewSpec::for_mount(
+                "imported-file",
+                native.clone(),
+                matching.clone(),
+                vec![],
+                true,
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+    let mut imported = native;
+    imported.identity.id = "trove:imported_file".into();
+    imported.tree = Node {
+        id: "imported-file:locations".into(),
+        operation: Operation::LocationTree {
+            tree: presets::location_tree_spec(),
+            name: NameTemplate {
+                tokens: vec![NameToken::OriginalName],
+                separator: " ".into(),
+            },
+        },
+    };
+    let created = library
+        .view_store()
+        .create(
+            new_id(),
+            None,
+            ViewSpec::for_mount("Renamed import", imported, matching, vec![], true),
+            true,
+        )
+        .await
+        .unwrap();
+    let resolved = resolve_view_reference(&library, "imported-file")
+        .await
+        .unwrap();
+    assert_eq!(resolved.view_id, created.created_items[CREATED_VIEW]);
+    for alias in ["imported-file", "stash"] {
+        let session =
+            LiveViewSession::start_by_ref(format!("alias-{alias}"), alias, library.clone())
+                .await
+                .unwrap();
+        let mut updates = session.updates();
+        session
+            .dispatch(ViewIntent::RequestPage {
+                direction: PageRequestDirection::Initial,
+            })
+            .await
+            .unwrap();
+        let snap = wait_until(&mut updates, |v| {
+            !matches!(v.phase, ViewPhase::Idle | ViewPhase::Loading)
+        })
+        .await;
+        assert_eq!(snap.phase, ViewPhase::Ready, "{alias}");
+        if alias == "imported-file" {
+            assert!(snap.rows.iter().any(|row| row.title == "Trips"));
+        } else {
+            assert!(!snap.rows.is_empty());
+            assert!(
+                snap.rows
+                    .iter()
+                    .all(|row| row.title != "local" && row.title != "stash")
+            );
+        }
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn live_builtin_alias_resolution_native_imported_file_stash_and_similar() {
     let dir = tempfile::tempdir().unwrap();
     let (_owner, library) = open_local_library(&dir, "live-aliases").await;
@@ -7824,6 +7929,13 @@ async fn live_directory_column_rebuilds_both_page_boundaries_after_import() {
     let [Effect::Run { id, work }] = open.step.effects.as_slice() else {
         panic!()
     };
+    assert_eq!(open.view.phase, ViewPhase::Loading);
+    assert!(open.view.rows.is_empty());
+    assert!(
+        open.view.column_navigator.as_ref().unwrap().columns[0]
+            .selection
+            .is_some()
+    );
     let ViewReply::ColumnPageLoaded { rows, .. } = execute_view_work(&library, work.clone()).await
     else {
         panic!()

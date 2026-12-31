@@ -276,12 +276,27 @@ pub async fn persist_builtin_view(
     Ok((item_id, tagged.state.applied_version))
 }
 
-/// Match strictly canonical built-in directory mount presets (`MountPresetKind::Native`)
-/// without EVER matching arbitrary user-saved views by name or source kind.
+/// Resolve published roots by their definition identity, never by the editable title.
+const IMPORTED_FILE_VIEW_ID: &str = "trove:imported_file";
+
+fn is_imported_root(record: &ViewRecord) -> bool {
+    record.enabled
+        && record.spec.mount.as_ref().is_some_and(|mount| {
+            mount.publish
+                && mount.subroot.is_empty()
+                && mount.definition.identity.id == IMPORTED_FILE_VIEW_ID
+        })
+}
+
 fn match_canonical_builtin_mount(
     records: &[ViewRecord],
     alias: BuiltinViewAlias,
 ) -> Option<&ViewRecord> {
+    if alias == BuiltinViewAlias::ImportedFile
+        && let Some(root) = records.iter().find(|record| is_imported_root(record))
+    {
+        return Some(root);
+    }
     let mut candidates: Vec<&ViewRecord> = records.iter().filter(|r| r.enabled).collect();
     if candidates.is_empty() {
         candidates = records.iter().collect();
@@ -356,35 +371,6 @@ async fn find_tagged_builtin_view(
     Ok(fallback_disabled)
 }
 
-async fn build_builtin_mount_refs(
-    library: &Library,
-    records: &[ViewRecord],
-) -> Result<AppBuiltinMountRefs, ConnectError> {
-    let native_id = match find_tagged_builtin_view(library, BuiltinViewAlias::Native).await? {
-        Some(r) => Some(r.item_id),
-        None => match_canonical_builtin_mount(records, BuiltinViewAlias::Native)
-            .map(|r| r.item_id.clone()),
-    };
-    let imported_id =
-        match find_tagged_builtin_view(library, BuiltinViewAlias::ImportedFile).await? {
-            Some(r) => Some(r.item_id),
-            None => match_canonical_builtin_mount(records, BuiltinViewAlias::ImportedFile)
-                .map(|r| r.item_id.clone())
-                .or_else(|| native_id.clone()),
-        };
-    let stash_id = match find_tagged_builtin_view(library, BuiltinViewAlias::Stash).await? {
-        Some(r) => Some(r.item_id),
-        None => match_canonical_builtin_mount(records, BuiltinViewAlias::Stash)
-            .map(|r| r.item_id.clone())
-            .or_else(|| native_id.clone()),
-    };
-    Ok(AppBuiltinMountRefs {
-        native_view_id: native_id,
-        imported_file_view_id: imported_id,
-        stash_view_id: stash_id,
-    })
-}
-
 /// Resolved result of opening a view by explicit UUID or built-in sidebar alias.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedViewReference {
@@ -434,7 +420,11 @@ pub async fn resolve_view_reference(
                     spec: record.spec,
                 });
             }
-            let persisted = list_persisted_views(library).await.map_err(UiError::from)?;
+            let persisted = if alias.is_directory() {
+                list_persisted_views(library).await.map_err(UiError::from)?
+            } else {
+                Vec::new()
+            };
             if let Some(canonical) = match_canonical_builtin_mount(&persisted, alias) {
                 let (record, version) =
                     read_consistent_view_record(library, &canonical.item_id).await?;
@@ -446,9 +436,25 @@ pub async fn resolve_view_reference(
                     spec: record.spec,
                 });
             }
-            let refs = build_builtin_mount_refs(library, &persisted)
-                .await
-                .map_err(UiError::from)?;
+            // Only a directory alias without its own mount needs the native parent.
+            let mut refs = AppBuiltinMountRefs::default();
+            if matches!(
+                alias,
+                BuiltinViewAlias::ImportedFile | BuiltinViewAlias::Stash
+            ) {
+                let native = find_tagged_builtin_view(library, BuiltinViewAlias::Native)
+                    .await
+                    .map_err(UiError::from)?
+                    .or_else(|| {
+                        match_canonical_builtin_mount(&persisted, BuiltinViewAlias::Native).cloned()
+                    });
+                let id = native.map(|record| record.item_id);
+                if alias == BuiltinViewAlias::ImportedFile {
+                    refs.imported_file_view_id = id;
+                } else {
+                    refs.stash_view_id = id;
+                }
+            }
             // Use the fixed canonical seed for unpersisted built-in `similar` so reopening
             // before an explicit re-randomize ALWAYS preserves exact deterministic order!
             let presets =
@@ -606,8 +612,21 @@ async fn query_view_page_with_consistent_version(
     };
     for attempt in 0..attempts {
         let pre_state = library.state().await.ok();
-        let page =
-            query_view_page_prefer_store(library, spec, req.clone(), requested_fields).await?;
+        let page = match query_view_page_prefer_store(library, spec, req.clone(), requested_fields)
+            .await
+        {
+            Err(error)
+                if attempt == 0
+                    && error.code == ErrorCode::Aborted
+                    && req.expected_read_version.is_none()
+                    && req.cursor.is_none()
+                    && req.anchor.is_none() =>
+            {
+                // A first page has no previous rows to mix with a fresh snapshot.
+                continue;
+            }
+            result => result?,
+        };
         if let Some(st) = pre_state
             && st.epoch == page.read_version.epoch
             && st.change_head == page.read_version.change_head
@@ -2955,7 +2974,10 @@ async fn open_directory_mount_context(
                 alias.canonical_id()
             ))
         })?;
-        let subroot = if source_subroot.is_empty() {
+        let subroot = if alias == BuiltinViewAlias::ImportedFile && is_imported_root(&target_record)
+        {
+            Vec::new()
+        } else if source_subroot.is_empty() {
             alias.default_subroot()
         } else {
             source_subroot
@@ -2975,6 +2997,19 @@ async fn open_directory_mount_context(
         .view_store()
         .open_mount_effective_root(ref_id.clone(), None)
         .await?;
+
+    // Unregistered sources are automatically grouped by source ID at the native root.
+    // Registered source trees use the provider's escaped directory boundary.
+    let desired_subroot = if view_id == BuiltinViewAlias::Stash.canonical_id()
+        && base_subroot.is_empty()
+        && desired_subroot == BuiltinViewAlias::Stash.default_subroot()
+        && plan.definition.identity.id == trove_core::library::views::presets::NATIVE_VIEW
+        && !plan.definition.providers.iter().any(|p| p.id == "stash")
+    {
+        vec!["stash".to_owned()]
+    } else {
+        desired_subroot
+    };
 
     // Deduplicate already-applied mount subroots (e.g., `["imported-files"]` or
     // `["local", "imported-files"]` or `["Stash %2F", "data"]`) so we never double-walk!
@@ -3432,6 +3467,51 @@ async fn reanchor_search_page(
 
 /// Execute one `ViewWork` command against a live `trove_core::library::Library`.
 pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
+    // Bound a single browse operation, including its internal reads. Never time
+    // out a mutation or turn an uncertain write into a retryable page error.
+    let timeout_error = || UiError::new(UiErrorCode::DeadlineExceeded, "view read timed out");
+    let deadline = std::time::Duration::from_secs(120);
+    // Keep the large query future off the executor stack, including inside the timer.
+    let read = |work| Box::pin(run_view_work(library, work));
+    match &work {
+        ViewWork::QueryPage {
+            generation,
+            direction,
+            ..
+        }
+        | ViewWork::ExecuteSearch {
+            generation,
+            direction,
+            ..
+        } => {
+            let (generation, direction) = (*generation, direction.clone());
+            weft_core::timeout(deadline, read(work))
+                .await
+                .unwrap_or_else(|_| ViewReply::Failed {
+                    generation,
+                    direction: Some(direction),
+                    error: timeout_error(),
+                })
+        }
+        ViewWork::LoadColumnPage {
+            column_index,
+            column_generation,
+            ..
+        } => {
+            let (column_index, column_generation) = (*column_index, *column_generation);
+            weft_core::timeout(deadline, read(work))
+                .await
+                .unwrap_or_else(|_| ViewReply::ColumnFailed {
+                    column_index,
+                    column_generation,
+                    error: timeout_error(),
+                })
+        }
+        _ => read(work).await,
+    }
+}
+
+async fn run_view_work(library: &Library, work: ViewWork) -> ViewReply {
     match work {
         ViewWork::QueryPage {
             view_id,

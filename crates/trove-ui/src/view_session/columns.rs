@@ -619,6 +619,13 @@ impl ViewSession {
             let new_idx = opened.column_index;
             self.active_directory_key = opened.directory_key.clone();
             self.restored_path = opened.path.clone();
+            // Flat layouts share the active directory. The parent keeps its own window
+            // in the navigator while the child loads, including when the child is empty.
+            self.selection = None;
+            self.anchor = None;
+            self.pages.clear();
+            self.total_rows = 0;
+            self.phase = ViewPhase::Loading;
             let task = cx.run(ViewWork::LoadColumnPage {
                 session_id: self.session_id.clone(),
                 column_index: new_idx,
@@ -643,6 +650,8 @@ impl ViewSession {
             self.directory_checkpoint_base_index = col.checkpoint_base_index;
             if !col.pages.is_empty() {
                 self.pages = col.pages.clone();
+                self.total_rows = col.rows.len() as u64;
+                self.phase = ViewPhase::Ready;
             }
         }
     }
@@ -660,6 +669,7 @@ impl ViewSession {
         let Some(nav) = &mut self.column_navigator else {
             return;
         };
+        let previous_depth = nav.columns.len();
         let (cancelled, parent_anchor) = nav.go_back_all_cancelled();
         for task_id in cancelled {
             cx.cancel(task_id);
@@ -677,8 +687,12 @@ impl ViewSession {
             if !active.pages.is_empty() {
                 self.pages = active.pages.clone();
                 self.total_rows = active.rows.len() as u64;
-                if cancelled_recovery && self.phase == ViewPhase::Loading {
-                    self.phase = ViewPhase::Ready;
+                if nav.columns.len() < previous_depth || cancelled_recovery {
+                    self.phase = if active.rows.is_empty() {
+                        ViewPhase::Empty
+                    } else {
+                        ViewPhase::Ready
+                    };
                 }
             }
         }

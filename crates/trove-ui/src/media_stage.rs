@@ -747,6 +747,9 @@ pub struct MediaStageSnapshot {
     /// Internal read plan only. Never expose an unopened target to the host.
     #[serde(skip)]
     pub next_image: Option<MediaOpenTarget>,
+    /// The direct open can paint immediately while the view supplies its neighbors.
+    #[serde(skip)]
+    pub needs_sequence: bool,
     pub group_index: Option<usize>,
     pub member_index: Option<usize>,
     pub playback_state: PlaybackState,
@@ -852,6 +855,12 @@ pub enum MediaStageIntent {
     },
     /// Refresh underlying paged sequence window & continuation cursors without interrupting playback.
     UpdateSequenceWindow {
+        window: Box<MediaSequenceWindow>,
+    },
+    /// Only the coordinator may attach neighbors to an already opened, verified file.
+    #[serde(skip)]
+    AttachSequenceWindow {
+        media_generation: u64,
         window: Box<MediaSequenceWindow>,
     },
     /// Apply a boundary page fetched by the Rust library driver and complete the pending step.
@@ -1815,6 +1824,8 @@ impl Feature for MediaStageSession {
                     && self.retiring_generation.is_none()
             }),
             current_target: self.current_target.clone(),
+            needs_sequence: self.sequence_source.is_none()
+                && matches!(&self.sequence, MediaSequence::Flat { items } if items.len() == 1),
             next_image: self
                 .current_target
                 .as_ref()
@@ -2225,7 +2236,14 @@ impl Feature for MediaStageSession {
                         }
                     }
                 }
-                MediaStageIntent::UpdateSequenceWindow { window } => {
+                MediaStageIntent::AttachSequenceWindow {
+                    media_generation, ..
+                } if *media_generation != self.media_generation
+                    || self.sequence_source.is_some()
+                    || !matches!(&self.sequence, MediaSequence::Flat { items } if items.len() == 1) =>
+                    {}
+                MediaStageIntent::UpdateSequenceWindow { window }
+                | MediaStageIntent::AttachSequenceWindow { window, .. } => {
                     let prev_cursor = self.effective_cursor();
                     self.sequence = window.sequence.clone();
                     self.sequence_source = window.source.clone();
@@ -2833,6 +2851,7 @@ mod test_store_tests {
             active_media_generation: None,
             current_target: None,
             next_image: None,
+            needs_sequence: false,
             group_index: None,
             member_index: None,
             playback_state: PlaybackState::Paused,

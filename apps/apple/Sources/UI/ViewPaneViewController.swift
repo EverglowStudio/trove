@@ -278,6 +278,14 @@ final class ViewPaneToolbar: UIView {
         editViewButton.isHidden = !snapshot.capabilities.canEditView
         rerandomizeButton.isHidden = !snapshot.capabilities.canRerandomize
         galleryZoomButton.isHidden = snapshot.layout != .gallery
+        for (index, layout) in [ViewLayout.list, .gallery, .column].enumerated() {
+            let supported = snapshot.capabilities.supportedLayouts.contains(layout)
+            layoutSegmented.setEnabled(supported, forSegmentAt: index)
+            if let action = layoutCompactButton.menu?.children[index] as? UIAction {
+                action.attributes = supported ? [] : [.disabled]
+                action.state = snapshot.layout == layout ? .on : .off
+            }
+        }
         switch snapshot.layout {
         case .list: layoutSegmented.selectedSegmentIndex = 0
         case .gallery: layoutSegmented.selectedSegmentIndex = 1
@@ -749,18 +757,18 @@ final class ViewPaneViewController: UIViewController {
                     )
                 }
             } catch {
-                if self.currentSnapshot == nil {
+                if self.currentSnapshot == nil || self.currentSnapshot?.phase == .idle {
                     self.showOpenFailure(canRetry: (error as? UiError)?.retryable ?? true)
                 }
                 return
             }
             guard let snapshot = self.currentSnapshot else {
-                self.showOpenFailure(canRetry: false)
+                self.showOpenFailure(canRetry: true)
                 return
             }
             // A failed first read must wait for a user action, even with a saved search.
             switch snapshot.phase {
-            case .error, .disconnected: return
+            case .error, .disconnected, .stale: return
             default: break
             }
             await self.restorePendingSearch()
@@ -874,76 +882,119 @@ final class ViewPaneViewController: UIViewController {
 
     // MARK: - List/Gallery/Column Keyboard Navigation (3A-P1-12)
 
-    func selectPreviousRow() {
-        guard let rows = currentSnapshot?.rows, !rows.isEmpty else { return }
-        if let sel = currentSnapshot?.selection,
-           let idx = rows.firstIndex(where: { $0.rowId == sel })
-        {
-            let prev = max(0, idx - 1)
-            selectRowAndScrollVisible(rows[prev], at: prev)
-        } else {
-            selectRowAndScrollVisible(rows[0], at: 0)
-        }
+    func selectPreviousRow() { moveSelection(by: -1, vertical: true) }
+
+    func selectNextRow() { moveSelection(by: 1, vertical: true) }
+
+    // In a column browser the last column can be a preview of the selected folder.
+    // Up/Down stay among its siblings until Right enters that preview.
+    private var keyboardColumn: DirectoryColumnView? {
+        columnViews.last(where: { $0.columnState.selection != nil }) ?? columnViews.last
     }
 
-    func selectNextRow() {
-        guard let rows = currentSnapshot?.rows, !rows.isEmpty else { return }
-        if let sel = currentSnapshot?.selection,
-           let idx = rows.firstIndex(where: { $0.rowId == sel })
-        {
-            let next = min(rows.count - 1, idx + 1)
-            selectRowAndScrollVisible(rows[next], at: next)
-        } else {
-            selectRowAndScrollVisible(rows[0], at: 0)
+    private func moveSelection(by step: Int, vertical: Bool = false) {
+        guard let snapshot = currentSnapshot else { return }
+        if snapshot.layout == .column {
+            guard let column = keyboardColumn else { return }
+            let state = column.columnState
+            let index = state.rows.firstIndex { $0.rowId == state.selection }.map { $0 + step } ?? 0
+            guard state.rows.indices.contains(index) else { return }
+            selectColumnRow(state.rows[index], in: state.columnIndex)
+            column.columnTableView.scrollToRow(at: IndexPath(row: index, section: 0), at: .none, animated: false)
+            return
         }
+
+        guard !snapshot.rows.isEmpty else { return }
+        var index = 0
+        if let selected = snapshot.rows.firstIndex(where: { $0.rowId == snapshot.selection }) {
+            if vertical, snapshot.layout == .gallery {
+                guard let next = galleryNeighbor(of: selected, direction: step) else { return }
+                index = next
+            } else {
+                index = selected + step
+            }
+        }
+        guard snapshot.rows.indices.contains(index) else { return }
+        selectRowForInspector(snapshot.rows[index])
+        guard let collection = activeCollection, let path = indexPathForFlatRowIndex(index),
+              isValidIndexPath(path, in: collection) else { return }
+        collection.scrollToItem(at: path, at: [], animated: false)
+    }
+
+    // Use actual layout positions so zoom, partial rows and section headers are respected.
+    private func galleryNeighbor(of index: Int, direction: Int) -> Int? {
+        let layout = galleryCollectionView.collectionViewLayout
+        guard let path = indexPathForFlatRowIndex(index),
+              let origin = layout.layoutAttributesForItem(at: path)?.center else { return nil }
+        var best: (index: Int, point: CGPoint)?
+        var next = index + direction
+        while let candidate = indexPathForFlatRowIndex(next),
+              let point = layout.layoutAttributesForItem(at: candidate)?.center {
+            if let best, point.y != best.point.y { break }
+            if point.y != origin.y && (best.map { abs(point.x - origin.x) < abs($0.point.x - origin.x) } ?? true) {
+                best = (next, point)
+            }
+            next += direction
+        }
+        return best?.index
     }
 
     func handleNavigateLeftKey() {
-        guard let snap = currentSnapshot else { return }
-        switch snap.layout {
-        case .column:
-            cancelColumnAnchorRestoreIfNeeded()
-            dispatchViewIntent(.columnBack)
-        case .gallery, .list:
-            selectPreviousRow()
+        guard let snapshot = currentSnapshot else { return }
+        if snapshot.layout == .column || (snapshot.layout == .list && canGoBack(in: snapshot)) {
+            handleColumnBackTapped()
+        } else {
+            moveSelection(by: -1)
         }
     }
 
     func handleNavigateRightKey() {
-        guard let snap = currentSnapshot else { return }
-        switch snap.layout {
-        case .column:
-            if let nav = snap.columnNavigator,
-               let activeCol = nav.columns.last,
-               let selId = activeCol.selection
-            {
-                dispatchViewIntent(.columnSelectEntry(columnIndex: activeCol.columnIndex, rowId: selId))
+        guard let snapshot = currentSnapshot else { return }
+        if snapshot.layout == .column {
+            guard let state = columnViews.last?.columnState else { return }
+            if let selection = state.selection,
+               let row = state.rows.first(where: { $0.rowId == selection }) {
+                if row.binding?.isDirectory == true { selectColumnRow(row, in: state.columnIndex) }
+            } else if let first = state.rows.first {
+                selectColumnRow(first, in: state.columnIndex)
             }
-        case .gallery, .list:
-            selectNextRow()
+        } else if snapshot.layout == .list,
+                  let row = snapshot.rows.first(where: { $0.rowId == snapshot.selection }),
+                  row.binding?.isDirectory == true {
+            openRow(row)
+        } else {
+            moveSelection(by: 1)
         }
     }
 
     func openOrPreviewSelectedRow() {
         guard let snap = currentSnapshot else { return }
-        let targetRow: ViewRow?
-        if let sel = snap.selection {
-            targetRow = snap.rows.first(where: { $0.rowId == sel })
-        } else {
-            targetRow = snap.rows.first
+        if snap.layout == .column, let column = keyboardColumn?.columnState {
+            guard let row = column.rows.first(where: { $0.rowId == column.selection }) ?? column.rows.first else { return }
+            if row.binding?.isDirectory == true && column.selection == row.rowId {
+                handleNavigateRightKey()
+            } else {
+                openRow(row, columnIndex: column.columnIndex)
+            }
+        } else if let row = snap.rows.first(where: { $0.rowId == snap.selection }) ?? snap.rows.first {
+            openRow(row)
         }
-        guard let row = targetRow else { return }
-        dispatchViewIntent(.openMedia(rowId: row.rowId, memberIndex: nil))
     }
 
-    private func selectRowAndScrollVisible(_ row: ViewRow, at flatIndex: Int) {
-        selectRowForInspector(row)
-        guard let indexPath = indexPathForFlatRowIndex(flatIndex) else { return }
-        if currentSnapshot?.layout == .list, isValidIndexPath(indexPath, in: listCollectionView) {
-            listCollectionView.scrollToItem(at: indexPath, at: .centeredVertically, animated: false)
-        } else if currentSnapshot?.layout == .gallery, isValidIndexPath(indexPath, in: galleryCollectionView) {
-            galleryCollectionView.scrollToItem(at: indexPath, at: .centeredVertically, animated: false)
+    private func openRow(_ row: ViewRow, columnIndex: Int? = nil) {
+        if row.binding?.isDirectory == true {
+            guard let snapshot = currentSnapshot, !snapshot.search.isActive,
+                  let index = columnIndex ?? snapshot.columnNavigator?.columns.last?.columnIndex else { return }
+            selectColumnRow(row, in: index)
+        } else {
+            dispatchViewIntent(.openMedia(rowId: row.rowId, memberIndex: nil))
         }
+    }
+
+    private func selectColumnRow(_ row: ViewRow, in index: Int) {
+        cancelColumnAnchorRestoreIfNeeded()
+        let intent = ViewIntent.columnSelectEntry(columnIndex: index, rowId: row.rowId)
+        selectRowForInspector(row, intent: intent)
     }
 
     // MARK: - Degradation & External Focus Hooks
@@ -1596,8 +1647,8 @@ final class ViewPaneViewController: UIViewController {
                 isOrphan = false
             }
             let resolvedWorkId: String? = isOrphan ? nil : inspSnap.resolvedWorkId
-            let resolvedArtifactId: String? = isOrphan ? nil : (inspSnap.resolvedArtifactId ?? member.artifactId)
-            let resolvedBindingId: String? = isOrphan ? nil : (inspSnap.resolvedBindingId ?? member.bindingId)
+            let resolvedArtifactId: String? = isOrphan ? nil : member.artifactId
+            let resolvedBindingId: String? = isOrphan ? nil : member.bindingId
             let canonicalRowId = inspSnap.target?.rowId ?? self.currentSnapshot?.selection ?? member.fileId
             let currentTab = self.resolvedTabId
             let openTarget = MediaOpenTarget(
@@ -1773,6 +1824,8 @@ final class ViewPaneViewController: UIViewController {
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleGalleryDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         doubleTap.delaysTouchesBegan = false
+        doubleTap.delaysTouchesEnded = false
+        doubleTap.cancelsTouchesInView = false
         galleryCollectionView.addGestureRecognizer(doubleTap)
 
         NSLayoutConstraint.activate([
@@ -1797,7 +1850,7 @@ final class ViewPaneViewController: UIViewController {
         breadcrumbBar.backgroundColor = .secondarySystemBackground
         breadcrumbBar.isHidden = true
         breadcrumbBar.accessibilityIdentifier = "trove.view.column-breadcrumb"
-        columnContainer.addSubview(breadcrumbBar)
+        bannersStackView.addArrangedSubview(breadcrumbBar)
 
         columnBackButton.setImage(UIImage(systemName: "chevron.left"), for: .normal)
         columnBackButton.setTitle("Back", for: .normal)
@@ -1813,6 +1866,9 @@ final class ViewPaneViewController: UIViewController {
 
         breadcrumbBar.addSubview(columnBackButton)
         breadcrumbBar.addSubview(breadcrumbLabel)
+        let breadcrumbHeight = breadcrumbBar.heightAnchor.constraint(equalToConstant: 28)
+        breadcrumbHeight.priority = .defaultHigh
+        breadcrumbHeight.isActive = true
 
         columnScrollView.translatesAutoresizingMaskIntoConstraints = false
         columnScrollView.alwaysBounceHorizontal = true
@@ -1845,11 +1901,6 @@ final class ViewPaneViewController: UIViewController {
             columnContainer.trailingAnchor.constraint(equalTo: contentArea.trailingAnchor),
             columnContainer.bottomAnchor.constraint(equalTo: contentArea.bottomAnchor),
 
-            breadcrumbBar.topAnchor.constraint(equalTo: columnContainer.topAnchor),
-            breadcrumbBar.leadingAnchor.constraint(equalTo: columnContainer.leadingAnchor),
-            breadcrumbBar.trailingAnchor.constraint(equalTo: columnContainer.trailingAnchor),
-            breadcrumbBar.heightAnchor.constraint(equalToConstant: 28),
-
             columnBackButton.leadingAnchor.constraint(equalTo: breadcrumbBar.leadingAnchor, constant: 8),
             columnBackButton.centerYAnchor.constraint(equalTo: breadcrumbBar.centerYAnchor),
 
@@ -1857,7 +1908,7 @@ final class ViewPaneViewController: UIViewController {
             breadcrumbLabel.trailingAnchor.constraint(equalTo: breadcrumbBar.trailingAnchor, constant: -8),
             breadcrumbLabel.centerYAnchor.constraint(equalTo: breadcrumbBar.centerYAnchor),
 
-            columnScrollView.topAnchor.constraint(equalTo: breadcrumbBar.bottomAnchor),
+            columnScrollView.topAnchor.constraint(equalTo: columnContainer.topAnchor),
             columnScrollView.leadingAnchor.constraint(equalTo: columnContainer.leadingAnchor),
             columnScrollView.trailingAnchor.constraint(equalTo: columnContainer.trailingAnchor),
             columnScrollView.bottomAnchor.constraint(equalTo: columnContainer.bottomAnchor),
@@ -2185,6 +2236,7 @@ final class ViewPaneViewController: UIViewController {
         }
 
         renderPhaseBanner(snapshot)
+        renderBreadcrumb(snapshot)
 
         listContainer.isHidden = snapshot.layout != .list
         galleryContainer.isHidden = snapshot.layout != .gallery
@@ -2650,6 +2702,7 @@ final class ViewPaneViewController: UIViewController {
     private func canRetryFirstPage(_ snapshot: ViewSnapshot) -> Bool {
         guard snapshot.rows.isEmpty, !host.isClosed, !host.isAuthorizationRevoked else { return false }
         switch snapshot.phase {
+        case .stale: return true
         case .disconnected: return snapshot.lastRefreshError?.retryable ?? true
         case let .error(error): return error.retryable
         default: return false
@@ -2658,7 +2711,7 @@ final class ViewPaneViewController: UIViewController {
 
     @objc private func handlePhaseRetry() {
         guard firstPageTask == nil, !phaseRetryButton.isHidden, !host.isClosed, !host.isAuthorizationRevoked else { return }
-        guard let snapshot = currentSnapshot else {
+        guard let snapshot = currentSnapshot, snapshot.phase != .idle else {
             openSession()
             return
         }
@@ -2706,13 +2759,18 @@ final class ViewPaneViewController: UIViewController {
         case .stale:
             phaseBannerView.isHidden = false
             phaseBannerView.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.16)
-            phaseBannerLabel.text = "View is stale — tap Refresh to reload."
+            phaseBannerLabel.text = snapshot.rows.isEmpty
+                ? "The library changed while loading this view."
+                : "View is stale — tap Refresh to reload."
         case let .error(err):
             phaseBannerView.isHidden = false
             phaseBannerView.backgroundColor = UIColor.systemRed.withAlphaComponent(0.14)
-            phaseBannerLabel.text = err.code == .deadlineExceeded
-                ? "Loading items timed out."
-                : "Couldn’t load items."
+            switch err.code {
+            case .deadlineExceeded: phaseBannerLabel.text = "Loading items timed out."
+            case .notFound where snapshot.sourceKind == .directory:
+                phaseBannerLabel.text = "This folder is unavailable. Check the mounted view."
+            default: phaseBannerLabel.text = "Couldn’t load items."
+            }
         case .idle, .loading, .ready, .closed:
             if snapshot.search.isActive && snapshot.search.readiness == .preparing {
                 phaseBannerView.isHidden = false
@@ -2727,6 +2785,12 @@ final class ViewPaneViewController: UIViewController {
                 phaseBannerView.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.14)
                 phaseBannerLabel.text = "Pending Sync: \(batchCtx.pendingSyncFileIds.count) newly imported file(s) awaiting sync."
                 phaseBannerView.accessibilityIdentifier = "trove.view.batch-pending-sync"
+            } else if let error = snapshot.mediaError {
+                phaseBannerView.isHidden = false
+                phaseBannerView.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.14)
+                phaseBannerLabel.text = error.code == .versionChanged
+                    ? "The library changed. Refresh this view and open the item again."
+                    : "Couldn’t open this item. Check that the file is available."
             } else if snapshot.rows.isEmpty && (snapshot.phase == .idle || snapshot.phase == .loading) {
                 showLoadingBanner()
             } else {
@@ -2775,6 +2839,26 @@ final class ViewPaneViewController: UIViewController {
         return snapshot.columnNavigator
     }
 
+    private func canGoBack(in snapshot: ViewSnapshot) -> Bool {
+        !snapshot.search.isActive && (snapshot.columnNavigator?.columns.count ?? 0) > 1
+    }
+
+    private func renderBreadcrumb(_ snapshot: ViewSnapshot) {
+        if snapshot.search.isActive && snapshot.layout == .column {
+            breadcrumbBar.isHidden = false
+            columnBackButton.isHidden = true
+            breadcrumbLabel.text = "Search: \(snapshot.search.queryText)"
+        } else if canGoBack(in: snapshot), let nav = snapshot.columnNavigator {
+            breadcrumbBar.isHidden = false
+            columnBackButton.isHidden = false
+            breadcrumbLabel.text = snapshot.layout == .column && !nav.breadcrumbCollapsedAncestors.isEmpty
+                ? "… / " + nav.breadcrumbCollapsedAncestors.joined(separator: " / ")
+                : nav.columns.map(\.title).joined(separator: " / ")
+        } else {
+            breadcrumbBar.isHidden = true
+        }
+    }
+
     /// Incrementally reconciles `DirectoryColumnView`s (A02/A04/A07/E02):
     /// Preserves existing column instances, selection, and `UITableView` scroll anchors in place;
     /// removes ONLY the changed column and its descendants when a parent directory selection changes;
@@ -2786,21 +2870,6 @@ final class ViewPaneViewController: UIViewController {
             columnViews.removeAll()
             breadcrumbBar.isHidden = true
             return
-        }
-
-        let collapsed = navigator.breadcrumbCollapsedAncestors
-        let showBreadcrumb = !collapsed.isEmpty || navigator.columns.count > 1 || snapshot.search.isActive
-        breadcrumbBar.isHidden = !showBreadcrumb
-        if snapshot.search.isActive {
-            breadcrumbLabel.text = "Search: \(snapshot.search.queryText)"
-            columnBackButton.isHidden = true
-        } else {
-            columnBackButton.isHidden = false
-            if !collapsed.isEmpty {
-                breadcrumbLabel.text = "… / " + collapsed.joined(separator: " / ")
-            } else {
-                breadcrumbLabel.text = navigator.columns.map(\.title).joined(separator: " / ")
-            }
         }
 
         let visibleIndices = navigator.visibleColumnIndices.isEmpty
@@ -2845,30 +2914,14 @@ final class ViewPaneViewController: UIViewController {
             let colState = desiredStates[idx]
             let colView = DirectoryColumnView(columnState: colState)
             colView.onSelectRow = { [weak self] colIndex, row in
-                guard let self else { return }
-                if self.currentSnapshot?.search.isActive != true {
-                    self.cancelColumnAnchorRestoreIfNeeded()
-                }
-                self.selectRowForInspector(row)
-                Task { @MainActor in
-                    _ = await self.host.dispatchView(
-                        sessionId: self.sessionId,
-                        .columnSelectEntry(columnIndex: colIndex, rowId: row.rowId)
-                    )
-                }
+                self?.selectColumnRow(row, in: colIndex)
             }
             colView.onUserScrolled = { [weak self] in
                 guard let self, self.currentSnapshot?.search.isActive != true else { return }
                 self.cancelColumnAnchorRestoreIfNeeded()
             }
             colView.onOpenRow = { [weak self] row in
-                guard let self else { return }
-                Task { @MainActor in
-                    _ = await self.host.dispatchView(
-                        sessionId: self.sessionId,
-                        .openMedia(rowId: row.rowId, memberIndex: nil)
-                    )
-                }
+                self?.openRow(row)
             }
             colView.onRequestMore = { [weak self] colIndex in
                 guard let self else { return }
@@ -3073,8 +3126,17 @@ final class ViewPaneViewController: UIViewController {
 
     // MARK: - Selection & Search Helpers
 
-    private func selectRowForInspector(_ row: ViewRow) {
+    private func selectRowForInspector(_ row: ViewRow, intent: ViewIntent? = nil) {
         rowMenuGeneration &+= 1
+        if row.binding?.isDirectory == true {
+            // Directory keys are navigation targets, not item IDs for the inspector.
+            dispatchViewIntent(intent ?? .select(rowId: row.rowId))
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.host.dispatchInspector(paneId: self.paneId, .clear)
+            }
+            return
+        }
         let selection = PaneInspectorSelection(
             rowId: row.rowId,
             itemId: row.itemId,
@@ -3096,7 +3158,7 @@ final class ViewPaneViewController: UIViewController {
         pendingRowSelections += 1
         Task { @MainActor in
             defer { pendingRowSelections -= 1 }
-            _ = await host.dispatchView(sessionId: sessionId, .select(rowId: row.rowId))
+            _ = await host.dispatchView(sessionId: sessionId, intent ?? .select(rowId: row.rowId))
             _ = await host.dispatchWorkspace(.singleClickRow(tabId: currentTab, paneId: paneId, selection: selection))
             _ = await host.dispatchInspector(paneId: paneId, .select(target: target))
         }
@@ -3211,7 +3273,7 @@ final class ViewPaneViewController: UIViewController {
               let row = row(at: path), row.rowId == start.rowId else { return }
         if start.count == 2, lastListClickRowId == row.rowId {
             lastListClickRowId = nil
-            dispatchViewIntent(.openMedia(rowId: row.rowId, memberIndex: nil))
+            openRow(row)
         } else {
             lastListClickRowId = row.rowId
             selectRowForInspector(row)
@@ -3226,9 +3288,7 @@ final class ViewPaneViewController: UIViewController {
         guard let indexPath = galleryCollectionView.indexPathForItem(at: pt),
               let row = row(at: indexPath)
         else { return }
-        Task { @MainActor in
-            _ = await host.dispatchView(sessionId: sessionId, .openMedia(rowId: row.rowId, memberIndex: nil))
-        }
+        openRow(row)
     }
 }
 
@@ -3425,13 +3485,10 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
                 title: canOpen ? "Open" : "Preview",
                 image: UIImage(systemName: canOpen ? "play.rectangle" : "eye")
             ) { _ in
-                Task { @MainActor in
-                    guard let pane = currentPane() else { return }
-                    _ = await pane.host.dispatchView(
-                        sessionId: pane.sessionId, .openMedia(rowId: target.rowId, memberIndex: nil)
-                    )
-                }
+                currentPane()?.openRow(target)
             })
+        }
+        if (canOpen || canPreview) && target.binding?.isDirectory != true {
             items.append(UIAction(
                 title: "Open in Split Pane",
                 image: UIImage(systemName: "rectangle.split.2x1")
@@ -4841,7 +4898,7 @@ final class GalleryTileCell: UICollectionViewCell {
         #endif
         let iconCfg = UIImage.SymbolConfiguration(pointSize: 22, weight: .light)
         placeholderIconView.image = UIImage(
-            systemName: row.mediaRef?.mediaKind.sfSymbolName ?? "photo",
+            systemName: row.binding?.isDirectory == true ? "folder" : row.mediaRef?.mediaKind.sfSymbolName ?? "photo",
             withConfiguration: iconCfg
         )
         applyThumbnailImage(thumbnailImage)
@@ -4994,6 +5051,8 @@ private final class DirectoryColumnView: UIView, UITableViewDataSource, UITableV
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         doubleTap.delaysTouchesBegan = false
+        doubleTap.delaysTouchesEnded = false
+        doubleTap.cancelsTouchesInView = false
         tableView.addGestureRecognizer(doubleTap)
 
         NSLayoutConstraint.activate([
@@ -5096,9 +5155,7 @@ private final class DirectoryColumnView: UIView, UITableViewDataSource, UITableV
                           let cell = tableView.cellForRow(at: visibleIndexPath)
                     else { continue }
                     let row = incoming.rows[visibleIndexPath.row]
-                    cell.backgroundColor = (incoming.selection == row.rowId)
-                        ? UIColor.tintColor.withAlphaComponent(0.14)
-                        : .clear
+                    applySelection(incoming.selection == row.rowId, to: cell)
                 }
             }
             return
@@ -5171,10 +5228,16 @@ private final class DirectoryColumnView: UIView, UITableViewDataSource, UITableV
         content.textProperties.font = .systemFont(ofSize: 13)
         cell.contentConfiguration = content
         cell.accessoryType = (row.binding?.isDirectory == true) ? .disclosureIndicator : .none
-        cell.backgroundColor = (columnState.selection == row.rowId)
-            ? UIColor.tintColor.withAlphaComponent(0.14)
-            : .clear
+        applySelection(columnState.selection == row.rowId, to: cell)
         return cell
+    }
+
+    private func applySelection(_ selected: Bool, to cell: UITableViewCell) {
+        var background = UIBackgroundConfiguration.clear()
+        background.backgroundColor = selected ? UIColor.tintColor.withAlphaComponent(0.16) : .clear
+        cell.backgroundConfiguration = background
+        if selected { cell.accessibilityTraits.insert(.selected) }
+        else { cell.accessibilityTraits.remove(.selected) }
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
@@ -5202,6 +5265,8 @@ private final class DirectoryColumnView: UIView, UITableViewDataSource, UITableV
         guard let indexPath = tableView.indexPathForRow(at: pt),
               columnState.rows.indices.contains(indexPath.row)
         else { return }
-        onOpenRow?(columnState.rows[indexPath.row])
+        let row = columnState.rows[indexPath.row]
+        // A folder is already opened by the first click.
+        if row.binding?.isDirectory != true { onOpenRow?(row) }
     }
 }

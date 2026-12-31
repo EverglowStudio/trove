@@ -648,6 +648,7 @@ fn sample_view_snapshot(
         list_columns: ListColumnPreferences::default().layout_for_width(900.0),
         resolved_media: None,
         media_error: None,
+        media_source: None,
         last_refresh_error: None,
         batch_context: None,
         random_order_rules: Vec::new(),

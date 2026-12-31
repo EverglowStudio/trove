@@ -79,6 +79,7 @@ final class AppleImagePipeline {
         imageView.contentMode = .scaleAspectFit
         imageView.isAccessibilityElement = true
         imageView.accessibilityLabel = "Image preview"
+        imageView.accessibilityValue = "Loading"
         imageView.backgroundColor = .clear
     }
 
@@ -181,6 +182,9 @@ final class AppleImagePipeline {
                 imageView.image = UIImage(cgImage: candidate.image, scale: 1, orientation: .up)
                 drew = true
                 _ = try work!.submitted(nowUs: UInt64(CACurrentMediaTime() * 1_000_000))
+                if drawSubmissions == 0 || imageView.accessibilityValue != "Loaded" {
+                    imageView.accessibilityValue = "Loaded"
+                }
                 drawSubmissions += 1
                 if firstSubmissionLatencyMs == nil { firstSubmissionLatencyMs = (CACurrentMediaTime() - startedAt) * 1000 }
                 // UIKit's old CPU surface is detached before its accounting.
@@ -188,7 +192,11 @@ final class AppleImagePipeline {
                 displayed = work
                 work = nil
             } catch {
-                if drew { imageView.image = nil; displayed = nil }
+                if drew {
+                    imageView.image = nil
+                    imageView.accessibilityValue = nil
+                    displayed = nil
+                }
                 if try work?.failed(error: mediaError(error)) == true { throw error }
                 staleDrops += 1
             }

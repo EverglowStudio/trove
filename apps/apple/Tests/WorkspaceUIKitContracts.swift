@@ -4957,6 +4957,10 @@ final class WorkspaceUIKitContracts: XCTestCase {
         )
     }
 
+    func testStaleFirstPageRetriesWithoutReopeningThePane() async throws {
+        try await checkFirstPageRetry(phase: .stale, banner: "The library changed while loading this view.")
+    }
+
     func testDisconnectedFirstPageRefreshesExistingSessionOnce() async throws {
         // Unavailable becomes Disconnected without an embedded UiError for ordinary views.
         try await checkFirstPageRetry(phase: .disconnected, banner: "Disconnected.")
@@ -5482,6 +5486,11 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
         _ = try mountInWindow(root, size: CGSize(width: 1024, height: 768))
         root.additionalSafeAreaInsets.top = 32
+        #if targetEnvironment(macCatalyst)
+        root.view.layoutIfNeeded()
+        let expanded = root.paneTreeController.view!
+        XCTAssertEqual(expanded.convert(expanded.bounds, to: root.view).minY, 0, accuracy: 0.5)
+        #endif
         root.sidebarController.toggleWidthMode()
         root.view.setNeedsLayout()
         root.view.layoutIfNeeded()
@@ -5655,6 +5664,57 @@ final class WorkspaceUIKitContracts: XCTestCase {
 
     // MARK: A02: Column Multi-Level Drilldown & Narrow Ancestor Collapse
 
+    func testGalleryArrowsFollowGridAndListReturnOpensFolder() async throws {
+        let rows = (0..<30).map {
+            ViewRow(rowId: "folder-\($0)", binding: RowBinding(isDirectory: true), title: "Folder \($0)")
+        }
+        let nav = ColumnNavigatorSnapshot(
+            breadcrumbCollapsedAncestors: [], visibleColumnIndices: [0],
+            columns: [ColumnState(columnIndex: 0, title: "Root", path: [], rows: rows)], inspectorFile: nil
+        )
+        let snapshot = ViewSnapshot(
+            sessionId: "sess-view-1", viewId: "native", title: "Native", sourceKind: .directory,
+            layout: .gallery, rows: rows, columnNavigator: nav
+        )
+        let driver = ContractViewDriver(initial: snapshot)
+        let workspace = makeSplitWorkspace(ratio: 0.7, viewContext: ViewPaneContext(viewId: "native", layout: .gallery))
+        let host = try await UiHostController.open(appDriver: ContractAppDriver(
+            workspace: ContractWorkspaceDriver(initial: workspace), views: [snapshot.sessionId: driver]
+        ))
+        self.host = host
+        let pane = ViewPaneViewController(
+            host: host, tabId: "tab-main", paneId: "pane-view-1", sessionId: snapshot.sessionId, viewId: "native"
+        )
+        _ = try mountInWindow(pane, size: CGSize(width: 1100, height: 650))
+        await pane.firstPageTask?.value
+        let grid = pane.galleryGridCollectionView
+        grid.layoutIfNeeded()
+        let layout = grid.collectionViewLayout
+        let origin = try XCTUnwrap(layout.layoutAttributesForItem(at: IndexPath(item: 0, section: 0)))
+        let secondLine = try XCTUnwrap(rows.indices.first { index in
+            guard let item = layout.layoutAttributesForItem(at: IndexPath(item: index, section: 0)) else { return false }
+            return item.center.y > origin.center.y
+        })
+        XCTAssertGreaterThan(secondLine, 1)
+        pane.selectNextRow()
+        try await eventually { pane.currentSnapshot?.selection == rows[0].rowId }
+        pane.selectNextRow()
+        try await eventually { pane.currentSnapshot?.selection == rows[secondLine].rowId }
+        pane.selectPreviousRow()
+        try await eventually { pane.currentSnapshot?.selection == rows[0].rowId }
+        pane.handleNavigateRightKey()
+        try await eventually { pane.currentSnapshot?.selection == rows[1].rowId }
+        _ = await host.dispatchView(sessionId: snapshot.sessionId, .setLayout(layout: .list))
+        try await eventually { pane.currentSnapshot?.layout == .list }
+        pane.openOrPreviewSelectedRow()
+        try await eventually { pane.currentSnapshot?.columnNavigator?.columns.count == 2 }
+        XCTAssertEqual(pane.visibleBreadcrumbText, "Root / Folder-folder-1")
+        XCTAssertTrue(driver.openedRowIds.isEmpty)
+        pane.handleNavigateLeftKey()
+        try await eventually { pane.currentSnapshot?.columnNavigator?.columns.count == 1 }
+        XCTAssertNil(pane.visibleBreadcrumbText)
+    }
+
     func testColumnDrilldownAndNarrowAncestorCollapse() async throws {
         let initialColumns = ColumnNavigatorSnapshot(
             breadcrumbCollapsedAncestors: [],
@@ -5690,9 +5750,14 @@ final class WorkspaceUIKitContracts: XCTestCase {
         try await eventually { root.paneTreeController.viewPaneController(for: "pane-col")?.renderedColumnCount == 1 }
         let vp = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-col"))
 
-        // Drill down 2 levels -> 3 total columns.
-        _ = await host.dispatchView(sessionId: "sess-col", .columnSelectEntry(columnIndex: 0, rowId: "dir-a"))
-        _ = await host.dispatchView(sessionId: "sess-col", .columnSelectEntry(columnIndex: 1, rowId: "child-1"))
+        // Exercise the table delegate and the focused pane's actual key handlers.
+        let table = try XCTUnwrap(vp.columnTableView(at: 0))
+        let first = IndexPath(row: 0, section: 0)
+        table.delegate?.tableView?(table, didSelectRowAt: first)
+        try await eventually { vp.renderedColumnCount == 2 }
+        XCTAssertEqual(vp.currentSnapshot?.columnNavigator?.columns.first?.selection, "dir-a")
+        XCTAssertEqual(vp.visibleBreadcrumbText, "Root / Folder-dir-a")
+        root.handleKeyRight()
         try await eventually { vp.currentSnapshot?.columnNavigator?.columns.count == 3 }
 
         // Narrow width (< 560pt) collapses distant ancestor into breadcrumb while showing last 2 columns!
@@ -5701,9 +5766,13 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertEqual(vp.renderedColumnCount, 2)
         XCTAssertEqual(vp.visibleBreadcrumbText, "… / Root")
 
-        // Back pops deepest column cleanly.
-        _ = await host.dispatchView(sessionId: "sess-col", .columnBack)
+        root.handleKeyLeft()
         try await eventually { vp.currentSnapshot?.columnNavigator?.columns.count == 2 }
+        root.handleKeyLeft()
+        try await eventually { vp.renderedColumnCount == 1 }
+        XCTAssertNil(vp.visibleBreadcrumbText)
+        root.handleKeyEnter()
+        try await eventually { vp.renderedColumnCount == 2 }
     }
 
     // MARK: A04: Inline ⌘F Search IME Composition Guard, IndexPreparing vs Empty, and Esc Restore

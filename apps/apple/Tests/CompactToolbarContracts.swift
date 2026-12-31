@@ -97,6 +97,14 @@ final class CompactToolbarContracts: XCTestCase {
             XCTAssertEqual(bar.layoutCompactButton.accessibilityValue, bar.layoutSegmented.titleForSegment(at: index))
         }
         XCTAssertEqual(selected, [.list, .gallery, .column])
+        bar.apply(ViewSnapshot(
+            sessionId: "toolbar", viewId: "similar", title: "Similar", sourceKind: .similar,
+            capabilities: ViewCapabilities(supportedLayouts: [.list, .gallery])
+        ))
+        XCTAssertFalse(bar.layoutSegmented.isEnabledForSegment(at: 2))
+        XCTAssertTrue((bar.layoutCompactButton.menu?.children.last as? UIAction)?.attributes.contains(.disabled) == true)
+        bar.apply(ViewSnapshot(sessionId: "toolbar", viewId: "native", title: "Native", sourceKind: .directory))
+        XCTAssertTrue(bar.layoutSegmented.isEnabledForSegment(at: 2))
         for readOnly in [true, false] {
             bar.setReadOnly(readOnly)
             XCTAssertEqual(bar.saveAsButton.isEnabled, !readOnly)
