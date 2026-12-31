@@ -934,8 +934,25 @@ async fn location_tree_pagination_fixture() {
             media_type: "image/jpeg".into(),
         }),
     };
-    let paths = [
+    // Force more than a full group window under one directory. The seek
+    // past "source-a/" must include its exact upper neighbor "source-a0".
+    let nested: Vec<_> = (0..20)
+        .map(|i| {
+            (
+                format!("a{i}"),
+                format!("source-a/子{i}"),
+                format!("source-a/子{i}/x.jpg"),
+            )
+        })
+        .collect();
+    let mut paths = vec![
         ("a", "source-a/sub", "source-a/sub/f1.jpg", "f1.jpg"),
+        (
+            "a-next",
+            "source-a0",
+            "source-a0/neighbor.jpg",
+            "neighbor.jpg",
+        ),
         ("b", "source-b/sub", "source-b/sub/f2.jpg", "f2.jpg"),
         ("c", "source-c/sub", "source-c/sub/f3.jpg", "f3.jpg"),
         ("d1", "source-d", "source-d/direct.jpg", "direct.jpg"),
@@ -943,8 +960,13 @@ async fn location_tree_pagination_fixture() {
         ("dx", "source-d-extra", "source-d-extra/f5.jpg", "f5.jpg"),
         ("root", "", "root.jpg", "root.jpg"),
     ];
+    paths.extend(
+        nested
+            .iter()
+            .map(|(tag, parent, rel)| (tag.as_str(), parent.as_str(), rel.as_str(), "x.jpg")),
+    );
     let mut records = vec![file];
-    for (tag, parent_dir, rel_path, leaf) in paths {
+    for &(tag, parent_dir, rel_path, leaf) in &paths {
         records.push(item(
             &format!("Work {tag}"),
             [(SOURCE_PROVIDER.into(), serde_json::json!("local"))].into(),
@@ -1046,6 +1068,7 @@ async fn location_tree_pagination_fixture() {
         names(&full),
         vec![
             "source-a",
+            "source-a0",
             "source-b",
             "source-c",
             "source-d",
@@ -1056,6 +1079,10 @@ async fn location_tree_pagination_fixture() {
     assert_eq!(paged_1, full);
     assert_eq!(paged_2, full);
 
+    let source_a = directory(full.iter().find(|entry| entry.name == "source-a").unwrap());
+    let children = collect_all(source_a.clone(), 64).await;
+    assert_eq!(children.len(), 21);
+    assert_eq!(collect_all(source_a, 7).await, children);
     let source_d = directory(full.iter().find(|entry| entry.name == "source-d").unwrap());
     let source_d_full = collect_all(source_d.clone(), 16).await;
     let source_d_paged_1 = collect_all(source_d, 1).await;

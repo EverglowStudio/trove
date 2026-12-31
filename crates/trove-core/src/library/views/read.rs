@@ -2595,15 +2595,14 @@ async fn read_location_children<R: QueryRead>(
     let mut entries = Vec::new();
 
     if !cursor.files {
-        let had_initial_after = !cursor.after.is_empty();
+        // One visible child can occupy thousands of grouped paths. Read a
+        // small window, then seek past the last complete subtree. Keep the
+        // window steady even when only a few visible rows remain.
+        let path_window = limit.min(16);
         let mut scan_after = cursor.after.clone();
         let mut scan_inclusive = cursor.inclusive;
         let mut seen_children = std::collections::BTreeSet::new();
         loop {
-            let remaining = (limit as usize).saturating_sub(entries.len());
-            if remaining == 0 {
-                break;
-            }
             let mut steps = location_steps.clone();
             let last = steps
                 .last_mut()
@@ -2626,7 +2625,7 @@ async fn read_location_children<R: QueryRead>(
                         },
                         direction: crate::library::ItemSortDirection::Asc,
                         after: String::new(),
-                        limit: remaining.clamp(1, 128) as u32,
+                        limit: path_window,
                     },
                 })
                 .await?;
@@ -2644,7 +2643,6 @@ async fn read_location_children<R: QueryRead>(
                 break;
             }
             let mut parsed = Vec::with_capacity(page.entries.len());
-            let mut exact_on_page = std::collections::BTreeSet::new();
             let mut candidate_exact_checks = std::collections::BTreeSet::new();
             for key in page.entries {
                 let ItemGroupKey::Scalar {
@@ -2672,11 +2670,12 @@ async fn read_location_children<R: QueryRead>(
                 } else {
                     format!("{dir}/{child}")
                 };
-                if !has_nested {
-                    exact_on_page.insert(full_child.clone());
-                } else if had_initial_after
-                    && !seen_children.contains(&child)
-                    && !exact_on_page.contains(&full_child)
+                // Only an exact path before this page can already have
+                // emitted the child. Within the page it sorts before the
+                // nested path and is handled by seen_children.
+                if has_nested
+                    && (full_child < cursor.after
+                        || (!cursor.inclusive && full_child == cursor.after))
                 {
                     candidate_exact_checks.insert(full_child.clone());
                 }
@@ -2698,7 +2697,7 @@ async fn read_location_children<R: QueryRead>(
             let mut last_jump: Option<String> = None;
             for (p, child, full_child, has_nested) in parsed {
                 let already_emitted = seen_children.contains(&child)
-                    || (has_nested && had_initial_after && existing_exact.contains(&full_child));
+                    || (has_nested && existing_exact.contains(&full_child));
                 if !already_emitted {
                     seen_children.insert(child.clone());
                     let mut child_components = components.clone();
