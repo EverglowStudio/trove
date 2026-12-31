@@ -2057,7 +2057,7 @@ pub async fn resolve_media_sequence_for_source(
             for _ in 0..MAX_SEQUENCE_DISCOVERY_PAGES {
                 let page = library
                     .view_store()
-                    .page_mount(
+                    .page_directory_for_display(
                         mount.view_item_id.clone(),
                         ViewPageRequest {
                             view: mount.view_ref.clone(),
@@ -2308,7 +2308,7 @@ pub async fn fetch_media_sequence_boundary(
             };
             let page = library
                 .view_store()
-                .page_mount(
+                .page_directory_for_display(
                     mount.view_item_id.clone(),
                     ViewPageRequest {
                         view: mount.view_ref.clone(),
