@@ -5759,6 +5759,126 @@ final class WorkspaceUIKitContracts: XCTestCase {
 
     // MARK: Bounded image previews
 
+    private func largeRangePNG() throws -> Data {
+        // Incompressible pixel data forces reads all the way through the image.
+        // Padding after IEND would only exercise the size check.
+        let bitmap = try XCTUnwrap(CGContext(data: nil, width: 2200, height: 2200,
+            bitsPerComponent: 8, bytesPerRow: 2200 * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        arc4random_buf(try XCTUnwrap(bitmap.data), bitmap.bytesPerRow * bitmap.height)
+        let noisy = try XCTUnwrap(UIImage(cgImage: XCTUnwrap(bitmap.makeImage())).pngData())
+        XCTAssertGreaterThan(noisy.count, 10 * 1024 * 1024)
+        return noisy
+    }
+
+    private final class HeldThumbnailSource: MediaByteSource {
+        let bytes: Data
+        let held = LockedBox<MediaReadCancellation?>(nil)
+        let barrier = ContractReturnBarrier()
+
+        init(_ bytes: Data) { self.bytes = bytes }
+
+        func descriptor() -> SourceDescriptor {
+            SourceDescriptor(identity: .versioned(sourceId: "cover", version: "1"), size: UInt64(bytes.count),
+                             representation: .original, channel: .pinned)
+        }
+
+        func readAt(offset: UInt64, length: UInt32, cancellation: MediaReadCancellation) async throws -> SourceRead {
+            // Hold ImageIO's payload read beyond the Rust probe budget.
+            if offset >= 256 * 1024 {
+                held.withLock { $0 = cancellation }
+                await barrier.hold()
+            }
+            return .data(source: descriptor(), bytes: bytes.subdata(in: Int(offset)..<(Int(offset) + Int(length))))
+        }
+
+        func renew(cancellation: MediaReadCancellation) async throws -> SourceDescriptor { throw MediaError.Unsupported }
+        func close() async throws {}
+    }
+
+    func testThumbnailScrollOutCancelsRangeBeforeDrain() async throws {
+        try await checkThumbnailRangeCancellation(scrollOut: true)
+    }
+
+    func testHostCloseCancelsThumbnailRangeBeforeDrain() async throws {
+        try await checkThumbnailRangeCancellation(scrollOut: false)
+    }
+
+    private func checkThumbnailRangeCancellation(scrollOut: Bool) async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try await UiHostController.open(appDriver: app)
+        self.host = host
+        let source = HeldThumbnailSource(try largeRangePNG())
+        defer { Task { await source.barrier.release() } }
+        let media = try TroveMediaSession.openSource(source: source)
+        let pipeline = try AppleImagePipeline(media: media)
+        let decodes = LockedBox(0)
+        host.thumbnailDecoder = { _ in
+            decodes.withLock { $0 += 1 }
+            let raster = try await pipeline.decodeThumbnail(maxEdge: 160)
+            return (try XCTUnwrap(raster), 160 * 160 * 4)
+        }
+        let key = ThumbnailKey(fileHash: String(repeating: "a", count: 64), derivationKind: .imagePreview, pixelTier: .small)
+        let request = ThumbnailRequest(key: key, fileId: "cover", expectedSize: source.descriptor().size)
+        await host.updateGalleryThumbnailViewport(paneId: "gallery", visible: [request], prefetch: [])
+        try await eventually { source.held.withLock { $0 != nil } }
+        XCTAssertEqual(pipeline.snapshot().phase, .derivativeRequired)
+        if scrollOut {
+            await host.clearGalleryThumbnailViewport(paneId: "gallery")
+            try await eventually { source.held.withLock { $0?.isCancelled() == true } }
+        }
+        var report: UiCloseReport?
+        let closing = Task { @MainActor in report = await host.closeAll() }
+        try await eventually { source.held.withLock { $0?.isCancelled() == true } }
+        XCTAssertNil(report)
+        XCTAssertEqual(media.snapshot().phase, .closing)
+        XCTAssertGreaterThan(pipeline.budget().compressedBytes, 0)
+        await source.barrier.release()
+        try await eventually { report != nil }
+        await closing.value
+        self.host = nil
+        XCTAssertTrue(try XCTUnwrap(report).clean)
+        XCTAssertEqual(decodes.withLock { $0 }, 1)
+        XCTAssertTrue(app.thumbnails.decodedKeys.isEmpty)
+        XCTAssertEqual(pipeline.drawSubmissions, 0)
+        XCTAssertTrue(pipeline.snapshot().closeComplete)
+        XCTAssertNil(pipeline.snapshot().closeError)
+        XCTAssertEqual(media.snapshot().phase, .closed)
+        XCTAssertNil(media.snapshot().closeResult?.firstError)
+        XCTAssertEqual(pipeline.budget().resources, 0)
+        XCTAssertEqual(pipeline.budget().inFlight, 0)
+    }
+
+    func testAVIFMetadataOutsideProbeIsUnsupportedAndClosesCleanly() async throws {
+        // Match the Rust AVIF box walk with ispe beyond four 64 KiB free boxes.
+        var bytes = Data([0, 0, 0, 24]) + Data("ftypavif".utf8) + Data(count: 4) + Data("avifmif1".utf8)
+        for _ in 0..<4 {
+            bytes += Data([0, 1, 0, 0]) + Data("free".utf8) + Data(count: 65536 - 8)
+        }
+        bytes += Data([0, 0, 0, 48]) + Data("meta".utf8) + Data(count: 4)
+        bytes += Data([0, 0, 0, 36]) + Data("iprp".utf8)
+        bytes += Data([0, 0, 0, 28]) + Data("ipco".utf8)
+        bytes += Data([0, 0, 0, 20]) + Data("ispe".utf8) + Data(count: 4) + Data([0, 0, 3, 32, 0, 0, 2, 88])
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".avif")
+        try bytes.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let media = try await TroveMediaSession.openFile(path: file.path)
+        let pipeline = try AppleImagePipeline(media: media)
+        do {
+            try await pipeline.setView(ImageViewport(width: 320, height: 320, zoom: 1, centerX: 0.5, centerY: 0.5))
+            XCTFail("Out-of-budget metadata cannot be decoded")
+        } catch {
+            XCTAssertEqual(error as? MediaError, .Unsupported)
+        }
+        XCTAssertNil(pipeline.snapshot().header)
+        XCTAssertEqual(pipeline.snapshot().derivative?.reason, .metadataOutsideProbe)
+        XCTAssertEqual(pipeline.snapshot().phase, .unsupported)
+        XCTAssertEqual(pipeline.realDecodes, 0)
+        try await pipeline.close()
+        XCTAssertNil(pipeline.snapshot().closeError)
+        XCTAssertEqual(pipeline.budget().resources, 0)
+    }
+
     func testLargeImageShowsBoundedPreviewAndReleasesResources() async throws {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -5833,14 +5953,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
             throw error
         }
         try await pipeline.close()
-        // Incompressible pixel data forces reads all the way through the image.
-        // Padding after IEND would only exercise the size check.
-        let bitmap = try XCTUnwrap(CGContext(data: nil, width: 2200, height: 2200,
-            bitsPerComponent: 8, bytesPerRow: 2200 * 4, space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
-        arc4random_buf(try XCTUnwrap(bitmap.data), bitmap.bytesPerRow * bitmap.height)
-        let noisy = try XCTUnwrap(UIImage(cgImage: XCTUnwrap(bitmap.makeImage())).pngData())
-        XCTAssertGreaterThan(noisy.count, 10 * 1024 * 1024)
+        let noisy = try largeRangePNG()
         try noisy.write(to: file)
         let oversized = try await TroveMediaSession.openFile(path: file.path)
         let ranged = try AppleImagePipeline(media: oversized)

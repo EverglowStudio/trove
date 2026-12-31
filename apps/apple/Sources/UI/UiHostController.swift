@@ -4551,7 +4551,7 @@ final class UiHostController {
             guard stillPending else { return }
             switch pending.work {
             case let .decodeThumbnail(_, generation, _, request):
-                guard !isAuthorizationRevoked else { return }
+                guard closeTask == nil, !isAuthorizationRevoked else { return }
                 await executeDecodeThumbnail(identity, generation: generation, request: request)
             case let .releaseLease(leaseId, key):
                 // A release may overtake the response to Decoded. Retire the exact lease
@@ -4704,22 +4704,11 @@ final class UiHostController {
             if video {
                 return try await VideoPosterDecoder.decode(media: libMedia.media(), maxEdge: maxEdge)
             }
-            let image: CGImage
             let pipeline = try AppleImagePipeline(media: libMedia.media())
-            do {
-                try await pipeline.setView(
-                    ImageViewport(width: maxEdge, height: maxEdge, zoom: 1, centerX: 0.5, centerY: 0.5)
-                )
-                guard let raster = pipeline.imageView.image?.cgImage else {
-                    throw UiError(code: .unsupported, message: "Thumbnail decode produced no raster surface")
-                }
-                image = raster
-            } catch {
-                try await pipeline.close()
-                throw error
+            guard let raster = try await pipeline.decodeThumbnail(maxEdge: maxEdge) else {
+                throw UiError(code: .unsupported, message: "Thumbnail decode produced no raster surface")
             }
-            try await pipeline.close()
-            return image
+            return raster
         }
         let image: CGImage
         do {

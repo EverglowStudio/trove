@@ -96,13 +96,24 @@ final class AppleImagePipeline {
         do {
             let state = try await image.probe()
             let preview = state.phase == .derivativeRequired
-            guard let header = state.header else { throw MediaError.Integrity }
+            guard let header = state.header else {
+                if preview, state.derivative?.reason == .metadataOutsideProbe { throw MediaError.Unsupported }
+                throw MediaError.Integrity
+            }
             if preview, let ranges = try image.rangePreviewInput() {
                 if let adjacentSource {
                     inputReceipt = try await adjacentSource.takeAdjacentImage(image: image).receipt
                 }
                 guard !isClosed else { throw MediaError.Cancelled }
-                let metadata = try await decoder.open(ranges, size: state.source.size, header: header)
+                let metadata: ImageMetadata
+                do {
+                    metadata = try await decoder.open(ranges, size: state.source.size, header: header)
+                } catch MediaError.Integrity {
+                    // ImageIO can report invalid metadata when a cancelled range returns no bytes.
+                    let phase = image.snapshot().phase
+                    if phase == .closing || phase == .closed { throw MediaError.Cancelled }
+                    throw MediaError.Integrity
+                }
                 guard !isClosed else { throw MediaError.Cancelled }
                 previewMetadata = metadata
                 return
@@ -158,6 +169,27 @@ final class AppleImagePipeline {
 
     func setView(_ view: ImageViewport) async throws {
         try await requestView(view).value
+    }
+
+    /// Only a one-shot thumbnail owns its source. Cancelling a shared viewport must leave it usable.
+    func decodeThumbnail(maxEdge: UInt32) async throws -> CGImage? {
+        let raster: CGImage?
+        do {
+            try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                try await setView(ImageViewport(width: maxEdge, height: maxEdge, zoom: 1, centerX: 0.5, centerY: 0.5))
+                try Task.checkCancellation()
+            } onCancel: { [image] in
+                // Rust closes the underlying media immediately, interrupting synchronous ImageIO reads.
+                image.beginClose()
+            }
+            raster = imageView.image?.cgImage
+        } catch {
+            try await close()
+            throw error
+        }
+        try await close()
+        return raster
     }
 
     /// Commit on the UI turn so a following gesture or layout uses the new viewport.
