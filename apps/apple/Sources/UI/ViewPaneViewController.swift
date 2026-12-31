@@ -799,7 +799,8 @@ final class ViewPaneViewController: UIViewController {
             guard let self else { return }
             await self.firstPageTask?.value
             // Initial layout reports queued during opening must not overwrite a later resize.
-            if case let .setAvailableWidth(width) = intent, width != self.lastReportedWidth { return }
+            if case let .setAvailableWidth(width) = intent,
+               self.currentSnapshot == nil || width != self.lastReportedWidth { return }
             _ = await self.host.dispatchView(sessionId: self.sessionId, intent)
         }
     }

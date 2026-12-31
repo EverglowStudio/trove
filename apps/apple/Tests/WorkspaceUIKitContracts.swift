@@ -4106,7 +4106,15 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
     func connectionInstanceId() -> String { app.connection.instanceId }
     func actionCenterInstanceId() -> String { app.actionCenter.instanceId }
     func thumbnailsInstanceId() -> String { app.activeThumbnails.instanceId }
-    func viewPaneInstanceId(paneId: String) throws -> String { ensureViewDriver(for: paneId).instanceId }
+    private func requireActiveView(_ paneId: String) throws {
+        if app.pendingViewPane.withLock({ $0 == paneId }) {
+            throw UiFfiError.NotFound(message: "View pane is not active")
+        }
+    }
+    func viewPaneInstanceId(paneId: String) throws -> String {
+        try requireActiveView(paneId)
+        return ensureViewDriver(for: paneId).instanceId
+    }
     func mediaStageInstanceId(paneId: String) throws -> String { ensureMediaDriver(for: paneId).instanceId }
     func inspectorPaneInstanceId(paneId: String) throws -> String { ensureInspectorDriver(for: paneId).instanceId }
 
@@ -4125,6 +4133,7 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
     func observeViewPaneStream(paneId: String) throws -> any UiObservedStreamDriver { try ensureViewDriver(for: paneId).observePane() }
 
     func observeViewRowsStream(paneId: String) throws -> any UiObservedRowStreamDriver {
+        try requireActiveView(paneId)
         let sessionId = paneLookup(paneId)?.pane.viewState?.sessionId ?? "sess-\(paneId)"
         app.openViewCallCountBySession.withLock { $0[sessionId, default: 0] += 1 }
         if let err = app.nextOpenError.withLock({ val -> UiError? in
@@ -4145,6 +4154,7 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
             try await Task.sleep(for: .milliseconds(Int(delay)))
         }
         let ws = app.workspace.currentSnapshot
+        app.pendingViewPane.withLock { $0 = nil }
         var spawnedViews: [String] = []
         var spawnedMedia: [String] = []
         for tab in ws.tabs.values {
@@ -4199,6 +4209,7 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
     }
 
     func dispatchViewJson(paneId: String, intentJson: String) async throws -> String {
+        try requireActiveView(paneId)
         let env = try await ensureViewDriver(for: paneId).dispatchJson(intentJson: intentJson)
         return try contractDecisionJson(from: env)
     }
@@ -4476,6 +4487,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let openViewCallCountBySession = LockedBox<[String: Int]>([:])
     let nextOpenError = LockedBox<UiError?>(nil)
     let openViewDelayMs = LockedBox<UInt64>(0)
+    let pendingViewPane = LockedBox<String?>(nil)
     let deferMediaOpenForNewStages = LockedBox(false)
     let attachedManagementDrivers = LockedBox<[SpyManagementDriver]>([])
     let pairedLibraryAttachments = LockedBox<[(nodeId: String, token: String, workspaceId: String)]>([])
@@ -4922,6 +4934,26 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertTrue(tree.viewPaneController(for: "pane-view-1") === first)
         XCTAssertTrue(tree.mediaStageController(for: "pane-media-1") === media)
         XCTAssertEqual(app.openViewCallCountBySession.withLock { $0["sess-view-1"] }, 1)
+    }
+
+    func testPublishedViewWaitsForRustPaneBeforeObservingRowsOrReportingWidth() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try await UiHostController.open(appDriver: app, deferConnectionBootstrap: true)
+        self.host = host
+        app.openViewDelayMs.withLock { $0 = 35 }
+        app.pendingViewPane.withLock { $0 = "pane-view-1" }
+        let pane = ViewPaneViewController(
+            host: host, tabId: "tab-main", paneId: "pane-view-1", sessionId: "sess-view-1", viewId: "recent_imports",
+            initialContext: ViewPaneContext(viewId: "recent_imports", layout: .list)
+        )
+        pane.loadViewIfNeeded()
+        pane.view.frame = CGRect(x: 0, y: 0, width: 900, height: 600)
+        pane.view.layoutIfNeeded()
+        await pane.firstPageTask?.value
+        XCTAssertNil(app.pendingViewPane.withLock { $0 })
+        XCTAssertEqual(pane.currentSnapshot?.sessionId, "sess-view-1")
+        XCTAssertEqual(app.openViewCallCountBySession.withLock { $0["sess-view-1"] }, 1)
+        XCTAssertNil(host.lastErrorMessage)
     }
 
     func testFailedOpenRetriesOriginalContextOnlyOnTap() async throws {

@@ -1783,6 +1783,20 @@ final class UiHostController {
         return nil
     }
 
+    // Workspace membership is published before the Rust pane can be observed.
+    // Resolve session identity again after the coordinator finishes reconciling.
+    private func activeViewPaneId(for sessionId: String) async -> String? {
+        if let id = paneId(forViewSessionId: sessionId),
+           observedViewPanes[id] != nil || (try? coordinatorDriver.viewPaneInstanceId(paneId: id)) != nil {
+            return id
+        }
+        await reconcileAndSyncPanes()
+        guard !isClosed, !isAuthorizationRevoked,
+              let id = paneId(forViewSessionId: sessionId), observedViewPanes[id] != nil
+        else { return nil }
+        return id
+    }
+
     private func desiredPaneTopology(from snapshot: WorkspaceSnapshot) -> (views: [String: String], inspectors: Set<String>, media: Set<String>) {
         guard !snapshot.closed else { return ([:], [], []) }
         var views: [String: String] = [:]
@@ -2875,10 +2889,7 @@ final class UiHostController {
         contextJson: String?
     ) async throws -> ViewSnapshot? {
         guard !isClosed, !isAuthorizationRevoked else { return nil }
-        if paneId(forViewSessionId: sessionId) == nil {
-            await reconcileAndSyncPanes()
-        }
-        guard let paneId = paneId(forViewSessionId: sessionId) else {
+        guard let paneId = await activeViewPaneId(for: sessionId) else {
             return viewSnapshots[sessionId]
         }
         if observedViewPanes[paneId] == nil {
@@ -3008,10 +3019,7 @@ final class UiHostController {
         context: BatchViewOpenContext
     ) async throws -> ViewSnapshot? {
         guard !isClosed, !isAuthorizationRevoked else { return nil }
-        if paneId(forViewSessionId: sessionId) == nil {
-            await reconcileAndSyncPanes()
-        }
-        guard let paneId = paneId(forViewSessionId: sessionId) else {
+        guard let paneId = await activeViewPaneId(for: sessionId) else {
             return viewSnapshots[sessionId]
         }
         if observedViewPanes[paneId] == nil {
@@ -3571,10 +3579,7 @@ final class UiHostController {
         if isClosed || isAuthorizationRevoked {
             if case .close = intent {} else { return viewSnapshots[sessionId] }
         }
-        if paneId(forViewSessionId: sessionId) == nil {
-            await reconcileAndSyncPanes()
-        }
-        guard let paneId = paneId(forViewSessionId: sessionId) else { return viewSnapshots[sessionId] }
+        guard let paneId = await activeViewPaneId(for: sessionId) else { return viewSnapshots[sessionId] }
         do {
             let json = try UiJson.encode(intent)
             let decisionJson = try await coordinatorDriver.dispatchViewJson(paneId: paneId, intentJson: json)
