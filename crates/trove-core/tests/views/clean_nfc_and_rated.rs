@@ -1027,6 +1027,7 @@ async fn verify_imported_file_view(library: &Library) {
             },
         },
     };
+    let matching = imp_reg.compile(&imp_def.query).unwrap();
     let imp_views = Views::new(library, imp_reg, vec![imp_def.clone()]).unwrap();
     let imp_plan = imp_views.open(&imp_def.identity).await.unwrap();
     let imp_root = verify_dir_parity(&imp_views, &imp_plan, &imp_plan.root).await;
@@ -1059,6 +1060,58 @@ async fn verify_imported_file_view(library: &Library) {
     for entry in &imp_files {
         assert_clean_nfc_name(&entry.name);
     }
+
+    // The UI keys by occurrence, including across pages. It can show duplicate literal
+    // titles without probing other pages for a free mount suffix.
+    let store = library.view_store();
+    let id = store
+        .create(
+            "save-imported-display".into(),
+            None,
+            ViewSpec::for_mount("imported-file", imp_def, matching, Vec::new(), true),
+            false,
+        )
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+    let plan = store.open_mount(id.clone()).await.unwrap();
+    let mut request = ViewPageRequest {
+        view: plan.definition.identity.clone(),
+        directory: plan.root,
+        generation: Some(plan.generation),
+        after: String::new(),
+        limit: 1,
+    };
+    let root = store
+        .page_directory_for_display(id.clone(), request.clone())
+        .await
+        .unwrap();
+    request.directory = directory(&root.entries[0]);
+    let mut titles = Vec::new();
+    loop {
+        let page = store
+            .page_directory_for_display(id.clone(), request.clone())
+            .await
+            .unwrap();
+        let mut mounted = store.page_mount(id.clone(), request.clone()).await.unwrap();
+        assert_eq!(page.entries.len(), 1);
+        titles.push(page.entries[0].name.clone());
+        mounted.entries[0].name.clone_from(&page.entries[0].name);
+        assert_eq!(
+            page, mounted,
+            "identities, targets, generations and cursors must agree"
+        );
+        if !page.has_more {
+            break;
+        }
+        request.after = page.through;
+    }
+    titles.sort();
+    assert_eq!(
+        titles,
+        ["Café (100%) (2).jpg", "Café (100%).jpg", "Café (100%).jpg"]
+    );
 }
 
 async fn verify_objects_view(library: &Library) {

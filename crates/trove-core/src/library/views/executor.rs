@@ -734,13 +734,17 @@ impl<'a, R: ViewRead> Views<'a, R> {
             } | Operation::ClusterBuckets { .. }
         );
         let entries = if date_names::clean_nfc_enabled(&plan) {
-            // Identity-based browsers can show duplicate titles. Only a pure member
-            // directory is guaranteed to have no files or mixed branch names.
-            if matches!(names, PageNames::Display)
-                && matches!(&node.operation, Operation::Members {
-                    name, open: MemberOpen::Directory { .. }
-                } if matches!(name.tokens.as_slice(), [names::NameToken::Title]))
-            {
+            // Location occurrences and member directories are keyed by identity in the UI.
+            // Only mount lookups need sibling scans to allocate unique names for them.
+            let literal_titles = match &node.operation {
+                Operation::LocationTree { .. } => true,
+                Operation::Members {
+                    name,
+                    open: MemberOpen::Directory { .. },
+                } => matches!(name.tokens.as_slice(), [names::NameToken::Title]),
+                _ => false,
+            };
+            if matches!(names, PageNames::Display) && literal_titles {
                 for item in &mut executed {
                     item.normalize_literal();
                 }
