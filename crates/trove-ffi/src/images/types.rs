@@ -7,6 +7,8 @@ pub enum ImageFormat {
     Jpeg,
     Gif,
     Tiff,
+    Webp,
+    Avif,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -51,7 +53,9 @@ unit_enum_conversions!(ImageFormat {
     Png,
     Jpeg,
     Gif,
-    Tiff
+    Tiff,
+    Webp,
+    Avif
 });
 unit_enum_conversions!(ImagePass { Fit, Detail });
 unit_enum_conversions!(ImageDerivativeReason {

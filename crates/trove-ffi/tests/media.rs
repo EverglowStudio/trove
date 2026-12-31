@@ -391,7 +391,7 @@ fn reader_hints_cover_local_and_library_media_without_implying_playability() {
             platform_kind,
         }))
     };
-    for ext in ["PNG", "JPG", "JpEg", "GIF", "TIF", "TiFf"] {
+    for ext in ["PNG", "JPG", "JpEg", "GIF", "TIF", "TiFf", "WebP", "AVIF"] {
         assert_eq!(
             select(&format!("local.{ext}"), "application/octet-stream", None),
             Image
@@ -401,7 +401,7 @@ fn reader_hints_cover_local_and_library_media_without_implying_playability() {
         "unknown",
         "png",
         "source.bin",
-        "source.webp",
+        "source.webp.tmp",
         "source.png.txt",
     ] {
         assert_eq!(select(name, "application/octet-stream", None), Source);

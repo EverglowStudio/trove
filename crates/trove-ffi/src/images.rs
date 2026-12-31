@@ -243,7 +243,10 @@ fn preview_limits(state: &image::ImageState) -> Result<(&image::ImageHeader, u32
         )
         || !matches!(
             header.format,
-            image::ImageFormat::Jpeg | image::ImageFormat::Png
+            image::ImageFormat::Jpeg
+                | image::ImageFormat::Png
+                | image::ImageFormat::Webp
+                | image::ImageFormat::Avif
         )
         || demand.region
             != Some(image::ImageRegion {

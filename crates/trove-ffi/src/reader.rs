@@ -51,7 +51,7 @@ pub fn media_selection_hint(hint: MediaFileHint) -> MediaSelectionKind {
         "zip" | "cbz" => Comic { format: Zip },
         "rar" | "cbr" => Comic { format: Rar },
         "7z" | "cb7" => Comic { format: SevenZip },
-        "png" | "jpg" | "jpeg" | "gif" | "tif" | "tiff" => Image,
+        "png" | "jpg" | "jpeg" | "gif" | "tif" | "tiff" | "webp" | "avif" => Image,
         ext if trove_ui::MediaItemKind::is_video_extension(ext) => Video,
         _ => match hint.platform_kind {
             Some(MediaKind::Image) => Image,
