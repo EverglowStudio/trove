@@ -60,6 +60,8 @@ final class AppleImagePipeline {
     private var input: Data?
     private var inputLease: TroveMediaLease?
     private var displayed: TroveImageWork?
+    private var previewMetadata: ImageMetadata?
+    private var previewSurface: TroveMediaLease?
     private var loading: Task<Void, Error>?
     private var rendering: Task<Void, Error>?
     private var closing: Task<Void, Error>?
@@ -93,11 +95,18 @@ final class AppleImagePipeline {
     private func loadInput() async throws {
         do {
             let state = try await image.probe()
-            guard let lease = try image.reserveInput() else { return }
+            let preview = state.phase == .derivativeRequired
+            let lease: TroveMediaLease
+            if preview {
+                lease = try image.reservePreviewInput()
+            } else {
+                guard let original = try image.reserveInput() else { throw MediaError.Unsupported }
+                lease = original
+            }
             inputLease = lease
             guard let header = state.header else { throw MediaError.Integrity }
             var data = Data()
-            if let adjacentSource {
+            if !preview, let adjacentSource {
                 let adjacent = try await adjacentSource.takeAdjacentImage(image: image)
                 inputReceipt = adjacent.receipt
                 data = adjacent.bytes
@@ -125,7 +134,11 @@ final class AppleImagePipeline {
             if isClosed { throw MediaError.Cancelled }
             let metadata = try await decoder.open(data, header: header)
             if isClosed { throw MediaError.Cancelled }
-            try image.configure(metadata: metadata)
+            if preview {
+                previewMetadata = metadata
+            } else {
+                try image.configure(metadata: metadata)
+            }
         } catch {
             if input == nil { inputLease = nil }
             image.reportInputFailure(error: mediaError(error))
@@ -164,6 +177,10 @@ final class AppleImagePipeline {
         defer { rendering = nil }
         guard !isClosed else { return }
         try await load()
+        if let previewMetadata {
+            try await renderPreview(previewMetadata)
+            return
+        }
         while !isClosed {
             var work = try image.nextFrame()
             guard let request = try work?.request() else { return }
@@ -182,11 +199,7 @@ final class AppleImagePipeline {
                 imageView.image = UIImage(cgImage: candidate.image, scale: 1, orientation: .up)
                 drew = true
                 _ = try work!.submitted(nowUs: UInt64(CACurrentMediaTime() * 1_000_000))
-                if drawSubmissions == 0 || imageView.accessibilityValue != "Loaded" {
-                    imageView.accessibilityValue = "Loaded"
-                }
-                drawSubmissions += 1
-                if firstSubmissionLatencyMs == nil { firstSubmissionLatencyMs = (CACurrentMediaTime() - startedAt) * 1000 }
+                recordSubmission(value: "Loaded")
                 // UIKit's old CPU surface is detached before its accounting.
                 displayed = nil
                 displayed = work
@@ -203,6 +216,51 @@ final class AppleImagePipeline {
         }
     }
 
+    // The original still requires a derivative. Keep this transient thumbnail
+    // separate from original-image receipts and from durable library outputs.
+    private func renderPreview(_ metadata: ImageMetadata) async throws {
+        while !isClosed {
+            let request = try image.previewRequest(metadata: metadata)
+            let edge = UInt64(request.decodeMaxEdge)
+            // Aligned thumbnail, CGContext and its retained sRGB surface.
+            let bytes = ((edge * 4 + 63) / 64) * 64 * edge * 3
+            let surface = try media.reserveResource(generation: request.sourceGeneration,
+                kind: .decoded, bytes: bytes, priority: .visible)
+            var candidate: ImageIOFrame?
+            defer { candidate = nil }
+            do {
+                candidate = try await decoder.decode(request)
+                realDecodes += 1
+                if firstDecodeLatencyMs == nil { firstDecodeLatencyMs = (CACurrentMediaTime() - startedAt) * 1000 }
+                guard let frame = candidate, frame.retainedBytes <= bytes else { throw MediaError.Busy }
+                try surface.ensureCurrent()
+                try surface.finish()
+                guard !isClosed else { return }
+                guard image.snapshot().generation == request.generation else {
+                    staleDrops += 1
+                    continue
+                }
+                imageView.image = UIImage(cgImage: frame.image, scale: 1, orientation: .up)
+                previewSurface = surface
+                recordSubmission(value: "Loaded preview")
+                return
+            } catch {
+                guard !isClosed else { return }
+                if image.snapshot().generation == request.generation {
+                    image.reportInputFailure(error: mediaError(error))
+                    throw error
+                }
+                staleDrops += 1
+            }
+        }
+    }
+
+    private func recordSubmission(value: String) {
+        if imageView.accessibilityValue != value { imageView.accessibilityValue = value }
+        drawSubmissions += 1
+        if firstSubmissionLatencyMs == nil { firstSubmissionLatencyMs = (CACurrentMediaTime() - startedAt) * 1000 }
+    }
+
     func snapshot() -> ImageState { image.snapshot() }
     func budget() -> BudgetUsage { media.snapshot().budget }
 
@@ -217,7 +275,10 @@ final class AppleImagePipeline {
             _ = await self.rendering?.result
             await self.decoder.close()
             self.imageView.image = nil
+            self.imageView.accessibilityValue = nil
             self.imageView.removeFromSuperview()
+            self.previewSurface = nil
+            self.previewMetadata = nil
             self.displayed = nil
             self.input = nil
             self.inputLease = nil

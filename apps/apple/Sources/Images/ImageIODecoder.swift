@@ -67,6 +67,9 @@ actor ImageIODecoder {
             // This is a whole-image thumbnail. It is never claimed as source ROI.
             guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, Int(request.frameIndex), options as CFDictionary),
                 let color = CGColorSpace(name: CGColorSpace.sRGB) else { throw MediaError.Backend }
+            guard max(thumbnail.width, thumbnail.height) <= Int(request.decodeMaxEdge) else {
+                throw MediaError.Integrity
+            }
             let width = Int(request.outputWidth)
             let height = Int(request.outputHeight)
             let stride = ((width * 4 + 63) / 64) * 64

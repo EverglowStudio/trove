@@ -56,6 +56,59 @@ impl TroveImageSession {
         *self.adjacent_input.lock().map_err(|_| MediaError::Worker)? = Arc::downgrade(&lease);
         Ok(Some(lease))
     }
+    /// A transient display thumbnail has no original-image receipt or durable
+    /// derivative. Only the platform thumbnail decoder may use this reservation.
+    pub fn reserve_preview_input(&self) -> Result<Arc<TroveMediaLease>, MediaError> {
+        let state = self.inner.snapshot();
+        preview_limits(&state)?;
+        let bytes = state
+            .source
+            .size
+            .checked_mul(3)
+            .and_then(|size| size.checked_add(2 * weft_media::MAX_READ_BYTES as u64))
+            .ok_or(MediaError::Busy)?;
+        self.media.reserve_resource(
+            state.source_generation,
+            crate::ResourceKind::Compressed,
+            bytes,
+            crate::WorkPriority::Visible,
+        )
+    }
+
+    /// Apply zoom to an oriented, bounded thumbnail. No tile or source ROI is decoded.
+    pub fn preview_request(
+        &self,
+        metadata: ImageMetadata,
+    ) -> Result<ImageDecodeRequest, MediaError> {
+        let state = self.inner.snapshot();
+        let (header, edge) = preview_limits(&state)?;
+        let stored = (header.stored_width, header.stored_height);
+        if metadata.frame_count != 1
+            || (stored != (metadata.width, metadata.height)
+                && stored != (metadata.height, metadata.width))
+        {
+            return Err(MediaError::Integrity);
+        }
+        let view = state.viewport.ok_or(MediaError::InvalidInput)?;
+        let geometry = image::detail_geometry(metadata.width, metadata.height, view)?;
+        let scale = geometry
+            .source_scale
+            .min(f64::from(edge) / f64::from(metadata.width.max(metadata.height)))
+            .min(1.0);
+        let extent =
+            |n: u32, limit: u32| ((f64::from(n) * scale).ceil() as u32).clamp(1, limit.min(edge));
+        Ok(ImageDecodeRequest {
+            generation: state.generation,
+            source_generation: state.source_generation,
+            pass: ImagePass::Fit,
+            frame_index: 0,
+            decode_max_edge: edge,
+            output_width: extent(geometry.region.width, view.width),
+            output_height: extent(geometry.region.height, view.height),
+            region: geometry.region.into(),
+        })
+    }
+
     pub fn reserve_probe_surface(&self) -> Result<Arc<TroveMediaLease>, MediaError> {
         Ok(Arc::new(TroveMediaLease {
             inner: Mutex::new(self.inner.reserve_probe_surface()?),
@@ -101,6 +154,36 @@ impl TroveImageSession {
     pub async fn close(&self) -> Result<(), MediaError> {
         self.inner.close().await.map_err(Into::into)
     }
+}
+
+fn preview_limits(state: &image::ImageState) -> Result<(&image::ImageHeader, u32), MediaError> {
+    let header = state.header.as_ref().ok_or(MediaError::Unsupported)?;
+    let demand = state.derivative.as_ref().ok_or(MediaError::Unsupported)?;
+    if state.phase != image::ImagePhase::DerivativeRequired
+        || demand.original != state.source.identity
+        || demand.recipe_version != 1
+        || demand.frame_index != 0
+        || !(1..=1024).contains(&demand.max_edge)
+        || !matches!(
+            demand.reason,
+            image::ImageDerivativeReason::WholeDecodeLimit
+                | image::ImageDerivativeReason::EncodedInputLimit
+        )
+        || !matches!(
+            header.format,
+            image::ImageFormat::Jpeg | image::ImageFormat::Png
+        )
+        || demand.region
+            != Some(image::ImageRegion {
+                x: 0,
+                y: 0,
+                width: header.stored_width,
+                height: header.stored_height,
+            })
+    {
+        return Err(MediaError::Unsupported);
+    }
+    Ok((header, demand.max_edge))
 }
 
 /// The host must destroy its pixels before disposing this accounting handle.

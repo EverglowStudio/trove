@@ -260,7 +260,9 @@ final class ImageReaderView: UIView {
             fitButton.isHidden = true
         }
         if let derivative = state.derivative {
-            derivativeLabel.text = "Derived preview required: \(String(describing: derivative.reason)). The original is unchanged."
+            derivativeLabel.text = state.canAdjustView
+                ? "Preview limited to \(derivative.maxEdge) pixels. The original is unchanged."
+                : "This image requires a separate preview. The original is unchanged."
             derivativeLabel.isHidden = false
         } else {
             derivativeLabel.isHidden = true

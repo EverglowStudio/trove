@@ -62,7 +62,7 @@ use std::{
 use tokio::sync::watch;
 use trove_core::{
     library::{
-        ItemReadVersion, ItemVersion, Library,
+        ItemVersion, Library,
         views::{
             ViewSourceKind, ViewSpec,
             presets::{AppBuiltinMountRefs, app_builtin_views_with_refs},
@@ -525,35 +525,27 @@ impl RevocablePublisher for CoordViewPane {
 /// A direct open owns its backend already. Resolve neighbors separately so a
 /// busy library cannot delay first paint or replace the file the user chose.
 async fn playback_neighbors(
+    coordinator: &AppCoordinator,
     library: &Library,
     views: &PaneInstanceRegistry<CoordViewPane>,
-    target: &MediaOpenTarget,
+    target: MediaOpenTarget,
     media_generation: u64,
     limit: u32,
 ) -> Option<MediaStageIntent> {
     let (origin, source) = views.entries().into_iter().find_map(|(_, pane)| {
         let snapshot = pane.published.current_view().ok()?;
         (snapshot.session_id == target.session_id && snapshot.generation == target.query_generation)
-            .then(|| (pane, snapshot.media_source))
+            .then_some((pane, snapshot.media_source))
     })?;
     let mut source = source?;
-    // Bind a new page at the current head of the same epoch. Only the exact
-    // file and content fingerprint below may anchor this independent query.
-    if let MediaSequenceSource::View {
-        read_version: Some(version),
-        ..
-    }
-    | MediaSequenceSource::Batch {
-        read_version: Some(version),
-        ..
-    } = source.as_mut()
-    {
-        let current = ItemReadVersion::from(&library.state().await.ok()?);
-        if current.epoch != version.epoch {
-            return None;
-        }
-        *version = current;
-    }
+    coordinator.verify_library_pairing_ui().await.ok()?;
+    // The first page of this independent lookup must capture its own head.
+    // A separate state read can become stale while the holder is still paging.
+    let origin_version = match source.as_mut() {
+        MediaSequenceSource::View { read_version, .. }
+        | MediaSequenceSource::Batch { read_version, .. } => read_version.take(),
+        _ => None,
+    };
     let resolved = resolve_media_sequence_for_source(
         library,
         &target.session_id,
@@ -566,14 +558,32 @@ async fn playback_neighbors(
     )
     .await
     .ok()?;
+    if let Some(origin_version) = origin_version {
+        let (MediaSequenceSource::View {
+            read_version: Some(version),
+            ..
+        }
+        | MediaSequenceSource::Batch {
+            read_version: Some(version),
+            ..
+        }) = resolved.window.source.as_deref()?
+        else {
+            return None;
+        };
+        if origin_version.epoch != version.epoch {
+            return None;
+        }
+    }
     let anchor = resolved
         .window
         .sequence
         .get(resolved.group_index, resolved.member_index)?;
-    if !anchor.same_identity(target)
+    let latest = origin.published.current_view().ok()?;
+    if !anchor.same_identity(&target)
         || anchor.expected_hash != target.expected_hash
         || anchor.expected_size != target.expected_size
-        || origin.published.current_view().ok()?.generation != target.query_generation
+        || latest.session_id != target.session_id
+        || latest.generation != target.query_generation
     {
         return None;
     }
@@ -1924,11 +1934,21 @@ impl TroveUiCoordinatorHandle {
         let mut view_rx = published.subscribe_views();
         let bridge_task = rust_runtime::spawn(async move {
             let mut last_synced: Option<SyncedStageSignature> = None;
+            // Keep the lookup in this bridge so changing generations or closing drops it.
             let mut requested_neighbors = None;
+            let mut neighbors: BoxFuture<'_, MediaStageIntent> = Box::pin(std::future::pending());
             loop {
                 tokio::select! {
                     biased;
                     _ = bridge_stop.cancelled() => break,
+                    intent = &mut neighbors => {
+                        neighbors = Box::pin(std::future::pending());
+                        if bridge_closing.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = bridge_session.dispatch_decision(intent).await;
+                        continue;
+                    }
                     changed = view_rx.changed() => {
                         if changed.is_err() || view_rx.borrow_and_update().is_none() {
                             break;
@@ -1941,6 +1961,14 @@ impl TroveUiCoordinatorHandle {
                 let Ok(view) = bridge_session.current_view() else {
                     break;
                 };
+                if requested_neighbors.is_some()
+                    && (!view.needs_sequence
+                        || requested_neighbors != Some(view.media_generation)
+                        || view.close_phase != MediaStageClosePhase::Idle)
+                {
+                    neighbors = Box::pin(std::future::pending());
+                    requested_neighbors = None;
+                }
                 if view.close_phase != MediaStageClosePhase::Idle {
                     continue;
                 }
@@ -1999,18 +2027,22 @@ impl TroveUiCoordinatorHandle {
                     && requested_neighbors != Some(view.media_generation)
                     && let Some(target) = view.current_target.as_ref()
                 {
-                    requested_neighbors = Some(view.media_generation);
-                    if bridge_coord.verify_library_pairing_ui().await.is_ok() {
-                        let limit = bridge_limit.load(Ordering::Acquire).clamp(1, 128);
-                        let intent = tokio::select! {
-                            biased;
-                            _ = bridge_stop.cancelled() => break,
-                            intent = playback_neighbors(&bridge_core, &bridge_views, target, view.media_generation, limit) => intent,
-                        };
-                        if let Some(intent) = intent {
-                            let _ = bridge_session.dispatch_decision(intent).await;
-                        }
-                    }
+                    let media_generation = view.media_generation;
+                    requested_neighbors = Some(media_generation);
+                    let limit = bridge_limit.load(Ordering::Acquire).clamp(1, 128);
+                    let lookup = playback_neighbors(
+                        &bridge_coord,
+                        &bridge_core,
+                        &bridge_views,
+                        target.clone(),
+                        media_generation,
+                        limit,
+                    );
+                    neighbors = Box::pin(async move {
+                        lookup
+                            .await
+                            .unwrap_or(MediaStageIntent::SequenceUnavailable { media_generation })
+                    });
                 }
                 if let Some(
                     fact @ MediaStageFact::SequenceBoundaryRequested {

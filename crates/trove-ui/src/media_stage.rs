@@ -222,6 +222,17 @@ impl MediaSequence {
         None
     }
 
+    fn direct_anchor(&self, target: &MediaOpenTarget) -> Option<(usize, usize)> {
+        let (g, m) = self.locate(target)?;
+        let anchor = self.get(g, m)?;
+        (anchor.same_identity(target)
+            && anchor.session_id == target.session_id
+            && anchor.query_generation == target.query_generation
+            && anchor.expected_hash == target.expected_hash
+            && anchor.expected_size == target.expected_size)
+            .then_some((g, m))
+    }
+
     /// Return the first valid `(group_idx, member_idx)` with a member.
     fn first_non_empty_group(&self) -> Option<(usize, usize)> {
         for g in 0..self.group_count() {
@@ -539,6 +550,14 @@ pub enum MediaNavigationStep {
     NextWork,
     PrevItem,
     NextItem,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum DirectNeighbors {
+    #[default]
+    Ready,
+    Pending(Option<MediaNavigationStep>),
+    Unavailable,
 }
 
 /// Rust-backed origin of a `MediaSequenceWindow` enabling continuous bidirectional
@@ -863,6 +882,10 @@ pub enum MediaStageIntent {
         media_generation: u64,
         window: Box<MediaSequenceWindow>,
     },
+    #[serde(skip)]
+    SequenceUnavailable {
+        media_generation: u64,
+    },
     /// Apply a boundary page fetched by the Rust library driver and complete the pending step.
     ApplySequenceBoundary {
         #[serde(with = "crate::u64_decimal_serde")]
@@ -1168,6 +1191,8 @@ pub struct MediaStageSession {
     boundary_request_seq: u64,
     navigation_generation: u64,
     pending_boundary_request: Option<PendingBoundaryRequest>,
+    #[serde(default)]
+    direct_neighbors: DirectNeighbors,
     current_target: Option<MediaOpenTarget>,
     group_index: Option<usize>,
     member_index: Option<usize>,
@@ -1220,6 +1245,7 @@ impl MediaStageSession {
             boundary_request_seq: 0,
             navigation_generation: 0,
             pending_boundary_request: None,
+            direct_neighbors: DirectNeighbors::Ready,
             current_target: None,
             group_index: None,
             member_index: None,
@@ -1273,6 +1299,7 @@ impl MediaStageSession {
     }
 
     fn invalidate_pending_boundary(&mut self) {
+        self.direct_neighbors = DirectNeighbors::Ready;
         self.navigation_generation = self.navigation_generation.saturating_add(1);
         self.pending_boundary_request = None;
     }
@@ -1550,6 +1577,14 @@ impl MediaStageSession {
         step: MediaNavigationStep,
         cx: &mut Context<MediaStageWork, MediaStageFact>,
     ) {
+        match &mut self.direct_neighbors {
+            DirectNeighbors::Pending(pending) => {
+                *pending = Some(step);
+                return;
+            }
+            DirectNeighbors::Unavailable => return,
+            DirectNeighbors::Ready => {}
+        }
         let has_page = match direction {
             SequenceContinuationDirection::Next => self.has_next_page,
             SequenceContinuationDirection::Prev => self.has_prev_page,
@@ -1824,8 +1859,7 @@ impl Feature for MediaStageSession {
                     && self.retiring_generation.is_none()
             }),
             current_target: self.current_target.clone(),
-            needs_sequence: self.sequence_source.is_none()
-                && matches!(&self.sequence, MediaSequence::Flat { items } if items.len() == 1),
+            needs_sequence: matches!(self.direct_neighbors, DirectNeighbors::Pending(_)),
             next_image: self
                 .current_target
                 .as_ref()
@@ -2075,7 +2109,9 @@ impl Feature for MediaStageSession {
                 }
                 MediaStageIntent::OpenTarget { target } => {
                     let is_first = self.current_target.is_none();
-                    if let Some((g, m)) = self.sequence.locate(target) {
+                    if self.direct_neighbors == DirectNeighbors::Ready
+                        && let Some((g, m)) = self.sequence.direct_anchor(target)
+                    {
                         self.switch_to_target(target.clone(), Some(g), Some(m), is_first, cx);
                     } else {
                         self.sequence = MediaSequence::Flat {
@@ -2088,12 +2124,24 @@ impl Feature for MediaStageSession {
                         self.has_next_page = false;
                         self.pending_boundary_request = None;
                         self.switch_to_target(target.clone(), Some(0), Some(0), is_first, cx);
+                        self.direct_neighbors =
+                            if target.session_id.is_empty() || target.query_generation == 0 {
+                                DirectNeighbors::Unavailable
+                            } else {
+                                DirectNeighbors::Pending(None)
+                            };
                     }
                 }
                 MediaStageIntent::RestoreTarget {
                     target,
                     position_ms,
                 } => {
+                    // Workspace restoration initializes an empty pane. Its binding
+                    // can arrive after the coordinator has already opened a live
+                    // target, even when both refer to exactly the same file.
+                    if self.current_target.is_some() {
+                        return;
+                    }
                     let restore_pos = (*position_ms > 0).then_some(*position_ms);
                     if let Some((g, m)) = self.sequence.locate(target) {
                         self.switch_to_target_with_restore(
@@ -2236,14 +2284,43 @@ impl Feature for MediaStageSession {
                         }
                     }
                 }
-                MediaStageIntent::AttachSequenceWindow {
-                    media_generation, ..
-                } if *media_generation != self.media_generation
-                    || self.sequence_source.is_some()
-                    || !matches!(&self.sequence, MediaSequence::Flat { items } if items.len() == 1) =>
-                    {}
+                MediaStageIntent::SequenceUnavailable { media_generation } => {
+                    if *media_generation == self.media_generation
+                        && matches!(self.direct_neighbors, DirectNeighbors::Pending(_))
+                    {
+                        self.direct_neighbors = DirectNeighbors::Unavailable;
+                    }
+                }
                 MediaStageIntent::UpdateSequenceWindow { window }
                 | MediaStageIntent::AttachSequenceWindow { window, .. } => {
+                    let (cursor, deferred) = if let MediaStageIntent::AttachSequenceWindow {
+                        media_generation,
+                        ..
+                    } = intent
+                    {
+                        let DirectNeighbors::Pending(step) = self.direct_neighbors else {
+                            return;
+                        };
+                        if *media_generation != self.media_generation {
+                            return;
+                        }
+                        let cursor = self
+                            .current_target
+                            .as_ref()
+                            .and_then(|target| window.sequence.direct_anchor(target));
+                        if cursor.is_none() {
+                            self.direct_neighbors = DirectNeighbors::Unavailable;
+                            return;
+                        }
+                        (cursor, step)
+                    } else {
+                        (
+                            self.current_target
+                                .as_ref()
+                                .and_then(|target| window.sequence.locate(target)),
+                            None,
+                        )
+                    };
                     let prev_cursor = self.effective_cursor();
                     self.sequence = window.sequence.clone();
                     self.sequence_source = window.source.clone();
@@ -2252,8 +2329,8 @@ impl Feature for MediaStageSession {
                     self.has_prev_page = window.has_prev_page;
                     self.has_next_page = window.has_next_page;
                     self.invalidate_pending_boundary();
-                    if let Some(cur) = &self.current_target {
-                        if let Some((g, m)) = self.sequence.locate(cur) {
+                    if self.current_target.is_some() {
+                        if let Some((g, m)) = cursor {
                             self.group_index = Some(g);
                             self.member_index = Some(m);
                             self.detached_anchor = None;
@@ -2274,6 +2351,9 @@ impl Feature for MediaStageSession {
                                 }
                             });
                         }
+                    }
+                    if let Some(step) = deferred {
+                        self.execute_navigation_step(step, cx);
                     }
                 }
                 MediaStageIntent::ApplySequenceBoundary {
@@ -2747,6 +2827,9 @@ impl Feature for MediaStageSession {
                                 current_generation: self.media_generation,
                             });
                             return;
+                        }
+                        if matches!(self.direct_neighbors, DirectNeighbors::Pending(_)) {
+                            self.direct_neighbors = DirectNeighbors::Unavailable;
                         }
                         if self.active_native_generation == Some(*media_generation) {
                             self.active_native_generation = None;

@@ -5662,6 +5662,99 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertEqual(reloadedCols, persisted.columns)
     }
 
+    // MARK: Bounded image previews
+
+    func testLargeImageShowsBoundedPreviewAndReleasesResources() async throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.preferredRange = .standard
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 2400, height: 2000), format: format)
+        let jpeg = renderer.jpegData(withCompressionQuality: 0.88) { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 1200, height: 2000))
+            UIColor.blue.setFill()
+            context.fill(CGRect(x: 1200, y: 0, width: 1200, height: 2000))
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
+        try jpeg.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let media = try await TroveMediaSession.openFile(path: file.path)
+        let pipeline = try AppleImagePipeline(media: media)
+        do {
+            try await pipeline.setView(ImageViewport(width: 1800, height: 1500, zoom: 1, centerX: 0.5, centerY: 0.5))
+            XCTAssertEqual(pipeline.snapshot().derivative?.reason, .wholeDecodeLimit)
+            XCTAssertNil(pipeline.snapshot().submitted)
+            XCTAssertEqual(pipeline.imageView.image?.cgImage?.width, 1024)
+            XCTAssertEqual(pipeline.imageView.accessibilityValue, "Loaded preview")
+            XCTAssertGreaterThan(pipeline.budget().decodedBytes, 0)
+            XCTAssertGreaterThan(pipeline.budget().compressedBytes, 0)
+            XCTAssertLessThanOrEqual(pipeline.maximumRead, 1024 * 1024)
+            for center in [0.25, 0.75] {
+                try await pipeline.setView(ImageViewport(width: 600, height: 500, zoom: 3, centerX: center, centerY: 0.5))
+                let pixels = try XCTUnwrap(pipeline.imageView.image?.cgImage)
+                XCTAssertLessThanOrEqual(max(pixels.width, pixels.height), 1024)
+                let provider = try XCTUnwrap(pixels.dataProvider?.data)
+                let bytes = try XCTUnwrap(CFDataGetBytePtr(provider))
+                let offset = pixels.bytesPerRow * (pixels.height / 2) + (pixels.width / 2) * 4
+                XCTAssertGreaterThan(bytes[offset + (center < 0.5 ? 0 : 2)], 200)
+                XCTAssertLessThan(bytes[offset + (center < 0.5 ? 2 : 0)], 50)
+            }
+            XCTAssertEqual(pipeline.drawSubmissions, 3)
+        } catch {
+            try? await pipeline.close()
+            throw error
+        }
+        try await pipeline.close()
+        XCTAssertNil(pipeline.imageView.image)
+        XCTAssertEqual(pipeline.budget().compressedBytes, 0)
+        XCTAssertEqual(pipeline.budget().decodedBytes, 0)
+        XCTAssertEqual(pipeline.budget().inFlight, 0)
+        XCTAssertEqual(try Data(contentsOf: file), jpeg)
+    }
+
+    func testLargePNGUsesCurrentViewportAndOversizeInputFailsBeforeReading() async throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.preferredRange = .standard
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 2200, height: 2200), format: format)
+        var png = renderer.pngData { context in
+            UIColor.green.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 2200, height: 2200))
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        try png.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let media = try await TroveMediaSession.openFile(path: file.path)
+        let pipeline = try AppleImagePipeline(media: media)
+        let thumb = ImageViewport(width: 320, height: 320, zoom: 1, centerX: 0.5, centerY: 0.5)
+        do {
+            let pending = try pipeline.requestView(ImageViewport(width: 2048, height: 2048, zoom: 1, centerX: 0.5, centerY: 0.5))
+            try await pipeline.setView(thumb)
+            try await pending.value
+            XCTAssertEqual(pipeline.imageView.image?.cgImage?.width, 320)
+            XCTAssertEqual(pipeline.imageView.image?.cgImage?.height, 320)
+        } catch {
+            try? await pipeline.close()
+            throw error
+        }
+        try await pipeline.close()
+        png.append(Data(count: 12 * 1024 * 1024))
+        try png.write(to: file)
+        let oversized = try await TroveMediaSession.openFile(path: file.path)
+        let rejected = try AppleImagePipeline(media: oversized)
+        do {
+            try await rejected.setView(thumb)
+            XCTFail("An over-budget preview must report its failure")
+        } catch {
+            XCTAssertTrue(error is MediaError)
+        }
+        XCTAssertNil(rejected.imageView.image)
+        XCTAssertEqual(rejected.maximumRead, 0)
+        XCTAssertEqual(rejected.realDecodes, 0)
+        try? await rejected.close()
+        XCTAssertEqual(rejected.budget().resources, 0)
+    }
+
     // MARK: A02: Column Multi-Level Drilldown & Narrow Ancestor Collapse
 
     func testGalleryArrowsFollowGridAndListReturnOpensFolder() async throws {

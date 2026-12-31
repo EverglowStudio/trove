@@ -253,7 +253,7 @@ pub struct ImageState {
     pub close_error: Option<MediaError>,
 }
 fn can_adjust_view(state: &image::ImageState) -> bool {
-    state.derivative.is_none()
+    (state.derivative.is_none() || super::preview_limits(state).is_ok())
         && state.error.is_none()
         && !matches!(
             state.phase,

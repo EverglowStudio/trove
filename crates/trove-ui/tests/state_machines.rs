@@ -2256,6 +2256,198 @@ fn direct_image_open_attaches_neighbors_without_reopening_or_replacing_the_reade
 }
 
 #[test]
+fn delayed_workspace_restore_never_supersedes_a_direct_open() {
+    let mut stage = Store::new(MediaStageSession::new("images"));
+    let first = sample_media_target("first", Some("work"), MediaItemKind::Image);
+    let next = sample_media_target("next", Some("work"), MediaItemKind::Image);
+    let opened = stage.send(MediaStageIntent::OpenTarget {
+        target: first.clone(),
+    });
+    let generation = opened.view.media_generation;
+    let mut persisted = first.clone();
+    persisted.session_id = "workspace-tab".into();
+    let restore = || MediaStageIntent::RestoreTarget {
+        target: persisted.clone(),
+        position_ms: 0,
+    };
+    let late = stage.send(restore());
+    assert!(late.step.effects.is_empty());
+    assert!(late.view.needs_sequence);
+    assert_eq!(late.view.media_generation, generation);
+    assert_eq!(late.view.current_target.as_ref(), Some(&first));
+    let _ = stage.send(MediaStageIntent::NavigateNextItem);
+    let ready = stage.send(MediaStageIntent::AttachSequenceWindow {
+        media_generation: generation,
+        window: Box::new(MediaSequenceWindow::from_sequence(MediaSequence::Flat {
+            items: vec![first.clone(), next.clone()],
+        })),
+    });
+    assert_eq!(ready.view.current_target.as_ref(), Some(&next));
+    let stale = stage.send(restore());
+    assert!(stale.step.effects.is_empty());
+    assert_eq!(stale.view.current_target.as_ref(), Some(&next));
+}
+
+#[test]
+fn direct_open_reuses_only_an_exact_anchor_in_the_same_query() {
+    let first = sample_media_target("first", Some("work"), MediaItemKind::Image);
+    let next = sample_media_target("next", Some("work"), MediaItemKind::Image);
+    for change in ["none", "session", "generation", "hash", "size", "binding"] {
+        let mut stage = Store::new(MediaStageSession::new("images"));
+        let _ = stage.send(MediaStageIntent::OpenSequence {
+            sequence: MediaSequence::Flat {
+                items: vec![first.clone(), next.clone()],
+            },
+            group_index: 0,
+            member_index: 1,
+        });
+        let mut target = first.clone();
+        match change {
+            "session" => target.session_id.push('2'),
+            "generation" => target.query_generation += 1,
+            "hash" => target.expected_hash.push('2'),
+            "size" => target.expected_size += 1,
+            "binding" => target.binding_id = None,
+            _ => {}
+        }
+        let opened = stage.send(MediaStageIntent::OpenTarget { target });
+        assert_eq!(opened.view.needs_sequence, change != "none", "{change}");
+        assert_eq!(
+            opened.view.next_image.as_ref(),
+            (change == "none").then_some(&next),
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn direct_open_defers_one_navigation_until_the_matching_window_arrives() {
+    let mut stage = Store::new(MediaStageSession::new("images"));
+    let first = sample_media_target("first", Some("work"), MediaItemKind::Image);
+    let next = sample_media_target("next", Some("work"), MediaItemKind::Image);
+    let open = MediaStageIntent::OpenTarget {
+        target: first.clone(),
+    };
+    let old = stage.send(open.clone()).view.media_generation;
+    let _ = stage.send(MediaStageIntent::NavigatePrevItem);
+    let generation = stage.send(open).view.media_generation;
+    let attach = |media_generation| MediaStageIntent::AttachSequenceWindow {
+        media_generation,
+        window: Box::new(MediaSequenceWindow::from_sequence(MediaSequence::Flat {
+            items: vec![first.clone(), next.clone()],
+        })),
+    };
+    assert!(stage.send(attach(old)).view.needs_sequence);
+    for _ in 0..2 {
+        let waiting = stage.send(MediaStageIntent::NavigateNextItem);
+        assert!(waiting.view.boundary_notice.is_none());
+        assert!(waiting.step.facts.is_empty());
+    }
+    assert!(
+        stage
+            .send(MediaStageIntent::SequenceUnavailable {
+                media_generation: old
+            })
+            .view
+            .needs_sequence
+    );
+    let advanced = stage.send(attach(generation));
+    assert_eq!(advanced.view.current_target.as_ref(), Some(&next));
+    assert_eq!(advanced.view.media_generation, generation + 1);
+    assert!(advanced.view.boundary_notice.is_none());
+    assert!(!advanced.view.needs_sequence);
+    let end = stage.send(MediaStageIntent::NavigateNextItem);
+    assert_eq!(
+        end.view.boundary_notice,
+        Some(BoundaryNotice::EndOfSequence)
+    );
+}
+
+#[test]
+fn close_discards_deferred_navigation_and_late_neighbors() {
+    let mut stage = Store::new(MediaStageSession::new("images"));
+    let first = sample_media_target("first", None, MediaItemKind::Image);
+    let next = sample_media_target("next", None, MediaItemKind::Image);
+    let opened = stage.send(MediaStageIntent::OpenTarget {
+        target: first.clone(),
+    });
+    let _ = stage.send(MediaStageIntent::NavigateNextItem);
+    let closing = stage.send(MediaStageIntent::Close);
+    assert!(!closing.view.needs_sequence);
+    let late = stage.send(MediaStageIntent::AttachSequenceWindow {
+        media_generation: opened.view.media_generation,
+        window: Box::new(MediaSequenceWindow::from_sequence(MediaSequence::Flat {
+            items: vec![first, next],
+        })),
+    });
+    assert_eq!(late.view, closing.view);
+    assert!(late.step.effects.is_empty());
+}
+
+#[test]
+fn direct_open_defers_work_navigation_and_settles_missing_neighbors() {
+    let mut stage = Store::new(MediaStageSession::new("images"));
+    let first = sample_media_target("first", Some("a"), MediaItemKind::Image);
+    let next = sample_media_target("next", Some("b"), MediaItemKind::Image);
+    let open = MediaStageIntent::OpenTarget {
+        target: next.clone(),
+    };
+    let generation = stage.send(open.clone()).view.media_generation;
+    let _ = stage.send(MediaStageIntent::NavigateNextWork);
+    let failed = stage.send(MediaStageIntent::SequenceUnavailable {
+        media_generation: generation,
+    });
+    assert!(!failed.view.needs_sequence);
+    assert!(failed.view.boundary_notice.is_none());
+    let generation = stage.send(open).view.media_generation;
+    let waiting = stage.send(MediaStageIntent::NavigatePrevWork);
+    assert!(waiting.view.boundary_notice.is_none());
+    let groups = [first.clone(), next]
+        .into_iter()
+        .map(|target| WorkMediaGroup {
+            work_id: target.work_id.clone().unwrap(),
+            title: target.title.clone(),
+            rating100: None,
+            members: vec![target],
+        })
+        .collect();
+    let advanced = stage.send(MediaStageIntent::AttachSequenceWindow {
+        media_generation: generation,
+        window: Box::new(MediaSequenceWindow::from_sequence(MediaSequence::Works {
+            groups,
+        })),
+    });
+    assert_eq!(advanced.view.current_target.as_ref(), Some(&first));
+}
+
+#[test]
+fn single_item_sequences_restores_and_sourceless_targets_do_not_wait_for_neighbors() {
+    let mut stage = Store::new(MediaStageSession::new("images"));
+    let mut target = sample_media_target("first", None, MediaItemKind::Image);
+    let single = stage.send(MediaStageIntent::OpenSequence {
+        sequence: MediaSequence::Flat {
+            items: vec![target.clone()],
+        },
+        group_index: 0,
+        member_index: 0,
+    });
+    assert!(!single.view.needs_sequence);
+    let end = stage.send(MediaStageIntent::NavigateNextItem);
+    assert_eq!(
+        end.view.boundary_notice,
+        Some(BoundaryNotice::EndOfSequence)
+    );
+    let restored = stage.send(MediaStageIntent::RestoreTarget {
+        target: target.clone(),
+        position_ms: 0,
+    });
+    assert!(!restored.view.needs_sequence);
+    target.session_id.clear();
+    let standalone = stage.send(MediaStageIntent::OpenTarget { target });
+    assert!(!standalone.view.needs_sequence);
+}
+
+#[test]
 fn media_open_without_duration_publishes_the_confirmed_reader_once() {
     let mut stage = rust_state::Hub::new(MediaStageSession::new("opening"));
     let opening = stage.apply(

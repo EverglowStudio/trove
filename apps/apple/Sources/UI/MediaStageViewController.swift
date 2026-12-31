@@ -1112,6 +1112,13 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             seekSlider.resetTarget()
         }
         currentSnapshot = snapshot
+        // The workspace can publish a freshly opened pane before its stage
+        // observation attaches. Wait for the initial Rust snapshot to restore.
+        if snapshot.currentTarget != nil {
+            hasRestoredPersistedBinding = true
+        } else if previous == nil, let workspace = host.workspaceSnapshot {
+            syncPaneWorkspaceFlags(workspace)
+        }
         let mediaKind = snapshot.currentTarget?.mediaKind ?? .other
         let hasRateableWork = (snapshot.currentTarget?.workId?.isEmpty == false)
         let controlsSpec = host.mediaStageControls(
@@ -1450,7 +1457,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             // Keep `pendingInitialSeekMs` armed across delayed open, open failure, and `SeekCompleted`
             // until the real player observes the restored position and calls `restorePositionSettled`!
             if !hasRestoredPersistedBinding,
-               currentSnapshot?.currentTarget == nil,
+               let currentSnapshot, currentSnapshot.currentTarget == nil,
                let binding = mediaState.binding
             {
                 hasRestoredPersistedBinding = true
@@ -1652,6 +1659,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             case .SourceChanged: message = "This file has changed. Open it again to load the current version."
             case .InvalidInput: message = "The player couldn’t load this media position. Try opening the file again."
             case .Unsupported: message = "This media format isn’t supported."
+            case .Busy where imagePresentation != nil:
+                message = "There isn’t enough memory to preview this image."
             default: message = "The player couldn’t read this file. Try again."
             }
         } else {
