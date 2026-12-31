@@ -4106,16 +4106,19 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
     func connectionInstanceId() -> String { app.connection.instanceId }
     func actionCenterInstanceId() -> String { app.actionCenter.instanceId }
     func thumbnailsInstanceId() -> String { app.activeThumbnails.instanceId }
-    private func requireActiveView(_ paneId: String) throws {
-        if app.pendingViewPane.withLock({ $0 == paneId }) {
-            throw UiFfiError.NotFound(message: "View pane is not active")
+    private func requireActivePane(_ paneId: String) throws {
+        if app.pendingPane.withLock({ $0 == paneId }) {
+            throw UiFfiError.NotFound(message: "Pane is not active")
         }
     }
     func viewPaneInstanceId(paneId: String) throws -> String {
-        try requireActiveView(paneId)
+        try requireActivePane(paneId)
         return ensureViewDriver(for: paneId).instanceId
     }
-    func mediaStageInstanceId(paneId: String) throws -> String { ensureMediaDriver(for: paneId).instanceId }
+    func mediaStageInstanceId(paneId: String) throws -> String {
+        try requireActivePane(paneId)
+        return ensureMediaDriver(for: paneId).instanceId
+    }
     func inspectorPaneInstanceId(paneId: String) throws -> String { ensureInspectorDriver(for: paneId).instanceId }
 
     func workspaceSnapshotEnvelope() throws -> UiSnapshotEnvelope { try app.workspace.snapshot() }
@@ -4133,7 +4136,7 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
     func observeViewPaneStream(paneId: String) throws -> any UiObservedStreamDriver { try ensureViewDriver(for: paneId).observePane() }
 
     func observeViewRowsStream(paneId: String) throws -> any UiObservedRowStreamDriver {
-        try requireActiveView(paneId)
+        try requireActivePane(paneId)
         let sessionId = paneLookup(paneId)?.pane.viewState?.sessionId ?? "sess-\(paneId)"
         app.openViewCallCountBySession.withLock { $0[sessionId, default: 0] += 1 }
         if let err = app.nextOpenError.withLock({ val -> UiError? in
@@ -4154,7 +4157,7 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
             try await Task.sleep(for: .milliseconds(Int(delay)))
         }
         let ws = app.workspace.currentSnapshot
-        app.pendingViewPane.withLock { $0 = nil }
+        app.pendingPane.withLock { $0 = nil }
         var spawnedViews: [String] = []
         var spawnedMedia: [String] = []
         for tab in ws.tabs.values {
@@ -4209,7 +4212,7 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
     }
 
     func dispatchViewJson(paneId: String, intentJson: String) async throws -> String {
-        try requireActiveView(paneId)
+        try requireActivePane(paneId)
         let env = try await ensureViewDriver(for: paneId).dispatchJson(intentJson: intentJson)
         return try contractDecisionJson(from: env)
     }
@@ -4487,7 +4490,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let openViewCallCountBySession = LockedBox<[String: Int]>([:])
     let nextOpenError = LockedBox<UiError?>(nil)
     let openViewDelayMs = LockedBox<UInt64>(0)
-    let pendingViewPane = LockedBox<String?>(nil)
+    let pendingPane = LockedBox<String?>(nil)
     let deferMediaOpenForNewStages = LockedBox(false)
     let attachedManagementDrivers = LockedBox<[SpyManagementDriver]>([])
     let pairedLibraryAttachments = LockedBox<[(nodeId: String, token: String, workspaceId: String)]>([])
@@ -4941,7 +4944,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let host = try await UiHostController.open(appDriver: app, deferConnectionBootstrap: true)
         self.host = host
         app.openViewDelayMs.withLock { $0 = 35 }
-        app.pendingViewPane.withLock { $0 = "pane-view-1" }
+        app.pendingPane.withLock { $0 = "pane-view-1" }
         let pane = ViewPaneViewController(
             host: host, tabId: "tab-main", paneId: "pane-view-1", sessionId: "sess-view-1", viewId: "recent_imports",
             initialContext: ViewPaneContext(viewId: "recent_imports", layout: .list)
@@ -4950,7 +4953,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
         pane.view.frame = CGRect(x: 0, y: 0, width: 900, height: 600)
         pane.view.layoutIfNeeded()
         await pane.firstPageTask?.value
-        XCTAssertNil(app.pendingViewPane.withLock { $0 })
+        XCTAssertNil(app.pendingPane.withLock { $0 })
         XCTAssertEqual(pane.currentSnapshot?.sessionId, "sess-view-1")
         XCTAssertEqual(app.openViewCallCountBySession.withLock { $0["sess-view-1"] }, 1)
         XCTAssertNil(host.lastErrorMessage)
@@ -6501,6 +6504,25 @@ final class WorkspaceUIKitContracts: XCTestCase {
     }
 
     // MARK: 3A-P0-1: Auth Revocation Invalidates All Sessions, Surfaces & Rejects Further Dispatches
+
+    func testMediaStageMountedBeforeRustActivationDrainsOnQuit() async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try await UiHostController.open(appDriver: app, deferConnectionBootstrap: true)
+        self.host = host
+        let pane = "pane-media-1"
+        app.pendingPane.withLock { $0 = pane }
+        let stage = MediaStageViewController(host: host, tabId: "tab-main", paneId: pane)
+        stage.loadViewIfNeeded()
+        XCTAssertNil(host.mediaStageSnapshot(for: pane))
+        await host.reconcileAndSyncPanes()
+        XCTAssertNotNil(host.mediaStageSnapshot(for: pane))
+        let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[pane] })
+        let report = await host.closeAll()
+        self.host = nil
+        XCTAssertTrue(report.clean, "\(report.errors)")
+        XCTAssertEqual(stage.acknowledgedClosePhases, ["stop_audio", "release_surfaces", "await_backend_close"])
+        XCTAssertEqual(driver.completedReplies, ["audio_stopped", "surfaces_released", "backend_closed"])
+    }
 
     func testMediaQuitJoinsRetainedReportWhenWorkspaceFinishesStateStream() async throws {
         for acknowledged in [true, false] {

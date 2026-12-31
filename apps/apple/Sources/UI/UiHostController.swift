@@ -2567,10 +2567,13 @@ final class UiHostController {
             }
             for paneId in topo.media {
                 guard let liveInstance = try? coordinatorDriver.mediaStageInstanceId(paneId: paneId) else { continue }
-                if observedMediaPanes[paneId]?.instanceId != liveInstance {
+                // UIKit can register the stage before Rust publishes its first stream.
+                // Detaching on first observation would discard its native drain participant.
+                if let existing = observedMediaPanes[paneId] {
+                    guard existing.instanceId != liveInstance else { continue }
                     detachMediaPane(paneId: paneId)
-                    attachMediaPaneStream(paneId: paneId, observed: nil)
                 }
+                attachMediaPaneStream(paneId: paneId, observed: nil)
             }
 
             return summary
