@@ -3550,6 +3550,16 @@ impl TroveUiCoordinatorHandle {
         }
         let intent: MediaStageIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        // Flight recording replays these intents, but only the Rust coordinator can issue them.
+        if matches!(
+            intent,
+            MediaStageIntent::AttachSequenceWindow { .. }
+                | MediaStageIntent::SequenceUnavailable { .. }
+        ) {
+            return Err(UiFfiError::invalid_input(
+                "media sequence completion is coordinator-only",
+            ));
+        }
         let decision = pane.published.dispatch_decision(intent).await?;
         serde_json::to_string(&decision).map_err(UiFfiError::serialization)
     }

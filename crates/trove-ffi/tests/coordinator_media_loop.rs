@@ -503,6 +503,29 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
         "wrong instance_id must be rejected"
     );
 
+    // Both recording outcomes must round-trip without being admitted as host commands.
+    for internal in [
+        MediaStageIntent::AttachSequenceWindow {
+            media_generation: 1,
+            window: Box::new(trove_ui::MediaSequenceWindow::from_sequence(
+                MediaSequence::Flat { items: Vec::new() },
+            )),
+        },
+        MediaStageIntent::SequenceUnavailable {
+            media_generation: 1,
+        },
+    ] {
+        let json = serde_json::to_string(&internal).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MediaStageIntent>(&json).unwrap(),
+            internal
+        );
+        assert!(matches!(
+            coord.dispatch_media_stage_json(pane_1.clone(), json).await,
+            Err(UiFfiError::InvalidInput { .. })
+        ));
+    }
+
     // 2. First-frame restore (`arm_restore_position` -> `FirstFrameRendered` -> transient `0`
     //    ignored -> `restore_position_settled`).
     let arm_dec: UiDispatchDecision = serde_json::from_str(

@@ -877,13 +877,13 @@ pub enum MediaStageIntent {
         window: Box<MediaSequenceWindow>,
     },
     /// Only the coordinator may attach neighbors to an already opened, verified file.
-    #[serde(skip)]
     AttachSequenceWindow {
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
         window: Box<MediaSequenceWindow>,
     },
-    #[serde(skip)]
     SequenceUnavailable {
+        #[serde(with = "crate::u64_decimal_serde")]
         media_generation: u64,
     },
     /// Apply a boundary page fetched by the Rust library driver and complete the pending step.
