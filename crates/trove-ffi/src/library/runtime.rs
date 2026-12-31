@@ -229,7 +229,7 @@ impl Backing {
         client: &Client,
         space: ItemSpaceKey,
         entry: LibraryEntry,
-        adjacent: Option<&CancellationToken>,
+        options: OpenOptions<'_>,
     ) -> Result<Media> {
         let expected = entry.file.as_ref().ok_or(LibraryError::InvalidInput)?;
         let get = GetItem {
@@ -243,7 +243,7 @@ impl Backing {
                 .await
                 .map_err(LibraryError::from)
         };
-        let actual = match adjacent {
+        let actual = match options.preflight {
             // Web control calls must drain. Native speculative lookups hold
             // no reader yet and may stop as soon as their waiter leaves.
             Some(cancel) if !matches!(self, Self::Web(_)) => tokio::select! {
@@ -270,17 +270,17 @@ impl Backing {
             #[cfg(unix)]
             Self::Native(native) => {
                 native
-                    .open_source(client, actual, entry, representation, bindings, adjacent)
+                    .open_source(client, actual, entry, representation, bindings, options)
                     .await
             }
             #[cfg(unix)]
             Self::Daemon(daemon) => {
                 daemon
-                    .open_source(client, actual, entry, representation, bindings, adjacent)
+                    .open_source(client, actual, entry, representation, bindings, options)
                     .await
             }
             Self::Web(web) => {
-                web.open_source(client, actual, entry, representation, adjacent.is_some())
+                web.open_source(client, actual, entry, representation, options.adjacent)
                     .await
             }
         }
@@ -328,7 +328,7 @@ pub(super) struct State {
     directory: Hub<Directory>,
     pub(super) media: Vec<MediaSlot>,
     pub(super) reserved: usize,
-    slot_released: watch::Sender<()>,
+    capacity_changed: watch::Sender<()>,
     selection: Option<Arc<Selection>>,
     disconnect: Option<LibraryError>,
     failure: Option<LibraryError>,
@@ -341,6 +341,7 @@ pub(super) struct State {
 
 pub(super) struct MediaSlot {
     pub(super) media: Arc<Media>,
+    adjacent: Option<watch::Sender<Prefetch>>,
     // Selection completion owns these errors; never merge the same child twice.
     selection_id: Option<u64>,
     reported: bool,
@@ -353,11 +354,16 @@ pub(super) struct Reservation {
 }
 
 impl Reservation {
-    pub fn register(
+    pub fn register(self, media: Media, revision: u64, selection_id: Option<u64>) -> Arc<Media> {
+        self.register_source(media, revision, selection_id, None)
+    }
+
+    fn register_source(
         mut self,
         mut media: Media,
         revision: u64,
         selection_id: Option<u64>,
+        adjacent: Option<watch::Sender<Prefetch>>,
     ) -> Arc<Media> {
         media.owner = Arc::downgrade(&self.shared);
         media.revision = revision;
@@ -365,7 +371,12 @@ impl Reservation {
         let mut state = self.shared.lock();
         state.reserved -= 1;
         self.pending = false;
+        if adjacent.is_some() {
+            // A cover may have started waiting during the speculative open.
+            state.capacity_changed.send_replace(());
+        }
         state.media.push(MediaSlot {
+            adjacent,
             media: media.clone(),
             selection_id,
             reported: false,
@@ -383,21 +394,45 @@ impl Drop for Reservation {
         if self.pending {
             let mut state = self.shared.lock();
             state.reserved -= 1;
-            state.slot_released.send_replace(());
+            state.capacity_changed.send_replace(());
             self.shared.wake.notify_one();
         }
     }
 }
+
+#[derive(Default)]
+pub(super) struct OpenOptions<'a> {
+    pub adjacent: bool,
+    pub preflight: Option<&'a CancellationToken>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Prefetch {
+    Pending,
+    Claimed,
+    Yielding,
+}
+
+impl Prefetch {
+    pub(crate) fn transition(&mut self, next: Self) -> bool {
+        if *self != Self::Pending {
+            return false;
+        }
+        *self = next;
+        true
+    }
+}
+
 pub(super) enum TargetUse {
     Foreground,
-    Adjacent,
+    Adjacent(watch::Sender<Prefetch>),
     Cover,
 }
 
 enum TargetAdmission {
     Foreground,
-    Adjacent(CancellationToken),
-    Cover(Reservation),
+    Adjacent(watch::Sender<Prefetch>, CancellationToken),
+    Cover(Reservation, CancellationToken),
 }
 
 enum Command {
@@ -845,9 +880,9 @@ impl Runtime {
         let guard;
         let admission = match purpose {
             TargetUse::Foreground => TargetAdmission::Foreground,
-            TargetUse::Adjacent => {
+            TargetUse::Adjacent(signal) => {
                 guard = CancellationToken::new().drop_guard();
-                TargetAdmission::Adjacent(guard.token().clone())
+                TargetAdmission::Adjacent(signal, guard.token().clone())
             }
             TargetUse::Cover => return self.open_cover(entry).await,
         };
@@ -864,19 +899,26 @@ impl Runtime {
     // Wait outside the serial worker. An old viewport can still be draining
     // when the new viewport arrives. Keep the final slot for foreground opens.
     async fn open_cover(&self, entry: LibraryEntry) -> Result<Arc<TroveLibraryMedia>> {
+        let guard = CancellationToken::new().drop_guard();
         let (reply, receive) = oneshot::channel();
         loop {
-            let permit = self.tx.reserve().await.map_err(|_| LibraryError::Closed)?;
+            let permit = tokio::select! {
+                _ = self.shared.stop.cancelled() => return Err(LibraryError::Closed),
+                permit = self.tx.reserve() => permit.map_err(|_| LibraryError::Closed)?,
+            };
             let mut released = {
                 let mut state = self.shared.lock();
                 state.ensure_open()?;
                 state.prune();
                 if state.media.len() + state.reserved + 1 < LIBRARY_MAX_MEDIA {
                     state.reserved += 1;
-                    let admission = TargetAdmission::Cover(Reservation {
-                        shared: self.shared.clone(),
-                        pending: true,
-                    });
+                    let admission = TargetAdmission::Cover(
+                        Reservation {
+                            shared: self.shared.clone(),
+                            pending: true,
+                        },
+                        guard.token().clone(),
+                    );
                     permit.send(Command::OpenTarget {
                         entry,
                         admission,
@@ -884,7 +926,21 @@ impl Runtime {
                     });
                     break;
                 }
-                state.slot_released.subscribe()
+                // All waiters share one surrender until the owner actually drains.
+                let mut adjacent = state
+                    .media
+                    .iter()
+                    .rev()
+                    .filter_map(|slot| slot.adjacent.as_ref());
+                if !adjacent
+                    .clone()
+                    .any(|signal| *signal.borrow() == Prefetch::Yielding)
+                {
+                    adjacent.any(|signal| {
+                        signal.send_if_modified(|phase| phase.transition(Prefetch::Yielding))
+                    });
+                }
+                state.capacity_changed.subscribe()
             };
             drop(permit);
             tokio::select! {
@@ -1093,7 +1149,7 @@ impl Shared {
             directory: Hub::new(Directory::default()),
             media: Vec::new(),
             reserved: 0,
-            slot_released: watch::channel(()).0,
+            capacity_changed: watch::channel(()).0,
             selection: None,
             disconnect: None,
             failure: None,
@@ -1409,7 +1465,7 @@ impl State {
             },
         );
         if self.media.len() < previous {
-            self.slot_released.send_replace(());
+            self.capacity_changed.send_replace(());
         }
         for error in errors {
             self.record(error);

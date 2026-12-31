@@ -254,7 +254,7 @@ async fn dispatch(
                 let _foreground = shared.foreground(&shared.stop).await?;
                 let reservation = shared.reserve_foreground().await?;
                 let media = backing
-                    .open_item(&client, library.space(), entry, None)
+                    .open_item(&client, library.space(), entry, OpenOptions::default())
                     .await?;
                 Ok(reservation.register(media, revision, None))
             }
@@ -276,22 +276,39 @@ async fn dispatch(
                 }
                 // Speculation cannot evict thumbnails or take the last foreground slot.
                 let _foreground;
-                let (reservation, adjacent) = match admission {
-                    TargetAdmission::Adjacent(cancel) => {
-                        (shared.reserve_with_headroom(1)?, Some(cancel))
+                let (reservation, adjacent, preflight) = match admission {
+                    TargetAdmission::Adjacent(signal, cancel) => {
+                        (shared.reserve_with_headroom(1)?, Some(signal), Some(cancel))
                     }
-                    TargetAdmission::Cover(reservation) => (reservation, None),
+                    TargetAdmission::Cover(reservation, cancel) => {
+                        (reservation, None, Some(cancel))
+                    }
                     TargetAdmission::Foreground => {
                         _foreground = shared.foreground(&shared.stop).await?;
-                        (shared.reserve_foreground().await?, None)
+                        (shared.reserve_foreground().await?, None, None)
                     }
                 };
-                let mut media = backing
-                    .open_item(&client, library.space(), entry, adjacent.as_ref())
-                    .await?;
+                let options = OpenOptions {
+                    adjacent: adjacent.is_some(),
+                    preflight: preflight.as_ref(),
+                };
+                let open = backing.open_item(&client, library.space(), entry, options);
+                tokio::pin!(open);
+                // Only preflight can stop. Never drop an in-flight cache open.
+                let mut media = match &preflight {
+                    Some(cancel) => tokio::select! {
+                        biased;
+                        _ = shared.stop.cancelled() => {
+                            cancel.cancel();
+                            open.await?
+                        }
+                        result = &mut open => result?,
+                    },
+                    None => open.await?,
+                };
                 media.target_validated = true;
                 let revision = shared.lock().directory().page.revision;
-                Ok(reservation.register(media, revision, None))
+                Ok(reservation.register_source(media, revision, None, adjacent))
             }
             .await;
             deliver_target(&shared, result, reply).await;

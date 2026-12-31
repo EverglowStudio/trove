@@ -1,6 +1,7 @@
 //! Stage-owned handoffs of charged Weft read buffers. The foreground
 //! always opens its own fixed target and probes it through the authorized source.
 use super::*;
+use crate::library::runtime::Prefetch;
 use crate::{Representation, SourceIdentity, TroveImageSession, TroveMediaBuffer, WorkPriority};
 use weft_media::images::MAX_IMAGE_INPUT_BYTES;
 
@@ -22,6 +23,7 @@ pub struct ImageInputReceipt {
 
 #[derive(Clone)]
 struct Plan {
+    signal: watch::Sender<Prefetch>,
     generation: u64,
     target: MediaOpenTarget,
 }
@@ -91,11 +93,13 @@ impl Candidate {
         self.plan.send_replace(None);
     }
 
-    fn matches(&self, view: &MediaStageSnapshot) -> bool {
-        self.ready.is_some()
-            && self.plan.borrow().as_ref().is_some_and(|plan| {
-                plan.matches(view.media_generation, view.current_target.as_ref())
-            })
+    fn matching(&self, view: &MediaStageSnapshot) -> Option<watch::Sender<Prefetch>> {
+        self.ready.as_ref()?;
+        self.plan
+            .borrow()
+            .as_ref()
+            .filter(|plan| plan.matches(view.media_generation, view.current_target.as_ref()))
+            .map(|plan| plan.signal.clone())
     }
 }
 
@@ -147,6 +151,7 @@ impl Slot {
             if !unchanged {
                 candidate.ready = None;
                 candidate.plan.send_replace(target.map(|target| Plan {
+                    signal: watch::channel(Prefetch::Pending).0,
                     generation: self.generation,
                     target: target.clone(),
                 }));
@@ -163,7 +168,11 @@ impl Slot {
             // Freeze one completed handoff before retiring the old foreground.
             let mut retained = false;
             for candidate in &mut self.candidates {
-                if !retained && candidate.matches(view) {
+                if !retained
+                    && candidate.matching(view).is_some_and(|signal| {
+                        signal.send_if_modified(|phase| phase.transition(Prefetch::Claimed))
+                    })
+                {
                     retained = true;
                 } else {
                     candidate.clear();
@@ -190,7 +199,7 @@ impl Slot {
         Ok(self
             .candidates
             .iter()
-            .position(|candidate| candidate.matches(view)))
+            .position(|candidate| candidate.matching(view).is_some()))
     }
 
     fn consume(
@@ -268,11 +277,12 @@ async fn run(
             biased;
             _ = stop.cancelled() => break,
             _ = rx.changed() => { rx.mark_changed(); continue; },
-            opened = library.open_adjacent(open_target(&plan.target)) => match opened {
+            opened = library.open_adjacent(open_target(&plan.target), plan.signal.clone()) => match opened {
                 Ok(media) => media,
                 Err(_) => continue,
             },
         };
+        let mut pressure = plan.signal.subscribe();
         let admission = rx.clone();
         let fill = async {
             let Ok(buffers) = read(&media, &plan.target).await else {
@@ -292,6 +302,7 @@ async fn run(
             biased;
             _ = stop.cancelled() => {},
             _ = rx.changed() => rx.mark_changed(),
+            _ = pressure.wait_for(|phase| *phase == Prefetch::Yielding) => {},
             _ = fill => {},
         }
         if let Some(slot) = weak.upgrade() {
@@ -428,7 +439,7 @@ pub(super) async fn take_adjacent_for_stage(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use trove_ui::{MediaSequence, WorkMediaGroup};
 
@@ -447,6 +458,85 @@ mod tests {
             alias_occurrence: None,
             media_kind: MediaItemKind::Image,
         }
+    }
+
+    #[cfg(all(unix, not(target_os = "ios")))]
+    pub(crate) async fn cover_pressure(library: &TroveLibrary, target: LibraryMediaOpenTarget) {
+        use std::task::Poll;
+
+        let first = library.open_media_target(target.clone()).await.unwrap();
+        let slot = Arc::new(Mutex::new(Slot::new()));
+        let weak = Arc::downgrade(&slot);
+        let [next, previous] = slot.lock().unwrap().candidates.each_ref().map(|c| {
+            let rx = c.plan.subscribe();
+            c.plan.send_replace(Some(Plan {
+                signal: watch::channel(Prefetch::Pending).0,
+                generation: 1,
+                target: MediaOpenTarget {
+                    file_id: target.item_id.clone(),
+                    expected_hash: target.expected_hash.clone(),
+                    expected_size: target.expected_size,
+                    ..image("a")
+                },
+            }));
+            rx
+        });
+        // Keep control of the owners so the test can delay their actual drain.
+        let mut workers = Box::pin(async {
+            tokio::join!(
+                run(library, &weak, 0, next),
+                run(library, &weak, 1, previous)
+            )
+        });
+        std::future::poll_fn(|cx| {
+            assert!(workers.as_mut().poll(cx).is_pending());
+            if slot
+                .lock()
+                .unwrap()
+                .candidates
+                .iter()
+                .all(|c| c.ready.is_some())
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        let second = library.open_media_target(target.clone()).await.unwrap();
+        let [a, b] = slot
+            .lock()
+            .unwrap()
+            .candidates
+            .each_ref()
+            .map(|c| c.plan.borrow().as_ref().unwrap().signal.clone());
+        let mut cover = Box::pin(library.open_thumbnail_target(target.clone()));
+        let mut waiting = Box::pin(library.open_thumbnail_target(target.clone()));
+        assert!(futures::poll!(&mut cover).is_pending());
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let retained = usize::from(*a.borrow() == Prefetch::Yielding);
+        let signals = [a, b];
+        assert!(*signals[1 - retained].borrow() == Prefetch::Yielding);
+        assert!(signals[retained].send_if_modified(|phase| phase.transition(Prefetch::Claimed)));
+        let last = library.open_media_target(target).await.unwrap();
+        assert!(futures::poll!(&mut cover).is_pending());
+        last.close().await.unwrap();
+        assert!(futures::poll!(&mut cover).is_pending());
+        let cover = tokio::select! {
+            _ = &mut workers => panic!("adjacent owners ended before close"),
+            opened = cover => opened.unwrap(),
+        };
+        assert!(futures::poll!(&mut waiting).is_pending());
+        drop(waiting);
+        assert!(*signals[retained].borrow() == Prefetch::Claimed);
+        assert!(slot.lock().unwrap().candidates[retained].ready.is_some());
+        slot.lock().unwrap().seal();
+        let (next, previous) = workers.await;
+        next.unwrap();
+        previous.unwrap();
+        cover.close().await.unwrap();
+        second.close().await.unwrap();
+        first.close().await.unwrap();
     }
 
     #[test]
@@ -590,6 +680,7 @@ mod tests {
     #[test]
     fn adjacent_receipt_requires_exact_version_occurrence_and_generation() {
         let plan = Plan {
+            signal: watch::channel(Prefetch::Pending).0,
             generation: 5,
             target: image("b"),
         };

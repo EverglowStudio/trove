@@ -12,7 +12,7 @@ use super::{
         AuthorizedFileBindings, LivePairingAuth, cache_error, map_pairing_error,
         open_authorized_remote_media,
     },
-    runtime::{Backing, Media, Runtime, record},
+    runtime::{Backing, Media, OpenOptions, Runtime, record},
 };
 use std::{
     path::{Component, Path, PathBuf},
@@ -310,8 +310,15 @@ impl Daemon {
         representation: Representation,
         bindings: AuthorizedFileBindings,
     ) -> Result<Media> {
-        self.open_source(client, file, entry, representation, bindings, None)
-            .await
+        self.open_source(
+            client,
+            file,
+            entry,
+            representation,
+            bindings,
+            OpenOptions::default(),
+        )
+        .await
     }
 
     pub(super) async fn open_source(
@@ -321,7 +328,7 @@ impl Daemon {
         entry: LibraryEntry,
         representation: Representation,
         bindings: AuthorizedFileBindings,
-        adjacent: Option<&weft_core::CancellationToken>,
+        options: OpenOptions<'_>,
     ) -> Result<Media> {
         open_authorized_remote_media(
             (&self.cache, self.pairing_auth.clone()),
@@ -330,7 +337,7 @@ impl Daemon {
             entry,
             representation,
             bindings,
-            adjacent,
+            options,
         )
         .await
     }

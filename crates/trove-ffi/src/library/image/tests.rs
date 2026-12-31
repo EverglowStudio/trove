@@ -1,6 +1,7 @@
 #![cfg(all(unix, not(target_os = "ios")))]
 
 use super::*;
+use crate::library::runtime::Prefetch;
 use crate::{
     LibraryCloseReport, LibraryLocation, TroveImageSession, TroveLibrary, TroveLibraryMedia,
 };
@@ -93,6 +94,17 @@ impl Fixture {
         }
     }
 
+    fn target(&self) -> crate::LibraryMediaOpenTarget {
+        crate::LibraryMediaOpenTarget {
+            item_id: self.item.clone(),
+            entry_id: String::new(),
+            display_name: "cover".into(),
+            expected_hash: self.file.hash.clone(),
+            expected_size: self.file.size,
+            media_type: self.file.media_type.clone(),
+        }
+    }
+
     async fn original(&self) -> Arc<TroveLibraryMedia> {
         tokio::time::timeout(WAIT, async {
             let mut states = self.product.states();
@@ -145,17 +157,22 @@ fn metadata() -> ImageSourceMetadata {
 }
 
 #[tokio::test]
+async fn cover_yields_one_completed_neighbor_after_second_pane_opens() {
+    let fixture = Fixture::open(None).await;
+    tokio::time::timeout(
+        WAIT,
+        crate::ui::adjacent::tests::cover_pressure(&fixture.product, fixture.target()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.close().await.first_error, None);
+}
+
+#[tokio::test]
 async fn cover_admission_waits_for_release_preserves_foreground_and_stops_on_close() {
     let fixture = Fixture::open(None).await;
     let library = fixture.product.clone();
-    let target = crate::LibraryMediaOpenTarget {
-        item_id: fixture.item.clone(),
-        entry_id: String::new(),
-        display_name: "cover".into(),
-        expected_hash: fixture.file.hash.clone(),
-        expected_size: fixture.file.size,
-        media_type: fixture.file.media_type.clone(),
-    };
+    let target = fixture.target();
 
     let mut covers = Vec::new();
     for _ in 1..crate::library::LIBRARY_MAX_MEDIA {
@@ -828,6 +845,26 @@ async fn selection_prune_consumes_the_original_report_once_and_parent_slot_skips
 
 #[tokio::test]
 async fn abandoned_adjacent_authorization_releases_foreground_and_failed_fill_drains_cleanly() {
+    gated_authorization(Gate::DropAdjacent).await;
+}
+
+#[tokio::test]
+async fn abandoned_cover_authorization_releases_foreground() {
+    gated_authorization(Gate::DropCover).await;
+}
+
+#[tokio::test]
+async fn closing_library_interrupts_pending_cover_authorization() {
+    gated_authorization(Gate::CloseLibrary).await;
+}
+
+enum Gate {
+    DropAdjacent,
+    DropCover,
+    CloseLibrary,
+}
+
+async fn gated_authorization(gate: Gate) {
     use std::sync::atomic::{AtomicBool, Ordering};
     use weft_core::{CancellationToken, ConnectError, file_http::FileHttp, rpc, server};
 
@@ -883,22 +920,55 @@ async fn abandoned_adjacent_authorization_releases_foreground_and_failed_fill_dr
     )
     .await
     .unwrap();
-    let target = crate::LibraryMediaOpenTarget {
-        item_id: fixture.item.clone(),
-        entry_id: String::new(),
-        display_name: "test".into(),
-        expected_hash: fixture.file.hash.clone(),
-        expected_size: fixture.file.size,
-        media_type: fixture.file.media_type.clone(),
-    };
+    let target = fixture.target();
 
-    // Hold the first live manifest check until after another open succeeds.
-    let mut abandoned = Box::pin(library.open_adjacent(target.clone()));
+    // UniFFI cancels the CallContext while the manifest check is still gated.
+    let context = rust_runtime::CallContext::default();
+    let mut abandoned = Box::pin(context.run(async {
+        match gate {
+            Gate::DropAdjacent => {
+                library
+                    .open_adjacent(target.clone(), watch::channel(Prefetch::Pending).0)
+                    .await
+            }
+            Gate::DropCover | Gate::CloseLibrary => {
+                library.open_thumbnail_target(target.clone()).await
+            }
+        }
+    }));
     tokio::select! {
         _ = &mut abandoned => panic!("speculative open settled before the gate"),
         _ = tokio::time::timeout(WAIT, entered.cancelled()) => assert!(entered.is_cancelled()),
     }
-    drop(abandoned);
+    if matches!(gate, Gate::CloseLibrary) {
+        let (report, opened) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(library.close(), abandoned)
+        })
+        .await
+        .expect("close blocked on cover authorization");
+        assert!(matches!(
+            opened,
+            Ok(Err(LibraryError::Closed | LibraryError::Cancelled))
+        ));
+        assert!(report.media_drained && report.cache_closed && report.client_local_drained);
+        assert_eq!(report.first_error, None);
+        release.cancel();
+        stop.cancel();
+        server.await.unwrap().unwrap();
+        fixture.close().await;
+        return;
+    }
+    if matches!(gate, Gate::DropCover) {
+        context.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), abandoned)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    } else {
+        drop(abandoned);
+    }
     let visible = tokio::time::timeout(
         Duration::from_secs(5),
         library.open_media_target(target.clone()),
@@ -908,7 +978,10 @@ async fn abandoned_adjacent_authorization_releases_foreground_and_failed_fill_dr
     .unwrap();
     release.cancel();
 
-    let adjacent = library.open_adjacent(target).await.unwrap();
+    let adjacent = library
+        .open_adjacent(target, watch::channel(Prefetch::Pending).0)
+        .await
+        .unwrap();
     fail_read.store(true, Ordering::SeqCst);
     let media = adjacent.media();
     let read = media

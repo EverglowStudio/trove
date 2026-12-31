@@ -5,7 +5,7 @@ use super::{
         AuthorizedFileBindings, LivePairingAuth, cache_error, map_pairing_error,
         open_authorized_remote_media,
     },
-    runtime::{Backing, Media, Runtime, record},
+    runtime::{Backing, Media, OpenOptions, Runtime, record},
 };
 use std::{
     path::PathBuf,
@@ -403,8 +403,15 @@ impl Native {
         representation: Representation,
         bindings: AuthorizedFileBindings,
     ) -> Result<Media> {
-        self.open_source(client, file, entry, representation, bindings, None)
-            .await
+        self.open_source(
+            client,
+            file,
+            entry,
+            representation,
+            bindings,
+            OpenOptions::default(),
+        )
+        .await
     }
 
     pub(super) async fn open_source(
@@ -414,12 +421,20 @@ impl Native {
         entry: LibraryEntry,
         representation: Representation,
         bindings: AuthorizedFileBindings,
-        adjacent: Option<&weft_core::CancellationToken>,
+        options: OpenOptions<'_>,
     ) -> Result<Media> {
         match &self.location {
             LibraryLocation::Local => {
                 let get = bindings.target_item().clone();
-                let ready = client.item_file_state(get).await?;
+                let state = client.item_file_state(get);
+                let ready = match options.preflight {
+                    Some(cancel) => tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(LibraryError::Cancelled),
+                        ready = state => ready?,
+                    },
+                    None => state.await?,
+                };
                 if ready.hash != file.hash {
                     return Err(LibraryError::VersionChanged);
                 }
@@ -443,7 +458,7 @@ impl Native {
                     .map_err(|_| LibraryError::Worker)?
                     .map_err(cache_error)?;
                 let source = Arc::new(CacheSource::new(reader, representation.clone())?);
-                let inner = match super::runtime::open_session(source.clone(), adjacent.is_some()) {
+                let inner = match super::runtime::open_session(source.clone(), options.adjacent) {
                     Ok(session) => session,
                     Err(error) => {
                         let _ = source.close().await;
@@ -479,7 +494,7 @@ impl Native {
                     entry,
                     representation,
                     bindings,
-                    adjacent,
+                    options,
                 )
                 .await
             }

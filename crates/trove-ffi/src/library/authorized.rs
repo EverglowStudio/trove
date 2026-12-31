@@ -11,7 +11,7 @@
 
 use super::{
     LibraryEntry, LibraryError, LibraryFile, LibraryMediaInfo,
-    runtime::{Media, open_session},
+    runtime::{Media, OpenOptions, open_session},
 };
 use futures::future::BoxFuture;
 use std::{
@@ -483,7 +483,7 @@ pub(super) async fn open_authorized_remote_media(
     entry: LibraryEntry,
     representation: Representation,
     bindings: AuthorizedFileBindings,
-    adjacent: Option<&CancellationToken>,
+    options: OpenOptions<'_>,
 ) -> Result<Media> {
     let manifest = Manifest {
         hash: file.hash.clone(),
@@ -496,7 +496,7 @@ pub(super) async fn open_authorized_remote_media(
         &manifest,
         pairing_auth.as_ref(),
         &bindings,
-        adjacent,
+        options.preflight,
     )
     .await?;
 
@@ -518,7 +518,7 @@ pub(super) async fn open_authorized_remote_media(
         bindings,
     ));
     let source: Arc<dyn MediaSource> = auth_source.clone();
-    let inner = match open_session(source.clone(), adjacent.is_some()) {
+    let inner = match open_session(source.clone(), options.adjacent) {
         Ok(session) => {
             auth_source.attach_session(&session);
             session

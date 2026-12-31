@@ -246,9 +246,10 @@ impl TroveLibrary {
     pub(crate) async fn open_adjacent(
         &self,
         target: LibraryMediaOpenTarget,
+        signal: tokio::sync::watch::Sender<runtime::Prefetch>,
     ) -> Result<Arc<TroveLibraryMedia>, LibraryError> {
         self.inner
-            .open_media_target(target, runtime::TargetUse::Adjacent)
+            .open_media_target(target, runtime::TargetUse::Adjacent(signal))
             .await
     }
 
