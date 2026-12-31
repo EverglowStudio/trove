@@ -51,14 +51,16 @@ final class WorkspaceRootViewController: UIViewController {
     private(set) var lastOpenedBatchContext: BatchViewOpenContext?
 
     private var sidebarWidthConstraint: NSLayoutConstraint!
-    private var mainTopConstraint: NSLayoutConstraint!
 
-    private func mainTopAnchor() -> NSLayoutYAxisAnchor {
+    private var sidebarWidth: CGFloat {
+        let preferred = sidebarController.widthMode.preferredWidth
         #if targetEnvironment(macCatalyst)
-        // With the full sidebar, the window controls sit entirely to the left of the pane.
-        if sidebarController.widthMode == .expanded { return view.topAnchor }
+        // Keep the unified titlebar controls over the sidebar, including at Catalyst's
+        // scaled iPad size (80 Mac points occupy about 104 UIKit points).
+        return max(preferred, 104)
+        #else
+        return preferred
         #endif
-        return view.safeAreaLayoutGuide.topAnchor
     }
 
     /// Auditable log of executed keyboard actions (for verifying responder chain & text-field suppression).
@@ -95,8 +97,8 @@ final class WorkspaceRootViewController: UIViewController {
 
         buildHierarchy()
 
-        sidebarController.onWidthModeChanged = { [weak self] mode in
-            self?.updateSidebarWidth(mode.preferredWidth)
+        sidebarController.onWidthModeChanged = { [weak self] _ in
+            self?.updateSidebarWidth()
         }
 
         if host.onOpenViewEditor == nil {
@@ -327,10 +329,12 @@ final class WorkspaceRootViewController: UIViewController {
         managementPlaceholderLabel.translatesAutoresizingMaskIntoConstraints = false
         managementOverlayContainer.addSubview(managementPlaceholderLabel)
 
-        mainTopConstraint = mainContainer.topAnchor.constraint(equalTo: mainTopAnchor())
-        sidebarWidthConstraint = sidebarContainer.widthAnchor.constraint(
-            equalToConstant: sidebarController.widthMode.preferredWidth
-        )
+        #if targetEnvironment(macCatalyst)
+        let mainTop = view.topAnchor
+        #else
+        let mainTop = view.safeAreaLayoutGuide.topAnchor
+        #endif
+        sidebarWidthConstraint = sidebarContainer.widthAnchor.constraint(equalToConstant: sidebarWidth)
 
         NSLayoutConstraint.activate([
             sidebarContainer.topAnchor.constraint(equalTo: view.topAnchor),
@@ -348,7 +352,7 @@ final class WorkspaceRootViewController: UIViewController {
             sidebarDivider.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             sidebarDivider.widthAnchor.constraint(equalToConstant: 1.0 / max(1.0, UIScreen.main.scale)),
 
-            mainTopConstraint,
+            mainContainer.topAnchor.constraint(equalTo: mainTop),
             mainContainer.leadingAnchor.constraint(equalTo: sidebarDivider.trailingAnchor),
             mainContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             mainContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -370,11 +374,8 @@ final class WorkspaceRootViewController: UIViewController {
         ])
     }
 
-    private func updateSidebarWidth(_ width: CGFloat) {
-        sidebarWidthConstraint.constant = width
-        mainTopConstraint.isActive = false
-        mainTopConstraint = mainContainer.topAnchor.constraint(equalTo: mainTopAnchor())
-        mainTopConstraint.isActive = true
+    private func updateSidebarWidth() {
+        sidebarWidthConstraint.constant = sidebarWidth
         view.setNeedsLayout()
         view.layoutIfNeeded()
         paneTreeController.recomputeAndApplyLayout()

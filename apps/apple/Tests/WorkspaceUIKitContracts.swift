@@ -5514,25 +5514,85 @@ final class WorkspaceUIKitContracts: XCTestCase {
 
     // MARK: A01 + A08: Compact List Density (>= 14 rows at 1024x600), Sticky Header Drag Never Sorts, Narrow Auto-Collapse
 
-    func testPaneTreeRespectsWindowTitleBarWithCollapsedSidebar() async throws {
-        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+    func testGalleryAndMediaKeepTheirTopEdgeAcrossSidebarChanges() async throws {
+        let workspace = makeSplitWorkspace(viewContext: ViewPaneContext(viewId: "rated", layout: .gallery))
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: workspace))
         let host = try await UiHostController.open(appDriver: app)
         self.host = host
         let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
-        _ = try mountInWindow(root, size: CGSize(width: 1024, height: 768))
+        let window = try mountInWindow(root, size: CGSize(width: 1024, height: 768))
         root.additionalSafeAreaInsets.top = 32
+        let tree = root.paneTreeController
+        let toolbar = try XCTUnwrap(findView(withAccessibilityId: "trove.view.toolbar.pane-view-1", in: tree.view))
+        let media = try XCTUnwrap(tree.mediaStageController(for: "pane-media-1"))
+        let topViews: [UIView] = [tree.view, toolbar, media.view]
+        for mode in [SidebarDisplayWidthMode.expanded, .compactIcons, .expanded] {
+            root.sidebarController.setWidthMode(mode)
+            root.view.layoutIfNeeded()
+            XCTAssertFalse(tree.isStackedDegradationBarVisible)
+            XCTAssertGreaterThanOrEqual(root.view.safeAreaInsets.top, 32)
+            let sidebarWidth = root.sidebarController.view.bounds.width
+            if mode == .compactIcons {
+                XCTAssertLessThan(sidebarWidth, SidebarDisplayWidthMode.expanded.preferredWidth)
+            } else {
+                XCTAssertEqual(sidebarWidth, mode.preferredWidth, accuracy: 0.5)
+            }
+            #if targetEnvironment(macCatalyst)
+            XCTAssertGreaterThanOrEqual(sidebarWidth, 104)
+            let expectedTop: CGFloat = 0
+            #else
+            XCTAssertEqual(sidebarWidth, mode.preferredWidth, accuracy: 0.5)
+            let expectedTop = root.view.safeAreaInsets.top
+            #endif
+            for child in topViews {
+                let frame = child.convert(child.bounds, to: root.view)
+                XCTAssertGreaterThanOrEqual(frame.minX, sidebarWidth)
+                XCTAssertEqual(frame.minY, expectedTop, accuracy: 0.5)
+            }
+        }
+
+        root.sidebarController.setWidthMode(.compactIcons)
+        window.frame.size.width = 510
+        root.view.frame = window.bounds
+        root.view.layoutIfNeeded()
+        XCTAssertTrue(tree.isStackedDegradationBarVisible)
+        let bar = try XCTUnwrap(findView(withAccessibilityId: "trove.pane-tree.stacked-bar", in: tree.view))
+        let frame = bar.convert(bar.bounds, to: root.view)
         #if targetEnvironment(macCatalyst)
-        root.view.layoutIfNeeded()
-        let expanded = root.paneTreeController.view!
-        XCTAssertEqual(expanded.convert(expanded.bounds, to: root.view).minY, 0, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(frame.minX, 104)
+        XCTAssertEqual(frame.minY, 0, accuracy: 0.5)
+        #else
+        XCTAssertEqual(frame.minY, root.view.safeAreaInsets.top, accuracy: 0.5)
         #endif
-        root.sidebarController.toggleWidthMode()
-        root.view.setNeedsLayout()
-        root.view.layoutIfNeeded()
-        let panes = root.paneTreeController.view!
-        XCTAssertGreaterThanOrEqual(root.view.safeAreaInsets.top, 32)
-        XCTAssertEqual(panes.convert(panes.bounds, to: root.view).minY, root.view.safeAreaInsets.top, accuracy: 0.5)
     }
+
+    #if targetEnvironment(macCatalyst)
+    func testCompactSidebarClearsTitleBarForStandaloneMediaAtLaunch() async throws {
+        let media = try XCTUnwrap(makeSplitWorkspace().activeTab?.root.findPane("pane-media-1"))
+        let tab = WorkspaceTab(
+            tabId: "clip", title: "Clip", pinState: .normal,
+            kind: .independent(viewId: "recent_imports"), root: .leaf(media)
+        )
+        let workspace = WorkspaceSnapshot(
+            workspaceId: "ws", activeTabId: tab.tabId, activeFixedEntry: nil, focusedPaneId: media.paneId,
+            activeAudioPaneId: media.paneId, iconOnlyTabs: [], normalTabs: [tab.tabId], unpinnedTabs: [],
+            fixedBottom: [], tabs: [tab.tabId: tab], closed: false
+        )
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: workspace))
+        let host = try await UiHostController.open(appDriver: app)
+        self.host = host
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        root.sidebarController.setWidthMode(.compactIcons)
+        root.additionalSafeAreaInsets.top = 32
+        _ = try mountInWindow(root, size: CGSize(width: 510, height: 640))
+        let stage = try XCTUnwrap(root.paneTreeController.mediaStageController(for: media.paneId))
+        let frame = stage.view.convert(stage.view.bounds, to: root.view)
+        XCTAssertGreaterThanOrEqual(frame.minX, 104)
+        XCTAssertEqual(frame.minY, 0, accuracy: 0.5)
+        XCTAssertEqual(frame.maxX, root.view.bounds.maxX, accuracy: 0.5)
+        XCTAssertEqual(frame.maxY, root.view.bounds.maxY, accuracy: 0.5)
+    }
+    #endif
 
     func testActionStripDoesNotEraseManualListWidths() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("trove-fitcols-\(UUID().uuidString)")
@@ -5747,12 +5807,12 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), jpeg)
     }
 
-    func testLargePNGUsesCurrentViewportAndOversizeInputFailsBeforeReading() async throws {
+    func testLargePNGUsesCurrentViewportAndReadsOversizeInputByRange() async throws {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: 2200, height: 2200), format: format)
-        var png = renderer.pngData { context in
+        let png = renderer.pngData { context in
             UIColor.green.setFill()
             context.fill(CGRect(x: 0, y: 0, width: 2200, height: 2200))
         }
@@ -5773,21 +5833,31 @@ final class WorkspaceUIKitContracts: XCTestCase {
             throw error
         }
         try await pipeline.close()
-        png.append(Data(count: 12 * 1024 * 1024))
-        try png.write(to: file)
+        // Incompressible pixel data forces reads all the way through the image.
+        // Padding after IEND would only exercise the size check.
+        let bitmap = try XCTUnwrap(CGContext(data: nil, width: 2200, height: 2200,
+            bitsPerComponent: 8, bytesPerRow: 2200 * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        arc4random_buf(try XCTUnwrap(bitmap.data), bitmap.bytesPerRow * bitmap.height)
+        let noisy = try XCTUnwrap(UIImage(cgImage: XCTUnwrap(bitmap.makeImage())).pngData())
+        XCTAssertGreaterThan(noisy.count, 10 * 1024 * 1024)
+        try noisy.write(to: file)
         let oversized = try await TroveMediaSession.openFile(path: file.path)
-        let rejected = try AppleImagePipeline(media: oversized)
+        let ranged = try AppleImagePipeline(media: oversized)
         do {
-            try await rejected.setView(thumb)
-            XCTFail("An over-budget preview must report its failure")
+            try await ranged.setView(thumb)
+            XCTAssertEqual(ranged.imageView.image?.cgImage?.width, 320)
+            XCTAssertEqual(ranged.imageView.accessibilityValue, "Loaded preview")
+            XCTAssertEqual(ranged.realDecodes, 1)
+            XCTAssertGreaterThan(ranged.budget().compressedBytes, 0)
+            XCTAssertLessThan(ranged.budget().compressedBytes, 4 * 1024 * 1024)
         } catch {
-            XCTAssertTrue(error is MediaError)
+            try? await ranged.close()
+            throw error
         }
-        XCTAssertNil(rejected.imageView.image)
-        XCTAssertEqual(rejected.maximumRead, 0)
-        XCTAssertEqual(rejected.realDecodes, 0)
-        try? await rejected.close()
-        XCTAssertEqual(rejected.budget().resources, 0)
+        try await ranged.close()
+        XCTAssertEqual(ranged.budget().resources, 0)
+        XCTAssertEqual(ranged.budget().inFlight, 0)
     }
 
     // MARK: A02: Column Multi-Level Drilldown & Narrow Ancestor Collapse
