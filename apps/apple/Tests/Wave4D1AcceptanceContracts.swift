@@ -102,14 +102,6 @@ final class Wave4D1AcceptanceContracts: XCTestCase {
     }
 
     func testRetitledStageReusePreservesSequenceAndPosition() async throws {
-        try await exerciseStageReuse(ended: false)
-    }
-
-    func testEndedStageReusePreservesExplicitZero() async throws {
-        try await exerciseStageReuse(ended: true)
-    }
-
-    private func exerciseStageReuse(ended: Bool) async throws {
         let base = try makeTempDir("stage-reuse")
         let store = base.appendingPathComponent("store")
         try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
@@ -118,7 +110,7 @@ final class Wave4D1AcceptanceContracts: XCTestCase {
             workspaceId: "ws-stage-reuse", initialize: true
         )
         do {
-            try await verifyStageReuse(host: host, ended: ended)
+            try await verifyRetitledStageReuse(host: host)
         } catch {
             _ = await host.closeAll()
             throw error
@@ -127,7 +119,7 @@ final class Wave4D1AcceptanceContracts: XCTestCase {
         XCTAssertTrue(result.clean, "Stage reuse close failed: \(result.errors)")
     }
 
-    private func verifyStageReuse(host: UiHostController, ended: Bool) async throws {
+    private func verifyRetitledStageReuse(host: UiHostController) async throws {
         // A workspace snapshot can precede execution of its open directive. Wait for
         // Rust to retire the work and the host to acknowledge its completion.
         func waitForOpenCompletion() async throws {
@@ -175,32 +167,21 @@ final class Wave4D1AcceptanceContracts: XCTestCase {
             mediaGeneration: generation, positionMs: 7_000, durationMs: 10_000
         ))
         try await eventually { workspaceMedia()?.positionMs == 7_000 }
-        if ended {
-            let eof = await host.dispatchMediaStage(paneId: paneId, .observeEnded(
-                mediaGeneration: generation, backendGeneration: 1, positionMs: 9_994, durationMs: 10_000
-            ))
-            XCTAssertEqual(eof?.playbackState, .ended)
-            XCTAssertEqual(eof?.positionMs, 9_994)
-            try await eventually { workspaceMedia()?.positionMs == 0 }
-        }
-
-        let clicked = ended ? d : makeMediaBinding(4, title: "Renamed")
+        let clicked = makeMediaBinding(4, title: "Renamed")
         let reused = await host.dispatchWorkspace(.doubleClickMedia(tabId: tabId, paneId: viewId, media: clicked))
         XCTAssertEqual(reused?.tabs[tabId]?.root.findPane(paneId)?.mediaState?.binding, clicked)
         try await waitForOpenCompletion()
         let stage = try XCTUnwrap(host.mediaStageSnapshot(for: paneId))
         XCTAssertEqual(stage.mediaGeneration, generation)
-        XCTAssertEqual(stage.positionMs, ended ? 9_994 : 7_000)
-        XCTAssertEqual(workspaceMedia()?.positionMs, ended ? 0 : 7_000)
+        XCTAssertEqual(stage.positionMs, 7_000)
+        XCTAssertEqual(workspaceMedia()?.positionMs, 7_000)
         _ = await host.syncMediaStageToWorkspace(paneId: paneId, tabId: tabId, activateAudio: false)
         XCTAssertEqual(workspaceMedia()?.binding, clicked)
-        XCTAssertEqual(workspaceMedia()?.positionMs, ended ? 0 : 7_000)
-        if !ended {
-            let previous = await host.dispatchMediaStage(paneId: paneId, .navigatePrevItem)
-            XCTAssertEqual(previous?.currentTarget?.asPaneBinding, b)
-            if previous?.currentTarget?.asPaneBinding == b {
-                try await eventually { workspaceMedia()?.binding == b }
-            }
+        XCTAssertEqual(workspaceMedia()?.positionMs, 7_000)
+        let previous = await host.dispatchMediaStage(paneId: paneId, .navigatePrevItem)
+        XCTAssertEqual(previous?.currentTarget?.asPaneBinding, b)
+        if previous?.currentTarget?.asPaneBinding == b {
+            try await eventually { workspaceMedia()?.binding == b }
         }
     }
 

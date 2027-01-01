@@ -64,6 +64,7 @@ private final class ContractWorkspaceDriver: ReceiptContractDriver, @unchecked S
         var completed: [String] = []
         var revision: UInt64 = 1
         var snapshot: WorkspaceSnapshot
+        var lastStageUpdateJson: String?
         var resizeCommits: [Bool] = []
         var contextUpdates: [ViewPaneContext] = []
         var preview: (tabId: String, splitId: String, ratio: Double)?
@@ -455,6 +456,7 @@ private final class ContractWorkspaceDriver: ReceiptContractDriver, @unchecked S
                 }
 
             case "update_media_stage_state":
+                s.lastStageUpdateJson = intentJson
                 if let tabId = obj["tab_id"] as? String,
                    let paneId = obj["pane_id"] as? String,
                    let mediaKindRaw = obj["media_kind"] as? String,
@@ -9257,6 +9259,63 @@ final class WorkspaceUIKitContracts: XCTestCase {
     }
 
     // MARK: Wave S4A-3 (B05 + S3A P1-5): True Restore Flow, Open Failure Guard & Explicit Seek(0) Precedence
+
+    func testEndedStageReusePreservesExplicitZero() async throws {
+        let workspace = ContractWorkspaceDriver(initial: makeSplitWorkspace())
+        let app = ContractAppDriver(workspace: workspace)
+        let host = try await UiHostController.open(appDriver: app)
+        self.host = host
+        let tabId = "tab-main"
+        let paneId = "pane-media-1"
+        let binding = MediaPaneBinding(
+            title: "Clip", rowId: "row", workId: "work", artifactId: nil, bindingId: nil,
+            fileId: "clip", expectedHash: String(repeating: "a", count: 64), expectedSize: 2048,
+            aliasOccurrence: nil, mediaKind: .video
+        )
+        let opened = await host.dispatchMediaStage(
+            paneId: paneId, .restoreTarget(target: binding.workspaceTarget(tabId: tabId), positionMs: 7_000)
+        )
+        let generation = try XCTUnwrap(opened?.mediaGeneration)
+        let restored = await host.syncMediaStageToWorkspace(paneId: paneId, tabId: tabId, activateAudio: false)
+        XCTAssertEqual(restored?.tabs[tabId]?.root.findPane(paneId)?.mediaState?.positionMs, 7_000)
+
+        // Supply the raw EOF frame. Only the production host projects it for the workspace.
+        let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[paneId] })
+        let frame = try driver.withOwner { state in
+            state.snapshot = MediaStageSnapshot(
+                paneId: paneId, mediaGeneration: generation, currentTarget: state.snapshot.currentTarget,
+                playbackState: .ended, playbackIntent: .paused, positionMs: 9_994,
+                positionIsExplicit: false, durationMs: 10_000, activeMediaGeneration: generation
+            )
+            state.revision += 1
+            return try driver.makeSnapshot(s: state)
+        }
+        driver.publish(frame)
+        try await eventually { host.mediaStageSnapshot(for: paneId)?.playbackState == .ended }
+        let ended = try XCTUnwrap(host.mediaStageSnapshot(for: paneId))
+        XCTAssertEqual(ended.positionMs, 9_994)
+        XCTAssertFalse(ended.positionIsExplicit)
+        XCTAssertEqual(ended.currentTarget?.asPaneBinding, binding)
+
+        let synced = await host.syncMediaStageToWorkspace(paneId: paneId, tabId: tabId, activateAudio: false)
+        let json = try XCTUnwrap(workspace.withOwner { $0.lastStageUpdateJson })
+        let intent = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        XCTAssertEqual(intent["position_ms"] as? UInt64, 0)
+        XCTAssertEqual(intent["position_is_explicit"] as? Bool, true)
+        XCTAssertEqual(intent["is_playing"] as? Bool, false)
+        XCTAssertEqual(synced?.tabs[tabId]?.root.findPane(paneId)?.mediaState?.positionMs, 0)
+
+        let player = MediaStageViewController(host: host, tabId: tabId, paneId: paneId)
+        host.registerMediaParticipant(player)
+        defer {
+            host.unregisterMediaParticipant(paneId: paneId)
+            withExtendedLifetime(player) {}
+        }
+        _ = await host.dispatchWorkspace(.doubleClickMedia(tabId: tabId, paneId: "pane-view-1", media: binding))
+        try await eventually { workspace.withOwner { $0.completed.contains("open_media_in_pane") } }
+        XCTAssertEqual(host.mediaStageSnapshot(for: paneId), ended)
+        XCTAssertEqual(workspace.currentSnapshot.tabs[tabId]?.root.findPane(paneId)?.mediaState?.positionMs, 0)
+    }
 
     func testS4AB05AndP15TrueRestoreFlowPreserves83sAcrossOpenFailureAndExplicitSeekZeroOverrides() async throws {
         let vidBinding = MediaPaneBinding(
