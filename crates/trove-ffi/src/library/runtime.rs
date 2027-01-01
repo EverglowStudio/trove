@@ -426,6 +426,12 @@ impl Reservation {
         cover: bool,
     ) -> Arc<Media> {
         media.owner = Arc::downgrade(&self.shared);
+        #[cfg(unix)]
+        if let ImageAccess::Remote(source) = &media.image_access
+            && let Some(source) = source.upgrade()
+        {
+            source.attach_owner(media.owner.clone());
+        }
         media.revision = revision;
         let media = Arc::new(media);
         let mut state = self.shared.lock();
@@ -1239,6 +1245,12 @@ impl Shared {
         state: &mut State,
         input: Input<Intent, directory::Read>,
     ) -> Result<Option<(TaskId, Query)>> {
+        // A stale page or row proof can still carry a real authorization denial.
+        if let Input::Receive { reply, .. } = &input
+            && matches!(reply.result, Err(LibraryError::PermissionDenied))
+        {
+            state.only_cover_failures = false;
+        }
         let generation = state.directory().generation;
         let transition = super::metrics::apply(&mut state.directory, input, &self.metrics);
         if transition.step.admission != Admission::Applied {
@@ -1324,6 +1336,14 @@ impl Shared {
     pub fn cancellation(&self) -> CancellationToken {
         self.stop.clone()
     }
+    // A failed preflight belongs to its caller, not to the cleanup report.
+    // Retain only its veto, even if the observer has already detached.
+    pub(super) fn observe_access_error(&self, error: LibraryError) {
+        if error == LibraryError::PermissionDenied {
+            self.lock().only_cover_failures = false;
+        }
+    }
+
     pub fn remember_failure(
         &self,
         primary: LibraryError,

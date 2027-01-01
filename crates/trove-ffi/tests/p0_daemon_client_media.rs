@@ -11028,13 +11028,20 @@ enum InterruptedRead {
     BackendCleanup,
     Revoked,
     RevokedPreflight,
+    RevokedManifest,
+    RevokedPage,
+    MissingItem,
     RevokedWatch,
     OrdinaryClose,
 }
 
 #[tokio::test]
 async fn daemon_interrupted_cover_read_preserves_errors_for_manual_reconnect() {
-    for case in [InterruptedRead::Cover, InterruptedRead::TwoCovers] {
+    for case in [
+        InterruptedRead::Cover,
+        InterruptedRead::TwoCovers,
+        InterruptedRead::MissingItem,
+    ] {
         let report = interrupt_daemon_read(case).await;
         assert!(report.interrupted_cover_reads_only, "{case:?}: {report:?}");
     }
@@ -11056,8 +11063,14 @@ async fn daemon_interrupted_cover_read_rejects_other_failures_and_ordinary_close
 
 #[tokio::test]
 async fn daemon_interrupted_cover_read_rejects_revoked_preflight_before_watch_loss() {
-    let report = interrupt_daemon_read(InterruptedRead::RevokedPreflight).await;
-    assert!(!report.interrupted_cover_reads_only, "{report:?}");
+    for case in [
+        InterruptedRead::RevokedPreflight,
+        InterruptedRead::RevokedManifest,
+        InterruptedRead::RevokedPage,
+    ] {
+        let report = interrupt_daemon_read(case).await;
+        assert!(!report.interrupted_cover_reads_only, "{case:?}: {report:?}");
+    }
 }
 
 #[tokio::test]
@@ -11087,6 +11100,9 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
     let listener = tokio::net::UnixListener::bind(&proxy).unwrap();
     let interrupt = Arc::new(AtomicBool::new(false));
     let armed = interrupt.clone();
+    let revoke_manifest = Arc::new(AtomicBool::new(false));
+    let revoke = revoke_manifest.clone();
+    let daemon = host.clone();
     let platform = endpoints.platform.clone();
     let task = tokio::spawn(async move {
         let (client, _) = listener.accept().await.unwrap();
@@ -11097,11 +11113,16 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
                 .unwrap();
         let service = hyper::service::service_fn(move |request: http::Request<Incoming>| {
             let mut sender = sender.clone();
-            let reset = request
+            let manifest = request
                 .uri()
                 .path()
-                .ends_with("/weft.files.v1.FileService/Manifest")
-                && armed.swap(false, Ordering::AcqRel);
+                .ends_with("/weft.files.v1.FileService/Manifest");
+            let reset = manifest && armed.swap(false, Ordering::AcqRel);
+            if manifest && revoke.swap(false, Ordering::AcqRel) {
+                // The preliminary Item lookup succeeded. Deny the subsequent
+                // live file check on the real daemon before a reader exists.
+                assert_eq!(daemon.revoke_file_workspace(WS_P0), 1);
+            }
             async move {
                 if reset {
                     return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
@@ -11205,13 +11226,28 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
                 .unwrap();
             expected.cleanup_errors.push(MediaError::Io);
         }
-        if case == RevokedPreflight {
+        if matches!(
+            case,
+            RevokedPreflight | RevokedManifest | RevokedPage | MissingItem
+        ) {
             assert_eq!(session.close().await.unwrap(), expected);
-            assert_eq!(host.revoke_file_workspace(WS_P0), 1);
-            assert_eq!(
-                library.open_thumbnail_target(target).await.err(),
-                Some(LibraryError::PermissionDenied)
-            );
+            let mut next = target;
+            match case {
+                MissingItem => next.item_id = uuid::Uuid::now_v7().to_string(),
+                RevokedManifest => revoke_manifest.store(true, Ordering::Release),
+                _ => assert_eq!(host.revoke_file_workspace(WS_P0), 1),
+            }
+            let error = if case == RevokedPage {
+                library.refresh().await.err()
+            } else {
+                library.open_thumbnail_target(next).await.err()
+            };
+            assert!(!revoke_manifest.load(Ordering::Acquire));
+            if case == MissingItem {
+                assert_eq!(error, Some(LibraryError::NotFound));
+            } else {
+                assert_eq!(error, Some(LibraryError::PermissionDenied));
+            }
             assert!(!library.snapshot().closing);
         }
         if case == RevokedWatch {

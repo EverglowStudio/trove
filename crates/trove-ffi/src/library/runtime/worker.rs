@@ -353,6 +353,9 @@ async fn dispatch(
             if matches!(result, Err(LibraryError::VersionChanged)) {
                 refresh_after_conflict(&shared, revision);
             }
+            if let Err(error) = &result {
+                shared.observe_access_error(*error);
+            }
             crate::library::remux::deliver_probe(&shared, revision, result, reply);
         }
         Command::RemoteRemux {
@@ -495,6 +498,7 @@ async fn deliver(
     let media = match result {
         Ok(media) => media,
         Err(error) => {
+            shared.observe_access_error(error);
             let _ = reply.send(Err(error));
             return;
         }
@@ -530,6 +534,7 @@ async fn deliver_target(
     let media = match result {
         Ok(media) => media,
         Err(error) => {
+            shared.observe_access_error(error);
             let _ = reply.send(Err(error));
             return;
         }

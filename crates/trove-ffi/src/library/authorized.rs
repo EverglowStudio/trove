@@ -11,7 +11,7 @@
 
 use super::{
     LibraryEntry, LibraryError, LibraryFile, LibraryMediaInfo,
-    runtime::{Media, OpenOptions, open_session},
+    runtime::{Media, OpenOptions, Shared, open_session},
 };
 use futures::future::BoxFuture;
 use std::{
@@ -329,6 +329,7 @@ pub(super) struct AuthorizedCacheSource {
     pairing_auth: Option<LivePairingAuth>,
     bindings: AuthorizedFileBindings,
     session: OnceLock<Weak<MediaSession>>,
+    owner: OnceLock<Weak<Shared>>,
     revoked: AtomicBool,
     interrupted_read: AtomicBool,
     closed_cleanly: AtomicBool,
@@ -350,6 +351,7 @@ impl AuthorizedCacheSource {
             pairing_auth,
             bindings,
             session: OnceLock::new(),
+            owner: OnceLock::new(),
             revoked: AtomicBool::new(false),
             interrupted_read: AtomicBool::new(false),
             closed_cleanly: AtomicBool::new(false),
@@ -359,6 +361,10 @@ impl AuthorizedCacheSource {
 
     fn attach_session(&self, session: &Arc<MediaSession>) {
         let _ = self.session.set(Arc::downgrade(session));
+    }
+
+    pub(super) fn attach_owner(&self, owner: Weak<Shared>) {
+        let _ = self.owner.set(owner);
     }
 
     fn start_revoke_close(&self) -> watch::Receiver<Option<MediaResult<()>>> {
@@ -430,6 +436,11 @@ impl AuthorizedCacheSource {
         )
         .await
         {
+            // Adjacent reads project failures to cancellation. Preserve a real
+            // denial before projecting it to the media domain.
+            if let Some(owner) = self.owner.get().and_then(Weak::upgrade) {
+                owner.observe_access_error(error);
+            }
             return match error {
                 LibraryError::Cancelled => Err(MediaError::Cancelled),
                 LibraryError::Closed => {

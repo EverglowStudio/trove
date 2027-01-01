@@ -190,7 +190,10 @@ Prior revocation, unknown grants and workspace mismatches remain denied.
 
 Each failed session must have failed live read authorization, closed its reader
 successfully without revocation, and retained no further or omitted media errors.
-Multiple such sessions retain their errors in order.
+Multiple such sessions retain their errors in order. A permission denial observed
+by the same Library during preflight, directory validation or a live read rules
+out this fact even if no new reader was registered. Existing error projections
+and cleanup reporting remain unchanged.
 Unattributed I/O, foreground or adjacent failures, independent cleanup failures
 and uncertain drains do not qualify. Cache and local Client drain must complete.
 This fact never clears an error, changes `media_drained`, or initiates a retry.
