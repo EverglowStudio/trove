@@ -1134,6 +1134,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn complete_native_subroot_skips_semantic_time_reads_for_unique_names() {
+        let reader = listing_stub(0);
+        let definition = presets::native();
+        let views = Views::new(
+            &reader,
+            presets::registry().unwrap(),
+            vec![definition.clone()],
+        )
+        .unwrap();
+        let plan = views.open(&definition.identity).await.unwrap();
+        let saved = Views::from_saved(&reader, plan.clone()).unwrap();
+        let key = saved
+            .resolve_subroot_component(&plan, plan.root.clone(), "remote")
+            .await
+            .unwrap();
+        let page = saved
+            .page_inner(
+                ViewPageRequest {
+                    view: definition.identity,
+                    directory: plan.root,
+                    generation: Some(plan.generation),
+                    after: String::new(),
+                    limit: 64,
+                },
+                PageNames::Display,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.entries[1].target, ViewTarget::Directory { key });
+    }
+
+    #[tokio::test]
     async fn complete_native_display_skips_semantic_time_reads_for_unique_names() {
         let reader = listing_stub(0);
         let definition = presets::native();

@@ -851,6 +851,31 @@ impl<'a, R: ViewRead> Views<'a, R> {
         })
     }
 
+    pub(super) async fn resolve_subroot_component(
+        &self,
+        plan: &ViewPlan,
+        directory: DirectoryKey,
+        component: &str,
+    ) -> Result<DirectoryKey, ConnectError> {
+        let lookup = self
+            .lookup(ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory,
+                generation: plan.generation.clone(),
+                name: component.to_owned(),
+            })
+            .await?;
+        match lookup.entry.map(|entry| entry.target) {
+            Some(ViewTarget::Directory { key }) => Ok(key),
+            Some(ViewTarget::File { .. }) => Err(ConnectError::failed_precondition(format!(
+                "subroot component `{component}` resolved to a file, not a directory"
+            ))),
+            None => Err(ConnectError::not_found(format!(
+                "subroot directory `{component}` not found"
+            ))),
+        }
+    }
+
     pub async fn lookup(&self, request: ViewLookupRequest) -> Result<ViewLookup, ConnectError> {
         Box::pin(self.lookup_inner(request)).await
     }

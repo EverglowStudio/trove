@@ -506,28 +506,7 @@ impl<'a> ViewStore<'a> {
         }
         let views = Views::from_saved(self.library, plan.clone())?;
         for component in subroot {
-            let lookup = Box::pin(views.lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory: dir.clone(),
-                generation: plan.generation.clone(),
-                name: component.clone(),
-            }))
-            .await?;
-            match lookup.entry.map(|entry| entry.target) {
-                Some(ViewTarget::Directory { key }) => {
-                    dir = key;
-                }
-                Some(ViewTarget::File { .. }) => {
-                    return Err(ConnectError::failed_precondition(format!(
-                        "subroot component `{component}` resolved to a file, not a directory"
-                    )));
-                }
-                None => {
-                    return Err(ConnectError::not_found(format!(
-                        "subroot directory `{component}` not found"
-                    )));
-                }
-            }
+            dir = Box::pin(views.resolve_subroot_component(plan, dir, component)).await?;
         }
         Ok(dir)
     }
