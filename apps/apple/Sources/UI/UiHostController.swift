@@ -4690,6 +4690,14 @@ final class UiHostController {
         }
     }
 
+    static func decodeStillThumbnail(media: TroveMediaSession, maxEdge: UInt32) async throws -> CGImage {
+        let pipeline = try AppleImagePipeline(media: media)
+        guard let raster = try await pipeline.decodeThumbnail(maxEdge: maxEdge) else {
+            throw UiError(code: .unsupported, message: "Thumbnail decode produced no raster surface")
+        }
+        return raster
+    }
+
     private func decodeLibraryThumbnail(library: TroveLibrary, request: ThumbnailRequest) async throws -> (CGImage, UInt64) {
         let maxEdge: UInt32
         switch request.key.pixelTier {
@@ -4713,11 +4721,7 @@ final class UiHostController {
             if video {
                 return try await VideoPosterDecoder.decode(media: libMedia.media(), maxEdge: maxEdge)
             }
-            let pipeline = try AppleImagePipeline(media: libMedia.media())
-            guard let raster = try await pipeline.decodeThumbnail(maxEdge: maxEdge) else {
-                throw UiError(code: .unsupported, message: "Thumbnail decode produced no raster surface")
-            }
-            return raster
+            return try await Self.decodeStillThumbnail(media: libMedia.media(), maxEdge: maxEdge)
         }
         let image: CGImage
         do {

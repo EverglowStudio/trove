@@ -5853,6 +5853,34 @@ final class WorkspaceUIKitContracts: XCTestCase {
         func close() async throws {}
     }
 
+    func testUntypedZipSelectsComicAndDecodesFirstPageThumbnail() async throws {
+        // Stored ZIP containing a portrait 01.png (32x64) and a landscape 02.png (64x32).
+        let archive = try XCTUnwrap(Data(base64Encoded: """
+            UEsDBBQAAAAAAAAAIQAOqJMRawAAAGsAAAAGAAAAMDEucG5niVBORw0KGgoAAAANSUhEUgAAACAAAABACAIAAAD0
+            7OL5AAAAMklEQVR4nO3NsQ0AAAyDsPz/dHsFmyVmvNvS2jsAAAAAAAAAAAAAAAAAAAAAAAAAgKAHulT4aq/iFzIA
+            AAAASUVORK5CYIJQSwMEFAAAAAAAAAAhAFfc+MyBAAAAgQAAAAYAAAAwMi5wbmeJUE5HDQoaCgAAAA1JSERSAAAA
+            QAAAACAIAgAAAC3/6dMAAABISURBVHic7c/BCQAwEITA7b/ppIh7iCBMAbq3qfEFDcjxBQ3I8QUNyPEFDcjxBQ3I
+            8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBUcfMsP4agduTToAAAAASUVORK5CYIJQSwECFAMUAAAAAAAAACEADqiTEWsA
+            AABrAAAABgAAAAAAAAAAAAAAgAEAAAAAMDEucG5nUEsBAhQDFAAAAAAAAAAhAFfc+MyBAAAAgQAAAAYAAAAAAAAA
+            AAAAAIABjwAAADAyLnBuZ1BLBQYAAAAAAgACAGgAAAA0AQAAAAA=
+            """, options: .ignoreUnknownCharacters))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try archive.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        let reader = try await TroveMediaSession.openFile(path: file.path)
+        let hint = MediaFileHint(name: file.lastPathComponent, mediaType: "application/octet-stream")
+        let selection = try await reader.selectReader(hint: hint, explicitVideo: nil)
+        try await reader.close().requireSuccess()
+        XCTAssertEqual(selection, mediaSelectionHint(hint: MediaFileHint(name: "pages.cbz", mediaType: nil)))
+
+        let media = try await TroveMediaSession.openFile(path: file.path)
+        let cover = try await UiHostController.decodeStillThumbnail(media: media, maxEdge: 160)
+        XCTAssertEqual(cover.height, 2 * cover.width)
+        XCTAssertEqual(media.snapshot().phase, .closed)
+        XCTAssertNil(media.snapshot().closeResult?.firstError)
+    }
+
     func testThumbnailScrollOutCancelsRangeBeforeDrain() async throws {
         try await checkThumbnailRangeCancellation(scrollOut: true)
     }
