@@ -10,6 +10,81 @@ import XCTest
 /// TROVE_E03_IMAGES=prefetch uses the production bidirectional handoff.
 @MainActor
 final class ImageSwitchContracts: XCTestCase {
+    private func openZoomHost(_ root: URL) async throws -> UiHostController {
+        let library = try await TroveLibrary.initializeLocal(
+            root: root.appendingPathComponent("library").path, workspaceId: "zoom")
+        let app = try TroveUiApp.fromLibrary(library: library, nodeId: "node-zoom",
+            commandStorePath: root.appendingPathComponent("commands.sqlite").path)
+        let config = TroveLaunchConfiguration(workspaceId: "zoom", storeDir: root.path, nodeId: "node-zoom")
+        return try await UiHostController.open(appDriver: app, library: library, uiApp: app, launchConfiguration: config)
+    }
+
+    func testImageDoubleTapBeforeSurfaceMountPreservesSplit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = try await openZoomHost(root)
+        do {
+            try await checkDoubleTapBeforeMount(host)
+        } catch {
+            _ = await host.closeAll()
+            throw error
+        }
+        let result = await host.closeAll()
+        XCTAssertTrue(result.clean, "\(result.errors)")
+    }
+
+    private func checkDoubleTapBeforeMount(_ host: UiHostController) async throws {
+        // A binding without a local file keeps the selected target independent of decoder timing.
+        func binding(_ index: Int, kind: MediaItemKind) -> MediaPaneBinding {
+            MediaPaneBinding(title: "Item \(index)", rowId: "row-\(index)", workId: nil,
+                artifactId: nil, bindingId: nil, fileId: "file-\(index)",
+                expectedHash: String(format: "%064x", index), expectedSize: 1024,
+                aliasOccurrence: nil, mediaKind: kind)
+        }
+        let image = binding(1, kind: .image)
+        let source = try XCTUnwrap(host.workspaceSnapshot?.tabs["recent_imports"]?.root.collectPanes().first)
+        let split = await host.dispatchWorkspace(
+            .doubleClickMedia(tabId: "recent_imports", paneId: source.paneId, media: image))
+        let tabId = try XCTUnwrap(split?.activeTabId)
+        let tab = try XCTUnwrap(split?.tabs[tabId])
+        XCTAssertTrue(tab.isSplitTab)
+        let paneId = try XCTUnwrap(tab.root.collectPanes().first { $0.mediaState != nil }?.paneId)
+        let stage = MediaStageViewController(host: host, tabId: tabId, paneId: paneId)
+        stage.loadViewIfNeeded()
+        let doubleTap = NSSelectorFromString("handleStageDoubleTapped")
+        XCTAssertTrue(stage.responds(to: doubleTap))
+        await stage.openMediaSequenceFromWorkspace(.flat(items: [image.workspaceTarget(tabId: tabId)]),
+            groupIndex: 0, memberIndex: 0, tabId: tabId)
+        let spec = try XCTUnwrap(stage.currentControlsSpec)
+        XCTAssertEqual(spec.mediaKind, .image)
+        XCTAssertTrue(spec.supportsDoubleClickMaximize)
+        XCTAssertNil(stage.imagePresentation)
+        XCTAssertNil(host.workspaceSnapshot?.tabs[tabId]?.maximizedPaneId)
+        var maximizedDuringImageTap = false
+        let token = host.observeWorkspace { snapshot in
+            if snapshot.tabs[tabId]?.maximizedPaneId != nil { maximizedDuringImageTap = true }
+        }
+        _ = stage.perform(doubleTap)
+        // Cross a main-actor turn and a workspace revision before switching the target.
+        await Task.yield()
+        let otherPane = try XCTUnwrap(tab.root.collectPanes().first { $0.viewState != nil })
+        _ = await host.dispatchWorkspace(.focusPane(tabId: tabId, paneId: otherPane.paneId))
+        let video = binding(2, kind: .video)
+        await stage.openMediaSequenceFromWorkspace(.flat(items: [video.workspaceTarget(tabId: tabId)]),
+            groupIndex: 0, memberIndex: 0, tabId: tabId)
+        host.removeWorkspaceObserver(token)
+        XCTAssertFalse(maximizedDuringImageTap, "An image double tap without a surface must not maximize the pane")
+        guard !maximizedDuringImageTap else { return }
+        XCTAssertEqual(stage.currentControlsSpec?.mediaKind, .video)
+        _ = stage.perform(doubleTap)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !stage.isMaximized && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(host.workspaceSnapshot?.tabs[tabId]?.maximizedPaneId, paneId)
+    }
+
     func testStillImagePhysicalZoomAndGestureContinuity() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -18,12 +93,7 @@ final class ImageSwitchContracts: XCTestCase {
         let clock = QueryClock()
         try clock.start(scene)
         defer { clock.stop() }
-        let library = try await TroveLibrary.initializeLocal(
-            root: root.appendingPathComponent("library").path, workspaceId: "zoom")
-        let app = try TroveUiApp.fromLibrary(library: library, nodeId: "node-zoom",
-            commandStorePath: root.appendingPathComponent("commands.sqlite").path)
-        let config = TroveLaunchConfiguration(workspaceId: "zoom", storeDir: root.path, nodeId: "node-zoom")
-        let host = try await UiHostController.open(appDriver: app, library: library, uiApp: app, launchConfiguration: config)
+        let host = try await openZoomHost(root)
         let stage = MediaStageViewController(host: host, tabId: "recent_imports", paneId: "zoom-pane")
         let window = UIWindow(windowScene: scene)
         window.rootViewController = stage
