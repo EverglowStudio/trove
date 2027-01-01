@@ -8941,6 +8941,45 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertFalse(original.permitsReconnect(to: .init(platformSock: "p", managementSock: "m", pairingId: "other", readOnlyCeiling: true)))
     }
 
+    private func daemonMediaFailure(interruptedCoverReadsOnly: Bool) -> LibraryCloseReport {
+        LibraryCloseReport(
+            capture: nil, firstError: .Media, cleanupErrors: [], mediaDrained: false,
+            interruptedCoverReadsOnly: interruptedCoverReadsOnly, cacheClosed: true,
+            clientLocalDrained: true, clientCleanupAcknowledged: false, hostClosed: nil
+        )
+    }
+
+    func testInterruptedCoverReadsPermitOnlyConfirmedSameTargetReconnect() {
+        let local = TroveLaunchConfiguration(platformSock: "p", managementSock: "m")
+        let close = WorkspaceCloseResult(errors: [], library: daemonMediaFailure(interruptedCoverReadsOnly: true))
+        XCTAssertFalse(close.report.clean)
+        XCTAssertEqual(close.report.errors, ["library: \(LibraryError.Media)"])
+        XCTAssertFalse(close.permitsLaunch(local, confirmedReconnectFrom: nil))
+        XCTAssertTrue(close.permitsLaunch(local, confirmedReconnectFrom: local))
+        XCTAssertFalse(close.permitsLaunch(.init(platformSock: "other", managementSock: "m"), confirmedReconnectFrom: local))
+        let restricted = TroveLaunchConfiguration(platformSock: "p", managementSock: "m", readOnlyCeiling: true)
+        XCTAssertFalse(close.permitsLaunch(local, confirmedReconnectFrom: restricted))
+        XCTAssertFalse(close.permitsLaunch(restricted, confirmedReconnectFrom: local))
+        let elevated = TroveLaunchConfiguration(platformSock: "p", managementSock: "m", localManagementAuthorized: true)
+        XCTAssertFalse(close.permitsLaunch(elevated, confirmedReconnectFrom: local))
+        let paired = TroveLaunchConfiguration(platformSock: "p", managementSock: "m", pairingId: "remote")
+        XCTAssertFalse(close.permitsLaunch(paired, confirmedReconnectFrom: paired))
+    }
+
+    func testConfirmedReconnectStillRequiresAllOtherDrainsToSucceed() {
+        let local = TroveLaunchConfiguration(platformSock: "p", managementSock: "m")
+        let failed = WorkspaceCloseResult(errors: [], library: daemonMediaFailure(interruptedCoverReadsOnly: false))
+        XCTAssertFalse(failed.permitsLaunch(local, confirmedReconnectFrom: local))
+        let mixed = WorkspaceCloseResult(
+            errors: ["remoteSyncLibraryCleanup: unreleased lease"],
+            library: daemonMediaFailure(interruptedCoverReadsOnly: true)
+        )
+        XCTAssertFalse(mixed.permitsLaunch(local, confirmedReconnectFrom: local))
+        XCTAssertFalse(mixed.report.clean)
+        XCTAssertEqual(mixed.report.errors, ["remoteSyncLibraryCleanup: unreleased lease", "library: \(LibraryError.Media)"])
+        XCTAssertTrue(WorkspaceCloseResult(errors: []).permitsLaunch(local, confirmedReconnectFrom: nil))
+    }
+
     func testReplacementLaunchWaitsForCancelledLibraryToClose() async throws {
         let scene = TroveSceneDelegate()
         let (hold, release) = AsyncStream<Void>.makeStream()

@@ -823,6 +823,28 @@ enum UiHostError: Error, LocalizedError, Sendable {
     }
 }
 
+/// Keep the original close receipt independent of any subsequent launch decision.
+struct WorkspaceCloseResult: Sendable {
+    let report: UiCloseReport
+    private let interruptedCoverReadsOnly: Bool
+
+    init(errors: [String], library: LibraryCloseReport? = nil) {
+        interruptedCoverReadsOnly = errors.isEmpty && library?.interruptedCoverReadsOnly == true
+        var allErrors = errors
+        if let first = library?.firstError {
+            allErrors.append("library: \(first)")
+        }
+        for error in library?.cleanupErrors ?? [] {
+            allErrors.append("libraryCleanup: \(error)")
+        }
+        report = UiCloseReport(clean: allErrors.isEmpty, errors: allErrors)
+    }
+
+    func permitsLaunch(_ config: TroveLaunchConfiguration, confirmedReconnectFrom original: TroveLaunchConfiguration?) -> Bool {
+        report.clean
+    }
+}
+
 /// Central `@MainActor` coordinator bridging a single required Rust `TroveUiCoordinatorHandle`
 /// and pure UIKit controllers. Owns NO business state or layout math: it consumes canonical
 /// ordered `UiSnapshotEnvelope` streams, dispatches typed JSON intents receiving pure
@@ -865,7 +887,7 @@ final class UiHostController {
     private var auxiliaryRemoteSyncCloser: (any CloseableLibraryHandle)?
     private var auxiliaryManagementPairedCloser: (any CloseableLibraryHandle)?
     private(set) var consumedViewActionRequests: [ViewActionRequestedFact] = []
-    private var closeTask: Task<UiCloseReport, Never>?
+    private var closeTask: Task<WorkspaceCloseResult, Never>?
     private var isClosingCoordinator = false
     private var mediaCloseRaceContinuation: CheckedContinuation<UiCloseReport, Never>?
     private var pendingMediaCloseInterruption: UiCloseReport?
@@ -6265,10 +6287,14 @@ final class UiHostController {
     /// Cooperative shutdown sequence invoked by Catalyst `⌘Q` Quit Trove or teardown:
     /// Retains ONE shared `closeTask` so concurrent/repeated calls join the same drain and receive the REAL `UiCloseReport`.
     func closeAll() async -> UiCloseReport {
+        await closeWorkspace().report
+    }
+
+    func closeWorkspace() async -> WorkspaceCloseResult {
         if let existing = closeTask {
             return await existing.value
         }
-        let task = Task<UiCloseReport, Never> { @MainActor in
+        let task = Task<WorkspaceCloseResult, Never> { @MainActor in
             await self.performCloseAll()
         }
         closeTask = task
@@ -6308,7 +6334,7 @@ final class UiHostController {
         }
     }
 
-    private func performCloseAll() async -> UiCloseReport {
+    private func performCloseAll() async -> WorkspaceCloseResult {
         var errors: [String] = []
 
         // 1. Drain any open View Editor (its SQLite Save-As checkpoint is already durable inside Rust).
@@ -6517,18 +6543,13 @@ final class UiHostController {
                     "ack": libReport.clientCleanupAcknowledged,
                 ])
                 #endif
-                if let first = libReport.firstError {
-                    errors.append("library: \(first)")
-                }
-                for cleanupErr in libReport.cleanupErrors {
-                    errors.append("libraryCleanup: \(cleanupErr)")
-                }
+                return WorkspaceCloseResult(errors: errors, library: libReport)
             } catch {
                 errors.append("library: \(error.localizedDescription)")
             }
         }
 
-        return UiCloseReport(clean: errors.isEmpty, errors: errors)
+        return WorkspaceCloseResult(errors: errors)
     }
 
     func presentExternalError(_ error: Error) {

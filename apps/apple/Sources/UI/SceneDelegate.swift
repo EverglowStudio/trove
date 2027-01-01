@@ -123,10 +123,10 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
             await pendingLaunch?.value
             guard let self, !Task.isCancelled, !self.isShuttingDown else { return }
             if let previous = self.hostController ?? self.unmountedHost {
-                let report = await previous.closeAll()
+                let result = await previous.closeWorkspace()
                 guard !Task.isCancelled, !self.isShuttingDown else { return }
-                guard report.clean else {
-                    let message = report.errors.joined(separator: "\n")
+                guard result.permitsLaunch(config, confirmedReconnectFrom: nil) else {
+                    let message = result.report.errors.joined(separator: "\n")
                     if self.workspaceRootController != nil && !previous.isClosed {
                         self.presentErrorAlert(title: "Unable to Reconnect", message: message)
                     } else {
