@@ -2553,6 +2553,9 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
         var pendingExplicitSeekTargetMs: UInt64? = nil
         var restoreTargetPositions: [UInt64] = []
         var restoreSettledCalls: [(generation: UInt64, positionMs: UInt64)] = []
+        var firstNavigationGate: AsyncStream<Void>?
+        var navigationEntries: [String] = []
+        var reducedNavigation: [String] = []
         var onObservePositionHook: (@Sendable () async -> Void)?
     }
 
@@ -2772,6 +2775,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
 
         let env: UiSnapshotEnvelope = try box.withLock { s in
             var cur = s.snapshot
+            if kind.hasPrefix("navigate_") { s.reducedNavigation.append(kind) }
             switch kind {
             case "open_target":
                 if let targetObj = obj["target"],
@@ -4261,8 +4265,22 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
         return try contractDecisionJson(from: env)
     }
 
+    // Observe admission on the same executor as the keyboard handlers, before the async reducer.
+    @MainActor
     func dispatchMediaStageJson(paneId: String, intentJson: String) async throws -> String {
-        let env = try await ensureMediaDriver(for: paneId).dispatchJson(intentJson: intentJson)
+        let driver = ensureMediaDriver(for: paneId)
+        if let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any],
+           let kind = obj["kind"] as? String, kind.hasPrefix("navigate_") {
+            let gate = driver.withOwner { state in
+                state.navigationEntries.append(kind)
+                defer { state.firstNavigationGate = nil }
+                return state.firstNavigationGate
+            }
+            if let gate {
+                for await _ in gate {}
+            }
+        }
+        let env = try await driver.dispatchJson(intentJson: intentJson)
         return try contractDecisionJson(from: env)
     }
 
@@ -11549,6 +11567,93 @@ extension WorkspaceUIKitContracts {
             try await Task.sleep(for: .milliseconds(30))
             let report = await host.closeAll()
             XCTAssertTrue(report.clean, "Workspace-initiated terminal EOF before closeAll must remain clean: \(report.errors)")
+        }
+    }
+
+    private func withSuspendedNavigation(
+        _ exercise: @MainActor (MediaStageViewController, ContractMediaStageDriver, AsyncStream<Void>.Continuation) async throws -> Void
+    ) async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try await UiHostController.open(appDriver: app)
+        self.host = host
+        let pane = "pane-media-1"
+        let stage = MediaStageViewController(host: host, tabId: "tab-main", paneId: pane)
+        stage.loadViewIfNeeded()
+        let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[pane] })
+        defer { host.retainMediaParticipantForRetirement(paneId: pane, participant: stage) }
+        driver.setDeferActiveMediaOpen(true)
+        func target(_ work: String, _ file: String, video: Bool = false) -> MediaOpenTarget {
+            MediaOpenTarget(
+                sessionId: "source", queryGeneration: 7, rowId: work, title: file,
+                workId: work, artifactId: file, bindingId: file, fileId: file,
+                expectedHash: "hash-\(file)", expectedSize: 100, aliasOccurrence: nil,
+                mediaKind: video ? .video : .image
+            )
+        }
+        let sequence = MediaSequence.works(groups: [
+            WorkMediaGroup(workId: "a", title: "A", rating100: nil, members: [
+                target("a", "first"), target("a", "video", video: true),
+            ]),
+            WorkMediaGroup(workId: "b", title: "B", rating100: nil, members: [target("b", "third")]),
+        ])
+        await stage.openMediaSequenceFromWorkspace(sequence, groupIndex: 0, memberIndex: 0, tabId: "tab-main")
+        try await eventually { stage.currentSnapshot?.currentTarget?.fileId == "first" }
+        let (hold, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        driver.withOwner { $0.firstNavigationGate = hold }
+        stage.performNavigateNextItem()
+        try await eventually { driver.withOwner { $0.navigationEntries == ["navigate_next_item"] } }
+        try await exercise(stage, driver, release)
+    }
+
+    func testMediaNavigationSerializesItemAndWorkReversalsAtBoundary() async throws {
+        try await withSuspendedNavigation { stage, driver, release in
+            let initial = try XCTUnwrap(stage.currentSnapshot).mediaGeneration
+            stage.performNavigatePrevItem()
+            stage.performNavigateNextWork()
+            stage.performNavigatePrevWork()
+            // Let already submitted main-actor jobs enter the stub while the first call is suspended.
+            await Task { @MainActor in }.value
+            let entries = driver.withOwner { $0.navigationEntries }
+            XCTAssertEqual(entries, ["navigate_next_item"])
+            // On the broken path, finish every overtaking call before releasing the delayed step.
+            try await self.eventually { driver.withOwner { $0.reducedNavigation.count >= entries.count - 1 } }
+            release.finish()
+            try await self.eventually { driver.withOwner { $0.reducedNavigation.count == 4 } }
+            let expected = ["navigate_next_item", "navigate_prev_item", "navigate_next_work", "navigate_prev_work"]
+            XCTAssertEqual(driver.withOwner { $0.navigationEntries }, expected)
+            XCTAssertEqual(driver.withOwner { $0.reducedNavigation }, expected)
+            let final = driver.withOwner { $0.snapshot }
+            XCTAssertEqual(final.mediaGeneration, initial + 4)
+            try await self.eventually { stage.currentSnapshot?.mediaGeneration == final.mediaGeneration }
+            XCTAssertEqual(stage.currentSnapshot?.currentTarget?.fileId, "first")
+        }
+    }
+
+    func testMediaNavigationStopsOnClose() async throws {
+        try await checkNavigationInvalidation { $0.beginMediaClose() }
+    }
+
+    func testMediaNavigationStopsOnRevocation() async throws {
+        try await checkNavigationInvalidation { $0.detachProtectedMediaForAuthRevocation() }
+    }
+
+    private func checkNavigationInvalidation(_ invalidate: @MainActor (MediaStageViewController) -> Void) async throws {
+        try await withSuspendedNavigation { stage, driver, release in
+            stage.performNavigatePrevItem()
+            invalidate(stage)
+            stage.performNavigateNextWork()
+            await Task { @MainActor in }.value
+            XCTAssertEqual(driver.withOwner { $0.navigationEntries }, ["navigate_next_item"])
+            release.finish()
+            try await self.eventually {
+                let generation = driver.withOwner { state in
+                    state.reducedNavigation.contains("navigate_next_item") ? state.snapshot.mediaGeneration : nil
+                }
+                return generation != nil && self.host?.mediaStageSnapshot(for: stage.mediaPaneId)?.mediaGeneration == generation
+            }
+            await Task { @MainActor in }.value
+            XCTAssertEqual(driver.withOwner { $0.navigationEntries }, ["navigate_next_item"])
         }
     }
 
