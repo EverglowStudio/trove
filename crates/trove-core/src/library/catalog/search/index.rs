@@ -2,7 +2,7 @@ use super::{
     HIT_BATCH, Rank, SearchReadiness, item_error,
     projection::{self, Document, INPUT_BATCH},
 };
-use crate::library::catalog::WORK_BODY_TYPE;
+use crate::library::catalog::{AUTHORED_RELATION, WORK_BODY_TYPE};
 use std::collections::{BTreeMap, BTreeSet};
 use weft_core::{ConnectError, items::*};
 use weft_storage::{
@@ -671,6 +671,48 @@ async fn finish(
     }
 }
 
+fn complete_additions(delta: &ItemChangeSummary) -> bool {
+    if delta.existing_edges_changed
+        || delta.edge_reparented
+        || delta.items_overflow
+        || delta.edges_overflow
+        || delta.sets_overflow
+        || delta.added_edges.is_empty()
+    {
+        return false;
+    }
+
+    // Only narrow a page whose additions account for every endpoint and relation.
+    let mut endpoints = BTreeSet::new();
+    let mut relations = BTreeSet::new();
+    for edge in &delta.added_edges {
+        endpoints.extend([&edge.parent, &edge.child]);
+        relations.insert(&edge.relation);
+    }
+    endpoints.into_iter().eq(&delta.edge_endpoint_ids) && relations.into_iter().eq(&delta.relations)
+}
+
+fn invalidation_sources(delta: ItemChangeSummary) -> BTreeSet<String> {
+    let additions_only = complete_additions(&delta);
+    let mut touched = delta.touched_item_ids;
+    if !additions_only {
+        touched.extend(delta.edge_endpoint_ids);
+    }
+
+    // Directory paths and work credits consume incoming edges. Start at the
+    // child and let affected_by_edges walk its subtree. Union per edge so a
+    // parent can still be a changed item or a dependency of another addition.
+    for edge in delta.added_edges {
+        touched.insert(edge.child);
+        if !additions_only
+            || (edge.relation != DIRECTORY_RELATION && edge.relation != AUTHORED_RELATION)
+        {
+            touched.insert(edge.parent);
+        }
+    }
+    touched
+}
+
 async fn dependents(
     store: &Store,
     space: &ItemSpaceKey,
@@ -899,8 +941,7 @@ pub(super) async fn synchronize_step(
         let next = begin_rebuild(store, space, latest, Some(&prior)).await?;
         return Ok((next, true));
     }
-    let mut touched = delta.touched_item_ids;
-    touched.extend(delta.edge_endpoint_ids);
+    let mut touched = invalidation_sources(*delta);
     let mut next_body_cursor = prior.body_cursor.clone();
     let mut body_has_more = false;
     if changes.through == latest {

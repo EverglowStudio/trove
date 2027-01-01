@@ -2,8 +2,8 @@ use super::*;
 use crate::library::{
     Library,
     catalog::{
-        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, FILE_TYPE,
-        PERSON_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, FILE_TYPE, PERSON_TYPE,
+        WORK_ARTIFACT_RELATION, WORK_TYPE,
         search::{SearchPage, SearchRequest},
     },
 };
@@ -232,6 +232,52 @@ async fn directory_append_preserves_siblings() {
 }
 
 #[tokio::test]
+async fn attaching_an_existing_subtree_also_updates_its_old_children() {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let library = Library::local(owner, "attach-subtree");
+    library.catalog().initialize().await.unwrap();
+    let seed = apply(
+        &library,
+        vec![
+            item("root", DIRECTORY_TYPE, "Root", 0),
+            item("folder", DIRECTORY_TYPE, "Folder", 0),
+            item("old", FILE_TYPE, "Original", 1),
+            item("new", FILE_TYPE, "Additional", 2),
+            link(
+                DIRECTORY_RELATION,
+                temp("folder"),
+                temp("old"),
+                "TreeBirch.bin",
+            ),
+        ],
+    )
+    .await;
+    let from = library.catalog().rebuild_search().await.unwrap();
+    let id = |name: &str| ItemRef::Id(seed.created_items[name].clone());
+    apply(
+        &library,
+        vec![
+            link(DIRECTORY_RELATION, id("root"), id("folder"), "Forest"),
+            link(DIRECTORY_RELATION, id("folder"), id("new"), "TreeMaple.bin"),
+        ],
+    )
+    .await;
+    let summary = delta(&library, from).await;
+    assert_eq!(summary.added_edges.len(), 2);
+    let page = search(&library, "Forest/Tree").await;
+    assert_eq!(page.total, 2);
+    for name in ["old", "new"] {
+        assert!(
+            page.hits
+                .iter()
+                .any(|hit| hit.item_id == seed.created_items[name])
+        );
+    }
+    library.catalog().rebuild_search().await.unwrap();
+    assert_eq!(search(&library, "Forest/Tree").await, page);
+}
+
+#[tokio::test]
 async fn authored_append_preserves_siblings() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
     let library = Library::local(owner, "authored-append");
@@ -239,6 +285,7 @@ async fn authored_append_preserves_siblings() {
     let mut mutations = vec![
         item("author", PERSON_TYPE, "Sapphire", 0),
         item("file", FILE_TYPE, "Canonical", 999),
+        item("uncredited", WORK_TYPE, "Meadow", 0),
     ];
     for i in 0..SIBLINGS {
         let id = format!("sibling{i}");
@@ -285,6 +332,14 @@ async fn authored_append_preserves_siblings() {
     assert_eq!(summary.edge_endpoint_ids.len(), 4);
     assert_eq!(summary.created_item_ids.len(), 2);
     assert!(!summary.touched_item_ids.contains(&author));
+    let mut incomplete = *summary.clone();
+    incomplete
+        .added_edges
+        .retain(|edge| edge.relation != AUTHORED_RELATION);
+    assert!(invalidation_sources(incomplete).contains(&author));
+    let mut legacy = *summary;
+    legacy.edge_reparented = true;
+    assert!(invalidation_sources(legacy).contains(&author));
     let page = search(&library, "Sapphire").await;
     assert_eq!(page.total, SIBLINGS as u64 + 2);
     assert!(
@@ -299,14 +354,22 @@ async fn authored_append_preserves_siblings() {
 
     apply(
         &library,
-        vec![ItemMutation::SetTitle {
-            item: ItemRef::Id(author),
-            title: "Emerald".into(),
-        }],
+        vec![
+            ItemMutation::SetTitle {
+                item: ItemRef::Id(author.clone()),
+                title: "Emerald".into(),
+            },
+            link(
+                AUTHORED_RELATION,
+                ItemRef::Id(author),
+                ItemRef::Id(seed.created_items["uncredited"].clone()),
+                "second-credit",
+            ),
+        ],
     )
     .await;
     assert_eq!(search(&library, "Sapphire").await.total, 0);
-    assert_eq!(search(&library, "Emerald").await.total, page.total);
+    assert_eq!(search(&library, "Emerald").await.total, page.total + 1);
     apply(
         &library,
         vec![ItemMutation::Unlink {
@@ -315,7 +378,7 @@ async fn authored_append_preserves_siblings() {
     )
     .await;
     let remaining = search(&library, "Emerald").await;
-    assert_eq!(remaining.total, page.total - 1);
+    assert_eq!(remaining.total, page.total);
     assert!(
         remaining
             .hits
