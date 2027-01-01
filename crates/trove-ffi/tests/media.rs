@@ -391,7 +391,9 @@ fn reader_hints_cover_local_and_library_media_without_implying_playability() {
             platform_kind,
         }))
     };
-    for ext in ["PNG", "JPG", "JpEg", "GIF", "TIF", "TiFf", "WebP", "AVIF"] {
+    for ext in [
+        "PNG", "JPG", "JpEg", "GIF", "TIF", "TiFf", "WebP", "AVIF", "BmP",
+    ] {
         assert_eq!(
             select(&format!("local.{ext}"), "application/octet-stream", None),
             Image

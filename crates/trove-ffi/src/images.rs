@@ -288,6 +288,7 @@ fn preview_limits(state: &image::ImageState) -> Result<(&image::ImageHeader, u32
                 | image::ImageFormat::Gif
                 | image::ImageFormat::Webp
                 | image::ImageFormat::Avif
+                | image::ImageFormat::Bmp
         )
         || demand.region
             != Some(image::ImageRegion {

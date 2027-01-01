@@ -42,7 +42,15 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x03\x20\0\0\x02\x58\x08\x
 
 #[tokio::test]
 async fn animated_preview_accepts_only_gif_and_only_within_the_frame_limit() {
-    for header in [GIF, PNG] {
+    let mut bmp = [0; 54];
+    bmp[..2].copy_from_slice(b"BM");
+    bmp[10] = 54;
+    bmp[14] = 40;
+    bmp[18..22].copy_from_slice(&800i32.to_le_bytes());
+    bmp[22..26].copy_from_slice(&(-600i32).to_le_bytes());
+    bmp[26] = 1;
+    bmp[28] = 24;
+    for header in [GIF, PNG, &bmp] {
         let (_file, image) = open_preview(header).await;
         for count in [0, 1, 61, 10_000, 10_001, u32::MAX] {
             let request = image.preview_request(metadata(count));

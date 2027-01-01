@@ -5890,6 +5890,48 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertEqual(pipeline.budget().resources, 0)
     }
 
+    func testBMPDecodesThroughImageIOForDisplayAndBoundedPreview() async throws {
+        for height in [1707, 2400] {
+            // 24-bit BI_RGB, 1280 pixels per row with no padding.
+            let size = 54 + 3840 * height
+            var bmp = Data("BM".utf8)
+            let fields: [UInt32] = [UInt32(size), 0, 54, 40, 1280, UInt32(height), (24 << 16) | 1, 0, 0, 0, 0, 0, 0]
+            for field in fields {
+                withUnsafeBytes(of: field.littleEndian) { bmp.append(contentsOf: $0) }
+            }
+            bmp.append(Data(repeating: 255, count: size - 54))
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".bmp")
+            try bmp.write(to: file)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let media = try await TroveMediaSession.openFile(path: file.path)
+            let pipeline = try AppleImagePipeline(media: media)
+            do {
+                try await pipeline.setView(ImageViewport(width: 320, height: 320, zoom: 1, centerX: 0.5, centerY: 0.5))
+                let state = pipeline.snapshot()
+                XCTAssertEqual(state.header?.format, .bmp)
+                XCTAssertEqual(state.header?.storedHeight, UInt32(height))
+                if height == 1707 {
+                    XCTAssertNil(state.derivative)
+                    XCTAssertNotNil(state.submitted)
+                } else {
+                    XCTAssertEqual(state.derivative?.reason, .encodedInputLimit)
+                    XCTAssertEqual(pipeline.imageView.accessibilityValue, "Loaded preview")
+                }
+                let image = try XCTUnwrap(pipeline.imageView.image?.cgImage)
+                XCTAssertEqual(image.height, 320)
+                let data = try XCTUnwrap(image.dataProvider?.data)
+                let bytes = try XCTUnwrap(CFDataGetBytePtr(data))
+                XCTAssertGreaterThan(bytes[image.bytesPerRow * (image.height / 2) + (image.width / 2) * 4], 240)
+            } catch {
+                try? await pipeline.close()
+                throw error
+            }
+            try await pipeline.close()
+            XCTAssertEqual(pipeline.budget().resources, 0)
+            XCTAssertEqual(pipeline.budget().inFlight, 0)
+        }
+    }
+
     func testLargeImageShowsBoundedPreviewAndReleasesResources() async throws {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
