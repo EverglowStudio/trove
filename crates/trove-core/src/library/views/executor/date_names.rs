@@ -505,12 +505,9 @@ impl<R: ViewRead> Views<'_, R> {
         selection: &Selection,
         code_prefix: Option<&str>,
         targets: ResolveTargets<'_>,
+        times: EntryTimes,
     ) -> Result<Vec<ViewEntry>, ConnectError> {
-        let DirectoryRead {
-            plan,
-            directory,
-            node,
-        } = context;
+        let DirectoryRead { plan, node, .. } = context;
         let mut slice_selection = selection.clone();
         if let Some(code) = code_prefix
             && !has_creator_group_arm(node)
@@ -523,14 +520,7 @@ impl<R: ViewRead> Views<'_, R> {
         let mut after = String::new();
         loop {
             let (page, through, has_more) = self
-                .execute_entries(
-                    plan,
-                    directory,
-                    node,
-                    slice_selection.clone(),
-                    after.clone(),
-                    128,
-                )
+                .execute_entries(context, slice_selection.clone(), after.clone(), 128, times)
                 .await?;
             for mut item in page {
                 let literal = normalized_literal(&item);
@@ -624,6 +614,7 @@ impl<R: ViewRead> Views<'_, R> {
                 selection,
                 code.as_deref(),
                 ResolveTargets::PageBases(&bases),
+                EntryTimes::Required,
             ))
             .await?;
             let by_id: BTreeMap<String, String> = resolved
@@ -644,6 +635,7 @@ impl<R: ViewRead> Views<'_, R> {
         context: DirectoryRead<'_>,
         selection: &Selection,
         name: &str,
+        times: EntryTimes,
     ) -> Result<Option<ViewEntry>, ConnectError> {
         let DirectoryRead {
             plan: _,
@@ -756,6 +748,7 @@ impl<R: ViewRead> Views<'_, R> {
             selection,
             code,
             ResolveTargets::LookupName(name),
+            times,
         ))
         .await?;
         Ok(slice.into_iter().find(|entry| entry.name == name))
@@ -765,6 +758,7 @@ impl<R: ViewRead> Views<'_, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     fn file_entry(
         id: &str,
@@ -937,14 +931,24 @@ mod tests {
     }
 
     fn listing_stub(total: usize) -> impl ViewRead {
+        listing_with_groups(total, vec!["remote".into()], None)
+    }
+
+    fn listing_with_groups(
+        total: usize,
+        groups: Vec<String>,
+        time_reads: Option<&Cell<usize>>,
+    ) -> impl ViewRead {
         use crate::library::ItemQueryOrder;
         use weft_core::items::{DateCount, DateMember, DateMemberPage, ItemReadVersion};
 
-        struct ListingStub {
+        struct ListingStub<'a> {
             total: usize,
+            groups: Vec<String>,
+            time_reads: Option<&'a Cell<usize>>,
         }
 
-        impl ViewRead for ListingStub {
+        impl ViewRead for ListingStub<'_> {
             async fn occurrences(
                 &self,
                 _: Selection,
@@ -973,27 +977,46 @@ mod tests {
                 _: Grouping,
                 _: Option<DateGroupKey>,
                 _: crate::library::ItemSortDirection,
-                _: String,
-                _: u32,
+                after: String,
+                limit: u32,
             ) -> Result<GroupPage, ConnectError> {
+                let start = if after.is_empty() {
+                    0
+                } else {
+                    after.parse::<usize>().unwrap()
+                };
+                let end = (start + limit as usize).min(self.groups.len());
                 Ok(GroupPage {
-                    entries: vec![GroupRow {
-                        key: GroupValue::Scalar {
-                            value: crate::library::ItemScalar::String("remote".into()),
-                        },
-                        title: "remote".into(),
-                    }],
-                    through: String::new(),
-                    has_more: false,
+                    entries: self.groups[start..end]
+                        .iter()
+                        .map(|title| GroupRow {
+                            key: GroupValue::Scalar {
+                                value: crate::library::ItemScalar::String(title.clone()),
+                            },
+                            title: title.clone(),
+                        })
+                        .collect(),
+                    through: end.to_string(),
+                    has_more: end < self.groups.len(),
                 })
             }
             async fn group_latest_mtimes(
                 &self,
                 _: &Selection,
                 _: &Grouping,
-                _: &[GroupValue],
+                values: &[GroupValue],
             ) -> Result<BTreeMap<String, i64>, ConnectError> {
-                panic!("unexpected semantic group time query")
+                let reads = self
+                    .time_reads
+                    .expect("unexpected semantic group time query");
+                reads.set(reads.get() + values.len());
+                // Reverse input order so a collision must use time, not listing order.
+                Ok(values
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .map(|(i, key)| (serde_json::to_string(key).unwrap(), i as i64 + 1))
+                    .collect())
             }
             async fn members(
                 &self,
@@ -1130,21 +1153,86 @@ mod tests {
             }
         }
 
-        ListingStub { total }
+        ListingStub {
+            total,
+            groups,
+            time_reads,
+        }
     }
 
-    #[tokio::test]
-    async fn complete_native_subroot_skips_semantic_time_reads_for_unique_names() {
-        let reader = listing_stub(0);
+    async fn saved_native<R: ViewRead>(reader: &R) -> (Views<'_, R>, ViewPlan) {
         let definition = presets::native();
         let views = Views::new(
-            &reader,
+            reader,
             presets::registry().unwrap(),
             vec![definition.clone()],
         )
         .unwrap();
         let plan = views.open(&definition.identity).await.unwrap();
-        let saved = Views::from_saved(&reader, plan.clone()).unwrap();
+        (Views::from_saved(reader, plan.clone()).unwrap(), plan)
+    }
+
+    #[tokio::test]
+    async fn native_lookup_preserves_group_time_for_unique_names() {
+        let reads = Cell::new(0);
+        let reader = listing_with_groups(0, vec!["remote".into()], Some(&reads));
+        let (views, plan) = saved_native(&reader).await;
+        let found = views
+            .lookup(ViewLookupRequest {
+                view: plan.definition.identity,
+                directory: plan.root,
+                generation: plan.generation,
+                name: "remote".into(),
+            })
+            .await
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(found.mtime_ns, Some(1));
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn native_subroot_orders_nfc_collisions_by_time_and_reserves_literal_suffixes() {
+        let reads = Cell::new(0);
+        let decomposed = "Cafe\u{301}";
+        let reader = listing_with_groups(
+            0,
+            vec![decomposed.into(), "Café".into(), "Café (2)".into()],
+            Some(&reads),
+        );
+        let (views, plan) = saved_native(&reader).await;
+        let key = views
+            .resolve_subroot_component(&plan, plan.root.clone(), "Café (3)")
+            .await
+            .unwrap();
+        assert_eq!(reads.get(), 3);
+        assert_eq!(
+            key.groups.last().unwrap().value,
+            GroupValue::Scalar {
+                value: crate::library::ItemScalar::String(decomposed.into()),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn native_subroot_reads_group_times_on_partial_and_final_continuation_pages() {
+        let reads = Cell::new(0);
+        // The fixed branch occupies the first of 128 slots, leaving one group for page two.
+        let groups = (0..128).map(|i| format!("provider-{i:03}")).collect();
+        let reader = listing_with_groups(0, groups, Some(&reads));
+        let (views, plan) = saved_native(&reader).await;
+        views
+            .resolve_subroot_component(&plan, plan.root.clone(), "provider-127")
+            .await
+            .unwrap();
+        assert_eq!(reads.get(), 128);
+    }
+
+    #[tokio::test]
+    async fn complete_native_subroot_skips_semantic_time_reads_for_unique_names() {
+        let reader = listing_stub(0);
+        let (saved, plan) = saved_native(&reader).await;
         let key = saved
             .resolve_subroot_component(&plan, plan.root.clone(), "remote")
             .await
@@ -1152,7 +1240,7 @@ mod tests {
         let page = saved
             .page_inner(
                 ViewPageRequest {
-                    view: definition.identity,
+                    view: plan.definition.identity,
                     directory: plan.root,
                     generation: Some(plan.generation),
                     after: String::new(),

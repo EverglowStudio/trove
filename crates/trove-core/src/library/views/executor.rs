@@ -19,6 +19,12 @@ pub(super) enum PageNames {
     Display,
 }
 
+#[derive(Clone, Copy)]
+enum EntryTimes {
+    Required,
+    ForNaming,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cursor {
@@ -622,12 +628,15 @@ impl<'a, R: ViewRead> Views<'a, R> {
         loop {
             let (page, through, has_more) = self
                 .execute_entries(
-                    &plan,
-                    directory,
-                    node,
+                    DirectoryRead {
+                        plan: &plan,
+                        directory,
+                        node,
+                    },
                     selection.clone(),
                     after.clone(),
                     128,
+                    EntryTimes::Required,
                 )
                 .await?;
             if page.len() > 128 {
@@ -699,27 +708,14 @@ impl<'a, R: ViewRead> Views<'a, R> {
             directory: &request.directory,
             node,
         };
-        let (mut executed, through, has_more) = if matches!(names, PageNames::Display)
-            && request.after.is_empty()
-            && request.directory == plan.root
-            && let Operation::Branch {
-                branches,
-                directories: false,
-            } = &node.operation
-            && plan.has_partitioned_native(&request.directory)
-        {
-            Box::pin(self.transparent_page(context, branches, backend, request.limit, true)).await?
+        let times = if matches!(names, PageNames::Display) && request.after.is_empty() {
+            EntryTimes::ForNaming
         } else {
-            self.execute_entries(
-                &plan,
-                &request.directory,
-                node,
-                selection.clone(),
-                backend,
-                request.limit,
-            )
-            .await?
+            EntryTimes::Required
         };
+        let (mut executed, through, has_more) = self
+            .execute_entries(context, selection.clone(), backend, request.limit, times)
+            .await?;
         if executed.len() > request.limit as usize {
             return Err(name_capacity());
         }
@@ -857,14 +853,13 @@ impl<'a, R: ViewRead> Views<'a, R> {
         directory: DirectoryKey,
         component: &str,
     ) -> Result<DirectoryKey, ConnectError> {
-        let lookup = self
-            .lookup(ViewLookupRequest {
-                view: plan.definition.identity.clone(),
-                directory,
-                generation: plan.generation.clone(),
-                name: component.to_owned(),
-            })
-            .await?;
+        let request = ViewLookupRequest {
+            view: plan.definition.identity.clone(),
+            directory,
+            generation: plan.generation.clone(),
+            name: component.to_owned(),
+        };
+        let lookup = Box::pin(self.lookup_inner(request, EntryTimes::ForNaming)).await?;
         match lookup.entry.map(|entry| entry.target) {
             Some(ViewTarget::Directory { key }) => Ok(key),
             Some(ViewTarget::File { .. }) => Err(ConnectError::failed_precondition(format!(
@@ -877,10 +872,14 @@ impl<'a, R: ViewRead> Views<'a, R> {
     }
 
     pub async fn lookup(&self, request: ViewLookupRequest) -> Result<ViewLookup, ConnectError> {
-        Box::pin(self.lookup_inner(request)).await
+        Box::pin(self.lookup_inner(request, EntryTimes::Required)).await
     }
 
-    async fn lookup_inner(&self, request: ViewLookupRequest) -> Result<ViewLookup, ConnectError> {
+    async fn lookup_inner(
+        &self,
+        request: ViewLookupRequest,
+        times: EntryTimes,
+    ) -> Result<ViewLookup, ConnectError> {
         if request.name.is_empty()
             || request.name.len() > date_names::MAX_RAW_LOOKUP_COMPONENT_BYTES
             || request.name.contains(['/', '\0'])
@@ -920,6 +919,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 },
                 &selection,
                 lookup_name.as_ref(),
+                times,
             ))
             .await?
         } else if let Ok((base, _)) = readable_names::parse(lookup_name.as_ref()) {
@@ -1930,28 +1930,32 @@ impl<'a, R: ViewRead> Views<'a, R> {
     // page future on the heap before polling so parent levels only hold their cursor.
     fn execute_entries<'p>(
         &'p self,
-        plan: &'p ViewPlan,
-        directory: &'p DirectoryKey,
-        node: &'p Node,
+        context: DirectoryRead<'p>,
         selection: Selection,
         after: String,
         limit: u32,
+        times: EntryTimes,
     ) -> impl Future<Output = Result<(Vec<ExecutedEntry>, String, bool), ConnectError>> + 'p {
+        let DirectoryRead {
+            plan,
+            directory,
+            node,
+        } = context;
         if let Operation::Branch {
             branches,
             directories: false,
         } = &node.operation
         {
+            let check_unique = matches!(times, EntryTimes::ForNaming)
+                && after.is_empty()
+                && directory == &plan.root
+                && plan.has_partitioned_native(directory);
             futures::future::Either::Left(Box::pin(self.transparent_page(
-                DirectoryRead {
-                    plan,
-                    directory,
-                    node,
-                },
+                context,
                 branches,
                 after,
                 limit,
-                false,
+                check_unique,
             )))
         } else {
             futures::future::Either::Right(Box::pin(
@@ -1966,7 +1970,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
         branches: &[Branch],
         after: String,
         limit: u32,
-        display_native: bool,
+        check_unique: bool,
     ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
         let DirectoryRead {
             plan,
@@ -1998,7 +2002,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
             let (_, branch_selection) = Box::pin(self.resolve(plan, &child)).await?;
             let remaining = limit - entries.len() as u32;
             // Only the final provider group can see every earlier sibling.
-            let (page, through, more) = if display_native
+            let (page, through, more) = if check_unique
                 && cursor.branch + 1 == branches.len()
                 && let Operation::Group {
                     key: key @ Grouping::Property { .. },
@@ -2023,12 +2027,15 @@ impl<'a, R: ViewRead> Views<'a, R> {
                 .await?
             } else {
                 self.execute_entries(
-                    plan,
-                    &child,
-                    &branch.next,
+                    DirectoryRead {
+                        plan,
+                        directory: &child,
+                        node: &branch.next,
+                    },
                     branch_selection,
                     cursor.after,
                     remaining,
+                    EntryTimes::Required,
                 )
                 .await?
             };
@@ -2247,7 +2254,7 @@ impl<'a, R: ViewRead> Views<'a, R> {
         next: &Node,
         after: String,
         limit: u32,
-        display_prefix: Option<&[ExecutedEntry]>,
+        sibling_prefix: Option<&[ExecutedEntry]>,
     ) -> Result<(Vec<ExecutedEntry>, String, bool), ConnectError> {
         let parent = context
             .directory
@@ -2267,9 +2274,9 @@ impl<'a, R: ViewRead> Views<'a, R> {
             limit,
         ))
         .await?;
-        // Display only needs semantic times to order colliding clean names.
+        // Display and subroot resolution only need times to order colliding clean names.
         // Reuse the same group rows for exact rendering if any siblings collide.
-        if let Some(prefix) = display_prefix
+        if let Some(prefix) = sibling_prefix
             && !page.has_more
         {
             let entries = Box::pin(self.group_entries(
@@ -2369,12 +2376,15 @@ impl<'a, R: ViewRead> Views<'a, R> {
         let virtual_parent = plan::child_key(directory, node, GroupValue::Missing, next);
         let (members, through, has_more) = self
             .execute_entries(
-                plan,
-                &virtual_parent,
-                next,
+                DirectoryRead {
+                    plan,
+                    directory: &virtual_parent,
+                    node: next,
+                },
                 missing,
                 cursor.after,
                 limit - entries.len() as u32,
+                EntryTimes::Required,
             )
             .await?;
         entries.extend(members);
@@ -2715,8 +2725,18 @@ impl<'a, R: ViewRead> Views<'a, R> {
         } else {
             flat
         };
-        self.execute_entries(plan, directory, selected, selection, after, limit)
-            .await
+        self.execute_entries(
+            DirectoryRead {
+                plan,
+                directory,
+                node: selected,
+            },
+            selection,
+            after,
+            limit,
+            EntryTimes::Required,
+        )
+        .await
     }
 
     async fn resolve<'p>(
