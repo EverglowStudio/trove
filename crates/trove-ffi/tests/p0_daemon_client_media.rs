@@ -17,6 +17,9 @@
 
 #![cfg(unix)]
 
+#[path = "p0_daemon_client_media/foreground.rs"]
+mod foreground;
+
 use futures::{FutureExt, StreamExt};
 use std::{
     collections::BTreeSet,
