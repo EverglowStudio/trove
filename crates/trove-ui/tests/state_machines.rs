@@ -1620,7 +1620,7 @@ fn workspace_reused_player_ignores_late_stage_progress_but_accepts_navigation() 
     };
     let expected = Some(MediaPaneBinding::from(&c));
     assert_eq!(media(&replaced.view), (expected.clone(), 0));
-    let late = ws.send(delayed);
+    let late = ws.send(delayed.clone());
     let persisted = late.step.effects.iter().any(|effect| {
         matches!(
             effect,
@@ -1645,15 +1645,86 @@ fn workspace_reused_player_ignores_late_stage_progress_but_accepts_navigation() 
         media(&ws.send(update(&confirmed.view)).view),
         (expected.clone(), 7_000)
     );
+    // Queue the very same old progress behind the new stage's confirmation.
+    let queued = ws.send(delayed.clone());
+    assert_eq!(media(&queued.view), (expected.clone(), 7_000));
+    assert!(queued.step.effects.is_empty());
+    assert!(queued.step.facts.is_empty());
+
     let prev = stage.send(MediaStageIntent::NavigatePrevItem);
     assert_eq!(
         media(&ws.send(update(&prev.view)).view).0,
         Some(MediaPaneBinding::from(&b))
     );
+    // Back on B, its previous incarnation must still not overwrite this one.
+    let earlier_b = ws.send(delayed);
+    assert_eq!(
+        media(&earlier_b.view),
+        (Some(MediaPaneBinding::from(&b)), 0)
+    );
+    assert!(earlier_b.step.effects.is_empty());
     let next = stage.send(MediaStageIntent::NavigateNextItem);
     assert_eq!(media(&ws.send(update(&next.view)).view).0, expected);
 
     assert_eq!((media(&late.view), persisted), ((expected, 0), false));
+}
+
+#[test]
+fn workspace_double_click_only_skips_host_open_for_the_confirmed_current_item() {
+    let mut ws = Store::new(WorkspaceSession::new("ws-repeat"));
+    let recent = first_pane_id(&ws.state().tab(TAB_RECENT_IMPORTS).unwrap().root);
+    let mut b = sample_media_target("file-2", None, MediaItemKind::Video);
+    let c = sample_media_target("file-3", None, MediaItemKind::Video);
+    let opened = ws.send(WorkspaceIntent::DoubleClickMedia {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        pane_id: recent,
+        media: MediaPaneBinding::from(&b),
+    });
+    let tab = &opened.view.active_tab_id;
+    let mut ids = Vec::new();
+    opened.view.tabs[tab].root.collect_pane_ids(&mut ids);
+    let [source, player] = ids.as_slice() else {
+        panic!("expected split")
+    };
+    let opens_player = |effect: &Effect<WorkspaceWork>| {
+        matches!(effect,
+            Effect::Run { work: WorkspaceWork::OpenMediaInPane { pane_id, .. }, .. } if pane_id == player
+        )
+    };
+    let click = |target: &MediaOpenTarget| WorkspaceIntent::DoubleClickMedia {
+        tab_id: tab.clone(),
+        pane_id: source.clone(),
+        media: MediaPaneBinding::from(target),
+    };
+    assert!(opened.step.effects.iter().any(opens_player));
+    assert!(ws.send(click(&b)).step.effects.iter().any(opens_player));
+    let mut stage = Store::new(MediaStageSession::new(player.clone()));
+    let first = stage.send(MediaStageIntent::OpenTarget { target: b.clone() });
+    let ack = first.view.to_workspace_stage_update(tab, false).unwrap();
+    let _ = ws.send(ack.clone());
+
+    // C's host open never reaches the stage. B can confirm with its original frame.
+    assert!(ws.send(click(&c)).step.effects.iter().any(opens_player));
+    assert!(ws.send(click(&b)).step.effects.iter().any(opens_player));
+    let confirmed = ws.send(ack);
+    let media = |view: &WorkspaceSnapshot| {
+        view.tabs[tab]
+            .root
+            .find_pane(player)
+            .unwrap()
+            .as_media()
+            .unwrap()
+            .clone()
+    };
+    assert!(!media(&confirmed.view).awaiting_stage_open);
+    assert!(!ws.send(click(&b)).step.effects.iter().any(opens_player));
+    b.title = "New title".into();
+    let renamed = ws.send(click(&b));
+    assert!(!renamed.step.effects.iter().any(opens_player));
+    assert_eq!(
+        media(&renamed.view).binding,
+        Some(MediaPaneBinding::from(&b))
+    );
 }
 
 #[test]
