@@ -2,7 +2,9 @@ use super::{
     HIT_BATCH, Rank, SearchReadiness, item_error,
     projection::{self, Document, INPUT_BATCH},
 };
-use crate::library::catalog::{AUTHORED_RELATION, WORK_BODY_TYPE};
+use crate::library::catalog::{
+    AUTHORED_RELATION, PERSON_IDENTITY_RELATION, PERSON_TYPE, PUBLIC_IDENTITY_TYPE, WORK_BODY_TYPE,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use weft_core::{ConnectError, items::*};
 use weft_storage::{
@@ -713,6 +715,54 @@ fn invalidation_sources(delta: ItemChangeSummary) -> BTreeSet<String> {
     touched
 }
 
+// An empty profile label leaves no reverse dependency. Find its live peers
+// before expanding to authored works, even when no edge changed in this page.
+async fn changed_profile_peers(
+    store: &Store,
+    space: &ItemSpaceKey,
+    version: &ItemReadVersion,
+    delta: &ItemChangeSummary,
+) -> Result<BTreeSet<String>, ConnectError> {
+    let mut peers = BTreeSet::new();
+    // The filter direction is from the peer back to the changed item.
+    for (ty, direction) in [
+        (PUBLIC_IDENTITY_TYPE, ItemRelationDirection::Outgoing),
+        (PERSON_TYPE, ItemRelationDirection::Incoming),
+    ] {
+        if !delta.touched_types.contains(ty) {
+            continue;
+        }
+        let ids: Vec<_> = delta.touched_item_ids.iter().cloned().collect();
+        for batch in ids.chunks(INPUT_BATCH) {
+            let query = ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemRelationFilter {
+                    relation: PERSON_IDENTITY_RELATION.into(),
+                    direction,
+                    targets: batch.to_vec(),
+                    mode: ItemRelationMatch::Any,
+                    edge_predicate: Default::default(),
+                }
+                .into(),
+                order: Vec::new(),
+            };
+            let mut after = String::new();
+            loop {
+                let page = store
+                    .item_query_checked(space, version, &query, &after, MAX_ITEM_PAGE)
+                    .await
+                    .map_err(item_error)?;
+                peers.extend(page.entries.into_iter().map(|entry| entry.item.id));
+                if !page.has_more {
+                    break;
+                }
+                after = page.through;
+            }
+        }
+    }
+    Ok(peers)
+}
+
 async fn dependents(
     store: &Store,
     space: &ItemSpaceKey,
@@ -941,7 +991,9 @@ pub(super) async fn synchronize_step(
         let next = begin_rebuild(store, space, latest, Some(&prior)).await?;
         return Ok((next, true));
     }
+    let peers = changed_profile_peers(store, space, &latest, &delta).await?;
     let mut touched = invalidation_sources(*delta);
+    touched.extend(peers);
     let mut next_body_cursor = prior.body_cursor.clone();
     let mut body_has_more = false;
     if changes.through == latest {
