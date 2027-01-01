@@ -242,6 +242,20 @@ final class Wave4D1AcceptanceContracts: XCTestCase {
             }
         }
 
+        // The binding alone can advance while the reused player still shows the first item.
+        func expectPlayer(_ index: Int) async throws {
+            let binding = makeMediaBinding(index)
+            try await eventually {
+                host1.mediaStageSnapshot(for: split1MediaPaneId)?.currentTarget?.asPaneBinding == binding
+            }
+            XCTAssertEqual(host1.workspaceSnapshot?.tabs[split1Id]?.root.findPane(split1MediaPaneId)?.mediaState?.binding, binding)
+        }
+        try await expectPlayer(10)
+        _ = await host1.dispatchWorkspace(
+            .doubleClickMedia(tabId: split1Id, paneId: split1ViewPaneId, media: makeMediaBinding(9))
+        )
+        try await expectPlayer(9)
+
         // B07: Pin the player (`playerPinned = true`) -> next double-click MUST open a brand-new unpinned split tab!
         let pinnedPlayerOpt = await host1.dispatchWorkspace(
             .setPlayerPinned(tabId: split1Id, paneId: split1MediaPaneId, pinned: true)
@@ -320,11 +334,29 @@ final class Wave4D1AcceptanceContracts: XCTestCase {
             host1.viewSnapshot(for: recentSessionId)?.layout == .gallery
         }
         _ = await host1.dispatchWorkspace(.selectTab(tabId: split2Id))
+        // Hold both backend closes so the foreground split disappears from the workspace
+        // while Rust is still draining the background split.
+        let stage1 = try XCTUnwrap(rootVC.paneTreeController.mediaStageController(for: split1MediaPaneId))
+        let stage2 = try XCTUnwrap(rootVC.paneTreeController.mediaStageController(for: split2MediaPaneId))
+        let first = ContractReturnBarrier()
+        let second = ContractReturnBarrier()
+        stage1.installInFlightAttachTaskForTesting(Task { await first.hold() })
+        stage2.installInFlightAttachTaskForTesting(Task { await second.hold() })
+        defer {
+            Task {
+                await first.release()
+                await second.release()
+            }
+        }
+
         // Currently active tab is split2. Close BACKGROUND split1 -> active tab MUST stay split2 (never steal focus!)
         let afterCloseBgOpt = await host1.dispatchWorkspace(.closeTab(tabId: split1Id))
         let afterCloseBg = try XCTUnwrap(afterCloseBgOpt)
         XCTAssertNil(afterCloseBg.tabs[split1Id], "B06: background split1 must be closed")
         XCTAssertEqual(afterCloseBg.activeTabId, split2Id, "B06: closing background split must not steal focus")
+        try await eventually {
+            host1.mediaStageSnapshot(for: split1MediaPaneId)?.closePhase == .awaitingBackendAck
+        }
 
         // Close FOREGROUND split2 -> returns to source independent view `recent_imports` with its latest `.gallery` state preserved!
         let afterCloseFgOpt = await host1.dispatchWorkspace(.closeTab(tabId: split2Id))
@@ -332,6 +364,12 @@ final class Wave4D1AcceptanceContracts: XCTestCase {
         XCTAssertNil(afterCloseFg.tabs[split2Id], "B06: foreground split2 must be closed")
         XCTAssertEqual(afterCloseFg.activeTabId, "recent_imports", "B06: closing foreground split returns to source tab")
         XCTAssertEqual(host1.viewSnapshot(for: recentSessionId)?.layout, .gallery, "B06: source tab latest layout preserved")
+        await first.release()
+        try await eventually {
+            host1.mediaStageSnapshot(for: split1MediaPaneId) == nil
+        }
+        XCTAssertNotNil(host1.mediaStageSnapshot(for: split2MediaPaneId), "Keep observing the second player until its backend drains")
+        await second.release()
 
         let close1 = await host1.closeAll()
         XCTAssertTrue(close1.clean, "B06/B07/B08 first close failed: \(close1.errors)")
