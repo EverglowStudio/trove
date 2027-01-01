@@ -841,7 +841,9 @@ struct WorkspaceCloseResult: Sendable {
     }
 
     func permitsLaunch(_ config: TroveLaunchConfiguration, confirmedReconnectFrom original: TroveLaunchConfiguration?) -> Bool {
-        report.clean
+        if report.clean { return true }
+        guard interruptedCoverReadsOnly, let original else { return false }
+        return original.supportsLocalServiceReconnect && original == config
     }
 }
 

@@ -2,6 +2,10 @@ import TroveFfiApple
 import UIKit
 
 extension TroveLaunchConfiguration {
+    var supportsLocalServiceReconnect: Bool {
+        platformSock != nil && managementSock != nil && libraryRoot == nil && pairingId == nil && fileGrantToken == nil
+    }
+
     func permitsReconnect(to candidate: TroveLaunchConfiguration) -> Bool {
         platformSock == candidate.platformSock && managementSock == candidate.managementSock
             && workspaceId == candidate.workspaceId && candidate.libraryRoot == nil
@@ -99,7 +103,13 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
     /// Launches the unified Trove workspace directly for BOTH regular no-argument launches
     /// (restoring or creating the local synced library workspace) AND explicit CLI socket/root launches.
     func startLaunch(configuration config: TroveLaunchConfiguration) {
+        startLaunch(configuration: config, reconnecting: nil)
+    }
+
+    private func startLaunch(configuration config: TroveLaunchConfiguration, reconnecting confirmedHost: UiHostController?) {
         guard !isShuttingDown else { return }
+        // Confirmation belongs to this launch and this mounted host. Retry starts a fresh launch.
+        let confirmedStatus = confirmedHost?.targetStatus
         let pendingLaunch = launchTask
         pendingLaunch?.cancel()
         let initialStatus = config.platformSock != nil
@@ -122,10 +132,24 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
             // before a replacement opens the same store or acquires a new grant.
             await pendingLaunch?.value
             guard let self, !Task.isCancelled, !self.isShuttingDown else { return }
+            if let confirmedHost {
+                guard self.hostController === confirmedHost, confirmedHost.canReconnectLocalService,
+                      confirmedHost.targetStatus == confirmedStatus else { return }
+            }
             if let previous = self.hostController ?? self.unmountedHost {
                 let result = await previous.closeWorkspace()
                 guard !Task.isCancelled, !self.isShuttingDown else { return }
-                guard result.permitsLaunch(config, confirmedReconnectFrom: nil) else {
+                if let confirmedHost {
+                    guard self.hostController === confirmedHost else { return }
+                    guard !confirmedHost.isAuthorizationRevoked, confirmedHost.connectionSnapshot?.phase != .unauthorized,
+                          confirmedHost.targetStatus == confirmedStatus else {
+                        let blocked = TroveLaunchStatusViewController(statusText: "Library access changed")
+                        self.window?.rootViewController = blocked
+                        blocked.showError("Library access changed. Reopen Trove to use the new settings.")
+                        return
+                    }
+                }
+                guard result.permitsLaunch(config, confirmedReconnectFrom: confirmedHost?.launchConfiguration) else {
                     let message = result.report.errors.joined(separator: "\n")
                     if self.workspaceRootController != nil && !previous.isClosed {
                         self.presentErrorAlert(title: "Unable to Reconnect", message: message)
@@ -136,7 +160,8 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
                     return
                 }
                 self.hostController = nil
-                self.unmountedHost = nil
+                // A cancelled or failed open cannot pass this exception to a later launch.
+                self.unmountedHost = result.report.clean ? nil : previous
                 self.workspaceRootController = nil
                 self.window?.rootViewController = loading
             }
@@ -154,6 +179,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
                     }
                     return
                 }
+                self.unmountedHost = nil
                 self.attachHostController(host)
             } catch {
                 guard !Task.isCancelled, !self.isShuttingDown else { return }
@@ -176,8 +202,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
         host.onErrorPresented = { [weak self] message in
             self?.presentErrorAlert(title: "Trove Error", message: message)
         }
-        if let config = host.launchConfiguration, config.platformSock != nil,
-           config.managementSock != nil, config.libraryRoot == nil, config.pairingId == nil, config.fileGrantToken == nil {
+        if let config = host.launchConfiguration, config.supportsLocalServiceReconnect {
             host.onReconnectLocalService = { [weak self, weak host] in
                 guard let self, let host, self.hostController === host, !self.isShuttingDown,
                       host.canReconnectLocalService else { return }
@@ -189,7 +214,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
                    host.targetStatus?.readOnlyCeiling != true || updated.readOnlyCeiling,
                    updated.localManagementAuthorized != true || host.targetStatus?.localManagementAuthorized == true,
                    updated.remoteManagementAuthorized != true || host.targetStatus?.remoteManagementAuthorized == true {
-                    self.startLaunch(configuration: updated)
+                    self.startLaunch(configuration: updated, reconnecting: host)
                 } else {
                     self.presentErrorAlert(title: "Library Settings Changed", message: "Reopen Trove to use the new connection settings.")
                 }

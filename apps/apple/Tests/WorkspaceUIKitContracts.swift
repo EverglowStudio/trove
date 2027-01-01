@@ -8941,9 +8941,9 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertFalse(original.permitsReconnect(to: .init(platformSock: "p", managementSock: "m", pairingId: "other", readOnlyCeiling: true)))
     }
 
-    private func daemonMediaFailure(interruptedCoverReadsOnly: Bool) -> LibraryCloseReport {
+    private func daemonMediaFailure(interruptedCoverReadsOnly: Bool, cleanupErrors: [LibraryError] = []) -> LibraryCloseReport {
         LibraryCloseReport(
-            capture: nil, firstError: .Media, cleanupErrors: [], mediaDrained: false,
+            capture: nil, firstError: .Media, cleanupErrors: cleanupErrors, mediaDrained: false,
             interruptedCoverReadsOnly: interruptedCoverReadsOnly, cacheClosed: true,
             clientLocalDrained: true, clientCleanupAcknowledged: false, hostClosed: nil
         )
@@ -8964,6 +8964,19 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertFalse(close.permitsLaunch(elevated, confirmedReconnectFrom: local))
         let paired = TroveLaunchConfiguration(platformSock: "p", managementSock: "m", pairingId: "remote")
         XCTAssertFalse(close.permitsLaunch(paired, confirmedReconnectFrom: paired))
+    }
+
+    func testMultipleInterruptedCoverReadsPreserveEveryErrorAndDoNotAuthorizeRetry() {
+        let local = TroveLaunchConfiguration(platformSock: "p", managementSock: "m")
+        let close = WorkspaceCloseResult(
+            errors: [], library: daemonMediaFailure(interruptedCoverReadsOnly: true, cleanupErrors: [.Media, .Media])
+        )
+        XCTAssertTrue(close.permitsLaunch(local, confirmedReconnectFrom: local))
+        XCTAssertFalse(close.permitsLaunch(local, confirmedReconnectFrom: nil))
+        XCTAssertFalse(close.report.clean)
+        XCTAssertEqual(close.report.errors, [
+            "library: \(LibraryError.Media)", "libraryCleanup: \(LibraryError.Media)", "libraryCleanup: \(LibraryError.Media)"
+        ])
     }
 
     func testConfirmedReconnectStillRequiresAllOtherDrainsToSucceed() {
