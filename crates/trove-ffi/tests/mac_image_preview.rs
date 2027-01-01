@@ -147,9 +147,12 @@ mod parallel_failure {
 
     const BLOCK: u64 = weft_media::READ_BLOCK_BYTES as u64;
 
-    #[derive(Default)]
     struct FailingSource {
+        sibling: MediaError,
+        later: MediaError,
         started: Notify,
+        ready: Notify,
+        release: Notify,
         cancelled: Notify,
         drain: Notify,
     }
@@ -189,11 +192,13 @@ mod parallel_failure {
                     cancellation.cancelled().await;
                     self.cancelled.notify_one();
                     self.drain.notified().await;
-                    return Err(MediaError::Cancelled);
+                    return Err(self.sibling.clone());
                 }
                 assert_eq!(offset, 2 * BLOCK);
                 self.started.notified().await;
-                Err(MediaError::Io)
+                self.ready.notify_one();
+                self.release.notified().await;
+                Err(self.later.clone())
             })
         }
 
@@ -211,8 +216,27 @@ mod parallel_failure {
 
     #[tokio::test]
     async fn later_block_io_survives_sibling_cancellation_and_drain() {
+        check_window(MediaError::Cancelled, MediaError::Io, false).await;
+        check_window(MediaError::Stale, MediaError::SourceChanged, false).await;
+    }
+
+    #[tokio::test]
+    async fn revocation_close_preserves_io_but_active_cancellation_stays_cancelled() {
+        check_window(MediaError::Closed, MediaError::Io, true).await;
+        check_window(MediaError::Cancelled, MediaError::Cancelled, true).await;
+    }
+
+    async fn check_window(sibling: MediaError, later: MediaError, close_first: bool) {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let source = Arc::new(FailingSource::default());
+            let source = Arc::new(FailingSource {
+                sibling,
+                later: later.clone(),
+                started: Notify::new(),
+                ready: Notify::new(),
+                release: Notify::new(),
+                cancelled: Notify::new(),
+                drain: Notify::new(),
+            });
             let media = TroveMediaSession::open_source(source.clone()).unwrap();
             let image = TroveImageSession::open(media.clone()).unwrap();
             image.probe().await.unwrap();
@@ -220,6 +244,14 @@ mod parallel_failure {
             let result = {
                 let window = reader.read_window(BLOCK, 2 * BLOCK);
                 tokio::pin!(window);
+                tokio::select! {
+                    _ = source.ready.notified() => {}
+                    _ = &mut window => panic!("window returned before both reads started"),
+                }
+                if close_first {
+                    media.command(MediaCommand::Close).unwrap();
+                }
+                source.release.notify_one();
                 tokio::select! {
                     _ = source.cancelled.notified() => {}
                     _ = &mut window => panic!("window returned before sibling drained"),
@@ -230,13 +262,18 @@ mod parallel_failure {
             };
             assert_eq!(media.snapshot().budget.in_flight, 0);
             drop(reader);
-            assert_eq!(image.close().await, Err(MediaError::Io));
+            let close = image.close().await;
+            if later == MediaError::Cancelled {
+                assert_eq!(close, Ok(()));
+            } else {
+                assert_eq!(close, Err(later.clone()));
+            }
             let budget = media.snapshot().budget;
             assert_eq!(
                 (budget.compressed_bytes, budget.resources, budget.in_flight),
                 (0, 0, 0)
             );
-            assert_eq!(result, Err(MediaError::Io));
+            assert_eq!(result, Err(later));
         })
         .await
         .expect("parallel reads and close must drain");

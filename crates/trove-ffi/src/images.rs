@@ -260,8 +260,21 @@ impl TroveImageRangeInput {
                 dst.copy_from_slice(chunk);
                 Ok(())
             });
-        for result in futures::future::join_all(reads).await {
-            result?;
+        // A later failure can invalidate earlier reads, including when
+        // authorization is revoked. Drain all reads and prefer the first
+        // concrete failure in byte order over a sibling's withdrawal.
+        let results = futures::future::join_all(reads).await;
+        if let Some(error) = results
+            .into_iter()
+            .filter_map(Result::err)
+            .min_by_key(|error| {
+                matches!(
+                    error,
+                    MediaError::Cancelled | MediaError::Stale | MediaError::Closed
+                )
+            })
+        {
+            return Err(error);
         }
         self.scratch.ensure_current()?;
         Ok(bytes)
