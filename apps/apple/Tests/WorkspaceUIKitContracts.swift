@@ -8932,6 +8932,86 @@ final class WorkspaceUIKitContracts: XCTestCase {
         root.dismiss(animated: false)
     }
 
+    func testDrainingWorkspaceBlocksNewSettingsAndStaleProfileWrites() async throws {
+        let suite = "trove.test.drain.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let secrets = InMemorySecretStore()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        tempURLs.append(directory)
+        let config = TroveLaunchConfiguration(
+            platformSock: "/test/platform.sock", managementSock: "/test/management.sock",
+            managementToken: "test-only", storeDir: directory.path, hasExplicitTarget: true
+        )
+        TroveTargetProfile.saveManagementToken("test-only", workspaceId: config.workspaceId, secretStore: secrets)
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try await UiHostController.open(appDriver: app, launchConfiguration: config)
+        self.host = host
+        let scene = TroveSceneDelegate()
+        scene.window = try mountInWindow(UIViewController(), size: CGSize(width: 1200, height: 800))
+        scene.attachHostController(host)
+        let root = try XCTUnwrap(scene.workspaceRootController)
+        root.view.layoutIfNeeded()
+        let stale = TargetConfigurationViewController(host: host, defaults: defaults, secretStore: secrets)
+        stale.loadViewIfNeeded()
+        stale.localManagementSwitch.isOn = false
+        stale.remoteManagementSwitch.isOn = false
+        stale.readOnlyCeilingSwitch.isOn = true
+        XCTAssertTrue(host.canReconnectLocalService)
+        XCTAssertNil(root.activeTargetConfigController)
+
+        // The root is still mounted while closeAll waits for editor invalidation.
+        var checked = false
+        let token = host.registerActiveViewEditorInvalidator {
+            XCTAssertFalse(host.isClosed)
+            XCTAssertFalse(host.canReconnectLocalService)
+            XCTAssertNotNil(root.view.window)
+            root.sidebarController.targetStatusButton.sendActions(for: .touchUpInside)
+            XCTAssertNil(root.activeTargetConfigController)
+            XCTAssertNil(root.presentedViewController)
+            stale.clearManagementTokenButton.sendActions(for: .touchUpInside)
+            let applied = await stale.applyChanges()
+            XCTAssertFalse(applied)
+            XCTAssertNil(defaults.string(forKey: TroveTargetProfile.defaultsKey))
+            XCTAssertEqual(TroveTargetProfile.loadManagementToken(workspaceId: config.workspaceId, secretStore: secrets), "test-only")
+            XCTAssertFalse(host.targetStatus?.readOnlyCeiling == true)
+            checked = true
+        }
+        defer { host.unregisterActiveViewEditorInvalidator(token) }
+        _ = await host.closeAll()
+        XCTAssertTrue(checked)
+    }
+
+    func testOpenSettingsCannotPromptForReconnectAfterAuthorizationRevocation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        tempURLs.append(directory)
+        let config = TroveLaunchConfiguration(
+            platformSock: "/test/platform.sock", managementSock: "/test/management.sock",
+            storeDir: directory.path, hasExplicitTarget: true
+        )
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try await UiHostController.open(appDriver: app, launchConfiguration: config)
+        self.host = host
+        let scene = TroveSceneDelegate()
+        scene.window = try mountInWindow(UIViewController(), size: CGSize(width: 1200, height: 800))
+        scene.attachHostController(host)
+        let root = try XCTUnwrap(scene.workspaceRootController)
+        root.view.layoutIfNeeded()
+        let settings = root.openTargetConfiguration(secretStore: InMemorySecretStore())
+        try await eventually { settings.viewIfLoaded?.window != nil && settings.navigationController?.transitionCoordinator == nil }
+        let reconnect = try XCTUnwrap(settings.syncNowButton.superview?.subviews.first {
+            $0.accessibilityIdentifier == "trove.target-config.reconnect-local"
+        } as? UIButton)
+        XCTAssertTrue(host.canReconnectLocalService)
+        // Exercise the existing host revocation handler, independent of its Rust event source.
+        await host.handleAuthorizationRevoked(reason: "Revoked")
+        XCTAssertFalse(host.canReconnectLocalService)
+        reconnect.sendActions(for: .primaryActionTriggered)
+        XCTAssertFalse(settings.presentedViewController is UIAlertController)
+        XCTAssertFalse(app.connection.receivedIntentKinds.contains("disconnect"))
+        root.dismiss(animated: false)
+    }
+
     func testReconnectRefusesPrivilegeAndTargetChanges() {
         let original = TroveLaunchConfiguration(platformSock: "p", managementSock: "m", readOnlyCeiling: true)
         XCTAssertTrue(original.permitsReconnect(to: original))
