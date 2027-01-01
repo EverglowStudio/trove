@@ -8862,6 +8862,9 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertTrue(app.connection.receivedIntentKinds.contains("disconnect"))
         XCTAssertTrue(root.keyCommands?.contains { $0.input == "," && $0.modifierFlags == .command } == true)
         let pane = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-view-1"))
+        XCTAssertEqual(pane.visiblePhaseBannerText, "Library disconnected. Reconnect in Connection Settings.")
+        let retry = try XCTUnwrap(findView(withAccessibilityId: "trove.view.phase-retry", in: pane.view) as? UIButton)
+        XCTAssertTrue(retry.isHidden)
         XCTAssertTrue(pane.connectionStatusBadgeLabel.accessibilityActivate())
         try await eventually {
             root.presentedViewController?.transitionCoordinator == nil && root.activeTargetConfigController?.viewIfLoaded?.window != nil
