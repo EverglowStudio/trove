@@ -174,6 +174,17 @@ final class WorkspaceRootViewController: UIViewController {
         subscriptionConfiguration: SubscriptionViewConfiguration? = nil
     ) {
         managementOverlayContainer.isHidden = false
+        // A read-only launch has no management stream to populate these panels.
+        if host.launchConfiguration?.readOnlyCeiling == true || host.targetStatus?.readOnlyCeiling == true {
+            clearManagementViewController()
+            let title = switch section {
+            case .subscriptions: "Subscriptions"
+            case .routes: "Routes"
+            case .jobs: "Jobs"
+            }
+            managementPlaceholderLabel.text = "\(title) are unavailable in read-only mode."
+            return
+        }
         if section == .subscriptions {
             subscriptionsController.applyViewConfiguration(subscriptionConfiguration ?? .defaultAll)
         }
@@ -321,7 +332,7 @@ final class WorkspaceRootViewController: UIViewController {
         mainContainer.insertSubview(paneTreeController.view, belowSubview: managementOverlayContainer)
         paneTreeController.didMove(toParent: self)
 
-        // Default placeholder inside management slot until Wave 3B mounts its native VC.
+        managementPlaceholderLabel.accessibilityIdentifier = "trove.management.read-only"
         managementPlaceholderLabel.font = .systemFont(ofSize: 14, weight: .medium)
         managementPlaceholderLabel.textColor = .secondaryLabel
         managementPlaceholderLabel.textAlignment = .center
