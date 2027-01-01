@@ -159,7 +159,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
     // Native sub-stages
     private let stageCanvas = UIView()
-    private var imageStageView: ImageStageView?
+    private let stageDoubleTap = UITapGestureRecognizer()
+    private var imageStageView: ImageStageView? {
+        didSet { if oldValue !== imageStageView { resetStageDoubleTap() } }
+    }
     private(set) var comicReaderView: ComicReaderView?
 
     // Floating chrome (media starts flush at pane top edge!)
@@ -257,10 +260,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         focusTap.cancelsTouchesInView = false
         stageCanvas.addGestureRecognizer(focusTap)
 
-        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleStageDoubleTapped))
-        doubleTap.numberOfTapsRequired = 2
-        doubleTap.cancelsTouchesInView = false
-        stageCanvas.addGestureRecognizer(doubleTap)
+        stageDoubleTap.addTarget(self, action: #selector(handleStageDoubleTapped))
+        stageDoubleTap.numberOfTapsRequired = 2
+        stageDoubleTap.cancelsTouchesInView = false
+        stageCanvas.addGestureRecognizer(stageDoubleTap)
 
         // Pointer hover wakes the auto-hiding HUD immediately and resets the idle timer.
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleStageHover(_:)))
@@ -1113,6 +1116,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             snapshot.currentTarget?.fileId != previous?.currentTarget?.fileId {
             volumeSlider.cancelTracking(with: nil)
             seekSlider.resetTarget()
+            resetStageDoubleTap()
         }
         currentSnapshot = snapshot
         // The workspace can publish a freshly opened pane before its stage
@@ -1884,9 +1888,18 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         }
     }
 
+    private func resetStageDoubleTap() {
+        // Two taps must belong to the same target and surface.
+        stageDoubleTap.isEnabled = false
+        stageDoubleTap.isEnabled = true
+    }
+
     @objc private func handleStageDoubleTapped() {
         registerHudInteraction()
-        if let stage = imageStageView {
+        // An image owns the gesture even between native surfaces. Local files can
+        // also have a mounted image without a workspace target.
+        if currentSnapshot?.currentTarget?.mediaKind == .image || imageStageView != nil {
+            guard let stage = imageStageView else { return }
             performStillZoomAction(stage.isFitting ? .actualSize100 : .fitToWindow)
             return
         }
@@ -1944,7 +1957,9 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
     @objc private func handleMaximizeTapped() {
         let currentTab = resolvedTabId
+        let generation = currentSnapshot?.mediaGeneration
         Task { @MainActor in
+            guard currentSnapshot?.mediaGeneration == generation else { return }
             if isMaximized {
                 _ = await host.dispatchWorkspace(.restoreMaximizedPane(tabId: currentTab))
             } else {
