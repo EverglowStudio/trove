@@ -123,6 +123,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private var targetStatusToken: UUID?
     private var hudAutoHideTask: Task<Void, Never>?
 
+    private var navigationInstanceId: String?
+    private var pendingNavigation: ArraySlice<MediaStageIntent> = []
+    private(set) var navigationTask: Task<Void, Never>?
+
     private var mediaStateStream: UniFfiStream<MediaState>?
     private var mediaStateTask: Task<Void, Never>?
 
@@ -488,6 +492,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         tabId: String
     ) async {
         guard !retiring, !host.isClosed, !host.isAuthorizationRevoked else { return }
+        pendingNavigation.removeAll()
         self.tabId = tabId
         hasRestoredPersistedBinding = true
         _ = await host.dispatchMediaStage(
@@ -502,6 +507,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
     /// Invalidate every surface synchronously before the host awaits audio shutdown.
     func detachProtectedMediaForAuthRevocation() {
+        retiring = true
+        pendingNavigation.removeAll()
         attachTask?.cancel()
         expectedAttachGeneration &+= 1
         currentSnapshot = nil
@@ -517,6 +524,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     /// Keep processing stage directives while the driver owns that deadline.
     func beginMediaClose() {
         retiring = true
+        pendingNavigation.removeAll()
         attachTask?.cancel()
         expectedAttachGeneration &+= 1
         for item in host.pendingMediaStageWork(paneId: paneId) {
@@ -571,31 +579,35 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         handleMaximizeTapped()
     }
 
-    func performNavigatePrevWork() {
-        registerHudInteraction()
-        Task { @MainActor in
-            _ = await host.dispatchMediaStage(paneId: paneId, .navigatePrevWork)
-        }
-    }
+    func performNavigatePrevWork() { enqueueNavigation(.navigatePrevWork) }
+    func performNavigateNextWork() { enqueueNavigation(.navigateNextWork) }
+    func performNavigatePrevItem() { enqueueNavigation(.navigatePrevItem) }
+    func performNavigateNextItem() { enqueueNavigation(.navigateNextItem) }
 
-    func performNavigateNextWork() {
+    // Order relative inputs before crossing the async coordinator boundary. Rust alone
+    // advances the cursor, including at sequence boundaries and across work changes.
+    private func enqueueNavigation(_ intent: MediaStageIntent) {
+        guard !retiring, !host.isClosed, !host.isAuthorizationRevoked,
+              let origin = currentSnapshot, origin.closePhase == .idle, origin.currentTarget != nil,
+              let instanceId = navigationInstanceId else { return }
         registerHudInteraction()
-        Task { @MainActor in
-            _ = await host.dispatchMediaStage(paneId: paneId, .navigateNextWork)
-        }
-    }
-
-    func performNavigatePrevItem() {
-        registerHudInteraction()
-        Task { @MainActor in
-            _ = await host.dispatchMediaStage(paneId: paneId, .navigatePrevItem)
-        }
-    }
-
-    func performNavigateNextItem() {
-        registerHudInteraction()
-        Task { @MainActor in
-            _ = await host.dispatchMediaStage(paneId: paneId, .navigateNextItem)
+        pendingNavigation.append(intent)
+        guard navigationTask == nil else { return }
+        navigationTask = Task { @MainActor [weak self, host, paneId] in
+            defer {
+                self?.pendingNavigation.removeAll()
+                self?.navigationTask = nil
+            }
+            guard self?.currentSnapshot?.hasSameActiveTarget(as: origin) == true else { return }
+            while let next = self?.pendingNavigation.popFirst() {
+                guard self?.retiring == false, !host.isClosed, !host.isAuthorizationRevoked,
+                      host.hasMediaStageDriver(paneId: paneId),
+                      host.currentTabId(forPaneId: paneId) != nil,
+                      host.mediaStageSnapshot(for: paneId)?.closePhase == .idle,
+                      (try? host.coordinatorDriver.mediaStageInstanceId(paneId: paneId)) == instanceId
+                else { return }
+                _ = await host.dispatchMediaStage(paneId: paneId, next)
+            }
         }
     }
 
@@ -1091,6 +1103,13 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
     private func applyStageSnapshot(_ snapshot: MediaStageSnapshot) {
         let previous = currentSnapshot
+        if navigationInstanceId == nil {
+            navigationInstanceId = try? host.coordinatorDriver.mediaStageInstanceId(paneId: paneId)
+        }
+        if snapshot.closePhase != .idle || snapshot.currentTarget?.sessionId != previous?.currentTarget?.sessionId ||
+            snapshot.currentTarget?.queryGeneration != previous?.currentTarget?.queryGeneration {
+            pendingNavigation.removeAll()
+        }
         if snapshot.mediaGeneration != previous?.mediaGeneration ||
             snapshot.currentTarget?.fileId != previous?.currentTarget?.fileId {
             volumeSlider.cancelTracking(with: nil)
@@ -1401,6 +1420,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private func syncPaneWorkspaceFlags(_ ws: WorkspaceSnapshot) {
         // 3A-P1-7: Locate owning tab dynamically across reparenting!
         guard let owningTab = ws.tabs.values.first(where: { $0.root.findPane(paneId) != nil }) else {
+            pendingNavigation.removeAll()
             return
         }
         if tabId != owningTab.tabId {

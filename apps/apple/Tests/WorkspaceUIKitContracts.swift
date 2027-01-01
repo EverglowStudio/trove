@@ -11646,13 +11646,44 @@ extension WorkspaceUIKitContracts {
             await Task { @MainActor in }.value
             XCTAssertEqual(driver.withOwner { $0.navigationEntries }, ["navigate_next_item"])
             release.finish()
-            try await self.eventually {
-                let generation = driver.withOwner { state in
-                    state.reducedNavigation.contains("navigate_next_item") ? state.snapshot.mediaGeneration : nil
-                }
-                return generation != nil && self.host?.mediaStageSnapshot(for: stage.mediaPaneId)?.mediaGeneration == generation
-            }
-            await Task { @MainActor in }.value
+            await stage.navigationTask?.value
+            XCTAssertEqual(driver.withOwner { $0.navigationEntries }, ["navigate_next_item"])
+        }
+    }
+
+    func testMediaNavigationDropsQueuedInputOnWorkspaceReplacement() async throws {
+        try await withSuspendedNavigation { stage, driver, release in
+            stage.performNavigatePrevItem()
+            let replacement = MediaOpenTarget(
+                sessionId: "source", queryGeneration: 7, rowId: "new", title: "New",
+                workId: "new", artifactId: "new", bindingId: "new", fileId: "new",
+                expectedHash: "hash-new", expectedSize: 100, aliasOccurrence: nil, mediaKind: .image
+            )
+            await stage.openMediaSequenceFromWorkspace(
+                .flat(items: [replacement]), groupIndex: 0, memberIndex: 0, tabId: "tab-main"
+            )
+            release.finish()
+            await stage.navigationTask?.value
+            XCTAssertEqual(driver.withOwner { $0.navigationEntries }, ["navigate_next_item"])
+            XCTAssertEqual(stage.currentSnapshot?.currentTarget, replacement)
+            stage.performNavigatePrevItem()
+            await stage.navigationTask?.value
+            XCTAssertEqual(driver.withOwner { $0.navigationEntries }, ["navigate_next_item", "navigate_prev_item"])
+        }
+    }
+
+    func testMediaNavigationRejectsReusedPaneId() async throws {
+        try await withSuspendedNavigation { stage, driver, release in
+            stage.performNavigatePrevItem()
+            let app = try XCTUnwrap(stage.host.appDriver as? ContractAppDriver)
+            let replacement = ContractMediaStageDriver(paneId: stage.paneId)
+            app.mediaDrivers.withLock { $0[stage.paneId] = replacement }
+            defer { app.mediaDrivers.withLock { $0[stage.paneId] = driver } }
+            release.finish()
+            await stage.navigationTask?.value
+            stage.performNavigateNextWork()
+            await stage.navigationTask?.value
+            XCTAssertTrue(replacement.withOwner { $0.navigationEntries.isEmpty })
             XCTAssertEqual(driver.withOwner { $0.navigationEntries }, ["navigate_next_item"])
         }
     }
