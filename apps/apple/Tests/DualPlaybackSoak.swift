@@ -226,9 +226,11 @@ final class DualPlaybackSoak: XCTestCase {
                                 "output": state.capabilities?.output ?? "", "size": state.source.size,
                                 "duration_us": state.capabilities?.durationUs ?? 0,
                                 "track": state.observedAudioTrack ?? "", "reports": state.presentedReports])
+        let snapshot = try XCTUnwrap(host.mediaStageSnapshot(for: stage.paneId))
         host.clearAudioEventLog()
         await host.dispatchWorkspace(.updateMediaStageState(
-            tabId: tab, paneId: stage.paneId, binding: target.asPaneBinding, mediaKind: .video,
+            tabId: tab, paneId: stage.paneId, mediaGeneration: snapshot.mediaGeneration,
+            binding: target.asPaneBinding, mediaKind: .video,
             positionMs: (state.observedPositionUs ?? 0) / 1000, isPlaying: true, activateAudio: true
         ))
         try await waitFor("Missing initial audio directive for \(stage.paneId)") {

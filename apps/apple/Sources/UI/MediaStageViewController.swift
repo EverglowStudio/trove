@@ -1167,7 +1167,9 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             }
         }
 
-        titleLabel.text = snapshot.currentTarget?.title ?? "Media Stage"
+        titleLabel.text = snapshot.currentTarget.map {
+            host.workspaceBinding(for: $0, tabId: resolvedTabId, paneId: paneId).title
+        } ?? "Media Stage"
 
         // The button cancels a pending play even while the restore seek is in flight.
         let wantsPlay = snapshot.playbackIntent == .playing
@@ -1447,6 +1449,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             for: .normal
         )
         if let pane = owningTab.root.findPane(paneId), let mediaState = pane.mediaState {
+            if !host.isAuthorizationRevoked, let binding = mediaState.binding,
+               currentSnapshot?.currentTarget?.asPaneBinding.matchesTarget(binding) == true {
+                titleLabel.text = binding.title
+            }
             isPinned = mediaState.playerPinned
             let cfg = UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
             pinButton.setImage(UIImage(systemName: isPinned ? "pin.fill" : "pin", withConfiguration: cfg), for: .normal)
@@ -1580,10 +1586,12 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                       latestSnap.hasSameActiveTarget(as: beforeSnap), latestSnap.playbackState != .ended
                 else { return }
             }
+            let currentTab = resolvedTabId
             _ = await host.dispatchWorkspace(.updateMediaStageState(
-                tabId: resolvedTabId,
+                tabId: currentTab,
                 paneId: paneId,
-                binding: afterTarget.asPaneBinding,
+                mediaGeneration: afterSnap.mediaGeneration,
+                binding: host.workspaceBinding(for: afterTarget, tabId: currentTab, paneId: paneId),
                 mediaKind: afterTarget.mediaKind,
                 positionMs: positionMs,
                 isPlaying: isPlaying,
@@ -1607,10 +1615,12 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
               let afterTarget = afterSnap.currentTarget
         else { return }
 
+        let currentTab = resolvedTabId
         _ = await host.dispatchWorkspace(.updateMediaStageState(
-            tabId: resolvedTabId,
+            tabId: currentTab,
             paneId: paneId,
-            binding: afterTarget.asPaneBinding,
+            mediaGeneration: afterSnap.mediaGeneration,
+            binding: host.workspaceBinding(for: afterTarget, tabId: currentTab, paneId: paneId),
             mediaKind: afterTarget.mediaKind,
             positionMs: afterSnap.targetPositionMs,
             isPlaying: isPlaying,
@@ -1636,10 +1646,12 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
               let snap = updated, snap.hasSameActiveTarget(as: origin), currentSnapshot == snap,
               snap.positionIsExplicit, snap.positionMs == targetMs, snap.playbackState != .ended
         else { return nil }
+        let currentTab = resolvedTabId
         _ = await host.dispatchWorkspace(.updateMediaStageState(
-            tabId: resolvedTabId,
+            tabId: currentTab,
             paneId: paneId,
-            binding: target.asPaneBinding,
+            mediaGeneration: snap.mediaGeneration,
+            binding: host.workspaceBinding(for: target, tabId: currentTab, paneId: paneId),
             mediaKind: target.mediaKind,
             positionMs: snap.positionMs,
             isPlaying: snap.playbackState == .playing,

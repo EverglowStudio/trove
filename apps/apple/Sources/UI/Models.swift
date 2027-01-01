@@ -1641,6 +1641,7 @@ enum WorkspaceIntent: Sendable, Encodable, Equatable {
     case updateMediaStageState(
         tabId: String,
         paneId: String,
+        mediaGeneration: UInt64,
         binding: MediaPaneBinding?,
         mediaKind: MediaItemKind,
         positionMs: UInt64,
@@ -1673,6 +1674,7 @@ enum WorkspaceIntent: Sendable, Encodable, Equatable {
         case positionMs = "position_ms"
         case isPlaying = "is_playing"
         case mediaKind = "media_kind"
+        case mediaGeneration = "media_generation"
         case activateAudio = "activate_audio"
         case positionIsExplicit = "position_is_explicit"
         case restorePending = "restore_pending"
@@ -1742,8 +1744,9 @@ enum WorkspaceIntent: Sendable, Encodable, Equatable {
             try c.encode(tabId, forKey: .tabId)
             try c.encode(paneId, forKey: .paneId)
             try c.encode(mediaKind, forKey: .mediaKind)
-        case let .updateMediaStageState(tabId, paneId, binding, mediaKind, positionMs, isPlaying, activateAudio, positionIsExplicit, restorePending):
+        case let .updateMediaStageState(tabId, paneId, mediaGeneration, binding, mediaKind, positionMs, isPlaying, activateAudio, positionIsExplicit, restorePending):
             try c.encode("update_media_stage_state", forKey: .kind)
+            try U64StringCodec.encode(mediaGeneration, to: &c, forKey: .mediaGeneration)
             try c.encode(tabId, forKey: .tabId)
             try c.encode(paneId, forKey: .paneId)
             try c.encodeIfPresent(binding, forKey: .binding)
@@ -4017,6 +4020,13 @@ struct ActionCommandRejectedFact: Sendable, Decodable, Equatable {
 typealias MediaOpenTarget = TroveGeneratedModels.MediaOpenTarget
 
 extension MediaPaneBinding {
+    // Match Rust MediaPaneState::matches_target. Titles and detected kinds can change in place.
+    func matchesTarget(_ binding: MediaPaneBinding) -> Bool {
+        fileId == binding.fileId && expectedHash == binding.expectedHash && expectedSize == binding.expectedSize
+            && rowId == binding.rowId && workId == binding.workId && artifactId == binding.artifactId
+            && bindingId == binding.bindingId && aliasOccurrence == binding.aliasOccurrence
+    }
+
     func workspaceTarget(tabId: String) -> MediaOpenTarget {
         MediaOpenTarget(
             sessionId: "workspace-\(tabId)",
@@ -4036,7 +4046,9 @@ extension MediaPaneBinding {
 }
 
 extension MediaOpenTarget {
-    var asPaneBinding: MediaPaneBinding {
+    var asPaneBinding: MediaPaneBinding { paneBinding(title: title) }
+
+    func paneBinding(title: String) -> MediaPaneBinding {
         MediaPaneBinding(
             title: title,
             rowId: rowId,

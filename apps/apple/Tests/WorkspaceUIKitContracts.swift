@@ -456,6 +456,9 @@ private final class ContractWorkspaceDriver: ReceiptContractDriver, @unchecked S
                 }
 
             case "update_media_stage_state":
+                guard let raw = obj["media_generation"] as? String, U64StringCodec.parse(raw) != nil else {
+                    throw UiError(code: .invalidArgument, message: "Expected a decimal media_generation")
+                }
                 s.lastStageUpdateJson = intentJson
                 if let tabId = obj["tab_id"] as? String,
                    let paneId = obj["pane_id"] as? String,
@@ -9300,6 +9303,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let synced = await host.syncMediaStageToWorkspace(paneId: paneId, tabId: tabId, activateAudio: false)
         let json = try XCTUnwrap(workspace.withOwner { $0.lastStageUpdateJson })
         let intent = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        XCTAssertEqual(intent["media_generation"] as? String, String(generation))
         XCTAssertEqual(intent["position_ms"] as? UInt64, 0)
         XCTAssertEqual(intent["position_is_explicit"] as? Bool, true)
         XCTAssertEqual(intent["is_playing"] as? Bool, false)
@@ -9315,6 +9319,21 @@ final class WorkspaceUIKitContracts: XCTestCase {
         try await eventually { workspace.withOwner { $0.completed.contains("open_media_in_pane") } }
         XCTAssertEqual(host.mediaStageSnapshot(for: paneId), ended)
         XCTAssertEqual(workspace.currentSnapshot.tabs[tabId]?.root.findPane(paneId)?.mediaState?.positionMs, 0)
+
+        // Unlike an already confirmed click in Rust, a return to the displayed frame
+        // can still deliver an open directive with updated metadata.
+        let renamed = MediaPaneBinding(
+            title: "Renamed", rowId: binding.rowId, workId: binding.workId, artifactId: binding.artifactId,
+            bindingId: binding.bindingId, fileId: binding.fileId, expectedHash: binding.expectedHash,
+            expectedSize: binding.expectedSize, aliasOccurrence: binding.aliasOccurrence, mediaKind: binding.mediaKind
+        )
+        _ = await host.dispatchWorkspace(.doubleClickMedia(tabId: tabId, paneId: "pane-view-1", media: renamed))
+        try await eventually { workspace.withOwner { $0.completed.filter { $0 == "open_media_in_pane" }.count == 2 } }
+        XCTAssertEqual(host.mediaStageSnapshot(for: paneId), ended)
+        let confirmed = try XCTUnwrap(workspace.currentSnapshot.tabs[tabId]?.root.findPane(paneId)?.mediaState)
+        XCTAssertEqual(confirmed.binding, renamed)
+        XCTAssertEqual(confirmed.positionMs, 0)
+        XCTAssertFalse(confirmed.isPlaying)
     }
 
     func testS4AB05AndP15TrueRestoreFlowPreserves83sAcrossOpenFailureAndExplicitSeekZeroOverrides() async throws {

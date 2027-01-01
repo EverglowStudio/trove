@@ -4400,6 +4400,15 @@ final class UiHostController {
         return list
     }
 
+    // A reused stage can still carry its original title after the workspace was renamed.
+    func workspaceBinding(for target: MediaOpenTarget, tabId: String, paneId: String) -> MediaPaneBinding {
+        let binding = target.asPaneBinding
+        guard let selected = workspaceSnapshot?.tabs[tabId]?.root.findPane(paneId)?.mediaState?.binding,
+              selected.title != binding.title, selected.matchesTarget(binding)
+        else { return binding }
+        return target.paneBinding(title: selected.title)
+    }
+
     /// Synchronizes explicit media stage state (`binding`, `media_kind`, `position_ms`, `is_playing`,
     /// `activate_audio`) into `WorkspaceSession` via the coordinator (B04/B05).
     @discardableResult
@@ -4412,16 +4421,18 @@ final class UiHostController {
         guard let snap = mediaStageSnapshots[paneId], let target = snap.currentTarget else {
             return workspaceSnapshot
         }
-        let effectivePositionMs = snap.restorePendingPositionMs ?? snap.positionMs
+        // Mirror Rust to_workspace_stage_update while the player holds its final frame.
+        let ended = snap.playbackState == .ended
         return await dispatchWorkspace(.updateMediaStageState(
             tabId: tabId,
             paneId: paneId,
-            binding: target.asPaneBinding,
+            mediaGeneration: snap.mediaGeneration,
+            binding: workspaceBinding(for: target, tabId: tabId, paneId: paneId),
             mediaKind: target.mediaKind,
-            positionMs: effectivePositionMs,
+            positionMs: ended ? 0 : (snap.restorePendingPositionMs ?? snap.positionMs),
             isPlaying: snap.playbackState == .playing,
             activateAudio: activateAudio,
-            positionIsExplicit: snap.positionIsExplicit,
+            positionIsExplicit: ended || snap.positionIsExplicit,
             restorePending: snap.restorePendingPositionMs != nil
         ))
     }
@@ -5803,14 +5814,15 @@ final class UiHostController {
             }
             // Reconciliation can suspend across another selection or tab retirement.
             guard try coordinatorDriver.workspaceWorkDisposition(task: pending.identity.native) == .outstanding,
-                  workspaceSnapshot?.tabs[tabId]?.root.findPane(paneId)?.mediaState?.binding == media
+                  let selected = workspaceSnapshot?.tabs[tabId]?.root.findPane(paneId)?.mediaState?.binding,
+                  selected.matchesTarget(media)
             else { return }
-            if mediaStageSnapshots[paneId]?.currentTarget?.asPaneBinding == media {
+            if mediaStageSnapshots[paneId]?.currentTarget?.asPaneBinding.matchesTarget(selected) == true {
                 // A burst can return to the displayed item without a new stage frame.
                 await syncMediaStageToWorkspace(paneId: paneId, tabId: tabId, activateAudio: false)
             } else {
                 await mediaParticipants[paneId]?.value?.openMediaSequenceFromWorkspace(
-                    .flat(items: [media.workspaceTarget(tabId: tabId)]),
+                    .flat(items: [selected.workspaceTarget(tabId: tabId)]),
                     groupIndex: 0, memberIndex: 0, tabId: tabId
                 )
             }

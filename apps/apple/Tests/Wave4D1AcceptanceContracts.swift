@@ -178,11 +178,26 @@ final class Wave4D1AcceptanceContracts: XCTestCase {
         _ = await host.syncMediaStageToWorkspace(paneId: paneId, tabId: tabId, activateAudio: false)
         XCTAssertEqual(workspaceMedia()?.binding, clicked)
         XCTAssertEqual(workspaceMedia()?.positionMs, 7_000)
+        let lateProgress = WorkspaceIntent.updateMediaStageState(
+            tabId: tabId, paneId: paneId, mediaGeneration: stage.mediaGeneration,
+            binding: stage.currentTarget?.asPaneBinding, mediaKind: d.mediaKind,
+            positionMs: stage.positionMs, isPlaying: stage.playbackState == .playing,
+            activateAudio: false, positionIsExplicit: stage.positionIsExplicit,
+            restorePending: stage.restorePendingPositionMs != nil
+        )
         let previous = await host.dispatchMediaStage(paneId: paneId, .navigatePrevItem)
         XCTAssertEqual(previous?.currentTarget?.asPaneBinding, b)
-        if previous?.currentTarget?.asPaneBinding == b {
-            try await eventually { workspaceMedia()?.binding == b }
-        }
+        guard previous?.currentTarget?.asPaneBinding == b else { return }
+        try await eventually { workspaceMedia()?.binding == b }
+
+        // Submit the captured D progress only after B is confirmed. Inspect Rust directly
+        // so a rejected wire format or a lagging workspace observer cannot mask a rollback.
+        _ = try await host.coordinatorDriver.dispatchWorkspaceJson(intentJson: UiJson.encode(lateProgress))
+        let state = try await host.coordinatorDriver.reconcileWorkspaceWork()
+        let workspace = try UiJson.decode(WorkspaceSnapshot.self, from: state.snapshot.json)
+        let current = try XCTUnwrap(workspace.tabs[tabId]?.root.findPane(paneId)?.mediaState)
+        XCTAssertEqual(current.binding, b)
+        XCTAssertEqual(current.positionMs, 0)
     }
 
     // MARK: - A01: Default 3-Tier Sidebar, Pin Transitions, Reorder, Fixed Bottom & Restart
