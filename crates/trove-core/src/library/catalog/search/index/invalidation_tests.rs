@@ -2,8 +2,8 @@ use super::*;
 use crate::library::{
     Library,
     catalog::{
-        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, FILE_TYPE, PERSON_TYPE,
-        WORK_ARTIFACT_RELATION, WORK_TYPE,
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, FILE_TYPE, PERSON_IDENTITY_RELATION,
+        PERSON_TYPE, PUBLIC_IDENTITY_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
         search::{SearchPage, SearchRequest},
     },
 };
@@ -18,7 +18,7 @@ fn item(id: &str, ty: &str, title: &str, number: usize) -> ItemMutation {
         media_type: "application/octet-stream".into(),
     });
     let mut types = vec![ty.into()];
-    if ty == PERSON_TYPE {
+    if matches!(ty, PERSON_TYPE | PUBLIC_IDENTITY_TYPE) {
         types.push(AUTHOR_TYPE.into());
     }
     ItemMutation::Create {
@@ -275,6 +275,67 @@ async fn attaching_an_existing_subtree_also_updates_its_old_children() {
     }
     library.catalog().rebuild_search().await.unwrap();
     assert_eq!(search(&library, "Forest/Tree").await, page);
+}
+
+async fn check_first_identity_title(append: bool) {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let library = Library::local(owner, "first-identity-title");
+    library.catalog().initialize().await.unwrap();
+    let seed = apply(
+        &library,
+        vec![
+            item("person", PERSON_TYPE, "Robin", 0),
+            item("identity", PUBLIC_IDENTITY_TYPE, "", 0),
+            item("first", WORK_TYPE, "Sunrise", 0),
+            item("second", WORK_TYPE, "Moonlight", 0),
+            link(
+                PERSON_IDENTITY_RELATION,
+                temp("person"),
+                temp("identity"),
+                "profile",
+            ),
+            link(AUTHORED_RELATION, temp("person"), temp("first"), "credit"),
+        ],
+    )
+    .await;
+    let from = library.catalog().rebuild_search().await.unwrap();
+    assert_eq!(search(&library, "Quartz").await.total, 0);
+    let id = |name: &str| ItemRef::Id(seed.created_items[name].clone());
+    let mut changes = vec![ItemMutation::SetTitle {
+        item: id("identity"),
+        title: "Quartz".into(),
+    }];
+    if append {
+        changes.push(link(
+            AUTHORED_RELATION,
+            id("person"),
+            id("second"),
+            "new-credit",
+        ));
+    }
+    apply(&library, changes).await;
+    let summary = delta(&library, from).await;
+    assert!(
+        summary
+            .title_item_ids
+            .contains(&seed.created_items["identity"])
+    );
+    assert_eq!(summary.added_edges.len(), usize::from(append));
+    let incremental = search(&library, "Quartz").await;
+    library.catalog().rebuild_search().await.unwrap();
+    let rebuilt = search(&library, "Quartz").await;
+    assert_eq!(rebuilt.total, if append { 4 } else { 3 });
+    assert_eq!(incremental, rebuilt);
+}
+
+#[tokio::test]
+async fn first_identity_title_with_appended_credit_updates_person_and_prior_work() {
+    check_first_identity_title(true).await;
+}
+
+#[tokio::test]
+async fn first_identity_title_alone_updates_person_and_prior_work() {
+    check_first_identity_title(false).await;
 }
 
 #[tokio::test]
