@@ -11247,20 +11247,13 @@ extension WorkspaceUIKitContracts {
             )
         }
         let binding = target("x", "single").asPaneBinding
-        let media = try UiJson.decode(JSONValue.self, from: UiJson.encode(binding))
-        let envelope = try workspace.withOwner { state in
-            let open = state.receipts.issue(JSONValue.object([
-                "kind": .string("open_media_in_pane"), "pane_id": .string(pane),
-                "tab_id": .string("tab-main"), "media": media,
-            ]))
-            state.queue.append(open)
-            state.receipts.pendingRevision += 1
-            state.revision += 1
-            return try workspace.makeSnapshot(s: state)
-        }
-        workspace.publish(envelope)
+        let selected = await host.dispatchWorkspace(
+            .doubleClickMedia(tabId: "tab-main", paneId: "pane-view-1", media: binding)
+        )
+        XCTAssertEqual(selected?.tabs["tab-main"]?.root.findPane(pane)?.mediaState?.binding, binding)
         try await eventually {
             host.mediaStageSnapshot(for: pane)?.currentTarget?.asPaneBinding == binding
+                && workspace.withOwner { $0.completed.contains("open_media_in_pane") }
                 && driver.withOwner { $0.sequence == .flat(items: [binding.workspaceTarget(tabId: "tab-main")]) }
         }
 
