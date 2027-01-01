@@ -11211,6 +11211,150 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
 }
 
 #[tokio::test]
+async fn daemon_shutdown_during_warm_cover_reads_preserves_manual_reconnect() {
+    tokio::time::timeout(DEADLINE, shutdown_during_warm_cover_reads(false))
+        .await
+        .expect("cooperative shutdown must drain both warm covers");
+}
+
+#[tokio::test]
+async fn daemon_shutdown_during_warm_cover_reads_rejects_prior_revocation() {
+    tokio::time::timeout(DEADLINE, shutdown_during_warm_cover_reads(true))
+        .await
+        .expect("revocation and shutdown must drain both warm covers");
+}
+
+async fn shutdown_during_warm_cover_reads(revoke_first: bool) {
+    use tokio::sync::oneshot;
+
+    async fn read_until_interrupted(
+        cover: &TroveLibraryMedia,
+        started: oneshot::Sender<()>,
+    ) -> MediaError {
+        let mut started = Some(started);
+        loop {
+            match read_media_slice(cover, 0, 8).await {
+                Ok(bytes) => {
+                    assert_eq!(bytes.as_slice(), b"\x89PNG\r\n\x1a\n");
+                    if let Some(started) = started.take() {
+                        started.send(()).unwrap();
+                    }
+                }
+                Err(error) => return error,
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let host = TroveHost::initialize(host_config(dir.path().join("daemon")))
+        .await
+        .unwrap();
+    let endpoints = host.listen().unwrap();
+    let local = Library::local(host.files().owner(), WS_P0);
+    local.catalog().initialize().await.unwrap();
+    local.view_store().initialize().await.unwrap();
+    let library = TroveLibrary::connect_daemon(
+        endpoints.platform.to_str().unwrap().into(),
+        Some(endpoints.management.to_str().unwrap().into()),
+        WS_P0.into(),
+        None,
+        dir.path().join("cache").to_str().unwrap().into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .unwrap();
+    let mut states = library.states();
+    let mut covers = Vec::new();
+    for size in [24, 32] {
+        let name = format!("cover-{size}.png");
+        let png = generate_real_png(size, size);
+        let (item_id, file) = seed_file_item(
+            &host,
+            &local,
+            dir.path(),
+            &format!("p0:warm:{size}"),
+            &name,
+            &png,
+            "image/png",
+        )
+        .await;
+        // Only a live watch can deliver a file created after the initial page.
+        loop {
+            let view = states.next().await.unwrap().unwrap();
+            assert!(!view.closing && view.error.is_none());
+            if !view.loading && view.entries.iter().any(|row| row.item_id == item_id) {
+                break;
+            }
+        }
+        let cover = library
+            .open_thumbnail_target(LibraryMediaOpenTarget {
+                item_id,
+                entry_id: String::new(),
+                display_name: name,
+                expected_hash: file.hash,
+                expected_size: file.size,
+                media_type: file.media_type,
+            })
+            .await
+            .unwrap();
+        assert_eq!(read_media_slice(&cover, 0, 8).await.unwrap(), &png[..8]);
+        covers.push(cover);
+    }
+    drop(local);
+
+    // Each loop must complete a second, warm read before shutdown starts.
+    let (first, first_started) = oneshot::channel();
+    let (second, second_started) = oneshot::channel();
+    let (a, b, ()) = tokio::join!(
+        read_until_interrupted(&covers[0], first),
+        read_until_interrupted(&covers[1], second),
+        async {
+            tokio::try_join!(first_started, second_started).unwrap();
+            if revoke_first {
+                assert_eq!(host.revoke_file_workspace(WS_P0), 1);
+            } else {
+                host.close().await.unwrap();
+            }
+        }
+    );
+    if revoke_first {
+        // Both reads have observed the denial while the host was still live.
+        host.close().await.unwrap();
+    }
+    assert_eq!((a, b), (MediaError::Io, MediaError::Io));
+
+    // Keep both handles alive and observe watch termination before calling close.
+    while !states.next().await.unwrap().unwrap().closed {}
+    let terminal = library.snapshot().error;
+    assert!(terminal.is_some());
+    assert!(states.next().await.is_none());
+    for cover in &covers {
+        let session = cover.media();
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.phase, MediaPhase::Closed);
+        assert_eq!(snapshot.budget.in_flight, 0);
+        assert_eq!(snapshot.budget.resources, 0);
+        let expected = MediaCloseResult {
+            first_error: Some(MediaError::Io),
+            ..Default::default()
+        };
+        assert_eq!(snapshot.close_result.as_ref(), Some(&expected));
+        assert_eq!(session.close().await.unwrap(), expected);
+    }
+    let report = library.close().await;
+    assert_eq!(library.close().await, report);
+    assert_eq!(report.first_error, Some(LibraryError::Media));
+    assert_eq!(report.cleanup_errors, [LibraryError::Media]);
+    assert!(!report.media_drained && report.cache_closed && report.client_local_drained);
+    assert!(!report.client_cleanup_acknowledged && report.host_closed.is_none());
+    assert!(report.capture.is_none());
+    assert_eq!(
+        report.interrupted_cover_reads_only, !revoke_first,
+        "revoke_first={revoke_first}, watch={terminal:?}, close={report:?}"
+    );
+}
+
+#[tokio::test]
 async fn daemon_session_grants_drain_after_established_platform_watch_disconnects() {
     disconnect_established_platform_watch(false).await;
 }
