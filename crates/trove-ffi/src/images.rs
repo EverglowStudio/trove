@@ -164,51 +164,68 @@ impl TroveImageSession {
     }
 }
 
-// ImageIO can request the entire file in one callback. Keep one bounded
-// window in flight, with independent access checks for every source block.
-#[cfg(feature = "apple-bindings")]
-const PREVIEW_WINDOW: usize = 3 * weft_media::READ_BLOCK_BYTES;
-
 #[cfg(feature = "apple-bindings")]
 #[derive(uniffi::Object)]
 pub struct TroveImageRangeInput {
     media: Arc<TroveMediaSession>,
     generation: u64,
     size: u64,
+    capacity: usize,
+    window: futures::lock::Mutex<()>,
     scratch: Arc<TroveMediaLease>,
 }
 
 #[cfg(feature = "apple-bindings")]
 #[uniffi::export]
 impl TroveImageSession {
-    pub fn range_preview_input(&self) -> Result<Option<Arc<TroveImageRangeInput>>, MediaError> {
+    pub fn input_reader(&self) -> Result<Arc<TroveImageRangeInput>, MediaError> {
         let state = self.inner.snapshot();
-        preview_limits(&state)?;
-        if state.source.size <= image::MAX_IMAGE_INPUT_BYTES {
-            return Ok(None);
+        if state.phase != image::ImagePhase::AwaitingMetadata {
+            preview_limits(&state)?;
         }
+        // Leave room for a whole-input lease on small images. A direct
+        // provider has no assembled input and can read one more block.
+        let size = state.source.size;
+        let blocks = if size > image::MAX_IMAGE_INPUT_BYTES {
+            3
+        } else {
+            2
+        };
+        let capacity = blocks * weft_media::READ_BLOCK_BYTES;
         let scratch = self.media.reserve_resource(
             state.source_generation,
             crate::ResourceKind::Compressed,
-            2 * PREVIEW_WINDOW as u64,
+            2 * size.min(capacity as u64),
             crate::WorkPriority::Visible,
         )?;
         scratch.finish()?;
-        Ok(Some(Arc::new(TroveImageRangeInput {
+        Ok(Arc::new(TroveImageRangeInput {
             media: self.media.clone(),
             generation: state.source_generation,
-            size: state.source.size,
+            size,
+            capacity,
+            window: futures::lock::Mutex::new(()),
             scratch,
-        })))
+        }))
     }
 }
 
 #[cfg(feature = "apple-bindings")]
 #[uniffi::export]
 impl TroveImageRangeInput {
+    pub fn requires_direct_provider(&self) -> bool {
+        self.size > image::MAX_IMAGE_INPUT_BYTES
+    }
+
+    /// ImageIO makes synchronous callbacks on its decoder thread.
+    pub fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>, MediaError> {
+        futures::executor::block_on(self.read_window(offset, length))
+    }
+
     /// Fill the caller's range in order. Finish every admitted read, even if
     /// another block fails or the viewport is retired during the callback.
-    pub fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>, MediaError> {
+    pub async fn read_window(&self, offset: u64, length: u64) -> Result<Vec<u8>, MediaError> {
+        let _window = self.window.lock().await;
         self.scratch.ensure_current()?;
         if offset > self.size {
             return Err(MediaError::InvalidInput);
@@ -219,7 +236,7 @@ impl TroveImageRangeInput {
         let block = weft_media::READ_BLOCK_BYTES;
         let skip = (offset % block as u64) as usize;
         let limit = if skip == 0 {
-            PREVIEW_WINDOW
+            self.capacity
         } else {
             block - skip
         };
@@ -243,7 +260,7 @@ impl TroveImageRangeInput {
                 dst.copy_from_slice(chunk);
                 Ok(())
             });
-        for result in futures::executor::block_on(futures::future::join_all(reads)) {
+        for result in futures::future::join_all(reads).await {
             result?;
         }
         self.scratch.ensure_current()?;

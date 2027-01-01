@@ -5948,7 +5948,8 @@ final class WorkspaceUIKitContracts: XCTestCase {
         do {
             _ = try await image.probe()
             let block = 256 * 1024
-            let ranges = try XCTUnwrap(image.rangePreviewInput())
+            let ranges = try image.inputReader()
+            XCTAssertTrue(ranges.requiresDirectProvider())
             let window = try ranges.read(offset: 0, length: .max)
             XCTAssertEqual(window, encoded.prefix(3 * block))
             XCTAssertEqual(try ranges.read(offset: UInt64(block - 7), length: .max),

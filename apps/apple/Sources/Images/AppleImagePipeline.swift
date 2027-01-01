@@ -100,7 +100,8 @@ final class AppleImagePipeline {
                 if preview, state.derivative?.reason == .metadataOutsideProbe { throw MediaError.Unsupported }
                 throw MediaError.Integrity
             }
-            if preview, let ranges = try image.rangePreviewInput() {
+            let ranges = try image.inputReader()
+            if ranges.requiresDirectProvider() {
                 if let adjacentSource {
                     inputReceipt = try await adjacentSource.takeAdjacentImage(image: image).receipt
                 }
@@ -134,20 +135,15 @@ final class AppleImagePipeline {
             }
             if (inputReceipt?.prefetchedBytes ?? 0) == 0 {
                 data.reserveCapacity(Int(state.source.size))
-                var chunk = Data(capacity: Int(min(1024 * 1024, state.source.size)))
                 var offset: UInt64 = 0
                 while offset < state.source.size {
                     if isClosed { throw MediaError.Cancelled }
-                    let length = UInt32(min(1024 * 1024, state.source.size - offset))
-                    let task = try media.readAt(generation: state.sourceGeneration, offset: offset,
-                        length: length, priority: .visible)
-                    let buffer = try await task.wait()
-                    // Reuse the charged scratch allocation, shortening only the final read.
-                    chunk.count = Int(length)
-                    try buffer.copyInto(destination: &chunk)
+                    let remaining = state.source.size - offset
+                    let chunk = try await ranges.readWindow(offset: offset, length: remaining)
+                    guard !chunk.isEmpty, UInt64(chunk.count) <= remaining else { throw MediaError.Integrity }
                     data.append(chunk)
-                    maximumRead = max(maximumRead, Int(length))
-                    offset += UInt64(length)
+                    maximumRead = max(maximumRead, chunk.count)
+                    offset += UInt64(chunk.count)
                 }
             }
             input = data

@@ -68,7 +68,8 @@ async fn animated_preview_accepts_only_gif_and_only_within_the_frame_limit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn range_input_refuses_access_after_retirement_even_at_eof() {
     let (_file, image) = open_preview(GIF).await;
-    let ranges = image.range_preview_input().unwrap().unwrap();
+    let ranges = image.input_reader().unwrap();
+    assert!(ranges.requires_direct_provider());
     let data = ranges.read(0, u64::MAX).unwrap();
     assert_eq!(&data[..GIF.len()], GIF);
     assert_eq!(data.len(), 3 * weft_media::READ_BLOCK_BYTES);
@@ -87,4 +88,44 @@ async fn range_input_refuses_access_after_retirement_even_at_eof() {
     }
     drop(ranges);
     image.close().await.unwrap();
+}
+
+#[cfg(feature = "apple-bindings")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whole_input_reader_returns_ordered_windows_and_releases_every_read() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    let block = weft_media::READ_BLOCK_BYTES;
+    let mut bytes = vec![0; 3 * block + 119];
+    for (i, chunk) in bytes.chunks_mut(block).enumerate() {
+        chunk.fill(10 + i as u8);
+    }
+    bytes[..PNG.len()].copy_from_slice(PNG);
+    file.write_all(&bytes).unwrap();
+    let media = TroveMediaSession::open_file(file.path().to_str().unwrap().into())
+        .await
+        .unwrap();
+    let image = TroveImageSession::open(media.clone()).unwrap();
+    assert!(image.input_reader().is_err());
+    let state = image.probe().await.unwrap();
+    assert_eq!(state.phase, ImagePhase::AwaitingMetadata);
+    let reader = image.input_reader().unwrap();
+    assert!(!reader.requires_direct_provider());
+    let lease = image.reserve_input().unwrap().unwrap();
+    let first = reader.read_window(0, u64::MAX).await.unwrap();
+    let tail = reader
+        .read_window(first.len() as u64, u64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 2 * block);
+    assert_eq!(first, bytes[..2 * block]);
+    assert_eq!(tail, bytes[2 * block..]);
+    lease.finish().unwrap();
+    assert_eq!(media.snapshot().budget.in_flight, 0);
+    drop((first, tail, reader, lease));
+    image.close().await.unwrap();
+    let budget = media.snapshot().budget;
+    assert_eq!(
+        (budget.compressed_bytes, budget.resources, budget.in_flight),
+        (0, 0, 0)
+    );
 }
