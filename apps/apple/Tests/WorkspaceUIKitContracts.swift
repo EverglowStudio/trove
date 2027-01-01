@@ -7187,6 +7187,61 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertEqual(driver.withOwner { $0.receipts.acknowledgements }, 0)
     }
 
+    func testThumbnailViewportTracksLastScrollInGalleryAndList() async throws {
+        let rows = (0..<120).map { i in
+            ViewRow(
+                rowId: "row-\(i)", workId: "work-\(i)", title: "Photo \(i)",
+                mediaRef: MediaRef(
+                    fileId: "file-\(i)", expectedHash: "hash-\(i)", expectedSize: 16,
+                    mediaType: "image/png", mediaKind: .image, width: 2, height: 2, durationMs: nil
+                )
+            )
+        }
+        let snapshot = ViewSnapshot(
+            sessionId: "sess-view-1", viewId: "native", title: "Photos", layout: .gallery, rows: rows
+        )
+        let workspace = makeSplitWorkspace(viewContext: ViewPaneContext(viewId: "native", layout: .gallery))
+        let host = try await UiHostController.open(appDriver: ContractAppDriver(
+            workspace: ContractWorkspaceDriver(initial: workspace), views: [snapshot.sessionId: ContractViewDriver(initial: snapshot)]
+        ))
+        self.host = host
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 8,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let image = try XCTUnwrap(context.makeImage())
+        host.thumbnailDecoder = { _ in (image, 16) }
+        let pane = ViewPaneViewController(
+            host: host, tabId: "tab-main", paneId: "pane-view-1", sessionId: snapshot.sessionId, viewId: "native"
+        )
+        _ = try mountInWindow(pane, size: CGSize(width: 900, height: 560))
+        await pane.firstPageTask?.value
+        for layout in [ViewLayout.gallery, .list] {
+            if layout == .list {
+                _ = await host.dispatchView(sessionId: snapshot.sessionId, .setLayout(layout: layout))
+            }
+            try await eventually { pane.currentSnapshot?.layout == layout }
+            let grid = layout == .gallery ? pane.galleryGridCollectionView : pane.compactListCollectionView
+            pane.view.layoutIfNeeded()
+            grid.layoutIfNeeded()
+            let height = grid.bounds.height
+            XCTAssertGreaterThan(height, 0)
+            XCTAssertGreaterThan(grid.contentSize.height, 3 * height)
+            for stops: [CGFloat] in [[0], [1.5], [2, 1, 2.5, 0.25], [0]] {
+                for stop in stops {
+                    grid.setContentOffset(CGPoint(x: 0, y: stop * height), animated: false)
+                    grid.layoutIfNeeded()
+                }
+                let keys = Set(grid.visibleCells.compactMap { cell in
+                    (cell as? GalleryTileCell)?.currentThumbnailKey ?? (cell as? CompactListRowCell)?.currentThumbnailKey
+                })
+                XCTAssertFalse(keys.isEmpty)
+                // No extra scroll notification after landing on the final viewport.
+                try await eventually { Set(host.thumbnailSnapshot?.visibleKeys ?? []) == keys }
+            }
+        }
+    }
+
     func testGalleryThumbnailDecodeAcknowledgeAndRender() async throws {
         let mediaRef = MediaRef(
             fileId: "file-thumb-1", expectedHash: "hash-thumb-1", expectedSize: 2048,
