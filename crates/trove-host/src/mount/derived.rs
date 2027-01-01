@@ -654,6 +654,8 @@ pub struct Namespace {
     #[cfg(test)]
     materializations: AtomicUsize,
     #[cfg(test)]
+    pinned_page_decodes: AtomicUsize,
+    #[cfg(test)]
     retry_probe: std::sync::OnceLock<retry::Probe>,
 }
 
@@ -701,6 +703,8 @@ impl Namespace {
             pending_failures: Mutex::default(),
             #[cfg(test)]
             materializations: AtomicUsize::new(0),
+            #[cfg(test)]
+            pinned_page_decodes: AtomicUsize::new(0),
             #[cfg(test)]
             retry_probe: std::sync::OnceLock::new(),
         }
@@ -995,6 +999,10 @@ impl Namespace {
             return Err(CatalogError::Invalid);
         }
         canonical_uuid(&binding.generation_id)?;
+        #[cfg(test)]
+        if snapshot.is_some() {
+            self.pinned_page_decodes.fetch_add(1, Ordering::Relaxed);
+        }
         let plan = decode_plan(&binding.plan)?;
         let key = directory_key(&plan, &binding.plan.root, directory)?;
         let offset = PageCursor::offset(after, binding, &plan, directory)?;

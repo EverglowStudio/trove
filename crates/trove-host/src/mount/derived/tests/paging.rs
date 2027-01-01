@@ -132,6 +132,15 @@ async fn binding(
     namespace: &Namespace,
     predicate: ItemPredicate,
 ) -> DerivedBinding {
+    binding_with_open(library, namespace, predicate, MemberOpen::File).await
+}
+
+async fn binding_with_open(
+    library: &Library,
+    namespace: &Namespace,
+    predicate: ItemPredicate,
+    open: MemberOpen,
+) -> DerivedBinding {
     let query = QueryRef {
         id: "paging-files".into(),
         version: 1,
@@ -144,6 +153,10 @@ async fn binding(
     }])
     .unwrap();
     let mut definition = presets::native();
+    if matches!(&open, MemberOpen::Directory { .. }) {
+        // A foreground identity makes this small synthetic tree eligible for pinning.
+        definition.identity.id = "paging:rated".into();
+    }
     definition.query = query;
     definition.unit = DateUnitSelector::Identity;
     definition.order = vec![ItemQueryOrder::Title {
@@ -156,7 +169,7 @@ async fn binding(
                 tokens: vec![NameToken::Title],
                 separator: " ".into(),
             },
-            open: MemberOpen::File,
+            open,
         },
     };
     let views = Views::new(library, registry, vec![definition.clone()]).unwrap();
@@ -172,6 +185,121 @@ async fn binding(
         input,
         plan,
     }
+}
+
+#[tokio::test]
+async fn pinned_pages_decode_only_one_exact_plan_per_generation_and_reader() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("pinned.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::local(owner.clone(), "pinned-pages");
+    library.catalog().initialize().await.unwrap();
+    let files = (0..2)
+        .map(|index| ItemMutation::Create {
+            temp_id: title(index),
+            title: title(index),
+            kind: ItemContentKind::File,
+            types: vec![presets::FILE_RELATION.into()],
+            properties: Default::default(),
+            file: Some(ItemFile {
+                hash: format!("{:064x}", index + 1),
+                size: 1,
+                media_type: "application/octet-stream".into(),
+            }),
+        })
+        .collect();
+    let ids = library.apply("seed".into(), None, files).await.unwrap();
+    let namespace = Namespace::new(owner.clone());
+    let bound = binding_with_open(
+        &library,
+        &namespace,
+        ItemPredicate::Ids {
+            ids: ids.created_items.into_values().collect(),
+        },
+        MemberOpen::Directory {
+            next: Box::new(Node {
+                id: "leaf".into(),
+                operation: Operation::Members {
+                    name: NameTemplate {
+                        tokens: vec![NameToken::Title],
+                        separator: " ".into(),
+                    },
+                    open: MemberOpen::File,
+                },
+            }),
+        },
+    )
+    .await;
+    let pin = namespace
+        .pin(&bound.plan, &bound.input.space)
+        .await
+        .unwrap()
+        .unwrap();
+    let reader = &pin.reader;
+    let root = &bound.plan.root;
+    let decodes = || namespace.pinned_page_decodes.load(Ordering::Relaxed);
+    let first = reader.page(&bound, root, "", 1).await.unwrap();
+    assert_names(&first, 0..1);
+    assert!(first.has_more);
+    let DerivedTarget::Directory(child) = &first.entries[0].target else {
+        panic!("expected a directory")
+    };
+    let leaf = reader.page(&bound, child, "", 1).await.unwrap();
+    assert_names(&leaf, 0..1);
+    let second = reader.page(&bound, root, &first.through, 1).await.unwrap();
+    assert_names(&second, 1..2);
+    assert!(!second.has_more);
+    assert_eq!(decodes(), 1);
+
+    let mut bytes = bound.clone();
+    let mut stored = decode_stored_plan(&bound.plan).unwrap();
+    stored.view_item_id = Some("invalid".into());
+    bytes.plan.bytes = encode(&stored, MAX_DERIVED_PLAN_BYTES).unwrap();
+    let mut format = bound.clone();
+    format.plan.format += 1;
+    let mut root_key = bound.clone();
+    root_key.plan.root.key[0] = b'!';
+    let mut digest = bound.clone();
+    digest.plan.digest = "a".repeat(64);
+    for bad in [bytes, format, root_key, digest] {
+        let expected = decode_plan(&bad.plan).err().expect("invalid plan");
+        let before = decodes();
+        for _ in 0..2 {
+            let error = reader
+                .page(&bad, root, "", 1)
+                .await
+                .err()
+                .expect("rejected");
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected)
+            );
+        }
+        assert_names(&reader.page(&bound, child, "", 1).await.unwrap(), 0..1);
+        assert_eq!(decodes(), before + 2);
+    }
+    assert!(matches!(
+        reader.page(&bound, child, &first.through, 1).await,
+        Err(CatalogError::Invalid)
+    ));
+    let mut next = bound.clone();
+    next.generation_id = uuid::Uuid::now_v7().to_string();
+    let before = decodes();
+    reader.page(&next, root, "", 2).await.unwrap();
+    reader.page(&bound, root, "", 2).await.unwrap();
+    assert_eq!(decodes(), before + 2);
+    drop(pin);
+    let fresh = namespace
+        .pin(&bound.plan, &bound.input.space)
+        .await
+        .unwrap()
+        .unwrap();
+    fresh.reader.page(&bound, root, "", 2).await.unwrap();
+    assert_eq!(decodes(), before + 3);
+    drop(fresh);
+    drop(namespace);
+    drop(library);
+    owner.close().await.unwrap();
 }
 
 fn cached_entries(
