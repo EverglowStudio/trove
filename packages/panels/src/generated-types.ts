@@ -388,6 +388,7 @@ export interface MediaOpenTarget {
 /** Observable snapshot of `MediaStageSession` including Sink 8 progress-restore gate and audio mutex. */
 export interface MediaStageSnapshot {
   readonly pane_id: string;
+  readonly open_id: string;
   readonly media_generation: U64String;
   readonly active_media_generation?: U64String | null;
   readonly current_target?: MediaOpenTarget | null;

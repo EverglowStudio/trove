@@ -1430,6 +1430,7 @@ enum TroveGeneratedModels {
     /// Observable snapshot of `MediaStageSession` including Sink 8 progress-restore gate and audio mutex.
     struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         let paneId: String
+        let openId: String
         let mediaGeneration: UInt64
         let activeMediaGeneration: UInt64?
         let currentTarget: MediaOpenTarget?
@@ -1458,6 +1459,7 @@ enum TroveGeneratedModels {
 
         enum CodingKeys: String, CodingKey {
             case paneId = "pane_id"
+            case openId = "open_id"
             case mediaGeneration = "media_generation"
             case activeMediaGeneration = "active_media_generation"
             case currentTarget = "current_target"
@@ -1485,8 +1487,9 @@ enum TroveGeneratedModels {
             case closePhase = "close_phase"
         }
 
-        init(paneId: String, mediaGeneration: UInt64, activeMediaGeneration: UInt64? = nil, currentTarget: MediaOpenTarget? = nil, groupIndex: UInt64? = nil, memberIndex: UInt64? = nil, playbackState: PlaybackState, playbackIntent: PlaybackIntent, positionMs: UInt64, targetPositionMs: UInt64 = 0, restorePendingPositionMs: UInt64? = nil, positionIsExplicit: Bool = false, explicitSeekEpoch: UInt64 = 0, firstFrameRendered: Bool = false, durationMs: UInt64? = nil, volume: Float, userMuted: Bool, audioOwner: Bool = true, effectiveMuted: Bool = false, lastRenderedFrameGeneration: UInt64? = nil, boundaryNotice: BoundaryNotice? = nil, hasPrevPage: Bool = false, hasNextPage: Bool = false, loadingBoundary: Bool = false, boundaryRequest: JSONValue? = nil, closePhase: MediaStageClosePhase) {
+        init(paneId: String, openId: String, mediaGeneration: UInt64, activeMediaGeneration: UInt64? = nil, currentTarget: MediaOpenTarget? = nil, groupIndex: UInt64? = nil, memberIndex: UInt64? = nil, playbackState: PlaybackState, playbackIntent: PlaybackIntent, positionMs: UInt64, targetPositionMs: UInt64 = 0, restorePendingPositionMs: UInt64? = nil, positionIsExplicit: Bool = false, explicitSeekEpoch: UInt64 = 0, firstFrameRendered: Bool = false, durationMs: UInt64? = nil, volume: Float, userMuted: Bool, audioOwner: Bool = true, effectiveMuted: Bool = false, lastRenderedFrameGeneration: UInt64? = nil, boundaryNotice: BoundaryNotice? = nil, hasPrevPage: Bool = false, hasNextPage: Bool = false, loadingBoundary: Bool = false, boundaryRequest: JSONValue? = nil, closePhase: MediaStageClosePhase) {
             self.paneId = paneId
+            self.openId = openId
             self.mediaGeneration = mediaGeneration
             self.activeMediaGeneration = activeMediaGeneration
             self.currentTarget = currentTarget
@@ -1517,6 +1520,7 @@ enum TroveGeneratedModels {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             self.paneId = try c.decode(String.self, forKey: .paneId)
+            self.openId = try c.decode(String.self, forKey: .openId)
             self.mediaGeneration = try U64StringCodec.decode(from: c, forKey: .mediaGeneration)
             self.activeMediaGeneration = try U64StringCodec.decodeIfPresent(from: c, forKey: .activeMediaGeneration)
             self.currentTarget = try c.decodeIfPresent(MediaOpenTarget.self, forKey: .currentTarget)
@@ -1547,6 +1551,7 @@ enum TroveGeneratedModels {
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
             try c.encode(paneId, forKey: .paneId)
+            try c.encode(openId, forKey: .openId)
             try U64StringCodec.encode(mediaGeneration, to: &c, forKey: .mediaGeneration)
             try U64StringCodec.encodeIfPresent(activeMediaGeneration, to: &c, forKey: .activeMediaGeneration)
             try c.encodeIfPresent(currentTarget, forKey: .currentTarget)
