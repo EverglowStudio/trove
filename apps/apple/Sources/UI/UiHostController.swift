@@ -6538,6 +6538,8 @@ final class UiHostController {
     private func recordError(_ error: Error) {
         let message = error.localizedDescription
         lastErrorMessage = message
+        // Rust revokes publishers before the mounted workspace finishes draining.
+        if closeTask != nil || isClosed, case .Closed? = error as? UiFfiError { return }
         onErrorPresented?(message)
     }
 }
