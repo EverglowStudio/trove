@@ -1816,6 +1816,20 @@ fn workspace_only_latest_reuse_can_confirm_at_zero_before_immediate_navigation()
     d.title = "Renamed".into();
     let same = ws.send(click(&d));
     assert!(!pane(&same.view).awaiting_stage_open);
+    // The live stage still carries the old title. A seek must only update progress.
+    let seek = stage.send(MediaStageIntent::Seek { target_ms: 9_000 });
+    assert!(seek.view.position_is_explicit);
+    let progress = ws.send(seek.view.to_workspace_stage_update(tab, false).unwrap());
+    assert_eq!(pane(&progress.view).position_ms, 9_000);
+    assert_eq!(
+        pane(&progress.view).binding,
+        Some(MediaPaneBinding::from(&d))
+    );
+    assert_eq!(progress.view.tabs[tab].title, same.view.tabs[tab].title);
+    assert!(progress.step.effects.iter().any(|effect| matches!(effect,
+        Effect::Run { work: WorkspaceWork::PersistWorkspace { snapshot }, .. }
+            if pane(snapshot) == pane(&progress.view)
+    )));
     let back = stage.send(MediaStageIntent::NavigatePrevItem);
     assert_eq!(
         pane(&ws.send(update(&back.view)).view).binding,
