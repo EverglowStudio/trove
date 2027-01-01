@@ -34,7 +34,8 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
     private var foregroundTask: Task<Void, Never>?
     private var closeAllTask: Task<UiCloseReport, Never>?
     private var isShuttingDown = false
-    private var unmountedHost: UiHostController?
+    // A cancelled replacement may fail its own drain while the prior receipt is still needed.
+    private var unmountedHosts: [UiHostController] = []
 
     /// Injectable factory for deterministic XCTest verification of default launch without process arguments.
     var hostFactory: (@MainActor (TroveLaunchConfiguration) async throws -> UiHostController)?
@@ -106,9 +107,30 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
         startLaunch(configuration: config, reconnecting: nil)
     }
 
+    private func reconnectConfiguration(for host: UiHostController) -> TroveLaunchConfiguration? {
+        guard let original = host.launchConfiguration, original.supportsLocalServiceReconnect,
+              !host.isAuthorizationRevoked, !host.localLibraryAccessDenied,
+              host.connectionSnapshot?.phase != .unauthorized else { return nil }
+        let updated = TroveTargetProfile.load().map {
+            TroveLaunchConfiguration.fromProcessArguments(savedProfile: $0)
+        } ?? original
+        guard original.permitsReconnect(to: updated),
+              host.targetStatus?.readOnlyCeiling != true || updated.readOnlyCeiling,
+              updated.localManagementAuthorized != true || host.targetStatus?.localManagementAuthorized == true,
+              updated.remoteManagementAuthorized != true || host.targetStatus?.remoteManagementAuthorized == true
+        else { return nil }
+        return updated
+    }
+
+    private func showChangedAccess() {
+        let blocked = TroveLaunchStatusViewController(statusText: "Library access changed")
+        window?.rootViewController = blocked
+        blocked.showError("Library access changed. Reopen Trove to use the new settings.")
+    }
+
     private func startLaunch(configuration config: TroveLaunchConfiguration, reconnecting confirmedHost: UiHostController?) {
         guard !isShuttingDown else { return }
-        // Confirmation belongs to this launch and this mounted host. Retry starts a fresh launch.
+        // Confirmation belongs to one launch and one host, never to the generic Retry action.
         let confirmedStatus = confirmedHost?.targetStatus
         let pendingLaunch = launchTask
         pendingLaunch?.cancel()
@@ -133,19 +155,28 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
             await pendingLaunch?.value
             guard let self, !Task.isCancelled, !self.isShuttingDown else { return }
             if let confirmedHost {
-                guard self.hostController === confirmedHost, confirmedHost.canReconnectLocalService,
-                      confirmedHost.targetStatus == confirmedStatus else { return }
+                let mounted = self.hostController === confirmedHost && confirmedHost.canReconnectLocalService
+                let retrying = self.hostController == nil && self.unmountedHosts.count == 1
+                    && self.unmountedHosts.first === confirmedHost
+                guard mounted || retrying else { return }
+                guard confirmedHost.targetStatus == confirmedStatus,
+                      self.reconnectConfiguration(for: confirmedHost) == config else {
+                    if retrying {
+                        self.showChangedAccess()
+                    } else {
+                        self.presentErrorAlert(title: "Library Settings Changed", message: "Reopen Trove to use the new connection settings.")
+                    }
+                    return
+                }
             }
-            if let previous = self.hostController ?? self.unmountedHost {
+            if let previous = self.hostController ?? self.unmountedHosts.first {
                 let result = await previous.closeWorkspace()
                 guard !Task.isCancelled, !self.isShuttingDown else { return }
                 if let confirmedHost {
-                    guard self.hostController === confirmedHost else { return }
-                    guard !confirmedHost.isAuthorizationRevoked, confirmedHost.connectionSnapshot?.phase != .unauthorized,
-                          confirmedHost.targetStatus == confirmedStatus else {
-                        let blocked = TroveLaunchStatusViewController(statusText: "Library access changed")
-                        self.window?.rootViewController = blocked
-                        blocked.showError("Library access changed. Reopen Trove to use the new settings.")
+                    guard (self.hostController ?? self.unmountedHosts.first) === confirmedHost else { return }
+                    guard confirmedHost.targetStatus == confirmedStatus,
+                          self.reconnectConfiguration(for: confirmedHost) == config else {
+                        self.showChangedAccess()
                         return
                     }
                 }
@@ -161,7 +192,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 }
                 self.hostController = nil
                 // A cancelled or failed open cannot pass this exception to a later launch.
-                self.unmountedHost = result.report.clean ? nil : previous
+                self.unmountedHosts = result.report.clean ? [] : [previous]
                 self.workspaceRootController = nil
                 self.window?.rootViewController = loading
             }
@@ -172,17 +203,41 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 } else {
                     host = try await UiHostController.openDefaultOrConfigured(configuration: config)
                 }
-                guard !Task.isCancelled, !self.isShuttingDown else {
+                let accessChanged = confirmedHost.map {
+                    $0.targetStatus != confirmedStatus || self.reconnectConfiguration(for: $0) != config
+                } ?? false
+                guard !Task.isCancelled, !self.isShuttingDown, !accessChanged else {
                     let report = await host.closeAll()
-                    if !report.clean {
-                        self.unmountedHost = host
+                    if !report.clean { self.unmountedHosts.append(host) }
+                    if accessChanged, !Task.isCancelled, !self.isShuttingDown {
+                        self.showChangedAccess()
                     }
                     return
                 }
-                self.unmountedHost = nil
+                self.unmountedHosts.removeAll()
                 self.attachHostController(host)
             } catch {
                 guard !Task.isCancelled, !self.isShuttingDown else { return }
+                if let confirmedHost, self.unmountedHosts.first === confirmedHost {
+                    guard confirmedHost.targetStatus == confirmedStatus,
+                          self.reconnectConfiguration(for: confirmedHost) == config else {
+                        self.showChangedAccess()
+                        return
+                    }
+                    loading.offerLocalReconnect { [weak self, weak loading, weak confirmedHost] in
+                        guard let self, let loading, let confirmedHost, !self.isShuttingDown,
+                              self.window?.rootViewController === loading,
+                              self.unmountedHosts.count == 1, self.unmountedHosts.first === confirmedHost else { return }
+                        guard confirmedHost.targetStatus == confirmedStatus,
+                              self.reconnectConfiguration(for: confirmedHost) == config else {
+                            self.showChangedAccess()
+                            return
+                        }
+                        self.startLaunch(configuration: config, reconnecting: confirmedHost)
+                    }
+                    loading.showError("Couldn’t reconnect. Check that the local library service is running, then confirm another attempt.")
+                    return
+                }
                 loading.showError(config.platformSock != nil
                     ? "Couldn’t connect to the library. Check that its service is running and retry, or choose another library."
                     : "Couldn’t open the local library. Check its location and access permissions, then retry.")
@@ -206,14 +261,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
             host.onReconnectLocalService = { [weak self, weak host] in
                 guard let self, let host, self.hostController === host, !self.isShuttingDown,
                       host.canReconnectLocalService else { return }
-                // Reopen only the same service. Preserve restrictions applied after launch.
-                let updated = TroveTargetProfile.load().map {
-                    TroveLaunchConfiguration.fromProcessArguments(savedProfile: $0)
-                } ?? config
-                if config.permitsReconnect(to: updated),
-                   host.targetStatus?.readOnlyCeiling != true || updated.readOnlyCeiling,
-                   updated.localManagementAuthorized != true || host.targetStatus?.localManagementAuthorized == true,
-                   updated.remoteManagementAuthorized != true || host.targetStatus?.remoteManagementAuthorized == true {
+                if let updated = self.reconnectConfiguration(for: host) {
                     self.startLaunch(configuration: updated, reconnecting: host)
                 } else {
                     self.presentErrorAlert(title: "Library Settings Changed", message: "Reopen Trove to use the new connection settings.")
@@ -295,7 +343,9 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
             self.launchTask = nil
 
             var errors: [String] = []
-            if let host = self.hostController ?? self.unmountedHost {
+            var hosts = self.unmountedHosts
+            if let mounted = self.hostController { hosts.append(mounted) }
+            for host in hosts {
                 let report = await host.closeAll()
                 if !report.clean {
                     errors.append(contentsOf: report.errors)
@@ -303,7 +353,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
             }
             if errors.isEmpty {
                 self.hostController = nil
-                self.unmountedHost = nil
+                self.unmountedHosts.removeAll()
                 self.workspaceRootController = nil
             }
             return UiCloseReport(clean: errors.isEmpty, errors: errors)
@@ -359,6 +409,7 @@ final class TroveLaunchStatusViewController: UIViewController {
     private let detailLabel = UILabel()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let retryButton = UIButton(type: .system)
+    private let reconnectButton = UIButton(type: .system)
     private let configureButton = UIButton(type: .system)
     private let onRetry: (() -> Void)?
     private let onConfigureTargets: (() -> Void)?
@@ -406,6 +457,9 @@ final class TroveLaunchStatusViewController: UIViewController {
         retryButton.isHidden = true
         retryButton.addTarget(self, action: #selector(handleRetry), for: .touchUpInside)
 
+        reconnectButton.accessibilityIdentifier = "trove.launch.reconnect-local"
+        reconnectButton.isHidden = true
+
         var configureConfig = UIButton.Configuration.tinted()
         configureConfig.title = "Configure Targets & Execution Node…"
         configureButton.configuration = configureConfig
@@ -418,6 +472,7 @@ final class TroveLaunchStatusViewController: UIViewController {
             statusLabel,
             detailLabel,
             retryButton,
+            reconnectButton,
             configureButton,
         ])
         stack.axis = .vertical
@@ -434,20 +489,41 @@ final class TroveLaunchStatusViewController: UIViewController {
         ])
     }
 
+    func offerLocalReconnect(_ reconnect: @escaping @MainActor () -> Void) {
+        loadViewIfNeeded()
+        reconnectButton.configuration = .filled()
+        reconnectButton.configuration?.title = "Reconnect Local Library"
+        reconnectButton.isHidden = false
+        reconnectButton.addAction(UIAction { [weak self] _ in
+            guard let self, self.viewIfLoaded?.window != nil, self.presentedViewController == nil else { return }
+            let prompt = UIAlertController(
+                title: "Reconnect to this library?",
+                message: "The previous connection closed with interrupted cover reads. Try opening the same local library again?",
+                preferredStyle: .alert
+            )
+            prompt.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            prompt.addAction(UIAlertAction(title: "Reconnect", style: .default) { _ in reconnect() })
+            self.present(prompt, animated: true)
+        }, for: .primaryActionTriggered)
+    }
+
     func showError(_ message: String) {
+        loadViewIfNeeded()
         spinner.stopAnimating()
         statusLabel.text = "Workspace Unavailable"
         detailLabel.text = message
         detailLabel.textColor = .systemRed
-        retryButton.isHidden = onRetry == nil
-        configureButton.isHidden = onConfigureTargets == nil
+        retryButton.isHidden = onRetry == nil || !reconnectButton.isHidden
+        configureButton.isHidden = onConfigureTargets == nil || !reconnectButton.isHidden
     }
 
     @objc private func handleRetry() {
+        guard !retryButton.isHidden else { return }
         onRetry?()
     }
 
     @objc private func handleConfigure() {
+        guard !configureButton.isHidden else { return }
         onConfigureTargets?()
     }
 }
@@ -467,6 +543,12 @@ final class TargetConfigurationViewController: UIViewController {
     private var targetStatusToken: UUID?
     private var connectionToken: UUID?
     private var isApplyingChanges = false
+    private let requiresActiveHost: Bool
+    private var canEditSettings: Bool {
+        !isApplyingChanges && presentedViewController == nil && !isBeingDismissed
+            && navigationController?.isBeingDismissed != true
+            && (host?.canChangeTargetSettings ?? !requiresActiveHost)
+    }
     private var clearManagementTokenRequested = false
     private var launchRequiresReadOnly: Bool {
         initialConfiguration?.readOnlyCeiling == true &&
@@ -525,6 +607,7 @@ final class TargetConfigurationViewController: UIViewController {
         onProfileApplied: ((TroveTargetProfile) -> Void)? = nil
     ) {
         self.host = host
+        self.requiresActiveHost = host != nil
         self.initialConfiguration = initialConfiguration ?? host?.launchConfiguration
         self.defaults = defaults
         self.secretStore = secretStore
@@ -588,6 +671,7 @@ final class TargetConfigurationViewController: UIViewController {
     /// (used by Apply button & XCTest). Captures ALL form controls atomically before ANY async/stateful setter (P0-1/P0-2/P0-3/P1-2).
     @discardableResult
     func applyChanges() async -> Bool {
+        guard canEditSettings else { return false }
         // P0-3: Snapshot ALL switch & text field values into an immutable struct BEFORE any callback can mutate UI!
         let captured = captureForm()
         let profile = makeProfile(from: captured)
@@ -817,7 +901,7 @@ final class TargetConfigurationViewController: UIViewController {
             configuration.image = UIImage(systemName: "arrow.clockwise")
             configuration.imagePadding = 6
             let button = UIButton(configuration: configuration, primaryAction: UIAction { [weak self] _ in
-                guard let self, !self.isApplyingChanges else { return }
+                guard let self, self.canEditSettings, self.host?.canReconnectLocalService == true else { return }
                 let prompt = UIAlertController(
                     title: "Reconnect to this library?",
                     message: "Playback will stop and unapplied settings will be discarded. The mounted volume will stay connected.",
@@ -825,7 +909,8 @@ final class TargetConfigurationViewController: UIViewController {
                 )
                 prompt.addAction(UIAlertAction(title: "Cancel", style: .cancel))
                 prompt.addAction(UIAlertAction(title: "Reconnect", style: .default) { [weak self] _ in
-                    self?.navigationController?.presentingViewController?.dismiss(animated: true, completion: reconnect)
+                    guard let self, !self.isApplyingChanges, self.host?.canReconnectLocalService == true else { return }
+                    self.navigationController?.presentingViewController?.dismiss(animated: true, completion: reconnect)
                 })
                 self.present(prompt, animated: true)
             })
@@ -995,6 +1080,7 @@ final class TargetConfigurationViewController: UIViewController {
     }
 
     @objc private func handleClearManagementToken() {
+        guard canEditSettings else { return }
         clearManagementTokenRequested = true
         managementTokenField.text = nil
         let workspaceId = initialConfiguration?.workspaceId ?? TroveTargetProfile.load(defaults: defaults)?.workspaceId ?? "default"
@@ -1015,6 +1101,7 @@ final class TargetConfigurationViewController: UIViewController {
 
     @objc private func handleDetachRemote() {
         Task { @MainActor in
+            guard canEditSettings else { return }
             _ = await host?.detachRemoteSyncLibrary()
             remoteSyncNodeField.text = nil
             statusFeedbackLabel.text = "Remote sync peer detached; local library remains fully available."
@@ -1024,6 +1111,7 @@ final class TargetConfigurationViewController: UIViewController {
 
     @objc private func handlePollSync() {
         Task { @MainActor in
+            guard canEditSettings else { return }
             let confirmed = await host?.pollRemoteWatermarks() ?? []
             statusFeedbackLabel.text = confirmed.isEmpty
                 ? "Sync watermark checked (no newly confirmed commits)."

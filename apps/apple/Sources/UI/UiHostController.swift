@@ -1605,6 +1605,22 @@ final class UiHostController {
         attachWorkspaceStream(observed: nil)
         attachActionCenterStream(observed: nil)
         attachConnectionStream(observed: nil)
+        if launchConfiguration?.supportsLocalServiceReconnect == true, let library {
+            // The primary library watch can lose authorization before another pane reads.
+            coreTasks.append(Task { @MainActor [weak self] in
+                do {
+                    for try await state in library.states() {
+                        guard let self, !Task.isCancelled, self.closeTask == nil else { return }
+                        if state.closing || state.closed, case .PermissionDenied? = state.error {
+                            await self.revokeLocalLibraryAccess()
+                            return
+                        }
+                    }
+                } catch {
+                    if !Task.isCancelled, self?.closeTask == nil { self?.recordError(error) }
+                }
+            })
+        }
         if includeThumbnails {
             attachThumbnailsStream(observed: nil)
         }
@@ -1911,7 +1927,7 @@ final class UiHostController {
         }
         let previousPhase = connectionSnapshot?.phase
         connectionSnapshot = decoded
-        if decoded.phase == .connected {
+        if decoded.phase == .connected, isAuthorizationRevoked, !localLibraryAccessDenied {
             isAuthorizationRevoked = false
         }
         for observer in connectionObservers.values {
@@ -2547,13 +2563,44 @@ final class UiHostController {
         try? await reconcilePaneTopology()
     }
 
-    var canReconnectLocalService: Bool {
+    var localLibraryAccessDenied: Bool {
+        guard launchConfiguration?.supportsLocalServiceReconnect == true,
+              let state = library?.snapshot(), state.closing || state.closed,
+              case .PermissionDenied? = state.error else { return false }
+        return true
+    }
+
+    var canChangeTargetSettings: Bool {
+        closeTask == nil && !isClosed && !isAuthorizationRevoked && connectionSnapshot?.phase != .unauthorized
+            && !localLibraryAccessDenied
+    }
+
+    private var canReportLocalFailure: Bool {
         onReconnectLocalService != nil && permissionsInitialized && !isClosed && closeTask == nil
             && !isAuthorizationRevoked && connectionSnapshot?.closed == false
             && connectionSnapshot?.phase != .unauthorized && workspaceSnapshot?.closed == false
     }
 
+    var canReconnectLocalService: Bool { canReportLocalFailure && !localLibraryAccessDenied }
+
+    private func revokeLocalLibraryAccess() async {
+        guard !isAuthorizationRevoked, !isClosed, closeTask == nil else { return }
+        let reason = "Library access was revoked."
+        await handleAuthorizationRevoked(reason: reason)
+        guard closeTask == nil, !isClosed, connectionSnapshot?.phase != .unauthorized else { return }
+        // Rust ConnectionIntent::RevokeAuthorization is outside the generated Swift subset.
+        struct RevokeAuthorization: Encodable {
+            let kind = "revoke_authorization"
+            let reason: String
+        }
+        _ = await sendConnectionIntent(RevokeAuthorization(reason: reason))
+    }
+
     private func reportClosedLocalLibrary() async {
+        if localLibraryAccessDenied {
+            await revokeLocalLibraryAccess()
+            return
+        }
         guard connectionSnapshot?.phase == .connected else { return }
         _ = await dispatchConnection(.disconnect(reason: UiHostError.localLibraryDisconnected.localizedDescription))
     }
@@ -2574,7 +2621,8 @@ final class UiHostController {
 
     @discardableResult
     private func reconcilePaneTopology() async throws -> PaneReconcileSummary? {
-        try await paneReconcileLock.withLock {
+        guard !isClosed, !isAuthorizationRevoked else { return nil }
+        return try await paneReconcileLock.withLock {
             guard !isClosed, !isAuthorizationRevoked else { return nil }
             let route = connectionSnapshot?.routeGeneration
             let sessions = viewSessionIdByPaneId
@@ -2589,11 +2637,12 @@ final class UiHostController {
                       workspaceSnapshot?.closed == false, connectionSnapshot?.closed == false,
                       connectionSnapshot?.phase != .unauthorized, connectionSnapshot?.routeGeneration == route,
                       sessions == viewSessionIdByPaneId else { return nil }
-                guard canReconnectLocalService, hasUnresolvedViewReference() else {
+                guard canReportLocalFailure, hasUnresolvedViewReference() else {
                     recordError(UiFfiError.Closed)
                     return nil
                 }
                 await reportClosedLocalLibrary()
+                guard !isAuthorizationRevoked else { return nil }
                 throw UiHostError.localLibraryDisconnected
             } catch {
                 if !isClosed { recordError(error) }
@@ -3469,10 +3518,10 @@ final class UiHostController {
                 restoreInspectorSelection(from: decoded)
             }
         }
-        if case let .error(error) = decoded.phase, error.code == .closed, canReconnectLocalService {
+        if case let .error(error) = decoded.phase, error.code == .closed, canReportLocalFailure {
             let route = connectionSnapshot?.routeGeneration
             Task { @MainActor [weak self] in
-                guard let self, self.canReconnectLocalService, self.connectionSnapshot?.routeGeneration == route,
+                guard let self, self.canReportLocalFailure, self.connectionSnapshot?.routeGeneration == route,
                       self.viewSessionIdByPaneId[paneId] == sessionId,
                       self.observedViewPanes[paneId]?.instanceId == envelope.instanceId,
                       self.viewSnapshots[sessionId]?.phase == decoded.phase else { return }
@@ -4833,6 +4882,10 @@ final class UiHostController {
 
     @discardableResult
     func dispatchConnection(_ intent: ConnectionIntent) async -> ConnectionSnapshot? {
+        await sendConnectionIntent(intent)
+    }
+
+    private func sendConnectionIntent(_ intent: some Encodable) async -> ConnectionSnapshot? {
         guard !isClosed else { return connectionSnapshot }
         do {
             let json = try UiJson.encode(intent)
@@ -6045,6 +6098,7 @@ final class UiHostController {
     /// 3A-P0-1 & 3B-P0-4: Immediately invalidates ALL views, inspectors, view editors, management state,
     /// thumbnails, and detaches/drains all protected media surfaces on authorization revocation.
     func handleAuthorizationRevoked(reason: String) async {
+        guard !isAuthorizationRevoked else { return }
         isAuthorizationRevoked = true
         onlineMedia = nil
         discardAdjacentImages()

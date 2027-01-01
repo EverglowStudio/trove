@@ -2697,8 +2697,9 @@ final class ViewPaneViewController: UIViewController {
     private func showOpenFailure(canRetry: Bool, message: String = "Couldn’t open this view.") {
         phaseBannerView.isHidden = false
         phaseBannerView.backgroundColor = UIColor.systemRed.withAlphaComponent(0.14)
-        phaseBannerLabel.text = message
-        phaseRetryButton.isHidden = !canRetry || host.isClosed || host.isAuthorizationRevoked
+        let denied = host.isAuthorizationRevoked || host.localLibraryAccessDenied
+        phaseBannerLabel.text = denied ? "Permission denied for this view." : message
+        phaseRetryButton.isHidden = !canRetry || host.isClosed || denied
     }
 
     private func canRetryFirstPage(_ snapshot: ViewSnapshot) -> Bool {
@@ -2768,6 +2769,8 @@ final class ViewPaneViewController: UIViewController {
             phaseBannerView.isHidden = false
             phaseBannerView.backgroundColor = UIColor.systemRed.withAlphaComponent(0.14)
             switch err.code {
+            case .closed where host.localLibraryAccessDenied:
+                phaseBannerLabel.text = "Permission denied for this view."
             case .closed where host.canReconnectLocalService:
                 phaseBannerLabel.text = UiHostError.localLibraryDisconnected.localizedDescription
             case .deadlineExceeded: phaseBannerLabel.text = "Loading items timed out."
@@ -2996,6 +2999,9 @@ final class ViewPaneViewController: UIViewController {
             rowMenuGeneration &+= 1
         }
         currentConnection = snapshot
+        if snapshot.phase == .unauthorized, currentSnapshot == nil {
+            showOpenFailure(canRetry: false, message: "Permission denied for this view.")
+        }
         refreshConnectionAndTargetBadge()
     }
 

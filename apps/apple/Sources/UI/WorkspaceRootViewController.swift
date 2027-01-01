@@ -202,7 +202,7 @@ final class WorkspaceRootViewController: UIViewController {
     }
 
     @objc private func showConnectionSettings() {
-        guard presentedViewController == nil, viewIfLoaded?.window != nil else { return }
+        guard host.canChangeTargetSettings, presentedViewController == nil, viewIfLoaded?.window != nil else { return }
         openTargetConfiguration()
     }
 
@@ -217,6 +217,7 @@ final class WorkspaceRootViewController: UIViewController {
             defaults: defaults,
             secretStore: secretStore
         )
+        guard host.canChangeTargetSettings else { return sheet }
         activeTargetConfigController = sheet
         if presentedViewController == nil && view.window != nil {
             present(sheet.configurationNavigationController(), animated: true)
