@@ -249,6 +249,9 @@ async fn pinned_pages_decode_only_one_exact_plan_per_generation_and_reader() {
     let second = reader.page(&bound, root, &first.through, 1).await.unwrap();
     assert_names(&second, 1..2);
     assert!(!second.has_more);
+    let again = reader.page(&bound, child, "", 1).await.unwrap();
+    assert_names(&again, 0..1);
+    assert_eq!(namespace.materialization_count(), 3);
     assert_eq!(decodes(), 1);
 
     let mut bytes = bound.clone();
@@ -282,6 +285,33 @@ async fn pinned_pages_decode_only_one_exact_plan_per_generation_and_reader() {
         reader.page(&bound, child, &first.through, 1).await,
         Err(CatalogError::Invalid)
     ));
+    let mut invalid = bound.clone();
+    invalid.generation_id.clear();
+    invalid.plan.format += 1;
+    let before = decodes();
+    assert!(matches!(
+        reader.page(&invalid, root, "", 1).await,
+        Err(CatalogError::Invalid)
+    ));
+    assert_eq!(decodes(), before);
+
+    let mut space = bound.clone();
+    space.input.space.workspace_id = "other-space".into();
+    let mut version = bound.clone();
+    version.input.version.change_head += 1;
+    for _ in 0..2 {
+        assert!(matches!(
+            reader.page(&space, root, "", 2).await,
+            Err(CatalogError::StaleDirectory)
+        ));
+        assert!(matches!(
+            reader.page(&version, child, &first.through, 1).await,
+            Err(CatalogError::Invalid)
+        ));
+        reader.page(&bound, child, "", 1).await.unwrap();
+    }
+    assert_eq!(decodes(), before + 4);
+
     let mut next = bound.clone();
     next.generation_id = uuid::Uuid::now_v7().to_string();
     let before = decodes();

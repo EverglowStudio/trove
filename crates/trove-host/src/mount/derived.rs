@@ -662,6 +662,7 @@ pub struct Namespace {
 struct PinnedViewReader<'a> {
     namespace: &'a Namespace,
     reads: ViewReadSnapshot,
+    page_plan: Mutex<Option<(DerivedBinding, Arc<ViewPlan>)>>,
     retry: Option<retry::Attempt<'a>>,
     native: Mutex<Option<Arc<refresh::native::Ancestors>>>,
     _foreground_guard: Option<pacing::ForegroundRefreshGuard>,
@@ -908,6 +909,7 @@ impl Namespace {
                 reader: Box::new(PinnedViewReader {
                     namespace: self,
                     reads: ViewReadSnapshot::new(reads),
+                    page_plan: Mutex::default(),
                     retry,
                     native: Mutex::default(),
                     _foreground_guard: foreground_guard,
@@ -999,13 +1001,25 @@ impl Namespace {
             return Err(CatalogError::Invalid);
         }
         canonical_uuid(&binding.generation_id)?;
-        #[cfg(test)]
-        if snapshot.is_some() {
-            self.pinned_page_decodes.fetch_add(1, Ordering::Relaxed);
-        }
-        let plan = decode_plan(&binding.plan)?;
-        let key = directory_key(&plan, &binding.plan.root, directory)?;
-        let offset = PageCursor::offset(after, binding, &plan, directory)?;
+        // The digest alone does not identify the serialized plan or its input.
+        let cached_plan = snapshot.and_then(|reader| {
+            let slot = reader.page_plan.lock().ok()?;
+            let (saved, plan) = slot.as_ref()?;
+            (saved == binding).then(|| Arc::clone(plan))
+        });
+        let mut decoded = None;
+        let plan = match cached_plan.as_deref() {
+            Some(plan) => plan,
+            None => {
+                #[cfg(test)]
+                if snapshot.is_some() {
+                    self.pinned_page_decodes.fetch_add(1, Ordering::Relaxed);
+                }
+                decoded.insert(decode_plan(&binding.plan)?)
+            }
+        };
+        let key = directory_key(plan, &binding.plan.root, directory)?;
+        let offset = PageCursor::offset(after, binding, plan, directory)?;
         let unpinned = snapshot.is_none().then(|| self.unpinned_cache_for(binding));
         let compiler = match (snapshot, unpinned.as_deref()) {
             (Some(reads), _) => {
@@ -1019,7 +1033,7 @@ impl Namespace {
             ),
             (None, None) => self.compiler(&binding.input, None),
         };
-        let mut views = compiler.views(&plan).map_err(catalog_error)?;
+        let mut views = compiler.views(plan).map_err(catalog_error)?;
         let native = snapshot.and_then(|pinned| {
             pinned
                 .native
@@ -1057,7 +1071,7 @@ impl Namespace {
         let was_cached = cached.is_some();
         let (page_entries, total, cache_candidate) = match cached {
             Some(cached_entries) => {
-                views.check_read_state(&plan).await.map_err(catalog_error)?;
+                views.check_read_state(plan).await.map_err(catalog_error)?;
                 let total = cached_entries.len();
                 if offset > total {
                     return Err(CatalogError::Invalid);
@@ -1171,10 +1185,7 @@ impl Namespace {
 
         // DFS visits single-page children between their parent's pages. Only
         // directories with a pending continuation consume a cache slot.
-        if !has_more && !was_cached {
-            return Ok((result, end, total));
-        }
-        if !has_more {
+        if !has_more && was_cached {
             let completed = cache()?.take(matches);
             if let (Some(attempt), Some(row)) = (retry, completed) {
                 attempt.remember(&key, row);
@@ -1191,6 +1202,12 @@ impl Namespace {
             if !cache.iter().any(matches) {
                 cache.insert(cached_dir)?;
             }
+        }
+        // A failed page must leave the last successful binding intact.
+        if let (Some(reader), Some(plan)) = (snapshot, decoded)
+            && let Ok(mut slot) = reader.page_plan.lock()
+        {
+            *slot = Some((binding.clone(), Arc::new(plan)));
         }
         Ok((result, end, total))
     }
