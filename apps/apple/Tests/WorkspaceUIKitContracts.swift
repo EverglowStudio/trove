@@ -4113,7 +4113,7 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
     func actionCenterInstanceId() -> String { app.actionCenter.instanceId }
     func thumbnailsInstanceId() -> String { app.activeThumbnails.instanceId }
     private func requireActivePane(_ paneId: String) throws {
-        if app.pendingPane.withLock({ $0 == paneId }) {
+        if app.pendingPane.withLock({ $0 == paneId }) || app.closedLibraryPendingPane.withLock({ $0 == paneId }) {
             throw UiFfiError.NotFound(message: "Pane is not active")
         }
     }
@@ -4163,6 +4163,11 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
             try await Task.sleep(for: .milliseconds(Int(delay)))
         }
         let ws = app.workspace.currentSnapshot
+        // Rust resolves new view references before spawning any pane or publishing rows.
+        if let pending = app.closedLibraryPendingPane.withLock({ $0 }),
+           paneLookup(pending)?.pane.viewState != nil {
+            throw UiFfiError.Closed
+        }
         app.pendingPane.withLock { $0 = nil }
         var spawnedViews: [String] = []
         var spawnedMedia: [String] = []
@@ -4497,6 +4502,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let nextOpenError = LockedBox<UiError?>(nil)
     let openViewDelayMs = LockedBox<UInt64>(0)
     let pendingPane = LockedBox<String?>(nil)
+    let closedLibraryPendingPane = LockedBox<String?>(nil)
     let deferMediaOpenForNewStages = LockedBox(false)
     let attachedManagementDrivers = LockedBox<[SpyManagementDriver]>([])
     let pairedLibraryAttachments = LockedBox<[(nodeId: String, token: String, workspaceId: String)]>([])
@@ -8688,6 +8694,60 @@ final class WorkspaceUIKitContracts: XCTestCase {
             "f-next-2",
             "P1-7: Late playback observation for old generation MUST be discarded after navigation"
         )
+    }
+
+    func testClosedLocalLibraryDuringViewResolutionOffersReconnectWithoutRetryingPane() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        tempURLs.append(directory)
+        let config = TroveLaunchConfiguration(
+            platformSock: "/test/platform.sock", managementSock: "/test/management.sock",
+            storeDir: directory.path, hasExplicitTarget: true
+        )
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try await UiHostController.open(appDriver: app, launchConfiguration: config)
+        self.host = host
+        let scene = TroveSceneDelegate()
+        scene.window = try mountInWindow(UIViewController(), size: CGSize(width: 1200, height: 800))
+        scene.attachHostController(host)
+        let root = try XCTUnwrap(scene.workspaceRootController)
+        root.view.layoutIfNeeded()
+        let tree = root.paneTreeController
+        let cached = try XCTUnwrap(tree.viewPaneController(for: "pane-view-1"))
+        await cached.firstPageTask?.value
+        try await eventually { host.connectionSnapshot?.phase == .connected }
+        let rows = try XCTUnwrap(cached.currentSnapshot?.rows.map(\.rowId))
+        XCTAssertFalse(rows.isEmpty)
+
+        app.closedLibraryPendingPane.withLock { $0 = "pane-imported-file" }
+        _ = await host.dispatchWorkspace(.addViewTab(
+            tabId: "imported-file", viewId: "imported-file", title: "Imported Files", layout: .list, select: true
+        ))
+        try await eventually { tree.viewPaneController(for: "pane-imported-file")?.isViewLoaded == true }
+        let pane = try XCTUnwrap(tree.viewPaneController(for: "pane-imported-file"))
+        await pane.firstPageTask?.value
+        XCTAssertNil(pane.currentSnapshot)
+        XCTAssertNil(root.presentedViewController, "A raw coordinator failure must not block Connection Settings")
+        let retry = try XCTUnwrap(findView(withAccessibilityId: "trove.view.phase-retry", in: pane.view) as? UIButton)
+        XCTAssertTrue(retry.isHidden)
+        try await eventually {
+            host.connectionSnapshot?.phase == .offline &&
+                root.sidebarController.targetStatusButton.accessibilityValue?.contains("Offline") == true
+        }
+        XCTAssertTrue(pane.visiblePhaseBannerText?.contains("Connection Settings") == true)
+        XCTAssertTrue(cached === tree.viewPaneController(for: "pane-view-1"))
+        XCTAssertEqual(cached.currentSnapshot?.rows.map(\.rowId), rows)
+        XCTAssertTrue(pane.connectionStatusBadgeLabel.accessibilityActivate())
+        try await eventually {
+            root.presentedViewController?.transitionCoordinator == nil && root.activeTargetConfigController?.viewIfLoaded?.window != nil
+        }
+        let settings = try XCTUnwrap(root.activeTargetConfigController)
+        let reconnect = try XCTUnwrap(settings.syncNowButton.superview?.subviews.first {
+            $0.accessibilityIdentifier == "trove.target-config.reconnect-local"
+        } as? UIButton)
+        reconnect.sendActions(for: .primaryActionTriggered)
+        try await eventually { settings.presentedViewController is UIAlertController }
+        XCTAssertFalse(host.isClosed)
+        root.dismiss(animated: false)
     }
 
     func testClosedQueryOpensConnectionSettingsFromBothWorkspaceControls() async throws {
