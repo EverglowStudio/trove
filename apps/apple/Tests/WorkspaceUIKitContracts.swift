@@ -12464,11 +12464,13 @@ extension WorkspaceUIKitContracts {
         XCTAssertTrue(comicControls.isHidden)
         XCTAssertNotNil(findView(withAccessibilityId: "trove.media.zoom.fit", in: stage.view))
         XCTAssertNotNil(findView(withAccessibilityId: "trove.media.zoom.actual", in: stage.view))
-        XCTAssertNotNil(findView(withAccessibilityId: "trove.media.zoom.in", in: stage.view))
+        let zoomIn = try XCTUnwrap(findView(withAccessibilityId: "trove.media.zoom.in", in: stage.view) as? UIButton)
         XCTAssertNotNil(findView(withAccessibilityId: "trove.media.zoom.out", in: stage.view))
         XCTAssertNotNil(findView(withAccessibilityId: "trove.media.zoom.reset", in: stage.view))
-        stage.performStillZoomAction(.zoomIn)
-        XCTAssertGreaterThan(stage.stillZoomFactor, 1.0)
+        // This fixture has no image session. ImageSwitchContracts.testStillImagePhysicalZoomAndGestureContinuity
+        // covers physical zoom with a live image.
+        zoomIn.sendActions(for: .touchUpInside)
+        XCTAssertEqual(stage.stillZoomFactor, 1.0, accuracy: 0.01)
         stage.performStillZoomAction(.resetZoom)
         XCTAssertEqual(stage.stillZoomFactor, 1.0, accuracy: 0.01)
 
