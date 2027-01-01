@@ -406,7 +406,7 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
               data-testid="media-nav-prev-work"
               onClick={(e) => {
                 e.stopPropagation();
-                onIntent({ kind: "navigate_prev_work" });
+                onIntent({ kind: "navigate_prev_work", expected_open_id: snapshot.open_id });
               }}
             >
               <StageIcon>
@@ -421,7 +421,7 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
               data-testid="media-nav-next-work"
               onClick={(e) => {
                 e.stopPropagation();
-                onIntent({ kind: "navigate_next_work" });
+                onIntent({ kind: "navigate_next_work", expected_open_id: snapshot.open_id });
               }}
             >
               <StageIcon>
@@ -436,7 +436,7 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
               data-testid="media-nav-prev-member"
               onClick={(e) => {
                 e.stopPropagation();
-                onIntent({ kind: "navigate_prev_item" });
+                onIntent({ kind: "navigate_prev_item", expected_open_id: snapshot.open_id });
               }}
             >
               <StageIcon>
@@ -451,7 +451,7 @@ export function MediaStagePanel(props: MediaStagePanelProps) {
               data-testid="media-nav-next-member"
               onClick={(e) => {
                 e.stopPropagation();
-                onIntent({ kind: "navigate_next_item" });
+                onIntent({ kind: "navigate_next_item", expected_open_id: snapshot.open_id });
               }}
             >
               <StageIcon>

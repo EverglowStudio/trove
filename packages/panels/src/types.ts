@@ -1831,10 +1831,10 @@ export type MediaStageIntent =
       readonly direction: SequenceContinuationDirection;
       readonly error: UiError;
     }
-  | { readonly kind: "navigate_prev_work" }
-  | { readonly kind: "navigate_next_work" }
-  | { readonly kind: "navigate_prev_item" }
-  | { readonly kind: "navigate_next_item" }
+  | { readonly kind: "navigate_prev_work"; readonly expected_open_id: string }
+  | { readonly kind: "navigate_next_work"; readonly expected_open_id: string }
+  | { readonly kind: "navigate_prev_item"; readonly expected_open_id: string }
+  | { readonly kind: "navigate_next_item"; readonly expected_open_id: string }
   | { readonly kind: "play" }
   | { readonly kind: "pause" }
   | { readonly kind: "toggle_play_pause" }

@@ -1253,24 +1253,17 @@ export function WorkspaceShell({
           void client.dispatchMediaStage(mediaPaneId, { kind: "toggle_play_pause" });
           return;
         }
-        if (key === "ArrowUp") {
+        if (key === "ArrowUp" || key === "ArrowDown" || key === "ArrowLeft" || key === "ArrowRight") {
           event.preventDefault();
-          void client.dispatchMediaStage(mediaPaneId, { kind: "navigate_prev_work" });
-          return;
-        }
-        if (key === "ArrowDown") {
-          event.preventDefault();
-          void client.dispatchMediaStage(mediaPaneId, { kind: "navigate_next_work" });
-          return;
-        }
-        if (key === "ArrowLeft") {
-          event.preventDefault();
-          void client.dispatchMediaStage(mediaPaneId, { kind: "navigate_prev_item" });
-          return;
-        }
-        if (key === "ArrowRight") {
-          event.preventDefault();
-          void client.dispatchMediaStage(mediaPaneId, { kind: "navigate_next_item" });
+          const { open_id } = client.getMediaStageStore(mediaPaneId).getSnapshot();
+          if (!open_id) return;
+          const navigation = {
+            ArrowUp: "navigate_prev_work",
+            ArrowDown: "navigate_next_work",
+            ArrowLeft: "navigate_prev_item",
+            ArrowRight: "navigate_next_item",
+          } as const;
+          void client.dispatchMediaStage(mediaPaneId, { kind: navigation[key], expected_open_id: open_id });
           return;
         }
         if ((key >= "1" && key <= "5") || key === "0") {

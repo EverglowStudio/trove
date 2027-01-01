@@ -4441,6 +4441,7 @@ enum MediaStageReply: Sendable, Encodable, Equatable {
 /// `JsonMediaStageSnapshot.pending_work` directives list alongside it.
 struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
     let paneId: String
+    let openId: String
     let mediaGeneration: UInt64
     let currentTarget: MediaOpenTarget?
     let groupIndex: Int?
@@ -4470,6 +4471,7 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case paneId = "pane_id"
+        case openId = "open_id"
         case mediaGeneration = "media_generation"
         case currentTarget = "current_target"
         case groupIndex = "group_index"
@@ -4500,6 +4502,7 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
 
     init(
         paneId: String,
+        openId: String,
         mediaGeneration: UInt64 = 0,
         currentTarget: MediaOpenTarget? = nil,
         groupIndex: Int? = nil,
@@ -4528,6 +4531,7 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         pendingWork: [PendingMediaStageWork] = []
     ) {
         self.paneId = paneId
+        self.openId = openId
         self.mediaGeneration = mediaGeneration
         self.currentTarget = currentTarget
         self.groupIndex = groupIndex
@@ -4560,6 +4564,7 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         let core = try TroveGeneratedModels.MediaStageSnapshot(from: decoder)
         let c = try decoder.container(keyedBy: CodingKeys.self)
         paneId = core.paneId
+        openId = core.openId
         mediaGeneration = core.mediaGeneration
         currentTarget = core.currentTarget
         groupIndex = core.groupIndex.map { Int(clamping: $0) }
@@ -4591,6 +4596,7 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(paneId, forKey: .paneId)
+        try c.encode(openId, forKey: .openId)
         try U64StringCodec.encode(mediaGeneration, to: &c, forKey: .mediaGeneration)
         try c.encodeIfPresent(currentTarget, forKey: .currentTarget)
         try c.encodeIfPresent(groupIndex, forKey: .groupIndex)
@@ -4640,10 +4646,10 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
     case armRestorePosition(positionMs: UInt64)
     case restorePositionSettled(mediaGeneration: UInt64, positionMs: UInt64)
     case updateSequence(sequence: MediaSequence)
-    case navigatePrevWork
-    case navigateNextWork
-    case navigatePrevItem
-    case navigateNextItem
+    case navigatePrevWork(expectedOpenId: String)
+    case navigateNextWork(expectedOpenId: String)
+    case navigatePrevItem(expectedOpenId: String)
+    case navigateNextItem(expectedOpenId: String)
     case play
     case pause
     case setPlaybackIntent(mediaGeneration: UInt64, intent: PlaybackIntent)
@@ -4662,6 +4668,7 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case kind, sequence, target, volume, muted, error, intent
+        case expectedOpenId = "expected_open_id"
         case groupIndex = "group_index"
         case memberIndex = "member_index"
         case targetMs = "target_ms"
@@ -4704,10 +4711,18 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
         case let .updateSequence(sequence):
             try c.encode("update_sequence", forKey: .kind)
             try c.encode(sequence, forKey: .sequence)
-        case .navigatePrevWork: try c.encode("navigate_prev_work", forKey: .kind)
-        case .navigateNextWork: try c.encode("navigate_next_work", forKey: .kind)
-        case .navigatePrevItem: try c.encode("navigate_prev_item", forKey: .kind)
-        case .navigateNextItem: try c.encode("navigate_next_item", forKey: .kind)
+        case let .navigatePrevWork(expectedOpenId):
+            try c.encode("navigate_prev_work", forKey: .kind)
+            try c.encode(expectedOpenId, forKey: .expectedOpenId)
+        case let .navigateNextWork(expectedOpenId):
+            try c.encode("navigate_next_work", forKey: .kind)
+            try c.encode(expectedOpenId, forKey: .expectedOpenId)
+        case let .navigatePrevItem(expectedOpenId):
+            try c.encode("navigate_prev_item", forKey: .kind)
+            try c.encode(expectedOpenId, forKey: .expectedOpenId)
+        case let .navigateNextItem(expectedOpenId):
+            try c.encode("navigate_next_item", forKey: .kind)
+            try c.encode(expectedOpenId, forKey: .expectedOpenId)
         case .play: try c.encode("play", forKey: .kind)
         case .pause: try c.encode("pause", forKey: .kind)
         case let .setPlaybackIntent(gen, intent):

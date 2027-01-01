@@ -746,14 +746,17 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
     settle_retire_native_media(&coord, &pane_1).await;
 
     // Wait for `img1` to open on `pane_1`.
-    let img1_gen = tokio::time::timeout(DEADLINE, async {
+    let (img1_gen, open_id) = tokio::time::timeout(DEADLINE, async {
         while let Some(Ok(env)) = stage_updates_1.next().await {
             let v: Value = serde_json::from_str(&env.json).unwrap();
             if v["current_target"]["file_id"].as_str() == Some(img1_target.file_id.as_str())
                 && v["active_media_generation"].as_str() == v["media_generation"].as_str()
                 && v["active_media_generation"].is_string()
             {
-                return parse_canonical_u64(v["media_generation"].as_str().unwrap()).unwrap();
+                return (
+                    parse_canonical_u64(v["media_generation"].as_str().unwrap()).unwrap(),
+                    v["open_id"].as_str().unwrap().to_owned(),
+                );
             }
         }
         panic!("img1 did not open");
@@ -844,7 +847,10 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
     let _ = coord
         .dispatch_media_stage_json(
             pane_1.clone(),
-            serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap(),
+            serde_json::to_string(&MediaStageIntent::NavigateNextItem {
+                expected_open_id: open_id,
+            })
+            .unwrap(),
         )
         .await
         .expect("NavigateNextItem to img2");

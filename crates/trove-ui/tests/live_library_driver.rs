@@ -3102,9 +3102,13 @@ async fn live_continuous_media_sequence_across_work_members_pages_search_alias_a
     assert_eq!(stage.state().current_target().unwrap().file_id, w1_files[0]);
 
     // Step within Work 1: img1 -> img2 -> vid1 (media_kind == Video)!
-    let _ = stage.send(MediaStageIntent::NavigateNextItem);
+    let _ = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(stage.state().current_target().unwrap().file_id, w1_files[1]);
-    let _ = stage.send(MediaStageIntent::NavigateNextItem);
+    let _ = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(stage.state().current_target().unwrap().file_id, w1_files[2]);
     assert_eq!(
         stage.state().current_target().unwrap().media_kind,
@@ -3112,7 +3116,9 @@ async fn live_continuous_media_sequence_across_work_members_pages_search_alias_a
     );
 
     // Step across Work boundary into Work 2's first member:
-    let _ = stage.send(MediaStageIntent::NavigateNextItem);
+    let _ = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(stage.state().current_target().unwrap().file_id, w2_files[0]);
     assert_eq!(
         stage.state().current_target().unwrap().work_id.as_deref(),
@@ -3120,7 +3126,9 @@ async fn live_continuous_media_sequence_across_work_members_pages_search_alias_a
     );
 
     // Step past page-1 boundary -> SequenceBoundaryRequested(Next) -> fulfill -> lands on Work 3 member 0!
-    let at_edge = stage.send(MediaStageIntent::NavigateNextItem);
+    let at_edge = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     let req_fact = at_edge
         .step
         .facts
@@ -3137,15 +3145,23 @@ async fn live_continuous_media_sequence_across_work_members_pages_search_alias_a
         stage.state().current_target().unwrap().work_id.as_deref(),
         Some(w3.as_str())
     );
-    let _ = stage.send(MediaStageIntent::NavigateNextItem);
+    let _ = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(stage.state().current_target().unwrap().file_id, w3_files[1]);
 
     // Step backward across Work boundaries: Gamma[1] -> Gamma[0] -> Beta[0] -> Alpha[2] (LAST member of Work 1)!
-    let _ = stage.send(MediaStageIntent::NavigatePrevItem);
+    let _ = stage.send(MediaStageIntent::NavigatePrevItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(stage.state().current_target().unwrap().file_id, w3_files[0]);
-    let _ = stage.send(MediaStageIntent::NavigatePrevItem);
+    let _ = stage.send(MediaStageIntent::NavigatePrevItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(stage.state().current_target().unwrap().file_id, w2_files[0]);
-    let _ = stage.send(MediaStageIntent::NavigatePrevItem);
+    let _ = stage.send(MediaStageIntent::NavigatePrevItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(
         stage.state().current_target().unwrap().file_id,
         w1_files[2],
@@ -3153,9 +3169,13 @@ async fn live_continuous_media_sequence_across_work_members_pages_search_alias_a
     );
 
     // Up/Down jumps directly between adjacent Works' first members!
-    let _ = stage.send(MediaStageIntent::NavigateNextWork);
+    let _ = stage.send(MediaStageIntent::NavigateNextWork {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(stage.state().current_target().unwrap().file_id, w2_files[0]);
-    let _ = stage.send(MediaStageIntent::NavigatePrevWork);
+    let _ = stage.send(MediaStageIntent::NavigatePrevWork {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(stage.state().current_target().unwrap().file_id, w1_files[0]);
 
     // 2. Backward cross-page fetch: open anchored on page 2 (Work 3), press Up/Left -> fetches Prev page!
@@ -3184,7 +3204,9 @@ async fn live_continuous_media_sequence_across_work_members_pages_search_alias_a
         group_index: page2_anchor.group_index,
         member_index: page2_anchor.member_index,
     });
-    let prev_edge = stage_prev.send(MediaStageIntent::NavigatePrevItem);
+    let prev_edge = stage_prev.send(MediaStageIntent::NavigatePrevItem {
+        expected_open_id: stage_prev.state().view().open_id,
+    });
     let prev_fact = prev_edge
         .step
         .facts
@@ -6103,7 +6125,9 @@ async fn live_file_search_hit_opens_full_work_sequence_anchored_at_matched_video
     assert_eq!(opened.view.member_index, Some(2));
 
     // Press `←` -> steps back to image 2!
-    let back_to_img2 = stage.send(MediaStageIntent::NavigatePrevItem);
+    let back_to_img2 = stage.send(MediaStageIntent::NavigatePrevItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(
         back_to_img2.view.current_target.as_ref().unwrap().file_id,
         img2_id
@@ -6111,7 +6135,9 @@ async fn live_file_search_hit_opens_full_work_sequence_anchored_at_matched_video
     assert_eq!(back_to_img2.view.member_index, Some(1));
 
     // Press `←` again -> steps back to image 1!
-    let back_to_img1 = stage.send(MediaStageIntent::NavigatePrevItem);
+    let back_to_img1 = stage.send(MediaStageIntent::NavigatePrevItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(
         back_to_img1.view.current_target.as_ref().unwrap().file_id,
         img1_id
@@ -6120,9 +6146,13 @@ async fn live_file_search_hit_opens_full_work_sequence_anchored_at_matched_video
 
     // Press `↑` or `↓` -> switches cleanly to adjacent Work 2!
     let moved_work = if opened.view.group_index == Some(0) {
-        stage.send(MediaStageIntent::NavigateNextWork)
+        stage.send(MediaStageIntent::NavigateNextWork {
+            expected_open_id: stage.state().view().open_id,
+        })
     } else {
-        stage.send(MediaStageIntent::NavigatePrevWork)
+        stage.send(MediaStageIntent::NavigatePrevWork {
+            expected_open_id: stage.state().view().open_id,
+        })
     };
     assert_eq!(
         moved_work

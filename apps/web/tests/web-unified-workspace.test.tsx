@@ -692,6 +692,7 @@ function makeFullAppleParityBackend(options: {
 
             const initial: MediaStageSnapshot = {
               pane_id: paneId,
+              open_id: "test-open",
               media_generation: "1",
               current_target: null,
               group_index: null,
@@ -1428,6 +1429,7 @@ describe("WorkspaceShell and WebMediaSurface playback invariants", () => {
       overrides: Partial<MediaStageSnapshot> = {},
     ): MediaStageSnapshot => ({
       pane_id: paneId,
+      open_id: "test-open",
       media_generation: "3",
       current_target: {
         row_id: `row-${paneId}`,

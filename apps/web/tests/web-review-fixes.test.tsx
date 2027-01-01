@@ -1540,6 +1540,7 @@ describe("P1-8: Persisted workspace media restore, no false 0ms seeked settle, a
     ): MediaSurfaceRenderContext => ({
       snapshot: {
         pane_id: "pane-sync",
+        open_id: "test-open",
         media_generation: String(mediaGen),
         active_media_generation: String(mediaGen),
         current_target: {

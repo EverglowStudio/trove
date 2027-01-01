@@ -90,6 +90,7 @@ function makeMediaStageJson(
 ): string {
   return JSON.stringify({
     pane_id: paneId,
+    open_id: "test-open",
     media_generation: mediaGeneration,
     current_target: null,
     group_index: null,

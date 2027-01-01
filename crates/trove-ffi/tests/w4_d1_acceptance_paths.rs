@@ -978,7 +978,10 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     coord1
         .dispatch_media_stage_json(
             split_media_pane_id.clone(),
-            serde_json::to_string(&MediaStageIntent::NavigatePrevItem).unwrap(),
+            serde_json::to_string(&MediaStageIntent::NavigatePrevItem {
+                expected_open_id: stage_vid_snap.open_id.clone(),
+            })
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -1178,7 +1181,10 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
     coord1
         .dispatch_media_stage_json(
             split_media_pane_id.clone(),
-            serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap(),
+            serde_json::to_string(&MediaStageIntent::NavigateNextItem {
+                expected_open_id: stage_img_snap.open_id.clone(),
+            })
+            .unwrap(),
         )
         .await
         .unwrap();

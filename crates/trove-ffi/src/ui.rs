@@ -376,6 +376,7 @@ struct SyncedStageSignature {
 #[derive(Serialize)]
 struct JsonMediaStageSnapshot<'a> {
     pane_id: &'a str,
+    open_id: &'a str,
     #[serde(with = "trove_ui::u64_decimal_serde")]
     media_generation: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -421,6 +422,7 @@ fn serialize_media_stage_snapshot(
     let directives = pending_work.items();
     let json_view = JsonMediaStageSnapshot {
         pane_id: &view.pane_id,
+        open_id: &view.open_id,
         media_generation: view.media_generation,
         current_target: view.current_target.as_ref(),
         group_index: view.group_index,

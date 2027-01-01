@@ -2579,7 +2579,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
         self.paneId = paneId
         self.box = LockedBox(State(
             revision: 1,
-            snapshot: MediaStageSnapshot(paneId: paneId),
+            snapshot: MediaStageSnapshot(paneId: paneId, openId: UUID().uuidString),
             deferActiveMediaOpen: deferActiveMediaOpen
         ))
     }
@@ -2607,7 +2607,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
             let stale = s.receipts.issue(MediaStageWork.applyAudio(paneId: paneId, volume: 0.13, userMuted: false), generation: cur.mediaGeneration)
             let stop = s.receipts.issue(MediaStageWork.stopAudio(paneId: paneId, mediaGeneration: nil), generation: 0)
             s.snapshot = MediaStageSnapshot(
-                paneId: paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                paneId: paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                 closePhase: .stoppingAudio, pendingWork: [stale, stop]
             )
             s.revision += 1
@@ -2631,7 +2631,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
         let env: UiSnapshotEnvelope = try box.withLock { s in
             let cur = s.snapshot
             let ready = MediaStageSnapshot(
-                paneId: cur.paneId,
+                paneId: cur.paneId, openId: cur.openId,
                 mediaGeneration: cur.mediaGeneration,
                 currentTarget: cur.currentTarget,
                 groupIndex: cur.groupIndex,
@@ -2660,7 +2660,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
         let env: UiSnapshotEnvelope = try box.withLock { s in
             let cur = s.snapshot
             let failed = MediaStageSnapshot(
-                paneId: cur.paneId,
+                paneId: cur.paneId, openId: cur.openId,
                 mediaGeneration: cur.mediaGeneration,
                 currentTarget: cur.currentTarget,
                 groupIndex: cur.groupIndex,
@@ -2723,7 +2723,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
             let work = s.receipts.issue(MediaStageWork.retireNativeMedia(paneId: paneId, generation: generation), generation: generation)
             var cur = s.snapshot
             cur = MediaStageSnapshot(
-                paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                 playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
                 positionMs: cur.positionMs, durationMs: cur.durationMs,
                 volume: cur.volume, userMuted: cur.userMuted,
@@ -2795,7 +2795,11 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
 
         let env: UiSnapshotEnvelope = try box.withLock { s in
             var cur = s.snapshot
-            if kind.hasPrefix("navigate_") { s.reducedNavigation.append(kind) }
+            if kind.hasPrefix("navigate_") {
+                let expected = try XCTUnwrap(obj["expected_open_id"] as? String)
+                guard expected == cur.openId else { return try makeSnapshot(s: s) }
+                s.reducedNavigation.append(kind)
+            }
             switch kind {
             case "open_target":
                 if let targetObj = obj["target"],
@@ -2808,7 +2812,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                     s.pendingExplicitSeekTargetMs = nil
                     let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: target,
+                        paneId: cur.paneId, openId: UUID().uuidString, mediaGeneration: nextGen, currentTarget: target,
                         playbackState: target.mediaKind.supportsAudio ? .playing : .paused,
                         playbackIntent: target.mediaKind.supportsAudio ? .playing : .paused,
                         positionMs: 0, durationMs: cur.durationMs,
@@ -2830,7 +2834,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                     s.pendingExplicitSeekTargetMs = nil
                     let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: target,
+                        paneId: cur.paneId, openId: UUID().uuidString, mediaGeneration: nextGen, currentTarget: target,
                         playbackState: .paused, playbackIntent: .paused,
                         positionMs: posMs,
                         restorePendingPositionMs: posMs > 0 ? posMs : nil,
@@ -2844,7 +2848,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
             case "arm_restore_position":
                 let posMs = (obj["position_ms"] as? UInt64) ?? UInt64((obj["position_ms"] as? Int) ?? 0)
                 cur = MediaStageSnapshot(
-                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                    paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
                     positionMs: posMs > 0 ? posMs : cur.positionMs,
                     restorePendingPositionMs: posMs > 0 ? posMs : nil,
@@ -2862,7 +2866,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                 // was already disarmed (e.g. by explicit user Seek(0))!
                 if obsGen == cur.mediaGeneration && cur.restorePendingPositionMs != nil {
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                        paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                         playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
                         positionMs: posMs,
                         restorePendingPositionMs: nil,
@@ -2887,7 +2891,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                     let autoPlay = tgt?.mediaKind.supportsAudio ?? false
                     let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: tgt,
+                        paneId: cur.paneId, openId: UUID().uuidString, mediaGeneration: nextGen, currentTarget: tgt,
                         playbackState: autoPlay ? .playing : .paused,
                         playbackIntent: autoPlay ? .playing : .paused,
                         positionMs: 0, durationMs: cur.durationMs,
@@ -2896,7 +2900,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                         pendingWork: cur.pendingWork
                     )
                 }
-            case "navigate_next_item", "next_item":
+            case "navigate_next_item":
                 if s.deferNextItem {
                     s.deferNextItem = false
                     break
@@ -2913,7 +2917,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                     let autoPlay = tgt?.mediaKind.supportsAudio ?? false
                     let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: tgt,
+                        paneId: cur.paneId, openId: cur.openId, mediaGeneration: nextGen, currentTarget: tgt,
                         playbackState: autoPlay ? .playing : .paused,
                         playbackIntent: autoPlay ? .playing : .paused,
                         positionMs: 0, durationMs: cur.durationMs,
@@ -2922,7 +2926,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                         pendingWork: cur.pendingWork
                     )
                 }
-            case "navigate_prev_item", "prev_item":
+            case "navigate_prev_item":
                 if let seq = s.sequence {
                     if s.memberIndex > 0 {
                         s.memberIndex -= 1
@@ -2934,7 +2938,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                     let autoPlay = tgt?.mediaKind.supportsAudio ?? false
                     let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: tgt,
+                        paneId: cur.paneId, openId: cur.openId, mediaGeneration: nextGen, currentTarget: tgt,
                         playbackState: autoPlay ? .playing : .paused,
                         playbackIntent: autoPlay ? .playing : .paused,
                         positionMs: 0, durationMs: cur.durationMs,
@@ -2943,7 +2947,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                         pendingWork: cur.pendingWork
                     )
                 }
-            case "navigate_next_work", "next_work":
+            case "navigate_next_work":
                 if let seq = s.sequence, s.groupIndex + 1 < Self.groupCount(in: seq) {
                     s.groupIndex += 1
                     s.memberIndex = 0
@@ -2951,7 +2955,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                     let autoPlay = tgt?.mediaKind.supportsAudio ?? false
                     let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: tgt,
+                        paneId: cur.paneId, openId: cur.openId, mediaGeneration: nextGen, currentTarget: tgt,
                         playbackState: autoPlay ? .playing : .paused,
                         playbackIntent: autoPlay ? .playing : .paused,
                         positionMs: 0, durationMs: cur.durationMs,
@@ -2960,7 +2964,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                         pendingWork: cur.pendingWork
                     )
                 }
-            case "navigate_prev_work", "prev_work":
+            case "navigate_prev_work":
                 if let seq = s.sequence, s.groupIndex > 0 {
                     s.groupIndex -= 1
                     s.memberIndex = 0
@@ -2968,7 +2972,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                     let autoPlay = tgt?.mediaKind.supportsAudio ?? false
                     let nextGen = cur.mediaGeneration + 1
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: tgt,
+                        paneId: cur.paneId, openId: cur.openId, mediaGeneration: nextGen, currentTarget: tgt,
                         playbackState: autoPlay ? .playing : .paused,
                         playbackIntent: autoPlay ? .playing : .paused,
                         positionMs: 0, durationMs: cur.durationMs,
@@ -2979,7 +2983,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                 }
             case "pause":
                 cur = MediaStageSnapshot(
-                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                    paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: .paused, playbackIntent: .paused,
                     positionMs: cur.positionMs, durationMs: cur.durationMs,
                     volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
@@ -2988,7 +2992,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                 )
             case "play":
                 cur = MediaStageSnapshot(
-                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                    paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: .playing, playbackIntent: .playing,
                     positionMs: cur.positionMs, durationMs: cur.durationMs,
                     volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
@@ -3000,7 +3004,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                 s.seekTargets.append(targetMs)
                 s.pendingExplicitSeekTargetMs = targetMs
                 cur = MediaStageSnapshot(
-                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                    paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
                     positionMs: targetMs,
                     targetPositionMs: targetMs,
@@ -3019,7 +3023,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                 let gen = (obj["media_generation"] as? UInt64) ?? UInt64((obj["media_generation"] as? Int) ?? 0)
                 if gen == cur.mediaGeneration {
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                        paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                         playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
                         positionMs: cur.positionMs, targetPositionMs: cur.targetPositionMs,
                         restorePendingPositionMs: cur.restorePendingPositionMs,
@@ -3038,7 +3042,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                 let isOwner = (obj["is_owner"] as? Bool) ?? true
                 let coordMuted = (obj["muted_by_coordinator"] as? Bool) ?? false
                 cur = MediaStageSnapshot(
-                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                    paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
                     positionMs: cur.positionMs, targetPositionMs: cur.targetPositionMs,
                     restorePendingPositionMs: cur.restorePendingPositionMs,
@@ -3069,7 +3073,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                     let keepPending = cur.restorePendingPositionMs != nil && posMs == 0
                     let nextPos = keepPending ? (cur.restorePendingPositionMs ?? cur.positionMs) : posMs
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                        paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                         playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
                         positionMs: nextPos,
                         targetPositionMs: nextPos,
@@ -3088,7 +3092,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
             case "set_user_muted":
                 let muted = obj["muted"] as? Bool ?? false
                 cur = MediaStageSnapshot(
-                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                    paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
                     positionMs: cur.positionMs, durationMs: cur.durationMs,
                     volume: cur.volume, userMuted: muted, audioOwner: cur.audioOwner,
@@ -3097,7 +3101,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
             case "toggle_play_pause":
                 let nextPlaying = cur.playbackIntent != .playing
                 cur = MediaStageSnapshot(
-                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                    paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: nextPlaying ? .playing : .paused,
                     playbackIntent: nextPlaying ? .playing : .paused,
                     positionMs: cur.positionMs, durationMs: cur.durationMs,
@@ -3107,7 +3111,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                 if case .idle = cur.closePhase {
                     let pending = s.deferReadDrain ? [] : [s.receipts.issue(MediaStageWork.stopAudio(paneId: paneId, mediaGeneration: nil), generation: 0)]
                     cur = MediaStageSnapshot(
-                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                        paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                         playbackState: .paused, playbackIntent: .paused,
                         positionMs: cur.positionMs, durationMs: cur.durationMs,
                         volume: cur.volume, userMuted: cur.userMuted,
@@ -3148,21 +3152,21 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
         switch kind {
         case "native_media_retired":
             cur = MediaStageSnapshot(
-                paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: cur.currentTarget,
+                paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: cur.currentTarget,
                 playbackState: .paused, playbackIntent: .paused,
                 closePhase: cur.closePhase, pendingWork: []
             )
         case "audio_stopped":
             let nextWork = s.receipts.issue(MediaStageWork.releaseSurfaces(paneId: paneId), generation: 0)
             cur = MediaStageSnapshot(
-                paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                 playbackState: .paused, playbackIntent: .paused,
                 closePhase: .releasingSurfaces, pendingWork: [nextWork]
             )
         case "surfaces_released":
             let nextWork = s.receipts.issue(MediaStageWork.awaitBackendClose(paneId: paneId), generation: 0)
             cur = MediaStageSnapshot(
-                paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                 playbackState: .paused, playbackIntent: .paused,
                 closePhase: .awaitingBackendAck, pendingWork: [nextWork]
             )
@@ -3190,7 +3194,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
                 skippedRustReaderClose: !ack
             )
             cur = MediaStageSnapshot(
-                paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                 playbackState: .paused, playbackIntent: .paused,
                 closePhase: .closed(report: report), pendingWork: []
             )
@@ -3201,7 +3205,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
             // Workspace shutdown can finish the watch before Swift observes the closed snapshot.
             s.terminalReport = report
             s.snapshot = MediaStageSnapshot(
-                paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                paneId: cur.paneId, openId: cur.openId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                 playbackState: .paused, playbackIntent: .paused,
                 closePhase: .awaitingRustClose, pendingWork: []
             )
@@ -4123,7 +4127,7 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
             if let media = workspace.tabs.values.lazy.compactMap({ $0.root.findPane(paneId)?.mediaState }).first {
                 created.withOwner {
                     $0.snapshot = MediaStageSnapshot(
-                        paneId: paneId, volume: media.volume, userMuted: media.userMuted,
+                        paneId: paneId, openId: $0.snapshot.openId, volume: media.volume, userMuted: media.userMuted,
                         audioOwner: workspace.activeAudioPaneId == paneId
                     )
                 }
@@ -9661,7 +9665,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[paneId] })
         let frame = try driver.withOwner { state in
             state.snapshot = MediaStageSnapshot(
-                paneId: paneId, mediaGeneration: generation, currentTarget: state.snapshot.currentTarget,
+                paneId: paneId, openId: state.snapshot.openId, mediaGeneration: generation, currentTarget: state.snapshot.currentTarget,
                 playbackState: .ended, playbackIntent: .paused, positionMs: 9_994,
                 positionIsExplicit: false, durationMs: 10_000, activeMediaGeneration: generation
             )
@@ -11703,9 +11707,11 @@ extension WorkspaceUIKitContracts {
             await stage.navigationTask?.value
             XCTAssertEqual(driver.withOwner { $0.navigationEntries }, ["navigate_next_item"])
             XCTAssertEqual(stage.currentSnapshot?.currentTarget, replacement)
+            XCTAssertTrue(driver.withOwner { $0.reducedNavigation.isEmpty })
             stage.performNavigatePrevItem()
             await stage.navigationTask?.value
             XCTAssertEqual(driver.withOwner { $0.navigationEntries }, ["navigate_next_item", "navigate_prev_item"])
+            XCTAssertEqual(driver.withOwner { $0.reducedNavigation }, ["navigate_prev_item"])
         }
     }
 
@@ -11757,7 +11763,7 @@ extension WorkspaceUIKitContracts {
                         state.memberIndex = 1
                         state.revision += 1
                         state.snapshot = MediaStageSnapshot(
-                            paneId: stage.paneId, mediaGeneration: state.snapshot.mediaGeneration + 1,
+                            paneId: stage.paneId, openId: state.snapshot.openId, mediaGeneration: state.snapshot.mediaGeneration + 1,
                             currentTarget: groups[0].members[1]
                         )
                     }
@@ -11859,7 +11865,8 @@ extension WorkspaceUIKitContracts {
         await participant.openMediaSequenceFromWorkspace(sequence, groupIndex: 0, memberIndex: 1, tabId: "tab-main")
         XCTAssertEqual(driver.withOwner { $0.sequence }, sequence)
         XCTAssertEqual(host.mediaStageSnapshot(for: pane)?.currentTarget, second)
-        let next = await host.dispatchMediaStage(paneId: pane, .navigateNextItem)
+        let openId = try XCTUnwrap(host.mediaStageSnapshot(for: pane)?.openId)
+        let next = await host.dispatchMediaStage(paneId: pane, .navigateNextItem(expectedOpenId: openId))
         XCTAssertEqual(next?.currentTarget, third)
 
         host.retainMediaParticipantForRetirement(paneId: pane, participant: participant)
@@ -11995,7 +12002,7 @@ extension WorkspaceUIKitContracts {
             $0.nativeHostAttached = true
             $0.closeWatchdogSeconds = nil
             $0.snapshot = MediaStageSnapshot(
-                paneId: "pane-lost-wakeup",
+                paneId: "pane-lost-wakeup", openId: $0.snapshot.openId,
                 closePhase: .closed(report: MediaStageCloseReport(
                     paneId: "pane-lost-wakeup",
                     readErrors: [],

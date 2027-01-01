@@ -297,6 +297,7 @@ function createInitialViewSnapshot(sessionId: string): ViewSessionSnapshot {
 function createInitialMediaStageSnapshot(paneId: string): MediaStageSnapshot {
   return {
     pane_id: paneId,
+    open_id: "",
     media_generation: "0",
     active_media_generation: null,
     current_target: null,

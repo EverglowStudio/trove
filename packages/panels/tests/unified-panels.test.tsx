@@ -180,6 +180,7 @@ function makeViewSnap(overrides: Partial<ViewSessionSnapshot> = {}): ViewSession
 function makeMediaStageSnap(overrides: Partial<MediaStageSnapshot> = {}): MediaStageSnapshot {
   return {
     pane_id: "pane-media-1",
+    open_id: "test-open",
     media_generation: 5,
     current_target: {
       session_id: "vs-1",
@@ -1229,10 +1230,10 @@ describe("MediaStagePanel", () => {
     fireEvent(activeMount.container.querySelector('[data-testid="media-mute-toggle"]')!, "click");
     fireEvent(activeMount.container.querySelector('[data-testid="media-stage-pin-toggle"]')!, "click");
 
-    expect(intents).toContainEqual({ kind: "navigate_prev_work" });
-    expect(intents).toContainEqual({ kind: "navigate_next_work" });
-    expect(intents).toContainEqual({ kind: "navigate_prev_item" });
-    expect(intents).toContainEqual({ kind: "navigate_next_item" });
+    expect(intents).toContainEqual({ kind: "navigate_prev_work", expected_open_id: "test-open" });
+    expect(intents).toContainEqual({ kind: "navigate_next_work", expected_open_id: "test-open" });
+    expect(intents).toContainEqual({ kind: "navigate_prev_item", expected_open_id: "test-open" });
+    expect(intents).toContainEqual({ kind: "navigate_next_item", expected_open_id: "test-open" });
     expect(intents).toContainEqual({ kind: "play" });
     expect(intents).toContainEqual({ kind: "set_user_muted", muted: true });
     expect(pinToggles).toEqual([true]);
@@ -1819,10 +1820,10 @@ describe("WorkspaceShell end-to-end", () => {
     await Promise.resolve();
 
     expect(harness.logs.mediaIntents).toContainEqual(["pane-media-1", { kind: "toggle_play_pause" }]);
-    expect(harness.logs.mediaIntents).toContainEqual(["pane-media-1", { kind: "navigate_prev_work" }]);
-    expect(harness.logs.mediaIntents).toContainEqual(["pane-media-1", { kind: "navigate_next_work" }]);
-    expect(harness.logs.mediaIntents).toContainEqual(["pane-media-1", { kind: "navigate_prev_item" }]);
-    expect(harness.logs.mediaIntents).toContainEqual(["pane-media-1", { kind: "navigate_next_item" }]);
+    expect(harness.logs.mediaIntents).toContainEqual(["pane-media-1", { kind: "navigate_prev_work", expected_open_id: "test-open" }]);
+    expect(harness.logs.mediaIntents).toContainEqual(["pane-media-1", { kind: "navigate_next_work", expected_open_id: "test-open" }]);
+    expect(harness.logs.mediaIntents).toContainEqual(["pane-media-1", { kind: "navigate_prev_item", expected_open_id: "test-open" }]);
+    expect(harness.logs.mediaIntents).toContainEqual(["pane-media-1", { kind: "navigate_next_item", expected_open_id: "test-open" }]);
 
     const rateIntents = harness.logs.actionIntents.filter((i) => i.kind === "rate_work");
     expect(rateIntents).toHaveLength(1);

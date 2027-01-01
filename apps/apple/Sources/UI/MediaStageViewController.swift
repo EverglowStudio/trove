@@ -124,7 +124,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private var hudAutoHideTask: Task<Void, Never>?
 
     private var navigationInstanceId: String?
-    private var pendingNavigation: ArraySlice<MediaStageIntent> = []
+    private var pendingNavigation: ArraySlice<(openId: String, intent: MediaStageIntent)> = []
     private(set) var navigationTask: Task<Void, Never>?
 
     private var mediaStateStream: UniFfiStream<MediaState>?
@@ -579,34 +579,34 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         handleMaximizeTapped()
     }
 
-    func performNavigatePrevWork() { enqueueNavigation(.navigatePrevWork) }
-    func performNavigateNextWork() { enqueueNavigation(.navigateNextWork) }
-    func performNavigatePrevItem() { enqueueNavigation(.navigatePrevItem) }
-    func performNavigateNextItem() { enqueueNavigation(.navigateNextItem) }
+    func performNavigatePrevWork() { enqueueNavigation(MediaStageIntent.navigatePrevWork) }
+    func performNavigateNextWork() { enqueueNavigation(MediaStageIntent.navigateNextWork) }
+    func performNavigatePrevItem() { enqueueNavigation(MediaStageIntent.navigatePrevItem) }
+    func performNavigateNextItem() { enqueueNavigation(MediaStageIntent.navigateNextItem) }
 
     // Order relative inputs before crossing the async coordinator boundary. Rust alone
     // advances the cursor, including at sequence boundaries and across work changes.
-    private func enqueueNavigation(_ intent: MediaStageIntent) {
-        guard !retiring, !host.isClosed, !host.isAuthorizationRevoked,
+    private func enqueueNavigation(_ makeIntent: (String) -> MediaStageIntent) {
+        guard !retiring, !host.isClosingWorkspace, !host.isClosed, !host.isAuthorizationRevoked,
               let origin = currentSnapshot, origin.closePhase == .idle, origin.currentTarget != nil,
               let instanceId = navigationInstanceId else { return }
         registerHudInteraction()
-        pendingNavigation.append(intent)
+        pendingNavigation.append((origin.openId, makeIntent(origin.openId)))
         guard navigationTask == nil else { return }
         navigationTask = Task { @MainActor [weak self, host, paneId] in
             defer {
                 self?.pendingNavigation.removeAll()
                 self?.navigationTask = nil
             }
-            guard self?.currentSnapshot?.hasSameActiveTarget(as: origin) == true else { return }
             while let next = self?.pendingNavigation.popFirst() {
-                guard self?.retiring == false, !host.isClosed, !host.isAuthorizationRevoked,
+                guard self?.retiring == false, !host.isClosingWorkspace, !host.isClosed, !host.isAuthorizationRevoked,
                       host.hasMediaStageDriver(paneId: paneId),
                       host.currentTabId(forPaneId: paneId) != nil,
-                      host.mediaStageSnapshot(for: paneId)?.closePhase == .idle,
+                      let live = host.mediaStageSnapshot(for: paneId),
+                      live.closePhase == .idle, live.openId == next.openId,
                       (try? host.coordinatorDriver.mediaStageInstanceId(paneId: paneId)) == instanceId
                 else { return }
-                _ = await host.dispatchMediaStage(paneId: paneId, next)
+                _ = await host.dispatchMediaStage(paneId: paneId, next.intent)
             }
         }
     }
@@ -1106,8 +1106,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         if navigationInstanceId == nil {
             navigationInstanceId = try? host.coordinatorDriver.mediaStageInstanceId(paneId: paneId)
         }
-        if snapshot.closePhase != .idle || snapshot.currentTarget?.sessionId != previous?.currentTarget?.sessionId ||
-            snapshot.currentTarget?.queryGeneration != previous?.currentTarget?.queryGeneration {
+        if snapshot.closePhase != .idle || snapshot.openId != previous?.openId {
             pendingNavigation.removeAll()
         }
         if snapshot.mediaGeneration != previous?.mediaGeneration ||

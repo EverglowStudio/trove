@@ -576,13 +576,25 @@ pub(crate) mod tests {
             })
             .view;
         assert_eq!(first.next_image, Some(image("b")));
-        let second = store.send(MediaStageIntent::NavigateNextItem).view;
+        let second = store
+            .send(MediaStageIntent::NavigateNextItem {
+                expected_open_id: first.open_id.clone(),
+            })
+            .view;
         assert_eq!(second.current_target, first.next_image);
         assert!(second.next_image.is_none());
         assert_eq!(second.previous_image, Some(image("a")));
-        let back = store.send(MediaStageIntent::NavigatePrevItem).view;
+        let back = store
+            .send(MediaStageIntent::NavigatePrevItem {
+                expected_open_id: first.open_id.clone(),
+            })
+            .view;
         assert_eq!(back.current_target, second.previous_image);
-        let start = store.send(MediaStageIntent::NavigatePrevItem).view;
+        let start = store
+            .send(MediaStageIntent::NavigatePrevItem {
+                expected_open_id: first.open_id.clone(),
+            })
+            .view;
         assert_eq!(start.current_target, first.previous_image);
         assert!(start.previous_image.is_none());
     }
@@ -618,9 +630,13 @@ pub(crate) mod tests {
             }
             let edge = store
                 .send(if forward {
-                    MediaStageIntent::NavigateNextItem
+                    MediaStageIntent::NavigateNextItem {
+                        expected_open_id: middle.open_id.clone(),
+                    }
                 } else {
-                    MediaStageIntent::NavigatePrevItem
+                    MediaStageIntent::NavigatePrevItem {
+                        expected_open_id: middle.open_id.clone(),
+                    }
                 })
                 .view;
             slot.observe(&edge);

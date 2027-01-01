@@ -1652,7 +1652,9 @@ fn workspace_reused_player_ignores_late_stage_progress_but_accepts_navigation() 
     assert!(queued.step.effects.is_empty());
     assert!(queued.step.facts.is_empty());
 
-    let prev = stage.send(MediaStageIntent::NavigatePrevItem);
+    let prev = stage.send(MediaStageIntent::NavigatePrevItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(
         media(&ws.send(update(&prev.view)).view).0,
         Some(MediaPaneBinding::from(&b))
@@ -1664,7 +1666,9 @@ fn workspace_reused_player_ignores_late_stage_progress_but_accepts_navigation() 
         (Some(MediaPaneBinding::from(&b)), 0)
     );
     assert!(earlier_b.step.effects.is_empty());
-    let next = stage.send(MediaStageIntent::NavigateNextItem);
+    let next = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(media(&ws.send(update(&next.view)).view).0, expected);
 
     assert_eq!((media(&late.view), persisted), ((expected, 0), false));
@@ -1848,7 +1852,9 @@ fn workspace_only_latest_reuse_can_confirm_at_zero_before_immediate_navigation()
         Effect::Run { work: WorkspaceWork::PersistWorkspace { snapshot }, .. }
             if pane(snapshot) == pane(&progress.view)
     )));
-    let back = stage.send(MediaStageIntent::NavigatePrevItem);
+    let back = stage.send(MediaStageIntent::NavigatePrevItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(
         pane(&ws.send(update(&back.view)).view).binding,
         Some(MediaPaneBinding::from(&b))
@@ -2556,7 +2562,9 @@ fn direct_image_open_attaches_neighbors_without_reopening_or_replacing_the_reade
     assert_eq!(ready.view.current_target.as_ref(), Some(&first));
     assert_eq!(ready.view.next_image.as_ref(), Some(&next));
     assert!(!ready.view.needs_sequence);
-    let advanced = stage.send(MediaStageIntent::NavigateNextItem);
+    let advanced = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(advanced.view.current_target.as_ref(), Some(&next));
     let late = stage.send(attach(generation));
     assert_eq!(late.view.current_target.as_ref(), Some(&next));
@@ -2583,7 +2591,9 @@ fn delayed_workspace_restore_never_supersedes_a_direct_open() {
     assert!(late.view.needs_sequence);
     assert_eq!(late.view.media_generation, generation);
     assert_eq!(late.view.current_target.as_ref(), Some(&first));
-    let _ = stage.send(MediaStageIntent::NavigateNextItem);
+    let _ = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     let ready = stage.send(MediaStageIntent::AttachSequenceWindow {
         media_generation: generation,
         window: Box::new(MediaSequenceWindow::from_sequence(MediaSequence::Flat {
@@ -2681,7 +2691,9 @@ fn direct_open_defers_one_navigation_until_the_matching_window_arrives() {
         target: first.clone(),
     };
     let old = stage.send(open.clone()).view.media_generation;
-    let _ = stage.send(MediaStageIntent::NavigatePrevItem);
+    let _ = stage.send(MediaStageIntent::NavigatePrevItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     let generation = stage.send(open).view.media_generation;
     let attach = |media_generation| MediaStageIntent::AttachSequenceWindow {
         media_generation,
@@ -2691,7 +2703,9 @@ fn direct_open_defers_one_navigation_until_the_matching_window_arrives() {
     };
     assert!(stage.send(attach(old)).view.needs_sequence);
     for _ in 0..2 {
-        let waiting = stage.send(MediaStageIntent::NavigateNextItem);
+        let waiting = stage.send(MediaStageIntent::NavigateNextItem {
+            expected_open_id: stage.state().view().open_id,
+        });
         assert!(waiting.view.boundary_notice.is_none());
         assert!(waiting.step.facts.is_empty());
     }
@@ -2708,7 +2722,9 @@ fn direct_open_defers_one_navigation_until_the_matching_window_arrives() {
     assert_eq!(advanced.view.media_generation, generation + 1);
     assert!(advanced.view.boundary_notice.is_none());
     assert!(!advanced.view.needs_sequence);
-    let end = stage.send(MediaStageIntent::NavigateNextItem);
+    let end = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(
         end.view.boundary_notice,
         Some(BoundaryNotice::EndOfSequence)
@@ -2723,7 +2739,9 @@ fn close_discards_deferred_navigation_and_late_neighbors() {
     let opened = stage.send(MediaStageIntent::OpenTarget {
         target: first.clone(),
     });
-    let _ = stage.send(MediaStageIntent::NavigateNextItem);
+    let _ = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     let closing = stage.send(MediaStageIntent::Close);
     assert!(!closing.view.needs_sequence);
     let late = stage.send(MediaStageIntent::AttachSequenceWindow {
@@ -2737,6 +2755,75 @@ fn close_discards_deferred_navigation_and_late_neighbors() {
 }
 
 #[test]
+fn navigation_is_bound_to_the_explicit_open_across_replay_and_pane_reuse() {
+    let initial = MediaStageSession::new("same-pane");
+    let recorded = serde_json::to_string(&initial).unwrap();
+    let mut stage = Store::new(initial);
+    let first = sample_media_target("first", Some("work"), MediaItemKind::Image);
+    let second = sample_media_target("second", Some("work"), MediaItemKind::Video);
+    let sequence = MediaSequence::Flat {
+        items: vec![first.clone(), second.clone()],
+    };
+    let open = MediaStageIntent::OpenSequence {
+        sequence: sequence.clone(),
+        group_index: 0,
+        member_index: 0,
+    };
+    let opened = stage.send(open.clone()).view;
+    let mut replay = Store::new(serde_json::from_str::<MediaStageSession>(&recorded).unwrap());
+    assert_eq!(replay.send(open.clone()).view, opened);
+    let queued = MediaStageIntent::NavigateNextItem {
+        expected_open_id: opened.open_id.clone(),
+    };
+    assert!(serde_json::from_str::<MediaStageIntent>(r#"{"kind":"navigate_next_item"}"#).is_err());
+    let advanced = stage.send(queued.clone()).view;
+    assert_eq!(advanced.current_target, Some(second.clone()));
+    assert_eq!(advanced.open_id, opened.open_id);
+
+    // A key already in transit must not move a new selection in the same query.
+    let replaced = stage
+        .send(MediaStageIntent::OpenTarget { target: first })
+        .view;
+    assert_ne!(replaced.open_id, opened.open_id);
+    let stale = stage.send(queued.clone());
+    assert_eq!(stale.view, replaced);
+    assert!(stale.step.effects.is_empty() && stale.step.facts.is_empty());
+    let reopened = stage.send(open.clone()).view;
+    let repeated = stage.send(open.clone()).view;
+    assert_ne!(reopened.open_id, repeated.open_id);
+    let refreshed = stage
+        .send(MediaStageIntent::UpdateSequence {
+            sequence: sequence.clone(),
+        })
+        .view;
+    assert_ne!(refreshed.open_id, repeated.open_id);
+    let paged = stage
+        .send(MediaStageIntent::UpdateSequenceWindow {
+            window: Box::new(MediaSequenceWindow::from_sequence(sequence.clone())),
+        })
+        .view;
+    assert_ne!(paged.open_id, refreshed.open_id);
+    let restored = stage
+        .send(MediaStageIntent::RestoreSequence {
+            sequence,
+            group_index: 0,
+            member_index: 0,
+            position_ms: 0,
+        })
+        .view;
+    assert_ne!(restored.open_id, paged.open_id);
+    assert_eq!(stage.send(queued.clone()).view, restored);
+
+    let mut reused = Store::new(MediaStageSession::new("same-pane"));
+    let fresh = reused.send(open).view;
+    assert_eq!(fresh.media_generation, opened.media_generation);
+    assert_ne!(fresh.open_id, opened.open_id);
+    let stale = reused.send(queued);
+    assert_eq!(stale.view, fresh);
+    assert!(stale.step.effects.is_empty() && stale.step.facts.is_empty());
+}
+
+#[test]
 fn direct_open_defers_work_navigation_and_settles_missing_neighbors() {
     let mut stage = Store::new(MediaStageSession::new("images"));
     let first = sample_media_target("first", Some("a"), MediaItemKind::Image);
@@ -2745,14 +2832,25 @@ fn direct_open_defers_work_navigation_and_settles_missing_neighbors() {
         target: next.clone(),
     };
     let generation = stage.send(open.clone()).view.media_generation;
-    let _ = stage.send(MediaStageIntent::NavigateNextWork);
+    let _ = stage.send(MediaStageIntent::NavigateNextWork {
+        expected_open_id: stage.state().view().open_id,
+    });
     let failed = stage.send(MediaStageIntent::SequenceUnavailable {
         media_generation: generation,
     });
     assert!(!failed.view.needs_sequence);
     assert!(failed.view.boundary_notice.is_none());
     let generation = stage.send(open).view.media_generation;
-    let waiting = stage.send(MediaStageIntent::NavigatePrevWork);
+    let waiting = stage.send(MediaStageIntent::NavigatePrevWork {
+        expected_open_id: stage.state().view().open_id,
+    });
+    assert_ne!(failed.view.open_id, waiting.view.open_id);
+    let pending = stage.state().clone();
+    let stale = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: failed.view.open_id,
+    });
+    assert_eq!(stage.state(), &pending);
+    assert!(stale.step.effects.is_empty() && stale.step.facts.is_empty());
     assert!(waiting.view.boundary_notice.is_none());
     let groups = [first.clone(), next]
         .into_iter()
@@ -2769,6 +2867,7 @@ fn direct_open_defers_work_navigation_and_settles_missing_neighbors() {
             groups,
         })),
     });
+    assert_eq!(advanced.view.open_id, waiting.view.open_id);
     assert_eq!(advanced.view.current_target.as_ref(), Some(&first));
 }
 
@@ -2784,7 +2883,9 @@ fn single_item_sequences_restores_and_sourceless_targets_do_not_wait_for_neighbo
         member_index: 0,
     });
     assert!(!single.view.needs_sequence);
-    let end = stage.send(MediaStageIntent::NavigateNextItem);
+    let end = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(
         end.view.boundary_notice,
         Some(BoundaryNotice::EndOfSequence)
@@ -2885,7 +2986,9 @@ fn media_stage_navigation_rerandomize_stale_rejection_retry_and_close_drain() {
     assert_eq!(open.view.media_generation, 1);
 
     // Hit start boundary on NavigatePrevItem -> emits BoundaryNotice!
-    let start_b = store.send(MediaStageIntent::NavigatePrevItem);
+    let start_b = store.send(MediaStageIntent::NavigatePrevItem {
+        expected_open_id: store.state().view().open_id,
+    });
     assert!(start_b.step.facts.iter().any(|f| matches!(
         f,
         MediaStageFact::HitBoundary {
@@ -2897,7 +3000,9 @@ fn media_stage_navigation_rerandomize_stale_rejection_retry_and_close_drain() {
     // Start playing, then NavigateNextItem -> preserves Playing intent across item switches
     // and emits RetireNativeMedia + StopAudio for generation 1 before opening generation 2!
     let _ = store.send(MediaStageIntent::Play);
-    let next1 = store.send(MediaStageIntent::NavigateNextItem);
+    let next1 = store.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: store.state().view().open_id,
+    });
     assert_eq!(next1.view.media_generation, 2);
     assert_eq!(next1.view.current_target.as_ref().unwrap().file_id, "w1-m2");
     assert_eq!(next1.view.playback_intent, PlaybackIntent::Playing);
@@ -2946,7 +3051,9 @@ fn media_stage_navigation_rerandomize_stale_rejection_retry_and_close_drain() {
     )));
 
     // NavigateNextItem again wraps from w1's last member to w2's first member!
-    let next2 = store.send(MediaStageIntent::NavigateNextItem);
+    let next2 = store.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: store.state().view().open_id,
+    });
     assert_eq!(next2.view.current_target.as_ref().unwrap().file_id, "w2-m1");
     let retire2_id = next2
         .step
@@ -2969,7 +3076,9 @@ fn media_stage_navigation_rerandomize_stale_rejection_retry_and_close_drain() {
     );
 
     // NavigatePrevWork jumps to w1's first member (`w1-m1`)!
-    let prev_w = store.send(MediaStageIntent::NavigatePrevWork);
+    let prev_w = store.send(MediaStageIntent::NavigatePrevWork {
+        expected_open_id: store.state().view().open_id,
+    });
     assert_eq!(
         prev_w.view.current_target.as_ref().unwrap().file_id,
         "w1-m1"
@@ -5411,7 +5520,9 @@ fn media_stage_stale_switch_stop_audio_cannot_advance_close_drain() {
     });
 
     // Switching from vid-1 (Video) to vid-2 (Video) emits switch-time StopAudio first!
-    let switched = store.send(MediaStageIntent::NavigateNextItem);
+    let switched = store.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: store.state().view().open_id,
+    });
     let switch_stop_tid = switched
         .step
         .effects
@@ -7656,8 +7767,12 @@ fn workspace_media_stage_image_to_video_transition_routes_audio_and_persists_pau
         group_index: 0,
         member_index: 0,
     });
-    let _ = stage.send(MediaStageIntent::NavigateNextItem);
-    let to_video = stage.send(MediaStageIntent::NavigateNextItem);
+    let _ = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: stage.state().view().open_id,
+    });
+    let to_video = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert!(to_video.step.facts.iter().any(|f| matches!(
         f,
         MediaStageFact::ItemSwitched {
@@ -8830,7 +8945,9 @@ fn media_stage_delayed_boundary_response_ignored_after_backward_navigation() {
     assert_eq!(stage.state().current_target().unwrap().file_id, "f-w-2");
 
     // Step forward at boundary -> requests page 2 (`request_id`).
-    let req = stage.send(MediaStageIntent::NavigateNextItem);
+    let req = stage.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     let req_id = req
         .step
         .facts
@@ -8846,7 +8963,9 @@ fn media_stage_delayed_boundary_response_ignored_after_backward_navigation() {
         .expect("must emit Next boundary request");
 
     // Before page 2 arrives, user navigates BACKWARD to w-1!
-    let back = stage.send(MediaStageIntent::NavigatePrevItem);
+    let back = stage.send(MediaStageIntent::NavigatePrevItem {
+        expected_open_id: stage.state().view().open_id,
+    });
     assert_eq!(back.view.current_target.as_ref().unwrap().file_id, "f-w-1");
     let gen_after_back = stage.state().media_generation();
 
@@ -9757,7 +9876,9 @@ fn media_stage_cross_page_work_merge_preserves_straddling_member_65() {
     );
 
     // Trigger right navigation at the end of page 1 to issue a Next boundary request!
-    let nav_req = store.send(MediaStageIntent::NavigateNextItem);
+    let nav_req = store.send(MediaStageIntent::NavigateNextItem {
+        expected_open_id: store.state().view().open_id,
+    });
     let boundary_req_id = nav_req
         .step
         .facts
@@ -9773,6 +9894,14 @@ fn media_stage_cross_page_work_merge_preserves_straddling_member_65() {
         request_id, direction: SequenceContinuationDirection::Next, ..
     }) if request_id == boundary_req_id)
     );
+
+    // A stale work step must not overwrite the pending item step on the same page.
+    let pending = store.state().clone();
+    let stale = store.send(MediaStageIntent::NavigateNextWork {
+        expected_open_id: "stale-open".into(),
+    });
+    assert_eq!(store.state(), &pending);
+    assert!(stale.step.effects.is_empty() && stale.step.facts.is_empty());
 
     // Page 2 starts with item #65 belonging to the SAME `work-straddle` (`file-65`, `bind-65`),
     // plus a duplicate copy of `file-64` and a subsequent work `work-66`!
@@ -9815,7 +9944,10 @@ fn media_stage_cross_page_work_merge_preserves_straddling_member_65() {
     assert_eq!(merged.view.member_index, Some(1));
 
     // Stepping left (`←`) goes back to member #64 inside the SAME Work!
-    let back_to_64 = store.send(MediaStageIntent::NavigatePrevItem);
+    assert_eq!(store.state().view().open_id, nav_req.view.open_id);
+    let back_to_64 = store.send(MediaStageIntent::NavigatePrevItem {
+        expected_open_id: store.state().view().open_id,
+    });
     assert_eq!(
         back_to_64.view.current_target.as_ref().unwrap().file_id,
         "file-64"
@@ -9823,7 +9955,9 @@ fn media_stage_cross_page_work_merge_preserves_straddling_member_65() {
     assert_eq!(back_to_64.view.member_index, Some(0));
 
     // Stepping down (`↓`) moves to `work-66`!
-    let next_work = store.send(MediaStageIntent::NavigateNextWork);
+    let next_work = store.send(MediaStageIntent::NavigateNextWork {
+        expected_open_id: store.state().view().open_id,
+    });
     assert_eq!(
         next_work.view.current_target.as_ref().unwrap().file_id,
         "file-66"

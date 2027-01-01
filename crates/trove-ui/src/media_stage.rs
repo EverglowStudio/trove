@@ -761,6 +761,8 @@ pub const fn reached_explicit_seek_target(observed_ms: u64, target_ms: u64) -> b
 #[serde(deny_unknown_fields)]
 pub struct MediaStageSnapshot {
     pub pane_id: PaneId,
+    /// Stable across relative steps, including deferred neighbors and page boundaries.
+    pub open_id: String,
     #[serde(with = "crate::u64_decimal_serde")]
     pub media_generation: u64,
     /// A reader confirmed by MediaOpened and still attachable by this pane.
@@ -917,13 +919,21 @@ pub enum MediaStageIntent {
         error: UiError,
     },
     /// Up arrow: previous Work/cluster's first member (B03).
-    NavigatePrevWork,
+    NavigatePrevWork {
+        expected_open_id: String,
+    },
     /// Down arrow: next Work/cluster's first member (B03).
-    NavigateNextWork,
+    NavigateNextWork {
+        expected_open_id: String,
+    },
     /// Left arrow: previous member within Work, wrapping to previous Work's last member (B03).
-    NavigatePrevItem,
+    NavigatePrevItem {
+        expected_open_id: String,
+    },
     /// Right arrow: next member within Work, wrapping to next Work's first member (B03).
-    NavigateNextItem,
+    NavigateNextItem {
+        expected_open_id: String,
+    },
     Play,
     Pause,
     TogglePlayPause,
@@ -1193,6 +1203,9 @@ pub enum MediaStageMetric {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MediaStageSession {
     pane_id: PaneId,
+    instance_id: String,
+    open_serial: u64,
+    open_id: String,
     sequence: MediaSequence,
     sequence_source: Option<Box<MediaSequenceSource>>,
     prev_page_cursor: Option<String>,
@@ -1245,8 +1258,13 @@ pub struct MediaStageSession {
 impl MediaStageSession {
     pub fn new(pane_id: impl Into<String>) -> Self {
         let pane_id = pane_id.into();
+        // The nonce belongs to the recorded initial state, never to a reducer invocation.
+        let instance_id = uuid::Uuid::now_v7().to_string();
         Self {
             pane_id: pane_id.clone(),
+            open_id: instance_id.clone(),
+            instance_id,
+            open_serial: 0,
             sequence: MediaSequence::Empty,
             sequence_source: None,
             prev_page_cursor: None,
@@ -1299,6 +1317,11 @@ impl MediaStageSession {
 
     pub fn pane_id(&self) -> &str {
         &self.pane_id
+    }
+
+    fn begin_open(&mut self) {
+        self.open_serial += 1;
+        self.open_id = format!("{}:{}", self.instance_id, self.open_serial);
     }
 
     pub fn media_generation(&self) -> u64 {
@@ -1646,6 +1669,17 @@ impl MediaStageSession {
         });
     }
 
+    fn navigate_if_current(
+        &mut self,
+        expected_open_id: &str,
+        step: MediaNavigationStep,
+        cx: &mut Context<MediaStageWork, MediaStageFact>,
+    ) {
+        if expected_open_id == self.open_id {
+            self.execute_navigation_step(step, cx);
+        }
+    }
+
     fn execute_navigation_step(
         &mut self,
         step: MediaNavigationStep,
@@ -1871,6 +1905,7 @@ impl Feature for MediaStageSession {
         };
         MediaStageSnapshot {
             pane_id: self.pane_id.clone(),
+            open_id: self.open_id.clone(),
             media_generation: self.media_generation,
             // Native ownership is reserved before opening. The current reader
             // becomes attachable only after the matching open receipt.
@@ -2081,6 +2116,7 @@ impl Feature for MediaStageSession {
                     group_index,
                     member_index,
                 } => {
+                    self.begin_open();
                     let is_first = self.current_target.is_none();
                     self.sequence = sequence.clone();
                     self.sequence_source = None;
@@ -2104,6 +2140,7 @@ impl Feature for MediaStageSession {
                     group_index,
                     member_index,
                 } => {
+                    self.begin_open();
                     let is_first = self.current_target.is_none();
                     self.sequence = window.sequence.clone();
                     self.sequence_source = window.source.clone();
@@ -2123,6 +2160,7 @@ impl Feature for MediaStageSession {
                     }
                 }
                 MediaStageIntent::OpenTarget { target } => {
+                    self.begin_open();
                     let is_first = self.current_target.is_none();
                     if self.direct_neighbors == DirectNeighbors::Ready
                         && let Some((g, m)) = self.sequence.direct_anchor(target)
@@ -2167,6 +2205,7 @@ impl Feature for MediaStageSession {
                         }
                         return;
                     }
+                    self.begin_open();
                     let restore_pos = (*position_ms > 0).then_some(*position_ms);
                     if let Some((g, m)) = self.sequence.locate(target) {
                         self.switch_to_target_with_restore(
@@ -2203,6 +2242,7 @@ impl Feature for MediaStageSession {
                     member_index,
                     position_ms,
                 } => {
+                    self.begin_open();
                     let restore_pos = (*position_ms > 0).then_some(*position_ms);
                     self.sequence = sequence.clone();
                     self.sequence_source = None;
@@ -2228,6 +2268,7 @@ impl Feature for MediaStageSession {
                     member_index,
                     position_ms,
                 } => {
+                    self.begin_open();
                     let restore_pos = (*position_ms > 0).then_some(*position_ms);
                     self.sequence = window.sequence.clone();
                     self.sequence_source = window.source.clone();
@@ -2273,6 +2314,7 @@ impl Feature for MediaStageSession {
                     self.position_ms = *position_ms;
                 }
                 MediaStageIntent::UpdateSequence { sequence } => {
+                    self.begin_open();
                     // Retain current media, `media_generation`, `position_ms`, and `playback_state`!
                     // Re-resolve cursor indices by stable identity for future successor navigation.
                     let prev_cursor = self.effective_cursor();
@@ -2333,6 +2375,7 @@ impl Feature for MediaStageSession {
                         }
                         (cursor, step)
                     } else {
+                        self.begin_open();
                         (
                             self.current_target
                                 .as_ref()
@@ -2467,10 +2510,18 @@ impl Feature for MediaStageSession {
                         error: error.clone(),
                     });
                 }
-                MediaStageIntent::NavigatePrevWork => self.navigate_work(false, cx),
-                MediaStageIntent::NavigateNextWork => self.navigate_work(true, cx),
-                MediaStageIntent::NavigatePrevItem => self.navigate_item(false, cx),
-                MediaStageIntent::NavigateNextItem => self.navigate_item(true, cx),
+                MediaStageIntent::NavigatePrevWork { expected_open_id } => {
+                    self.navigate_if_current(expected_open_id, MediaNavigationStep::PrevWork, cx);
+                }
+                MediaStageIntent::NavigateNextWork { expected_open_id } => {
+                    self.navigate_if_current(expected_open_id, MediaNavigationStep::NextWork, cx);
+                }
+                MediaStageIntent::NavigatePrevItem { expected_open_id } => {
+                    self.navigate_if_current(expected_open_id, MediaNavigationStep::PrevItem, cx);
+                }
+                MediaStageIntent::NavigateNextItem { expected_open_id } => {
+                    self.navigate_if_current(expected_open_id, MediaNavigationStep::NextItem, cx);
+                }
                 MediaStageIntent::Play => self.play(cx),
                 MediaStageIntent::Pause => self.pause(cx),
                 MediaStageIntent::TogglePlayPause => match self.playback_intent {
@@ -2949,6 +3000,7 @@ mod test_store_tests {
         let initial = MediaStageSession::new("media-ts");
         let initial_view = MediaStageSnapshot {
             pane_id: "media-ts".into(),
+            open_id: initial.open_id.clone(),
             media_generation: 0,
             active_media_generation: None,
             current_target: None,

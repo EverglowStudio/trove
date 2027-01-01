@@ -764,6 +764,7 @@ export function createInitialViewSnapshot(
 export function createInitialMediaStageSnapshot(paneId = "media-pane-1"): MediaStageSnapshot {
   return {
     pane_id: paneId,
+    open_id: "",
     media_generation: "0",
     active_media_generation: null,
     current_target: null,

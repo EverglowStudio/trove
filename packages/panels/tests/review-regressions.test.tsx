@@ -313,6 +313,7 @@ function makeShellHarness(options: {
     if (!store) {
       store = createMemoryStoreAdapter<MediaStageSnapshot>({
         pane_id: paneId,
+        open_id: "test-open",
         media_generation: 1,
         current_target: {
           session_id: "vs-1",
@@ -2473,6 +2474,7 @@ describe("W0C P0 visual polish, grid alignment, and raw identifier cleanup", () 
       <MediaStagePanel
         snapshot={{
           pane_id: "pane-empty",
+          open_id: "test-open",
           media_generation: 0,
           current_target: null,
           group_index: null,

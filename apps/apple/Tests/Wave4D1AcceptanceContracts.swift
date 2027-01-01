@@ -185,7 +185,7 @@ final class Wave4D1AcceptanceContracts: XCTestCase {
             activateAudio: false, positionIsExplicit: stage.positionIsExplicit,
             restorePending: stage.restorePendingPositionMs != nil
         )
-        let previous = await host.dispatchMediaStage(paneId: paneId, .navigatePrevItem)
+        let previous = await host.dispatchMediaStage(paneId: paneId, .navigatePrevItem(expectedOpenId: stage.openId))
         XCTAssertEqual(previous?.currentTarget?.asPaneBinding, b)
         guard previous?.currentTarget?.asPaneBinding == b else { return }
         try await eventually { workspaceMedia()?.binding == b }

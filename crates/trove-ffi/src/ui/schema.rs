@@ -858,6 +858,7 @@ pub fn canonical_schema() -> SchemaDocument {
             doc: "Observable snapshot of `MediaStageSession` including Sink 8 progress-restore gate and audio mutex.",
             fields: vec![
                 FieldDef::req("pane_id", T::String),
+                FieldDef::req("open_id", T::String),
                 FieldDef::req("media_generation", T::U64String),
                 FieldDef::opt("active_media_generation", T::U64String),
                 FieldDef::opt("current_target", T::Named("MediaOpenTarget")),
@@ -2290,6 +2291,7 @@ mod tests {
             "MediaStageSnapshot",
             &serde_json::to_value(MediaStageSnapshot {
                 pane_id: "mp-1".into(),
+                open_id: "test-open".into(),
                 media_generation: 1,
                 active_media_generation: Some(1),
                 current_target: Some(MediaOpenTarget {

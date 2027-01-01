@@ -736,6 +736,7 @@ async fn repro3_u64_wire_payloads_must_encode_canonical_decimal_strings_includin
         //    `explicit_seek_epoch`, `last_rendered_frame_generation`)
         let stage_snap = MediaStageSnapshot {
             pane_id: "media-u64".into(),
+            open_id: "test-open".into(),
             media_generation: value,
             active_media_generation: Some(value),
             current_target: None,

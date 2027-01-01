@@ -243,6 +243,7 @@ function makeSampleTarget(overrides: Partial<MediaOpenTarget> = {}): MediaOpenTa
 function makeMediaStageSnap(overrides: Partial<MediaStageSnapshot> = {}): MediaStageSnapshot {
   return {
     pane_id: "pane-media-1",
+    open_id: "test-open",
     media_generation: "3",
     current_target: makeSampleTarget(),
     group_index: 0,

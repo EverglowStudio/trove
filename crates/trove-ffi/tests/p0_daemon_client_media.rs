@@ -1605,7 +1605,10 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
     coord
         .dispatch_media_stage_json(
             media_pane.clone(),
-            serde_json::to_string(&MediaStageIntent::NavigateNextWork).unwrap(),
+            serde_json::to_string(&MediaStageIntent::NavigateNextWork {
+                expected_open_id: opened_val["open_id"].as_str().unwrap().to_owned(),
+            })
+            .unwrap(),
         )
         .await
         .expect("NavigateNextWork");
@@ -5776,7 +5779,10 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     coord
         .dispatch_media_stage_json(
             media_pane_id.clone(),
-            serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap(),
+            serde_json::to_string(&MediaStageIntent::NavigateNextItem {
+                expected_open_id: stage0["open_id"].as_str().unwrap().to_owned(),
+            })
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -5792,7 +5798,10 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     coord
         .dispatch_media_stage_json(
             media_pane_id.clone(),
-            serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap(),
+            serde_json::to_string(&MediaStageIntent::NavigateNextItem {
+                expected_open_id: stage0["open_id"].as_str().unwrap().to_owned(),
+            })
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -5850,7 +5859,10 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     coord
         .dispatch_media_stage_json(
             media_pane_id.clone(),
-            serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap(),
+            serde_json::to_string(&MediaStageIntent::NavigateNextItem {
+                expected_open_id: stage0["open_id"].as_str().unwrap().to_owned(),
+            })
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -5865,7 +5877,10 @@ async fn p1_ui_ffi_wiring_end_to_end_contracts() {
     coord
         .dispatch_media_stage_json(
             media_pane_id.clone(),
-            serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap(),
+            serde_json::to_string(&MediaStageIntent::NavigateNextItem {
+                expected_open_id: stage0["open_id"].as_str().unwrap().to_owned(),
+            })
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -7243,11 +7258,20 @@ async fn p1_management_lifecycle_same_file_workspace_and_activity_close_drain() 
     })
     .await;
 
+    let before_step: serde_json::Value = serde_json::from_str(
+        &coord
+            .media_stage_snapshot_json(media_pane_id.clone())
+            .unwrap(),
+    )
+    .unwrap();
     // Step Right onto the SECOND occurrence of the SAME file_id!
     coord
         .dispatch_media_stage_json(
             media_pane_id.clone(),
-            serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap(),
+            serde_json::to_string(&MediaStageIntent::NavigateNextItem {
+                expected_open_id: before_step["open_id"].as_str().unwrap().to_owned(),
+            })
+            .unwrap(),
         )
         .await
         .expect("NavigateNextItem to second occurrence of same file");
@@ -11804,7 +11828,7 @@ async fn adjacent_image_sequence(case: AdjacentCase) {
         .unwrap();
     for (index, bytes) in originals.iter().enumerate() {
         let generation = index as u64 + 1;
-        wait_json_stream(&mut states, |v: &serde_json::Value| {
+        let (_, current) = wait_json_stream(&mut states, |v: &serde_json::Value| {
             json_u64(&v["active_media_generation"]) == Some(generation)
         })
         .await;
@@ -11898,7 +11922,10 @@ async fn adjacent_image_sequence(case: AdjacentCase) {
         coord
             .dispatch_media_stage_json(
                 pane_id.clone(),
-                serde_json::to_string(&MediaStageIntent::NavigateNextItem).unwrap(),
+                serde_json::to_string(&MediaStageIntent::NavigateNextItem {
+                    expected_open_id: current["open_id"].as_str().unwrap().to_owned(),
+                })
+                .unwrap(),
             )
             .await
             .unwrap();

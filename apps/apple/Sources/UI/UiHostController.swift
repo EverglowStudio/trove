@@ -890,6 +890,7 @@ final class UiHostController {
     private var auxiliaryManagementPairedCloser: (any CloseableLibraryHandle)?
     private(set) var consumedViewActionRequests: [ViewActionRequestedFact] = []
     private var closeTask: Task<WorkspaceCloseResult, Never>?
+    var isClosingWorkspace: Bool { closeTask != nil }
     private var isClosingCoordinator = false
     private var mediaCloseRaceContinuation: CheckedContinuation<UiCloseReport, Never>?
     private var pendingMediaCloseInterruption: UiCloseReport?
