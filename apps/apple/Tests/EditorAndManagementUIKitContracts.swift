@@ -1898,6 +1898,42 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
 
     // MARK: - P4 Subscriptions & Paid Sync Contracts (C01-C03, F04)
 
+    func testReadOnlyManagementExplainsUnavailableSectionsAndReturnsToFiles() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        tempURLs.append(directory)
+        let app = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
+        let host = try await UiHostController.open(
+            appDriver: app,
+            launchConfiguration: TroveLaunchConfiguration(
+                workspaceId: "default", storeDir: directory.path, readOnlyCeiling: true
+            )
+        )
+        self.host = host
+        let root = WorkspaceRootViewController(host: host)
+        _ = try mountInWindow(root)
+        let slot = try XCTUnwrap(findView(withAccessibilityId: "trove.workspace.management-slot", in: root.view))
+        let choices: [(WorkspaceIntent, String)] = [
+            (.selectTab(tabId: "subscriptions"), "Subscriptions"),
+            (.selectFixedBottom(entry: .routes), "Routes"),
+            (.selectFixedBottom(entry: .jobs), "Jobs"),
+        ]
+        for (intent, title) in choices {
+            _ = await host.dispatchWorkspace(intent)
+            root.view.layoutIfNeeded()
+            XCTAssertFalse(slot.isHidden)
+            let message = try XCTUnwrap(findView(withAccessibilityId: "trove.management.read-only", in: slot) as? UILabel)
+            XCTAssertFalse(message.isHidden)
+            XCTAssertFalse(message.bounds.isEmpty)
+            XCTAssertEqual(message.text, "\(title) are unavailable in read-only mode.")
+            XCTAssertFalse(root.children.contains {
+                $0 is SubscriptionsViewController || $0 is RoutesViewController || $0 is JobsViewController
+            })
+        }
+        _ = await host.dispatchWorkspace(.selectTab(tabId: "recent_imports"))
+        XCTAssertTrue(slot.isHidden)
+    }
+
     func testSubscriptionsGroupingScopedAccountsInlineToggleRunNowAndPaidSyncGuards() async throws {
         let providerACaps = ProviderManifestMetadata(
             subscriptions: ProviderSubscriptionCapabilities(targets: [
