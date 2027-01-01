@@ -4812,6 +4812,21 @@ private final class ThumbnailPixels: Sendable {
     }
 }
 
+private extension ImageIODecoder {
+    func assertRangeReads(_ ranges: TroveImageRangeInput, encoded: Data) throws {
+        XCTAssertFalse(Thread.isMainThread)
+        let block = 256 * 1024
+        XCTAssertTrue(ranges.requiresDirectProvider())
+        let window = try ranges.read(offset: 0, length: .max)
+        XCTAssertEqual(window, encoded.prefix(3 * block))
+        XCTAssertEqual(try ranges.read(offset: UInt64(block - 7), length: .max),
+                       encoded.subdata(in: (block - 7)..<block))
+        XCTAssertEqual(try ranges.read(offset: UInt64(encoded.count - 7), length: 7), encoded.suffix(7))
+        XCTAssertTrue(try ranges.read(offset: UInt64(encoded.count), length: .max).isEmpty)
+        XCTAssertThrowsError(try ranges.read(offset: UInt64(encoded.count) + 1, length: 1))
+    }
+}
+
 // MARK: - Pure UIKit Workspace & Media Stage Contract Tests
 
 @MainActor
@@ -6150,16 +6165,8 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let image = try TroveImageSession.open(media: media)
         do {
             _ = try await image.probe()
-            let block = 256 * 1024
             let ranges = try image.inputReader()
-            XCTAssertTrue(ranges.requiresDirectProvider())
-            let window = try ranges.read(offset: 0, length: .max)
-            XCTAssertEqual(window, encoded.prefix(3 * block))
-            XCTAssertEqual(try ranges.read(offset: UInt64(block - 7), length: .max),
-                           encoded.subdata(in: (block - 7)..<block))
-            XCTAssertEqual(try ranges.read(offset: UInt64(encoded.count - 7), length: 7), encoded.suffix(7))
-            XCTAssertTrue(try ranges.read(offset: UInt64(encoded.count), length: .max).isEmpty)
-            XCTAssertThrowsError(try ranges.read(offset: UInt64(encoded.count) + 1, length: 1))
+            try await ImageIODecoder().assertRangeReads(ranges, encoded: encoded)
             XCTAssertEqual(media.snapshot().budget.inFlight, 0)
             XCTAssertLessThan(media.snapshot().budget.compressedBytes, 4 * 1024 * 1024)
         } catch {

@@ -66,9 +66,30 @@ private final class ImageRangeProvider {
     }
 }
 
+/// ImageIO's direct provider waits synchronously for Rust range reads.
+/// Give each source its own serial queue so those waits neither block the
+/// cooperative pool nor stall decodes for other sources.
+private final class ImageDecodeExecutor: SerialExecutor {
+    private let queue = DispatchQueue(label: "studio.everglow.trove.image-decode",
+                                      qos: .default, autoreleaseFrequency: .workItem)
+
+    func asUnownedSerialExecutor() -> UnownedSerialExecutor {
+        UnownedSerialExecutor(ordinary: self)
+    }
+
+    func enqueue(_ job: UnownedJob) {
+        queue.async {
+            job.runSynchronously(on: self.asUnownedSerialExecutor())
+        }
+    }
+}
+
 /// Serial platform decoder. Cancellation is checked by the Rust work handle
 /// after ImageIO really returns; cancelling a Task never refunds its resources.
 actor ImageIODecoder {
+    private nonisolated let executor = ImageDecodeExecutor()
+    nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
+
     private var source: CGImageSource?
     private var metadata: ImageMetadata?
     private var ranges: ImageRangeProvider?
