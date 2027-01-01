@@ -71,6 +71,8 @@ private final class ContractWorkspaceDriver: ReceiptContractDriver, @unchecked S
     }
 
     private let box: LockedBox<State>
+    private let revoked = LockedBox(false)
+    let afterWorkspaceRevoked = LockedBox<(@MainActor @Sendable () -> Void)?>(nil)
     private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
     private let factChannel = StreamChannel<UiFactEvent>()
 
@@ -599,6 +601,8 @@ private final class ContractWorkspaceDriver: ReceiptContractDriver, @unchecked S
     }
 
     func computeLayoutJson(width: Double, height: Double, chromeJson: String?) throws -> String {
+        // compute_layout_json reads PublishedSession::current_view after each UIKit layout.
+        if revoked.withLock({ $0 }) { throw UiFfiError.Closed }
         let chrome: LayoutChrome
         if let chromeJson {
             chrome = try UiJson.decode(LayoutChrome.self, from: chromeJson)
@@ -648,8 +652,14 @@ private final class ContractWorkspaceDriver: ReceiptContractDriver, @unchecked S
     func persistJson() throws -> String { "{}" }
     func lastPersistError() -> String? { nil }
     func close() async throws -> UiCloseReport {
+        revoked.withLock { $0 = true }
         stateChannel.finish()
         factChannel.finish()
+        let hook = afterWorkspaceRevoked.withLock { value in
+            defer { value = nil }
+            return value
+        }
+        await hook?()
         return UiCloseReport(clean: true, errors: [])
     }
 
@@ -8738,6 +8748,38 @@ final class WorkspaceUIKitContracts: XCTestCase {
         }
         XCTAssertTrue(host?.isAuthorizationRevoked == true)
         XCTAssertFalse(host?.canReconnectLocalService == true)
+    }
+
+    func testOldWorkspaceLayoutDuringReconnectDrainDoesNotPresentClosedAlerts() async throws {
+        let workspace = ContractWorkspaceDriver(initial: makeSplitWorkspace())
+        let app = ContractAppDriver(workspace: workspace)
+        let host = try await UiHostController.open(appDriver: app)
+        self.host = host
+        host.onReconnectLocalService = { XCTFail("No automatic reconnect") }
+        _ = await host.dispatchConnection(.disconnect(reason: "Local library unavailable"))
+        XCTAssertTrue(host.canReconnectLocalService)
+        XCTAssertNotNil(host.computeWorkspaceLayout(width: 1200, height: 800))
+        let alerts = LockedBox<[String]>([])
+        host.onErrorPresented = { message in alerts.withLock { $0.append(message) } }
+        let auxiliary = SpyAuxiliaryLibraryHandle(firstError: "flush interrupted")
+        host.registerAuxiliaryCloseableLibrariesForTesting(remoteSync: auxiliary)
+
+        // Rust revokes publishers before the coordinator returns its final drain report.
+        // The scene keeps the previous root mounted throughout this interval.
+        workspace.afterWorkspaceRevoked.withLock { hook in
+            hook = {
+                XCTAssertFalse(host.isClosed)
+                for _ in 0..<4 {
+                    XCTAssertNil(host.computeWorkspaceLayout(width: 1200, height: 800))
+                }
+                host.presentExternalError(UiError(code: .permissionDenied, message: "Access revoked"))
+            }
+        }
+        let report = await host.closeAll()
+        XCTAssertEqual(alerts.withLock { $0 }, ["Access revoked"])
+        XCTAssertTrue(auxiliary.isClosed)
+        XCTAssertFalse(report.clean)
+        XCTAssertTrue(report.errors.contains("remoteSyncLibrary: flush interrupted"))
     }
 
     func testShutdownDuringResolutionDoesNotOfferReconnect() async throws {
