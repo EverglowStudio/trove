@@ -11027,6 +11027,8 @@ enum InterruptedRead {
     Mixed,
     BackendCleanup,
     Revoked,
+    RevokedPreflight,
+    RevokedWatch,
     OrdinaryClose,
 }
 
@@ -11050,6 +11052,18 @@ async fn daemon_interrupted_cover_read_rejects_other_failures_and_ordinary_close
         let report = interrupt_daemon_read(case).await;
         assert!(!report.interrupted_cover_reads_only, "{case:?}: {report:?}");
     }
+}
+
+#[tokio::test]
+async fn daemon_interrupted_cover_read_rejects_revoked_preflight_before_watch_loss() {
+    let report = interrupt_daemon_read(InterruptedRead::RevokedPreflight).await;
+    assert!(!report.interrupted_cover_reads_only, "{report:?}");
+}
+
+#[tokio::test]
+async fn daemon_interrupted_cover_read_preserves_watch_denial_while_draining_and_closed() {
+    let report = interrupt_daemon_read(InterruptedRead::RevokedWatch).await;
+    assert!(!report.interrupted_cover_reads_only, "{report:?}");
 }
 
 async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
@@ -11155,11 +11169,21 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
             assert_eq!(first.media().close().await.unwrap(), expected);
         }
         let media = if matches!(case, Foreground | Mixed) {
-            library.open_media_target(target).await.unwrap()
+            library.open_media_target(target.clone()).await.unwrap()
         } else {
-            library.open_thumbnail_target(target).await.unwrap()
+            library.open_thumbnail_target(target.clone()).await.unwrap()
         };
         let session = media.media();
+        // Hold one real allocation across the watch failure to observe closing
+        // without relying on a delay between the two terminal snapshots.
+        let held = if case == RevokedWatch {
+            let read = session
+                .read_at(session.snapshot().generation, 0, 8, WorkPriority::Visible)
+                .unwrap();
+            Some(read.wait().await.unwrap())
+        } else {
+            None
+        };
         if case == Revoked {
             assert_eq!(host.revoke_file_workspace(WS_P0), 1);
         } else {
@@ -11181,14 +11205,38 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
                 .unwrap();
             expected.cleanup_errors.push(MediaError::Io);
         }
+        if case == RevokedPreflight {
+            assert_eq!(session.close().await.unwrap(), expected);
+            assert_eq!(host.revoke_file_workspace(WS_P0), 1);
+            assert_eq!(
+                library.open_thumbnail_target(target).await.err(),
+                Some(LibraryError::PermissionDenied)
+            );
+            assert!(!library.snapshot().closing);
+        }
+        if case == RevokedWatch {
+            assert_eq!(host.revoke_file_workspace(WS_P0), 1);
+            while !states.next().await.unwrap().unwrap().closing {}
+            let closing = library.snapshot();
+            assert!(closing.closing && !closing.closed);
+            assert_eq!(closing.error, Some(LibraryError::PermissionDenied));
+            assert!(session.snapshot().close_result.is_none());
+            assert_eq!(library.refresh().await, Err(LibraryError::Closed));
+            drop(held);
+        }
         if case == OrdinaryClose {
             library.begin_close();
         }
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         while !states.next().await.unwrap().unwrap().closed {}
-        if case != OrdinaryClose {
-            assert_eq!(library.snapshot().error, Some(LibraryError::Unavailable));
+        let closed = library.snapshot();
+        assert!(closed.closing && closed.closed);
+        if case == RevokedWatch {
+            assert_eq!(closed.error, Some(LibraryError::PermissionDenied));
+        } else if case != OrdinaryClose {
+            // A prior watch denial must not satisfy the preflight-only case.
+            assert_eq!(closed.error, Some(LibraryError::Unavailable));
         }
         assert_eq!(session.close().await.unwrap(), expected);
     })
