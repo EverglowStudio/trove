@@ -2518,18 +2518,16 @@ final class UiHostController {
     func reconcileAndSyncPanes() async -> PaneReconcileSummary? {
         await paneReconcileLock.withLock {
             guard !isClosed, !isAuthorizationRevoked else { return nil }
-            let summary: PaneReconcileSummary?
+            let summary: PaneReconcileSummary
             do {
                 let json = try await coordinatorDriver.reconcilePanesJson()
-                summary = try? UiJson.decode(PaneReconcileSummary.self, from: json)
+                summary = try UiJson.decode(PaneReconcileSummary.self, from: json)
             } catch {
                 if !isClosed { recordError(error) }
                 return nil
             }
-            if let retirementErrors = summary?.retirementErrors, !retirementErrors.isEmpty {
-                for err in retirementErrors {
-                    recordError(UiError(code: .internal, message: err))
-                }
+            for err in summary.retirementErrors {
+                recordError(UiError(code: .internal, message: err))
             }
 
             let topo: (views: [String: String], inspectors: Set<String>, media: Set<String>)
@@ -2546,7 +2544,9 @@ final class UiHostController {
             for paneId in Set(observedInspectorPanes.keys).subtracting(topo.inspectors) {
                 detachInspectorPane(paneId: paneId)
             }
-            for paneId in Set(observedMediaPanes.keys).subtracting(topo.media) {
+            // Another tab may have closed while Rust drained this batch. Its player
+            // still needs both streams to acknowledge the remaining close work.
+            for paneId in summary.retiredMediaPanes {
                 detachMediaPane(paneId: paneId)
             }
 
@@ -5731,7 +5731,7 @@ final class UiHostController {
 
                         default:
                             var failure: UiError?
-                            do { try await executeWorkspaceWorkDirective(pending.work) }
+                            do { try await executeWorkspaceWorkDirective(pending) }
                             catch {
                                 recordError(error)
                                 failure = (error as? UiError) ?? UiError(code: .internal, message: error.localizedDescription)
@@ -5763,8 +5763,8 @@ final class UiHostController {
         }
     }
 
-    private func executeWorkspaceWorkDirective(_ directive: WorkspaceWorkDirective) async throws {
-        switch directive {
+    private func executeWorkspaceWorkDirective(_ pending: PendingWorkspaceWork) async throws {
+        switch pending.work {
         case let .muteAudioPane(paneId):
             // 3A-P1-3: Strictly await native mute completion BEFORE any subsequent apply_audio_state directive!
             audioEventLog.append(.muteAudioPane(paneId: paneId))
@@ -5797,11 +5797,18 @@ final class UiHostController {
             mediaParticipants[paneId]?.value?.resumeMediaFromWorkspace(positionMs: positionMs)
 
         case let .openMediaInPane(tabId, paneId, media):
+            await reconcileAndSyncPanes()
             guard !isAuthorizationRevoked, !isClosed else {
                 throw UiError(code: .unauthenticated, message: "Media access revoked")
             }
-            await reconcileAndSyncPanes()
-            if mediaStageSnapshots[paneId]?.currentTarget == nil {
+            // Reconciliation can suspend across another selection or tab retirement.
+            guard try coordinatorDriver.workspaceWorkDisposition(task: pending.identity.native) == .outstanding,
+                  workspaceSnapshot?.tabs[tabId]?.root.findPane(paneId)?.mediaState?.binding == media
+            else { return }
+            if mediaStageSnapshots[paneId]?.currentTarget?.asPaneBinding == media {
+                // A burst can return to the displayed item without a new stage frame.
+                await syncMediaStageToWorkspace(paneId: paneId, tabId: tabId, activateAudio: false)
+            } else {
                 await mediaParticipants[paneId]?.value?.openMediaSequenceFromWorkspace(
                     .flat(items: [media.workspaceTarget(tabId: tabId)]),
                     groupIndex: 0, memberIndex: 0, tabId: tabId
