@@ -1567,6 +1567,95 @@ fn first_pane_id(node: &PaneNode) -> PaneId {
 }
 
 #[test]
+fn workspace_reused_player_ignores_late_stage_progress_but_accepts_navigation() {
+    let mut ws = Store::new(WorkspaceSession::new("ws-reuse"));
+    let recent = first_pane_id(&ws.state().tab(TAB_RECENT_IMPORTS).unwrap().root);
+    let mut b = sample_media_target("file-2", None, MediaItemKind::Video);
+    let opened = ws.send(WorkspaceIntent::OpenCoordinatorMedia {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        pane_id: recent,
+        media: MediaPaneBinding::from(&b),
+    });
+    let (tab, source, player) = opened
+        .step
+        .facts
+        .iter()
+        .find_map(|fact| match fact {
+            WorkspaceFact::SplitTabSpawned {
+                tab_id,
+                view_pane_id,
+                media_pane_id,
+                ..
+            } => Some((tab_id, view_pane_id, media_pane_id)),
+            _ => None,
+        })
+        .unwrap();
+    let root = &opened.view.tabs[tab].root;
+    let source_view = root.find_pane(source).unwrap().as_view().unwrap();
+    let mut c = sample_media_target("file-3", None, MediaItemKind::Video);
+    c.session_id = source_view.session_id.clone();
+    let mut stage = Store::new(MediaStageSession::new(player.clone()));
+    let _ = stage.send(MediaStageIntent::OpenTarget { target: b.clone() });
+    let update = |view: &MediaStageSnapshot| view.to_workspace_stage_update(tab, false).unwrap();
+    let delayed = update(
+        &stage
+            .send(MediaStageIntent::Seek { target_ms: 42_000 })
+            .view,
+    );
+
+    let replaced = ws.send(WorkspaceIntent::OpenResolvedMedia {
+        tab_id: tab.clone(),
+        pane_id: source.clone(),
+        target: Box::new(c.clone()),
+    });
+    let media = |view: &WorkspaceSnapshot| {
+        let pane = view.tabs[tab]
+            .root
+            .find_pane(player)
+            .unwrap()
+            .as_media()
+            .unwrap();
+        (pane.binding.clone(), pane.position_ms)
+    };
+    let expected = Some(MediaPaneBinding::from(&c));
+    assert_eq!(media(&replaced.view), (expected.clone(), 0));
+    let late = ws.send(delayed);
+    let persisted = late.step.effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::Run {
+                work: WorkspaceWork::PersistWorkspace { .. },
+                ..
+            }
+        )
+    });
+
+    // After the new open is observed, navigating back to the same file is legitimate.
+    b.session_id = c.session_id.clone();
+    let _ = stage.send(MediaStageIntent::OpenSequence {
+        sequence: MediaSequence::Flat {
+            items: vec![b.clone(), c],
+        },
+        group_index: 0,
+        member_index: 1,
+    });
+    let confirmed = stage.send(MediaStageIntent::Seek { target_ms: 7_000 });
+    assert_eq!(
+        media(&ws.send(update(&confirmed.view)).view),
+        (expected.clone(), 7_000)
+    );
+    let prev = stage.send(MediaStageIntent::NavigatePrevItem);
+    assert_eq!(
+        media(&ws.send(update(&prev.view)).view).0,
+        Some(MediaPaneBinding::from(&b))
+    );
+    let next = stage.send(MediaStageIntent::NavigateNextItem);
+    assert_eq!(media(&ws.send(update(&next.view)).view).0, expected);
+
+    assert_eq!((media(&late.view), persisted), ((expected, 0), false));
+}
+
+#[test]
 fn workspace_late_pane_focus_cannot_override_tab_selection() {
     let mut store = Store::new(WorkspaceSession::new("ws-focus"));
     let initial = store.state().view();
