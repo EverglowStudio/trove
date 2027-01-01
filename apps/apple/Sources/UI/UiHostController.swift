@@ -4634,7 +4634,14 @@ final class UiHostController {
                 stagedThumbnails.removeValue(forKey: identity)
                 return
             }
-            let failure = (error as? UiError) ?? UiError(code: .internal, message: error.localizedDescription)
+            let failure: UiError
+            switch error {
+            case MediaError.Busy, LibraryError.Busy:
+                // The Rust window owns the retry limit and rejects retired requests.
+                failure = UiError(code: .resourceExhausted, message: "Thumbnail capacity is busy.", retryable: true)
+            default:
+                failure = (error as? UiError) ?? UiError(code: .internal, message: error.localizedDescription)
+            }
             await completeThumbnailWork(identity, reply: .decodeFailed(key: request.key, generation: generation, error: failure))
         }
     }

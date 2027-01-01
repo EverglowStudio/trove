@@ -5309,6 +5309,59 @@ final class WorkspaceUIKitContracts: XCTestCase {
         _ = try await library.close()
     }
 
+    func testThumbnailCapacityRetriesWithinTheRustBudgetOnly() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        tempURLs.append(root)
+        let library = try await TroveLibrary.initializeLocal(root: root.path, workspaceId: "default")
+        let app = try TroveUiApp.fromLibrary(library: library, nodeId: "capacity", commandStorePath: nil)
+        let host = try await UiHostController.open(
+            appDriver: app, library: library, uiApp: app,
+            workspaceStorePath: root.appendingPathComponent("gallery.sqlite").path
+        )
+        self.host = host
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 8,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let image = try XCTUnwrap(context.makeImage())
+        let calls = LockedBox([String: Int]())
+        host.thumbnailDecoder = { request in
+            let count = calls.withLock { state in
+                state[request.fileId, default: 0] += 1
+                return state[request.fileId]
+            }
+            switch request.fileId {
+            case "media" where count == 1: throw MediaError.Busy
+            case "library" where count == 1: throw LibraryError.Busy
+            case "persistent": throw MediaError.Busy
+            case "denied": throw LibraryError.PermissionDenied
+            case "invalid": throw MediaError.InvalidInput
+            default: return (image, 16)
+            }
+        }
+        let cases = ["media", "library", "persistent", "denied", "invalid"]
+        let requests = cases.enumerated().map { index, name in
+            ThumbnailRequest(
+                key: ThumbnailKey(fileHash: String(repeating: String(index + 1), count: 64),
+                                  derivationKind: .imagePreview, pixelTier: .small),
+                fileId: name, expectedSize: 16
+            )
+        }
+        await host.updateGalleryThumbnailViewport(paneId: "gallery", visible: requests, prefetch: [])
+        try await eventually {
+            guard let window = host.thumbnailSnapshot else { return false }
+            return calls.withLock { $0.count } == cases.count &&
+                window.pendingWork.isEmpty && window.inFlightVisible == 0 &&
+                window.readyLeases.allSatisfy { host.decodedThumbnail(for: $0.key) != nil }
+        }
+        let counts = calls.withLock { $0 }
+        XCTAssertEqual(cases.map { counts[$0] ?? 0 }, [2, 2, 2, 1, 1])
+        XCTAssertEqual(requests.map { host.decodedThumbnail(for: $0.key) != nil }, [true, true, false, false, false])
+        await host.clearGalleryThumbnailViewport(paneId: "gallery")
+        let report = await host.closeAll()
+        XCTAssertTrue(report.clean)
+    }
+
     func testRealThumbnailOwnerRetiresStagedPixelsWithoutReplacingTheAdoptedImage() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("trove-pixels-\(UUID().uuidString)")
         tempURLs.append(root)
