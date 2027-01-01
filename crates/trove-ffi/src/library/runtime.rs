@@ -331,6 +331,9 @@ pub(super) struct State {
     capacity_changed: watch::Sender<()>,
     selection: Option<Arc<Selection>>,
     disconnect: Option<LibraryError>,
+    transport_lost: bool,
+    // Monotonic across every error owner. A positive report also requires a failure.
+    only_cover_failures: bool,
     failure: Option<LibraryError>,
     cleanup_failures: Vec<LibraryError>,
     media_close_failed: bool,
@@ -345,6 +348,51 @@ pub(super) struct MediaSlot {
     // Selection completion owns these errors; never merge the same child twice.
     selection_id: Option<u64>,
     reported: bool,
+    cover: bool,
+}
+
+struct MediaFailure {
+    errors: Vec<LibraryError>,
+    interrupted_cover: bool,
+}
+
+impl MediaSlot {
+    // Explicit observation, pruning and final drain consume the same retained
+    // report once. A failed wait still leaves that report for a later observer.
+    fn claim(&mut self, result: Result<weft_media::MediaCloseResult>) -> Option<MediaFailure> {
+        if self.selection_id.is_some() || self.reported {
+            return None;
+        }
+        self.reported = result.is_ok();
+        let report = match result {
+            Ok(report) => report,
+            Err(error) => {
+                return Some(MediaFailure {
+                    errors: vec![error],
+                    interrupted_cover: false,
+                });
+            }
+        };
+        let errors: Vec<_> = super::error::media_close_errors(&report).collect();
+        if errors.is_empty() {
+            return None;
+        }
+        let interrupted_cover = self.cover
+            && report.first_error == Some(weft_media::MediaError::Io)
+            && report.cleanup_errors.is_empty()
+            && report.omitted_cleanup_errors == 0
+            && match &self.media.image_access {
+                #[cfg(unix)]
+                ImageAccess::Remote(source) => source
+                    .upgrade()
+                    .is_some_and(|s| s.interrupted_read_closed()),
+                _ => false,
+            };
+        Some(MediaFailure {
+            errors,
+            interrupted_cover,
+        })
+    }
 }
 
 /// Pending opens and live/draining media share the same five slots.
@@ -355,7 +403,7 @@ pub(super) struct Reservation {
 
 impl Reservation {
     pub fn register(self, media: Media, revision: u64, selection_id: Option<u64>) -> Arc<Media> {
-        self.register_source(media, revision, selection_id, None)
+        self.register_source(media, revision, selection_id, None, false)
     }
 
     fn register_source(
@@ -364,6 +412,7 @@ impl Reservation {
         revision: u64,
         selection_id: Option<u64>,
         adjacent: Option<watch::Sender<Prefetch>>,
+        cover: bool,
     ) -> Arc<Media> {
         media.owner = Arc::downgrade(&self.shared);
         media.revision = revision;
@@ -380,6 +429,7 @@ impl Reservation {
             media: media.clone(),
             selection_id,
             reported: false,
+            cover,
         });
         if state.directory().page.closing {
             media.begin_close();
@@ -1152,6 +1202,8 @@ impl Shared {
             capacity_changed: watch::channel(()).0,
             selection: None,
             disconnect: None,
+            transport_lost: false,
+            only_cover_failures: true,
             failure: None,
             cleanup_failures: Vec::new(),
             media_close_failed: false,
@@ -1308,24 +1360,13 @@ impl Shared {
         result: Result<weft_media::MediaCloseResult>,
     ) {
         let mut state = self.lock();
-        if let Some(slot) = state
+        if let Some(failure) = state
             .media
             .iter_mut()
             .find(|slot| Arc::ptr_eq(&slot.media, media))
-            && slot.selection_id.is_none()
-            && !slot.reported
+            .and_then(|slot| slot.claim(result))
         {
-            // A failed observer did not deliver the retained report. Leave that
-            // report eligible for the later prune/finish path.
-            slot.reported = result.is_ok();
-            let errors = match result {
-                Ok(report) => super::error::media_close_errors(&report).collect::<Vec<_>>(),
-                Err(error) => vec![error],
-            };
-            for error in errors {
-                state.record(error);
-                state.media_close_failed = true;
-            }
+            state.record_media(failure);
         }
     }
     fn fail_watch(
@@ -1346,17 +1387,19 @@ impl Shared {
         }
 
         // Keep the session error separate from failures of the resource drain.
-        let disconnect = match error {
-            None => LibraryError::Unavailable,
+        let (disconnect, transport_lost) = match error {
+            None => (LibraryError::Unavailable, false),
             Some(err) => match err.code {
                 ErrorCode::PermissionDenied | ErrorCode::Unauthenticated => {
-                    LibraryError::PermissionDenied
+                    (LibraryError::PermissionDenied, false)
                 }
-                ErrorCode::Canceled => LibraryError::Cancelled,
-                ErrorCode::DeadlineExceeded => LibraryError::Unavailable,
+                ErrorCode::Canceled => (LibraryError::Cancelled, false),
+                ErrorCode::DeadlineExceeded => (LibraryError::Unavailable, false),
                 // Item database failures are also Unavailable, but lack the source
                 // retained by Weft's unavailable_from_transport.
-                ErrorCode::Unavailable if err.source_arc().is_some() => LibraryError::Unavailable,
+                ErrorCode::Unavailable if err.source_arc().is_some() => {
+                    (LibraryError::Unavailable, true)
+                }
                 ErrorCode::Internal
                     if err.source_arc().is_none()
                         && err
@@ -1365,18 +1408,21 @@ impl Shared {
                             .and_then(|m| m.strip_prefix(BODY_FAILURE))
                             .is_some_and(|cause| !cause.trim().is_empty()) =>
                 {
-                    LibraryError::Unavailable
+                    (LibraryError::Unavailable, true)
                 }
                 _ => return self.fail(err.into()),
             },
         };
         let mut state = self.lock();
         state.disconnect = Some(disconnect);
+        // An ordinary close already in progress must not become a reconnect.
+        state.transport_lost = transport_lost && !state.directory().page.closing;
         self.stop_with_error(&mut state, disconnect);
     }
 
     fn fail(&self, error: LibraryError) {
         let mut state = self.lock();
+        state.only_cover_failures = false;
         state.failure.get_or_insert(error);
         self.stop_with_error(&mut state, error);
     }
@@ -1425,6 +1471,7 @@ impl Shared {
         for error in &report.cleanup_errors {
             state.record(*error);
         }
+        state.only_cover_failures &= report.operation_settled && report.media_drained;
         state.media_close_failed |= !report.media_drained;
         self.wake.notify_one();
     }
@@ -1435,6 +1482,7 @@ impl State {
         primary: LibraryError,
         cleanup: impl IntoIterator<Item = LibraryError>,
     ) {
+        self.only_cover_failures = false;
         self.failure.get_or_insert(primary);
         // Preserve the existing first cleanup group; preview validation bounds it.
         if self.cleanup_failures.is_empty() {
@@ -1442,7 +1490,36 @@ impl State {
         }
     }
 
+    fn interrupted_cover_reads_only(&self) -> bool {
+        self.transport_lost
+            && self.only_cover_failures
+            && self.media_close_failed
+            && self.failure.is_some()
+            && !self.control_uncertain
+            && self.reserved == 0
+            && self.media.is_empty()
+            && self.thumbnails.done.completed().is_some_and(|done| {
+                done.operation_settled
+                    && done.media_drained
+                    && done.first_error.is_none()
+                    && done.cleanup_errors.is_empty()
+            })
+    }
+
+    fn record_media(&mut self, failure: MediaFailure) {
+        self.only_cover_failures &= failure.interrupted_cover;
+        for error in failure.errors {
+            self.push_error(error);
+        }
+        self.media_close_failed = true;
+    }
+
     pub(super) fn record(&mut self, error: LibraryError) {
+        self.only_cover_failures = false;
+        self.push_error(error);
+    }
+
+    fn push_error(&mut self, error: LibraryError) {
         if self.failure.is_none() {
             self.failure = Some(error);
         } else {
@@ -1452,12 +1529,12 @@ impl State {
 
     pub(super) fn prune(&mut self) {
         let previous = self.media.len();
-        let mut errors = Vec::new();
-        self.media.retain(
+        let mut failures = Vec::new();
+        self.media.retain_mut(
             |slot| match slot.media.session.inner.snapshot().close_result {
                 Some(result) => {
-                    if slot.selection_id.is_none() && !slot.reported {
-                        errors.extend(super::error::media_close_errors(&result));
+                    if let Some(failure) = slot.claim(Ok(result)) {
+                        failures.push(failure);
                     }
                     false
                 }
@@ -1467,9 +1544,8 @@ impl State {
         if self.media.len() < previous {
             self.capacity_changed.send_replace(());
         }
-        for error in errors {
-            self.record(error);
-            self.media_close_failed = true;
+        for failure in failures {
+            self.record_media(failure);
         }
     }
     pub(super) fn ensure_open(&self) -> Result<()> {
@@ -1524,6 +1600,7 @@ pub(super) fn entry(value: ItemEntry) -> LibraryEntry {
     }
 }
 pub(super) fn record(report: &mut LibraryCloseReport, error: LibraryError) {
+    report.interrupted_cover_reads_only = false;
     if report.first_error.is_none() {
         report.first_error = Some(error);
     } else {
@@ -1536,6 +1613,7 @@ fn failed_close() -> LibraryCloseReport {
         first_error: Some(LibraryError::Worker),
         cleanup_errors: Vec::new(),
         media_drained: false,
+        interrupted_cover_reads_only: false,
         cache_closed: false,
         client_local_drained: false,
         client_cleanup_acknowledged: false,

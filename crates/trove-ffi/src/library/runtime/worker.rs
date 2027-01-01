@@ -122,51 +122,39 @@ pub(super) async fn run(
         selection.begin_close();
         selection.wait().await;
     }
-    let (media, first_error, cleanup_failures, media_close_failed) = {
-        let mut state = shared.lock();
-        (
-            std::mem::take(&mut state.media),
-            state.failure,
-            std::mem::take(&mut state.cleanup_failures),
-            state.media_close_failed,
-        )
-    };
-    for media in &media {
-        media.media.begin_close();
+    let mut media = std::mem::take(&mut shared.lock().media);
+    for slot in &media {
+        slot.media.begin_close();
     }
-    let mut report = LibraryCloseReport {
-        capture,
-        first_error,
-        cleanup_errors: Vec::new(),
-        media_drained: !media_close_failed,
-        cache_closed: false,
-        client_local_drained: false,
-        client_cleanup_acknowledged: false,
-        host_closed: None,
-    };
-    for error in cleanup_failures {
-        record(&mut report, error);
-    }
-    for (slot, result) in media
-        .iter()
-        .zip(join_all(media.iter().map(|slot| slot.media.close())).await)
+    let results = join_all(media.iter().map(|slot| slot.media.close())).await;
     {
-        if slot.selection_id.is_none() && !slot.reported {
-            let errors = match result {
-                Ok(result) => {
-                    crate::library::error::media_close_errors(&result).collect::<Vec<_>>()
-                }
-                Err(error) => vec![error],
-            };
-            for error in errors {
-                report.media_drained = false;
-                record(&mut report, error);
+        let mut state = shared.lock();
+        for (slot, result) in media.iter_mut().zip(results) {
+            if let Some(failure) = slot.claim(result) {
+                state.record_media(failure);
             }
         }
     }
     drop(media);
     thumbnail_control::reap(&shared);
-    backing.close(&client, report).await
+    let report = {
+        let mut state = shared.lock();
+        LibraryCloseReport {
+            interrupted_cover_reads_only: capture.is_none() && state.interrupted_cover_reads_only(),
+            capture,
+            first_error: state.failure,
+            cleanup_errors: std::mem::take(&mut state.cleanup_failures),
+            media_drained: !state.media_close_failed,
+            cache_closed: false,
+            client_local_drained: false,
+            client_cleanup_acknowledged: false,
+            host_closed: None,
+        }
+    };
+    // Backing cleanup records each independent error, clearing the candidate.
+    let mut report = backing.close(&client, report).await;
+    report.interrupted_cover_reads_only &= report.cache_closed && report.client_local_drained;
+    report
 }
 
 async fn poll<F: Future + Unpin>(future: &mut Option<F>) -> F::Output {
@@ -276,6 +264,7 @@ async fn dispatch(
                 }
                 // Speculation cannot evict thumbnails or take the last foreground slot.
                 let _foreground;
+                let cover = matches!(admission, TargetAdmission::Cover(..));
                 let (reservation, adjacent, preflight) = match admission {
                     TargetAdmission::Adjacent(signal, cancel) => {
                         (shared.reserve_with_headroom(1)?, Some(signal), Some(cancel))
@@ -308,7 +297,7 @@ async fn dispatch(
                 };
                 media.target_validated = true;
                 let revision = shared.lock().directory().page.revision;
-                Ok(reservation.register_source(media, revision, None, adjacent))
+                Ok(reservation.register_source(media, revision, None, adjacent, cover))
             }
             .await;
             deliver_target(&shared, result, reply).await;

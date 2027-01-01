@@ -179,6 +179,15 @@ image selection's existing `media_drained` remains a completion fact independent
 of its error group; every caller must also inspect first/cleanup errors. Panic/forced process termination
 cannot promise successful cleanup.
 
+`interrupted_cover_reads_only` is a separate fact for an explicitly confirmed
+reconnect to the same local daemon after transport watch loss. Every failure
+must come from a background Cover session with a transport failure during
+live read authorization, a successful unrevoked reader close, and no further
+or omitted media errors. Multiple such sessions retain their errors in order.
+Unattributed I/O, foreground or adjacent failures, independent cleanup failures
+and uncertain drains do not qualify. Cache and local Client drain must complete.
+This fact never clears an error, changes `media_drained`, or initiates a retry.
+
 ## State and observation
 
 The bounded worker drives a `rust_state::Store` for directory reads, alias

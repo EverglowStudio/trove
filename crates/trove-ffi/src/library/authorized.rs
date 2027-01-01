@@ -224,13 +224,29 @@ pub(super) fn cache_error(error: CacheError) -> LibraryError {
     }
 }
 
-async fn verify_bound_item_file(client: &Client, bound: &BoundItemFile) -> Result<()> {
+// Preserve transport provenance before the public error mapping loses it.
+// Only source reads supply this witness, never preflight or resident-block checks.
+fn authorization_error(error: ConnectError, interrupted: Option<&AtomicBool>) -> LibraryError {
+    if let Some(interrupted) = interrupted
+        && error.code == ErrorCode::Unavailable
+        && error.source_arc().is_some()
+    {
+        interrupted.store(true, Ordering::Release);
+    }
+    LibraryError::from(error)
+}
+
+async fn verify_bound_item_file(
+    client: &Client,
+    bound: &BoundItemFile,
+    interrupted: Option<&AtomicBool>,
+) -> Result<()> {
     let live_meta = client
         .item_get_file_meta(bound.item.clone())
         .await
         .map_err(|err| match err.code {
             ErrorCode::FailedPrecondition => LibraryError::VersionChanged,
-            _ => LibraryError::from(err),
+            _ => authorization_error(err, interrupted),
         })?;
     if live_meta.hash != bound.expected_hash || live_meta.size != bound.expected_size {
         return Err(LibraryError::VersionChanged);
@@ -238,12 +254,13 @@ async fn verify_bound_item_file(client: &Client, bound: &BoundItemFile) -> Resul
     Ok(())
 }
 
-pub(super) async fn verify_file_authorized(
+async fn verify_file_authorized(
     client: &Client,
     manifest: &Manifest,
     pairing_auth: Option<&LivePairingAuth>,
     bindings: &AuthorizedFileBindings,
     cancel: Option<&CancellationToken>,
+    interrupted: Option<&AtomicBool>,
 ) -> Result<()> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(LibraryError::Cancelled);
@@ -270,18 +287,18 @@ pub(super) async fn verify_file_authorized(
                 })
             })
             .await
-            .map_err(LibraryError::from)?;
+            .map_err(|error| authorization_error(error, interrupted))?;
         if actual.hash != manifest.hash || actual.size != manifest.size {
             return Err(LibraryError::Integrity);
         }
         // 3. Live original source Item binding check (Original and Derived representations).
-        verify_bound_item_file(client, &bindings.source).await?;
+        verify_bound_item_file(client, &bindings.source, interrupted).await?;
         // 4. Live derived output Item binding check (Preview, Remux, Proxy).
         if let Some(derived) = &bindings.derived_output {
             if derived.expected_hash != manifest.hash || derived.expected_size != manifest.size {
                 return Err(LibraryError::Integrity);
             }
-            verify_bound_item_file(client, derived).await?;
+            verify_bound_item_file(client, derived, interrupted).await?;
         }
         Ok(())
     };
@@ -311,6 +328,8 @@ pub(super) struct AuthorizedCacheSource {
     bindings: AuthorizedFileBindings,
     session: OnceLock<Weak<MediaSession>>,
     revoked: AtomicBool,
+    interrupted_read: AtomicBool,
+    closed_cleanly: AtomicBool,
     revoke_close: Mutex<Option<watch::Receiver<Option<MediaResult<()>>>>>,
 }
 
@@ -330,6 +349,8 @@ impl AuthorizedCacheSource {
             bindings,
             session: OnceLock::new(),
             revoked: AtomicBool::new(false),
+            interrupted_read: AtomicBool::new(false),
+            closed_cleanly: AtomicBool::new(false),
             revoke_close: Mutex::new(None),
         }
     }
@@ -376,7 +397,23 @@ impl AuthorizedCacheSource {
         }
     }
 
+    pub(super) fn interrupted_read_closed(&self) -> bool {
+        self.pairing_auth.is_none()
+            && self.bindings.derived_output.is_none()
+            && self.closed_cleanly.load(Ordering::Acquire)
+            && self.interrupted_read.load(Ordering::Acquire)
+            && !self.revoked.load(Ordering::Acquire)
+    }
+
     pub(super) async fn authorize(&self, cancel: &CancellationToken) -> MediaResult<()> {
+        self.check_authorization(cancel, None).await
+    }
+
+    async fn check_authorization(
+        &self,
+        cancel: &CancellationToken,
+        interrupted: Option<&AtomicBool>,
+    ) -> MediaResult<()> {
         if self.revoked.load(Ordering::Acquire) {
             self.revoke_and_close().await;
             return Err(MediaError::Io);
@@ -387,6 +424,7 @@ impl AuthorizedCacheSource {
             self.pairing_auth.as_ref(),
             &self.bindings,
             Some(cancel),
+            interrupted,
         )
         .await
         {
@@ -431,7 +469,13 @@ impl MediaSource for AuthorizedCacheSource {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, MediaResult<SourceRead>> {
         Box::pin(async move {
-            self.authorize(&cancel).await?;
+            let interrupted = AtomicBool::new(false);
+            if let Err(error) = self.check_authorization(&cancel, Some(&interrupted)).await {
+                if error == MediaError::Io && interrupted.into_inner() && !cancel.is_cancelled() {
+                    self.interrupted_read.store(true, Ordering::Release);
+                }
+                return Err(error);
+            }
             let read = match self.inner.read_at(offset, length, cancel).await {
                 Ok(read) => read,
                 Err(err) => {
@@ -471,7 +515,9 @@ impl MediaSource for AuthorizedCacheSource {
                 None => Ok(()),
             };
             let inner_result = self.inner.close().await;
-            revoke_result.and(inner_result)
+            let result = revoke_result.and(inner_result);
+            self.closed_cleanly.store(result.is_ok(), Ordering::Release);
+            result
         })
     }
 }
@@ -497,6 +543,7 @@ pub(super) async fn open_authorized_remote_media(
         pairing_auth.as_ref(),
         &bindings,
         options.preflight,
+        None,
     )
     .await?;
 

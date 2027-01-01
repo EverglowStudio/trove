@@ -80,6 +80,9 @@ pub struct LibraryCloseReport {
     pub first_error: Option<LibraryError>,
     pub cleanup_errors: Vec<LibraryError>,
     pub media_drained: bool,
+    /// Only background cover reads failed during a local daemon disconnect.
+    /// The retained errors and media_drained still describe the original close.
+    pub interrupted_cover_reads_only: bool,
     pub cache_closed: bool,
     pub client_local_drained: bool,
     pub client_cleanup_acknowledged: bool,

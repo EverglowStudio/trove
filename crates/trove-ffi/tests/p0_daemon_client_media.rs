@@ -11019,8 +11019,41 @@ async fn daemon_session_grants_are_owned_by_one_library_and_drained_on_failure()
     restarted.close().await.unwrap();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InterruptedRead {
+    Cover,
+    TwoCovers,
+    Foreground,
+    Mixed,
+    BackendCleanup,
+    Revoked,
+    OrdinaryClose,
+}
+
 #[tokio::test]
 async fn daemon_interrupted_cover_read_preserves_errors_for_manual_reconnect() {
+    for case in [InterruptedRead::Cover, InterruptedRead::TwoCovers] {
+        let report = interrupt_daemon_read(case).await;
+        assert!(report.interrupted_cover_reads_only, "{case:?}: {report:?}");
+    }
+}
+
+#[tokio::test]
+async fn daemon_interrupted_cover_read_rejects_other_failures_and_ordinary_close() {
+    for case in [
+        InterruptedRead::Foreground,
+        InterruptedRead::Mixed,
+        InterruptedRead::BackendCleanup,
+        InterruptedRead::Revoked,
+        InterruptedRead::OrdinaryClose,
+    ] {
+        let report = interrupt_daemon_read(case).await;
+        assert!(!report.interrupted_cover_reads_only, "{case:?}: {report:?}");
+    }
+}
+
+async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
+    use InterruptedRead::*;
     use hyper::body::Incoming;
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -11101,31 +11134,63 @@ async fn daemon_interrupted_cover_read_preserves_errors_for_manual_reconnect() {
                 break;
             }
         }
-        let cover = library
-            .open_thumbnail_target(LibraryMediaOpenTarget {
-                item_id,
-                entry_id: String::new(),
-                display_name: "cover.png".into(),
-                expected_hash: file.hash,
-                expected_size: file.size,
-                media_type: file.media_type,
-            })
-            .await
-            .unwrap();
-        interrupt.store(true, Ordering::Release);
-        assert_eq!(read_media_slice(&cover, 0, 8).await, Err(MediaError::Io));
+        let target = LibraryMediaOpenTarget {
+            item_id,
+            entry_id: String::new(),
+            display_name: "cover.png".into(),
+            expected_hash: file.hash,
+            expected_size: file.size,
+            media_type: file.media_type,
+        };
+        let mut expected = MediaCloseResult {
+            first_error: Some(MediaError::Io),
+            ..Default::default()
+        };
+        if matches!(case, TwoCovers | Mixed) {
+            // Force pruning before the second open. The final worker must
+            // preserve this first report without claiming it twice.
+            let first = library.open_thumbnail_target(target.clone()).await.unwrap();
+            interrupt.store(true, Ordering::Release);
+            assert_eq!(read_media_slice(&first, 0, 8).await, Err(MediaError::Io));
+            assert_eq!(first.media().close().await.unwrap(), expected);
+        }
+        let media = if matches!(case, Foreground | Mixed) {
+            library.open_media_target(target).await.unwrap()
+        } else {
+            library.open_thumbnail_target(target).await.unwrap()
+        };
+        let session = media.media();
+        if case == Revoked {
+            assert_eq!(host.revoke_file_workspace(WS_P0), 1);
+        } else {
+            interrupt.store(true, Ordering::Release);
+        }
+        let _backend = (case == BackendCleanup).then(|| session.attach_backend().unwrap());
+        assert_eq!(read_media_slice(&media, 0, 8).await, Err(MediaError::Io));
         assert!(!interrupt.load(Ordering::Acquire));
+        if case == BackendCleanup {
+            let request = session.command(MediaCommand::Close).unwrap();
+            session
+                .report_backend(BackendReport {
+                    sequence: request.sequence,
+                    generation: request.generation,
+                    event: BackendEvent::Closed {
+                        result: expected.clone(),
+                    },
+                })
+                .unwrap();
+            expected.cleanup_errors.push(MediaError::Io);
+        }
+        if case == OrdinaryClose {
+            library.begin_close();
+        }
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         while !states.next().await.unwrap().unwrap().closed {}
-        assert_eq!(library.snapshot().error, Some(LibraryError::Unavailable));
-        assert_eq!(
-            cover.media().close().await.unwrap(),
-            MediaCloseResult {
-                first_error: Some(MediaError::Io),
-                ..Default::default()
-            }
-        );
+        if case != OrdinaryClose {
+            assert_eq!(library.snapshot().error, Some(LibraryError::Unavailable));
+        }
+        assert_eq!(session.close().await.unwrap(), expected);
     })
     .await
     .expect("cover and watch must settle");
@@ -11134,20 +11199,15 @@ async fn daemon_interrupted_cover_read_preserves_errors_for_manual_reconnect() {
     assert_eq!(host.revoke_file_workspace(WS_P0), 0);
     host.close().await.unwrap();
     assert_eq!(report.first_error, Some(LibraryError::Media));
-    assert!(report.cleanup_errors.is_empty());
+    let cleanup = if matches!(case, TwoCovers | Mixed | BackendCleanup) {
+        vec![LibraryError::Media]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(report.cleanup_errors, cleanup, "{case:?}");
     assert!(!report.media_drained && report.cache_closed && report.client_local_drained);
     assert!(!report.client_cleanup_acknowledged && report.host_closed.is_none());
-
-    // Current manual reconnect gate, pending a distinct Rust completion fact.
-    let can_reconnect = report.first_error.is_none()
-        && report.cleanup_errors.is_empty()
-        && report.media_drained
-        && report.cache_closed
-        && report.client_local_drained;
-    assert!(
-        can_reconnect,
-        "interrupted cover blocks manual reconnect: {report:?}"
-    );
+    report
 }
 
 #[tokio::test]
@@ -11277,6 +11337,7 @@ async fn disconnect_established_platform_watch(select_image: bool) {
     assert_eq!(host.revoke_file_workspace(WS_P0), 0);
     host.close().await.unwrap();
     assert!(report.media_drained && report.cache_closed && report.client_local_drained);
+    assert!(!report.interrupted_cover_reads_only);
     assert_eq!(report.first_error, None);
     assert!(report.cleanup_errors.is_empty());
 }

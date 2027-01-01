@@ -83,6 +83,7 @@ impl Fixture {
         assert_eq!(state.failure, Some(first));
         assert_eq!(state.cleanup_failures, cleanup);
         assert_eq!(state.media_close_failed, media_failed);
+        assert!(!state.only_cover_failures);
     }
 }
 
@@ -238,6 +239,11 @@ async fn only_local_daemon_watch_disconnects_are_excluded_from_close_failures() 
         (local, internal(&body), Ok(Unavailable)),
         (local, Some(transport), Ok(Unavailable)),
         (local, None, Ok(Unavailable)),
+        (
+            local,
+            Some(ConnectError::deadline_exceeded("timeout")),
+            Ok(Unavailable),
+        ),
         (local, Some(revoked), Ok(PermissionDenied)),
         (
             local,
@@ -260,9 +266,49 @@ async fn only_local_daemon_watch_disconnects_are_excluded_from_close_failures() 
         shared.fail_watch(location, error);
         {
             let state = shared.lock();
+            assert_eq!(
+                state.transport_lost,
+                expected == Ok(Unavailable)
+                    && matches!(code, Some(ErrorCode::Unavailable | ErrorCode::Internal)),
+                "{location:?} {code:?}"
+            );
+            assert!(!state.interrupted_cover_reads_only());
             assert_eq!(state.disconnect, expected.ok(), "{location:?} {code:?}");
             assert_eq!(state.failure, expected.err(), "{location:?} {code:?}");
         }
         shared.jobs.owner.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn independent_errors_permanently_disqualify_interrupted_cover_reads() {
+    let interruption = || MediaFailure {
+        errors: vec![LibraryError::Media],
+        interrupted_cover: true,
+    };
+    for failure in [LibraryError::Media, LibraryError::Worker] {
+        let shared = Shared::new(ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: "cover".into(),
+        });
+        {
+            let mut state = shared.lock();
+            state.record_media(interruption());
+            match failure {
+                LibraryError::Media => state.remember_failure(failure, []),
+                _ => state.record(failure),
+            }
+            state.record_media(interruption());
+            assert!(!state.only_cover_failures);
+            assert_eq!(state.failure, Some(LibraryError::Media));
+            assert_eq!(state.cleanup_failures.last(), Some(&LibraryError::Media));
+        }
+        shared.jobs.owner.close().await.unwrap();
+    }
+    let mut report = failed_close();
+    assert!(!report.interrupted_cover_reads_only);
+    report.interrupted_cover_reads_only = true;
+    record(&mut report, LibraryError::Media);
+    assert!(!report.interrupted_cover_reads_only);
+    assert_eq!(report.cleanup_errors, [LibraryError::Media]);
 }
