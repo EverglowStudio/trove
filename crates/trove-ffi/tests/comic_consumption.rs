@@ -211,7 +211,34 @@ async fn reader_owns_cursors_direction_window_invalidation_and_drain() {
     let image = TroveImageSession::open(page.media()).unwrap();
     let state = image.probe().await.unwrap();
     assert_eq!(state.phase, ImagePhase::DerivativeRequired);
-    assert!(!state.can_adjust_view && !state.can_animate);
+    // The large GIF can zoom a bounded preview without decoding an animation.
+    assert!(state.can_adjust_view && !state.can_animate);
+    for (zoom, origin, side) in [(1.0, 0, 4096), (2.0, 1024, 2048)] {
+        let view = image
+            .set_view(ImageViewport {
+                width: 320,
+                height: 320,
+                zoom,
+                center_x: 0.5,
+                center_y: 0.5,
+            })
+            .unwrap();
+        assert!(view.can_adjust_view && !view.can_animate);
+        let preview = image
+            .preview_request(ImageMetadata {
+                width: 4096,
+                height: 4096,
+                frame_count: 2,
+                loop_count: None,
+            })
+            .unwrap();
+        assert_eq!(preview.frame_index, 0);
+        assert_eq!((preview.output_width, preview.output_height), (320, 320));
+        let region = preview.region;
+        assert_eq!((region.x, region.y), (origin, origin));
+        assert_eq!((region.width, region.height), (side, side));
+        assert!(!image.advance(100_000).unwrap());
+    }
     assert!(image.reserve_input().unwrap().is_none());
     assert!(image.next_frame().unwrap().is_none());
     assert_eq!(page.media().snapshot().budget.resources, 0);
