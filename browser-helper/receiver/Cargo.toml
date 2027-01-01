@@ -40,6 +40,6 @@ reqwest = { version = "=0.13.4", default-features = false, features = ["json"] }
 rust-state = { workspace = true, features = ["serde"] }
 
 [patch.crates-io]
-sea-query-rusqlite = { git = "https://github.com/EverglowStudio/weft.git", rev = "abbddc894501cb80450109f40b8bfcab485965fa" }
-tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "abbddc894501cb80450109f40b8bfcab485965fa" }
-generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "abbddc894501cb80450109f40b8bfcab485965fa" }
+sea-query-rusqlite = { git = "https://github.com/EverglowStudio/weft.git", rev = "c110876f94171271d0089dcfc7119f4f50627a4d" }
+tracing-core = { git = "https://github.com/EverglowStudio/weft.git", rev = "c110876f94171271d0089dcfc7119f4f50627a4d" }
+generic-btree = { git = "https://github.com/EverglowStudio/weft.git", rev = "c110876f94171271d0089dcfc7119f4f50627a4d" }
