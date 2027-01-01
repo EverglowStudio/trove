@@ -4,13 +4,6 @@ use std::sync::{Arc, Mutex};
 use weft_liberika::poster;
 use weft_media::{CancellationToken, Generation, MediaSession};
 
-#[derive(uniffi::Enum)]
-pub enum VideoPoster {
-    Mp4 { remaining: u32 },
-    QuickTime { remaining: u32 },
-    Image { raster: Arc<TrovePosterRaster> },
-}
-
 #[derive(uniffi::Object)]
 pub struct TrovePosterRaster(poster::Raster);
 
@@ -43,25 +36,15 @@ impl TrovePosterRequest {
         self.cancel.cancel();
     }
 
-    pub async fn wait(&self) -> Result<VideoPoster, MediaError> {
+    pub async fn wait(&self) -> Result<Arc<TrovePosterRaster>, MediaError> {
         let session = self
             .session
             .lock()
             .map_err(|_| MediaError::Worker)?
             .take()
             .ok_or(MediaError::InvalidInput)?;
-        let result = poster::prepare(session, self.generation, self.max_edge, &self.cancel).await?;
-        Ok(match result {
-            poster::Poster::Mp4 => VideoPoster::Mp4 {
-                remaining: poster::APPLE_READ_BUDGET,
-            },
-            poster::Poster::QuickTime => VideoPoster::QuickTime {
-                remaining: poster::APPLE_READ_BUDGET,
-            },
-            poster::Poster::Image(raster) => VideoPoster::Image {
-                raster: Arc::new(TrovePosterRaster(raster)),
-            },
-        })
+        let raster = poster::prepare(session, self.generation, self.max_edge, &self.cancel).await?;
+        Ok(Arc::new(TrovePosterRaster(raster)))
     }
 }
 

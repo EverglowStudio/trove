@@ -1,7 +1,7 @@
 @preconcurrency import AVFoundation
 import Foundation
 
-/// A real, changing H.264 MP4 produced during the central test run. This small
+/// A real, changing MP4 produced during the central test run. This small
 /// lifecycle fixture does not replace the separately pinned media corpus format matrix.
 enum VideoFixture {
     @MainActor
