@@ -11056,8 +11056,10 @@ enum InterruptedRead {
     Revoked,
     RevokedPreflight,
     RevokedManifest,
+    UnboundManifest,
     RevokedPage,
     MissingItem,
+    StaleItem,
     RevokedWatch,
     OrdinaryClose,
 }
@@ -11068,6 +11070,7 @@ async fn daemon_interrupted_cover_read_preserves_errors_for_manual_reconnect() {
         InterruptedRead::Cover,
         InterruptedRead::TwoCovers,
         InterruptedRead::MissingItem,
+        InterruptedRead::StaleItem,
     ] {
         let report = interrupt_daemon_read(case).await;
         assert!(report.interrupted_cover_reads_only, "{case:?}: {report:?}");
@@ -11090,14 +11093,26 @@ async fn daemon_interrupted_cover_read_rejects_other_failures_and_ordinary_close
 
 #[tokio::test]
 async fn daemon_interrupted_cover_read_rejects_revoked_preflight_before_watch_loss() {
-    for case in [
-        InterruptedRead::RevokedPreflight,
-        InterruptedRead::RevokedManifest,
-        InterruptedRead::RevokedPage,
-    ] {
-        let report = interrupt_daemon_read(case).await;
-        assert!(!report.interrupted_cover_reads_only, "{case:?}: {report:?}");
-    }
+    let report = interrupt_daemon_read(InterruptedRead::RevokedPreflight).await;
+    assert!(!report.interrupted_cover_reads_only, "{report:?}");
+}
+
+#[tokio::test]
+async fn daemon_interrupted_cover_read_rejects_revoked_manifest_before_watch_loss() {
+    let report = interrupt_daemon_read(InterruptedRead::RevokedManifest).await;
+    assert!(!report.interrupted_cover_reads_only, "{report:?}");
+}
+
+#[tokio::test]
+async fn daemon_interrupted_cover_read_rejects_revoked_page_before_watch_loss() {
+    let report = interrupt_daemon_read(InterruptedRead::RevokedPage).await;
+    assert!(!report.interrupted_cover_reads_only, "{report:?}");
+}
+
+#[tokio::test]
+async fn daemon_interrupted_cover_read_distinguishes_unbound_manifest_before_watch_loss() {
+    let report = interrupt_daemon_read(InterruptedRead::UnboundManifest).await;
+    assert!(!report.interrupted_cover_reads_only, "{report:?}");
 }
 
 #[tokio::test]
@@ -11108,6 +11123,7 @@ async fn daemon_interrupted_cover_read_preserves_watch_denial_while_draining_and
 
 async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
     use InterruptedRead::*;
+    use http_body_util::{BodyExt, Either, StreamBody};
     use hyper::body::Incoming;
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -11127,9 +11143,14 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
     let listener = tokio::net::UnixListener::bind(&proxy).unwrap();
     let interrupt = Arc::new(AtomicBool::new(false));
     let armed = interrupt.clone();
-    let revoke_manifest = Arc::new(AtomicBool::new(false));
-    let revoke = revoke_manifest.clone();
-    let daemon = host.clone();
+    let pause_manifest = Arc::new(AtomicBool::new(false));
+    let armed_manifest = pause_manifest.clone();
+    let denied = matches!(case, RevokedPreflight | RevokedManifest | RevokedPage);
+    let observe = denied || matches!(case, MissingItem | StaleItem | UnboundManifest);
+    let watch = Arc::new(WatchGate::default());
+    let freeze = watch.clone();
+    let manifest_gate = Arc::new(WatchGate::default());
+    let barrier = manifest_gate.clone();
     let platform = endpoints.platform.clone();
     let task = tokio::spawn(async move {
         let (client, _) = listener.accept().await.unwrap();
@@ -11140,24 +11161,47 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
                 .unwrap();
         let service = hyper::service::service_fn(move |request: http::Request<Incoming>| {
             let mut sender = sender.clone();
+            let is_watch = request.uri().path() == "/weft.items.v1.ItemService/Watch";
+            let freeze = freeze.clone();
+            let barrier = barrier.clone();
             let manifest = request
                 .uri()
                 .path()
                 .ends_with("/weft.files.v1.FileService/Manifest");
             let reset = manifest && armed.swap(false, Ordering::AcqRel);
-            if manifest && revoke.swap(false, Ordering::AcqRel) {
-                // The preliminary Item lookup succeeded. Deny the subsequent
-                // live file check on the real daemon before a reader exists.
-                assert_eq!(daemon.revoke_file_workspace(WS_P0), 1);
-            }
+            let pause = manifest && armed_manifest.swap(false, Ordering::AcqRel);
             async move {
                 if reset {
                     return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
                 }
-                sender
+                if pause {
+                    barrier.ready.notify_one();
+                    barrier.release.cancelled().await;
+                }
+                let response = sender
                     .send_request(request)
                     .await
-                    .map_err(std::io::Error::other)
+                    .map_err(std::io::Error::other)?;
+                Ok(response.map(move |body| {
+                    if !is_watch || !observe {
+                        return Either::Left(body);
+                    }
+                    // Stop forwarding the established Watch before changing the grant.
+                    // Only the downstream UDS disconnect can then terminate this stream.
+                    Either::Right(StreamBody::new(futures::stream::unfold(
+                        (body, freeze),
+                        |(mut body, freeze)| async move {
+                            tokio::select! {
+                                biased;
+                                _ = freeze.release.cancelled() => {
+                                    freeze.ready.notify_one();
+                                    std::future::pending().await
+                                }
+                                frame = body.frame() => frame.map(|frame| (frame, (body, freeze))),
+                            }
+                        },
+                    )))
+                }))
             }
         });
         let server = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
@@ -11178,17 +11222,19 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
     .await
     .unwrap();
     let mut states = library.states();
+    let png = generate_real_png(24, 24);
     let (item_id, file) = seed_file_item(
         &host,
         &local,
         dir.path(),
         "p0:cover",
         "cover.png",
-        &generate_real_png(24, 24),
+        &png,
         "image/png",
     )
     .await;
     drop(local);
+    let mut observed = Vec::new();
     tokio::time::timeout(DEADLINE, async {
         loop {
             let view = states.next().await.unwrap().unwrap();
@@ -11203,6 +11249,29 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
             expected_hash: file.hash,
             expected_size: file.size,
             media_type: file.media_type,
+        };
+        // Keep the foreground selection and its full PNG buffer alive until Swift's
+        // closing observation point. The interrupted cover owns a separate session.
+        let displayed = if observe {
+            let original = library.open_media_target(target.clone()).await.unwrap();
+            let source = original.media();
+            let read = source
+                .read_at(
+                    source.snapshot().generation,
+                    0,
+                    png.len() as u32,
+                    WorkPriority::Visible,
+                )
+                .unwrap();
+            let buffer = read.wait().await.unwrap();
+            let mut bytes = vec![0; png.len()];
+            buffer.copy_into(&mut bytes).unwrap();
+            assert_eq!(bytes, png);
+            let selection = library.select_image(original.clone()).unwrap();
+            assert_eq!(selection.snapshot().phase, LibraryImagePhase::Selected);
+            Some((original, selection, buffer))
+        } else {
+            None
         };
         let mut expected = MediaCloseResult {
             first_error: Some(MediaError::Io),
@@ -11253,29 +11322,84 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
                 .unwrap();
             expected.cleanup_errors.push(MediaError::Io);
         }
-        if matches!(
-            case,
-            RevokedPreflight | RevokedManifest | RevokedPage | MissingItem
-        ) {
+        if observe {
             assert_eq!(session.close().await.unwrap(), expected);
+            watch.release.cancel();
+            watch.ready.notified().await;
             let mut next = target;
-            match case {
-                MissingItem => next.item_id = uuid::Uuid::now_v7().to_string(),
-                RevokedManifest => revoke_manifest.store(true, Ordering::Release),
-                _ => assert_eq!(host.revoke_file_workspace(WS_P0), 1),
-            }
-            let error = if case == RevokedPage {
-                library.refresh().await.err()
-            } else {
-                library.open_thumbnail_target(next).await.err()
+            let error = match case {
+                RevokedManifest | UnboundManifest => {
+                    let local = Library::local(host.files().owner(), WS_P0);
+                    if case == UnboundManifest {
+                        let (id, file) = seed_file_item(
+                            &host,
+                            &local,
+                            dir.path(),
+                            "p0:other",
+                            "other.png",
+                            &generate_real_png(32, 32),
+                            "image/png",
+                        )
+                        .await;
+                        next.item_id = id;
+                        next.expected_hash = file.hash;
+                        next.expected_size = file.size;
+                    }
+                    let item = next.item_id.clone();
+                    pause_manifest.store(true, Ordering::Release);
+                    let (open, ()) = tokio::join!(library.open_thumbnail_target(next), async {
+                        // Item lookup succeeded. Change only the intended authorization
+                        // before the daemon receives the real Manifest request.
+                        manifest_gate.ready.notified().await;
+                        if case == UnboundManifest {
+                            local
+                                .apply(
+                                    "p0:unbind".into(),
+                                    None,
+                                    vec![ItemMutation::Delete {
+                                        item: ItemRef::Id(item),
+                                    }],
+                                )
+                                .await
+                                .unwrap();
+                        } else {
+                            assert_eq!(host.revoke_file_workspace(WS_P0), 1);
+                        }
+                        manifest_gate.release.cancel();
+                    });
+                    open.err()
+                }
+                MissingItem => {
+                    next.item_id = uuid::Uuid::now_v7().to_string();
+                    library.open_thumbnail_target(next).await.err()
+                }
+                StaleItem => {
+                    next.expected_size += 1;
+                    library.open_thumbnail_target(next).await.err()
+                }
+                RevokedPage => {
+                    assert_eq!(host.revoke_file_workspace(WS_P0), 1);
+                    library.refresh().await.err()
+                }
+                RevokedPreflight => {
+                    assert_eq!(host.revoke_file_workspace(WS_P0), 1);
+                    library.open_thumbnail_target(next).await.err()
+                }
+                _ => unreachable!(),
             };
-            assert!(!revoke_manifest.load(Ordering::Acquire));
-            if case == MissingItem {
-                assert_eq!(error, Some(LibraryError::NotFound));
-            } else {
-                assert_eq!(error, Some(LibraryError::PermissionDenied));
-            }
+            assert!(!pause_manifest.load(Ordering::Acquire));
+            let expected_error = match case {
+                MissingItem => LibraryError::NotFound,
+                StaleItem => LibraryError::VersionChanged,
+                _ => LibraryError::PermissionDenied,
+            };
+            assert_eq!(error, Some(expected_error), "{case:?}");
             assert!(!library.snapshot().closing);
+            let (original, selection, _) = displayed.as_ref().unwrap();
+            assert_eq!(selection.snapshot().phase, LibraryImagePhase::Selected);
+            if case == UnboundManifest {
+                assert_eq!(read_media_slice(original, 0, 8).await.unwrap(), &png[..8]);
+            }
         }
         if case == RevokedWatch {
             assert_eq!(host.revoke_file_workspace(WS_P0), 1);
@@ -11292,14 +11416,36 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
         }
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        while !states.next().await.unwrap().unwrap().closed {}
+        if let Some((original, selection, buffer)) = displayed {
+            let closing = loop {
+                let view = states.next().await.unwrap().unwrap();
+                if view.closing {
+                    break view;
+                }
+            };
+            assert!(!closing.closed);
+            assert!(original.media().snapshot().close_result.is_none());
+            let late = library.states().next().await.unwrap().unwrap();
+            let snapshot = library.snapshot();
+            assert!(late.closing && !late.closed && snapshot.closing && !snapshot.closed);
+            observed.extend([closing.error, late.error, snapshot.error]);
+            drop(buffer);
+            while !states.next().await.unwrap().unwrap().closed {}
+            assert_eq!(selection.snapshot().phase, LibraryImagePhase::Closed);
+            let child = selection.owned_cancel_and_wait().await;
+            assert!(child.operation_settled && child.media_drained);
+            assert_eq!(child.first_error, None);
+            assert!(child.cleanup_errors.is_empty());
+            original.close().await.unwrap();
+        } else {
+            while !states.next().await.unwrap().unwrap().closed {}
+        }
         let closed = library.snapshot();
         assert!(closed.closing && closed.closed);
-        if case == RevokedWatch {
-            assert_eq!(closed.error, Some(LibraryError::PermissionDenied));
-        } else if case != OrdinaryClose {
-            // A prior watch denial must not satisfy the preflight-only case.
-            assert_eq!(closed.error, Some(LibraryError::Unavailable));
+        if case != OrdinaryClose {
+            let late = library.states().next().await.unwrap().unwrap();
+            assert!(late.closing && late.closed);
+            observed.extend([closed.error, late.error]);
         }
         assert_eq!(session.close().await.unwrap(), expected);
     })
@@ -11318,6 +11464,30 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
     assert_eq!(report.cleanup_errors, cleanup, "{case:?}");
     assert!(!report.media_drained && report.cache_closed && report.client_local_drained);
     assert!(!report.client_cleanup_acknowledged && report.host_closed.is_none());
+    // Check the UI observations only after verifying the original drain contract.
+    if observe {
+        assert_eq!(
+            report.interrupted_cover_reads_only,
+            matches!(case, MissingItem | StaleItem)
+        );
+    }
+    let terminal = if denied || case == RevokedWatch {
+        LibraryError::PermissionDenied
+    } else {
+        LibraryError::Unavailable
+    };
+    let count = if observe {
+        5
+    } else if case == OrdinaryClose {
+        0
+    } else {
+        2
+    };
+    assert_eq!(
+        observed,
+        vec![Some(terminal); count],
+        "{case:?}: closing stream, late stream, snapshot, then closed snapshot and late stream"
+    );
     report
 }
 
