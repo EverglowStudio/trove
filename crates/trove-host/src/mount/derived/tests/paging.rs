@@ -265,14 +265,10 @@ async fn pinned_pages_decode_only_one_exact_plan_per_generation_and_reader() {
     let mut digest = bound.clone();
     digest.plan.digest = "a".repeat(64);
     for bad in [bytes, format, root_key, digest] {
-        let expected = decode_plan(&bad.plan).err().expect("invalid plan");
+        let expected = decode_plan(&bad.plan).expect_err("invalid plan");
         let before = decodes();
         for _ in 0..2 {
-            let error = reader
-                .page(&bad, root, "", 1)
-                .await
-                .err()
-                .expect("rejected");
+            let error = reader.page(&bad, root, "", 1).await.expect_err("rejected");
             assert_eq!(
                 std::mem::discriminant(&error),
                 std::mem::discriminant(&expected)
