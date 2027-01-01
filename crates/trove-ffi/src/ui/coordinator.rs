@@ -74,19 +74,30 @@ use trove_ui::{
     ActionCategory, ActionCenter, ActionIntent, BatchViewOpenContext, BuiltinViewAlias,
     Capabilities, CommandPersistenceStore, ConnectionIntent, ConnectionReply, ConnectionSession,
     ConnectionSnapshot, InspectorIntent, InspectorSession, LayoutChrome, ListColumnPreferences,
-    MediaItemKind, MediaOpenTarget, MediaSequenceSource, MediaStageClosePhase, MediaStageError,
-    MediaStageErrorKind, MediaStageFact, MediaStageIntent, MediaStageReply, MediaStageSession,
-    MediaStageWork, PaneKind, Rect, ResourceBudget, SyncCommitState, ThumbnailDerivationKind,
-    ThumbnailIntent, ThumbnailPixelTier, ThumbnailReply, ThumbnailWindowSession, ThumbnailWork,
-    TroveUiCoordinator, UiError, UiErrorCode, ViewIntent, ViewReference, ViewReply, ViewSession,
-    ViewWork, WorkspaceIntent, WorkspaceReply, WorkspaceSession, WorkspaceSnapshot, WorkspaceWork,
-    canonical_category_for_action_key, compute_layout_with_stacks,
+    MediaItemKind, MediaOpenTarget, MediaPaneState, MediaSequenceSource, MediaStageClosePhase,
+    MediaStageError, MediaStageErrorKind, MediaStageFact, MediaStageIntent, MediaStageReply,
+    MediaStageSession, MediaStageWork, PaneKind, Rect, ResourceBudget, SyncCommitState,
+    ThumbnailDerivationKind, ThumbnailIntent, ThumbnailPixelTier, ThumbnailReply,
+    ThumbnailWindowSession, ThumbnailWork, TroveUiCoordinator, UiError, UiErrorCode, ViewIntent,
+    ViewReference, ViewReply, ViewSession, ViewWork, WorkspaceIntent, WorkspaceReply,
+    WorkspaceSession, WorkspaceSnapshot, WorkspaceWork, canonical_category_for_action_key,
+    compute_layout_with_stacks,
     driver::{
         CANONICAL_BUILTIN_SIMILAR_SEED, execute_connection_work, execute_inspector_work,
         execute_view_work,
     },
     presentation,
 };
+
+impl SyncedStageSignature {
+    fn already_synced(&self, pane: &MediaPaneState, previous: Option<&Self>) -> bool {
+        // Even a repeated paused frame at zero must acknowledge a reused player.
+        !pane.awaiting_stage_open
+            && pane.binding.as_ref() == Some(&self.binding)
+            && (previous == Some(self)
+                || (pane.is_playing == self.is_playing && pane.position_ms == self.position_ms))
+    }
+}
 
 pub(super) fn classify_thumbnail_work(work: &ThumbnailWork) -> WorkClassification {
     match work {
@@ -1972,8 +1983,6 @@ impl TroveUiCoordinatorHandle {
                 if view.close_phase != MediaStageClosePhase::Idle {
                     continue;
                 }
-                // Sync media state into workspace ONLY when workspace's live pane differs,
-                // avoiding redundant `StopAudioTrack` / `UpdateMediaStageState` churn.
                 if let Some(target) = view.current_target.as_ref()
                     && let Ok(ws_snap) = bridge_ws.current_view()
                     && !ws_snap.closed
@@ -2009,12 +2018,9 @@ impl TroveUiCoordinatorHandle {
                                 restore_pending,
                                 position_is_explicit,
                             };
-                            let ws_already_matches = current_ws_media.binding.as_ref()
-                                == Some(binding)
-                                && current_ws_media.is_playing == is_playing
-                                && current_ws_media.position_ms == position_ms;
-                            if last_synced.as_ref() != Some(&next_sig)
-                                && (ws_already_matches
+                            if current_ws_media.accepts_stage_binding(Some(binding))
+                                && (next_sig
+                                    .already_synced(&current_ws_media, last_synced.as_ref())
                                     || bridge_ws.dispatch_decision(intent).await.is_ok())
                             {
                                 last_synced = Some(next_sig);
@@ -4106,6 +4112,40 @@ mod reconcile_tests {
     use crate::TroveUiApp;
     use serde_json::{Value, json};
     use trove_ui::PaneId;
+
+    #[test]
+    fn reused_player_must_acknowledge_even_the_last_synced_zero_frame() {
+        let signature = SyncedStageSignature {
+            tab_id: "split".into(),
+            binding: trove_ui::MediaPaneBinding {
+                title: "Media".into(),
+                row_id: "row".into(),
+                work_id: None,
+                artifact_id: None,
+                binding_id: None,
+                file_id: "file".into(),
+                expected_hash: "hash".into(),
+                expected_size: 1,
+                alias_occurrence: None,
+                media_kind: MediaItemKind::Video,
+            },
+            is_playing: false,
+            position_ms: 0,
+            restore_pending: false,
+            position_is_explicit: false,
+        };
+        let mut pane = MediaPaneState::paused(signature.binding.clone());
+        assert!(signature.already_synced(&pane, None));
+        pane.awaiting_stage_open = true;
+        assert!(!signature.already_synced(&pane, None));
+        assert!(!signature.already_synced(&pane, Some(&signature)));
+
+        // Another producer confirmed the replacement before the bridge saw it.
+        // Navigating back to the previous signature is a real item change.
+        pane.awaiting_stage_open = false;
+        pane.binding.as_mut().unwrap().file_id = "replacement".into();
+        assert!(!signature.already_synced(&pane, Some(&signature)));
+    }
 
     struct Host {
         coordinator: Arc<TroveUiCoordinatorHandle>,

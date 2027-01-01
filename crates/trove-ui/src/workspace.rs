@@ -219,6 +219,9 @@ impl MediaStageSnapshot {
 pub struct MediaPaneState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<MediaPaneBinding>,
+    /// A reused player still publishes its old stage until the requested target opens.
+    #[serde(skip)]
+    pub awaiting_stage_open: bool,
     pub position_ms: u64,
     pub is_playing: bool,
     pub was_playing_before_leave: bool,
@@ -233,6 +236,7 @@ impl MediaPaneState {
     pub fn paused(binding: MediaPaneBinding) -> Self {
         Self {
             binding: Some(binding),
+            awaiting_stage_open: false,
             position_ms: 0,
             is_playing: false,
             was_playing_before_leave: false,
@@ -240,6 +244,24 @@ impl MediaPaneState {
             volume: 1.0,
             user_muted: false,
         }
+    }
+
+    pub fn accepts_stage_binding(&self, incoming: Option<&MediaPaneBinding>) -> bool {
+        !self.awaiting_stage_open || incoming.is_some_and(|next| self.matches_target(next))
+    }
+
+    fn matches_target(&self, next: &MediaPaneBinding) -> bool {
+        let Some(current) = &self.binding else {
+            return false;
+        };
+        current.file_id == next.file_id
+            && current.expected_hash == next.expected_hash
+            && current.expected_size == next.expected_size
+            && current.row_id == next.row_id
+            && current.work_id == next.work_id
+            && current.artifact_id == next.artifact_id
+            && current.binding_id == next.binding_id
+            && current.alias_occurrence == next.alias_occurrence
     }
 
     pub fn media_kind(&self) -> MediaItemKind {
@@ -1211,6 +1233,7 @@ impl WorkspaceSnapshot {
             tab.discard_preview();
             tab.root.for_each_pane_mut(&mut |pane| {
                 if let Some(media) = pane.as_media_mut() {
+                    media.awaiting_stage_open = false;
                     media.is_playing = false;
                     media.was_playing_before_leave = false;
                 }
@@ -2688,12 +2711,21 @@ impl Feature for WorkspaceSession {
                                     if !media.media_kind.supports_audio() {
                                         stop_audio_for_image = true;
                                     }
+                                    // A host double-click on the current target may emit no new frame.
+                                    let changed = !m.matches_target(media);
+                                    if changed {
+                                        m.awaiting_stage_open = true;
+                                        m.is_playing = false;
+                                        m.was_playing_before_leave = false;
+                                    }
+                                    if changed || !emit_host_open_work {
+                                        m.position_ms = 0;
+                                        self.restored_pending_positions
+                                            .remove(&target_media_pane_id);
+                                    }
                                     m.binding = Some(media.clone());
-                                    m.position_ms = 0;
                                 }
                             }
-                            self.restored_pending_positions
-                                .remove(&target_media_pane_id);
                             if stop_audio_for_image {
                                 cx.run(WorkspaceWork::StopAudioTrack {
                                     pane_id: target_media_pane_id.clone(),
@@ -2957,10 +2989,17 @@ impl Feature for WorkspaceSession {
                     position_is_explicit,
                     restore_pending,
                 } => {
-                    let mut found = false;
-                    let mut should_persist = false;
-                    let mut became_playing = false;
-                    let mut kind_changed = false;
+                    let Some(tab) = self.tabs.get_mut(tab_id) else {
+                        return;
+                    };
+                    let Some(media) = tab.root.find_pane_mut(pane_id).and_then(Pane::as_media_mut)
+                    else {
+                        return;
+                    };
+                    if !media.accepts_stage_binding(binding.as_ref()) {
+                        return;
+                    }
+                    media.awaiting_stage_open = false;
                     let effective_position_ms = if let Some((restored_file_id, restored_pos)) =
                         self.restored_pending_positions.get(pane_id).cloned()
                     {
@@ -3009,58 +3048,43 @@ impl Feature for WorkspaceSession {
                         }
                         *position_ms
                     };
-                    if let Some(tab) = self.tabs.get_mut(tab_id) {
-                        let is_split = matches!(tab.kind, TabKind::Split { .. });
-                        let mut new_tab_title = None;
-                        if let Some(media) =
-                            tab.root.find_pane_mut(pane_id).and_then(Pane::as_media_mut)
-                        {
-                            found = true;
-                            let prev_kind = media.media_kind();
-                            let prev_playing = media.is_playing;
-                            let prev_position = media.position_ms;
-                            let binding_changed = match binding {
-                                Some(next_raw) => {
-                                    let mut next = next_raw.clone();
-                                    next.media_kind = *media_kind;
-                                    let diff = media.binding.as_ref() != Some(&next);
-                                    if diff && is_split {
-                                        new_tab_title = Some(next.title.clone());
-                                    }
-                                    media.binding = Some(next);
-                                    diff
-                                }
-                                None => {
-                                    if let Some(existing) = &mut media.binding {
-                                        let diff = existing.media_kind != *media_kind;
-                                        existing.media_kind = *media_kind;
-                                        diff
-                                    } else {
-                                        false
-                                    }
-                                }
-                            };
-                            kind_changed = prev_kind != *media_kind;
-                            media.position_ms = effective_position_ms;
-                            if media_kind.supports_audio() {
-                                media.is_playing = *is_playing;
-                                became_playing = !prev_playing && *is_playing;
-                            } else {
-                                media.is_playing = false;
-                                media.was_playing_before_leave = false;
+                    let prev_kind = media.media_kind();
+                    let prev_playing = media.is_playing;
+                    let prev_position = media.position_ms;
+                    let binding_changed = match binding {
+                        Some(next_raw) => {
+                            let mut next = next_raw.clone();
+                            next.media_kind = *media_kind;
+                            let diff = media.binding.as_ref() != Some(&next);
+                            if diff && matches!(tab.kind, TabKind::Split { .. }) {
+                                tab.title.clone_from(&next.title);
                             }
-                            let paused_position_changed = !media.is_playing
-                                && (prev_playing || prev_position != effective_position_ms);
-                            should_persist =
-                                binding_changed || kind_changed || paused_position_changed;
+                            media.binding = Some(next);
+                            diff
                         }
-                        if let Some(title) = new_tab_title {
-                            tab.title = title;
+                        None => {
+                            if let Some(existing) = &mut media.binding {
+                                let diff = existing.media_kind != *media_kind;
+                                existing.media_kind = *media_kind;
+                                diff
+                            } else {
+                                false
+                            }
                         }
-                    }
-                    if !found {
-                        return;
-                    }
+                    };
+                    let kind_changed = prev_kind != *media_kind;
+                    media.position_ms = effective_position_ms;
+                    let became_playing = if media_kind.supports_audio() {
+                        media.is_playing = *is_playing;
+                        !prev_playing && *is_playing
+                    } else {
+                        media.is_playing = false;
+                        media.was_playing_before_leave = false;
+                        false
+                    };
+                    let paused_position_changed = !media.is_playing
+                        && (prev_playing || prev_position != effective_position_ms);
+                    let should_persist = binding_changed || kind_changed || paused_position_changed;
                     if !media_kind.supports_audio() {
                         cx.run(WorkspaceWork::StopAudioTrack {
                             pane_id: pane_id.clone(),

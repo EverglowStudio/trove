@@ -1433,6 +1433,7 @@ fn make_media_pane(pane_id: &str) -> Pane {
         pane_id: pane_id.into(),
         kind: PaneKind::Media(MediaPaneState {
             binding: None,
+            awaiting_stage_open: false,
             position_ms: 0,
             is_playing: false,
             was_playing_before_leave: false,
@@ -1653,6 +1654,121 @@ fn workspace_reused_player_ignores_late_stage_progress_but_accepts_navigation() 
     assert_eq!(media(&ws.send(update(&next.view)).view).0, expected);
 
     assert_eq!((media(&late.view), persisted), ((expected, 0), false));
+}
+
+#[test]
+fn workspace_only_latest_reuse_can_confirm_at_zero_before_immediate_navigation() {
+    let mut ws = Store::new(WorkspaceSession::new("ws-rapid-reuse"));
+    let recent = first_pane_id(&ws.state().tab(TAB_RECENT_IMPORTS).unwrap().root);
+    let mut d = sample_media_target("shared", Some("work"), MediaItemKind::Video);
+    d.alias_occurrence = Some("second".into());
+    let mut b = d.clone();
+    b.alias_occurrence = Some("first".into());
+    let mut c = d.clone();
+    c.binding_id = Some("another-binding".into());
+    let opened = ws.send(WorkspaceIntent::DoubleClickMedia {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        pane_id: recent,
+        media: MediaPaneBinding::from(&b),
+    });
+    let tab = &opened.view.active_tab_id;
+    let mut ids = vec![];
+    opened.view.tabs[tab].root.collect_pane_ids(&mut ids);
+    let [source, player] = ids.as_slice() else {
+        panic!("expected split")
+    };
+    let pane = |view: &WorkspaceSnapshot| {
+        view.tabs[tab]
+            .root
+            .find_pane(player)
+            .unwrap()
+            .as_media()
+            .unwrap()
+            .clone()
+    };
+    let mut stage = Store::new(MediaStageSession::new(player.clone()));
+    let update = |view: &MediaStageSnapshot| view.to_workspace_stage_update(tab, true).unwrap();
+    let _ = stage.send(MediaStageIntent::OpenTarget { target: b.clone() });
+    let playing_b = update(&stage.send(MediaStageIntent::Play).view);
+    let play = ws.send(playing_b.clone());
+    assert!(pane(&play.view).is_playing);
+    let click = |target: &MediaOpenTarget| WorkspaceIntent::DoubleClickMedia {
+        tab_id: tab.clone(),
+        pane_id: source.clone(),
+        media: MediaPaneBinding::from(target),
+    };
+    let reused = ws.send(click(&c));
+    assert!(!pane(&reused.view).is_playing);
+    assert!(pane(&reused.view).awaiting_stage_open);
+    let _ = stage.send(MediaStageIntent::Pause);
+    let _ = stage.send(MediaStageIntent::OpenTarget { target: c.clone() });
+    let restore_c = stage.send(MediaStageIntent::RestoreTarget {
+        target: c,
+        position_ms: 83_000,
+    });
+    assert_eq!(restore_c.view.restore_pending_position_ms, Some(83_000));
+    let latest = ws.send(WorkspaceIntent::OpenCoordinatorMedia {
+        tab_id: tab.clone(),
+        pane_id: source.clone(),
+        media: MediaPaneBinding::from(&d),
+    });
+    assert_eq!(pane(&latest.view).binding, Some(MediaPaneBinding::from(&d)));
+    assert!(pane(&latest.view).awaiting_stage_open);
+    assert!(!pane(&latest.view.for_restart_recovery()).awaiting_stage_open);
+    assert!(
+        !serde_json::to_string(&latest.view)
+            .unwrap()
+            .contains("awaiting_stage_open")
+    );
+    let repeated = ws.send(click(&d));
+    assert!(pane(&repeated.view).awaiting_stage_open);
+    for stale in [playing_b, update(&restore_c.view)] {
+        let ignored = ws.send(stale);
+        assert_eq!(ignored.view, repeated.view);
+        assert!(ignored.step.effects.is_empty());
+        assert!(ignored.step.facts.is_empty());
+    }
+
+    let zero = stage.send(MediaStageIntent::OpenSequence {
+        sequence: MediaSequence::Flat {
+            items: vec![b.clone(), d.clone()],
+        },
+        group_index: 0,
+        member_index: 1,
+    });
+    let confirmed = ws.send(zero.view.to_workspace_stage_update(tab, false).unwrap());
+    let current = pane(&confirmed.view);
+    assert!(!current.awaiting_stage_open);
+    assert_eq!(current.position_ms, 0);
+    assert_eq!(current.binding, pane(&latest.view).binding);
+    // The host can reuse an already open stage without publishing another frame.
+    d.title = "Renamed".into();
+    let same = ws.send(click(&d));
+    assert!(!pane(&same.view).awaiting_stage_open);
+    let back = stage.send(MediaStageIntent::NavigatePrevItem);
+    assert_eq!(
+        pane(&ws.send(update(&back.view)).view).binding,
+        Some(MediaPaneBinding::from(&b))
+    );
+
+    let playing = stage.send(MediaStageIntent::Play);
+    let _ = ws.send(update(&playing.view));
+    let left = ws.send(WorkspaceIntent::SelectTab {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+    });
+    assert!(pane(&left.view).was_playing_before_leave);
+    let replaced = ws.send(click(&d));
+    assert!(!pane(&replaced.view).was_playing_before_leave);
+    let returned = ws.send(WorkspaceIntent::SelectTab {
+        tab_id: tab.clone(),
+    });
+    assert!(!returned.step.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Run {
+            work: WorkspaceWork::ResumeMediaPane { .. },
+            ..
+        }
+    )));
 }
 
 #[test]
