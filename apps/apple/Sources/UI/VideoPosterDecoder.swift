@@ -85,9 +85,9 @@ final class VideoPosterDecoder: NSObject, @preconcurrency AVAssetResourceLoaderD
         self.generator = generator
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: CGFloat(maxEdge), height: CGFloat(maxEdge))
-        // A leading empty edit can leave zero outside the video track. Let
-        // AVFoundation choose a decodable frame in the first second.
-        let sample = CMTime(value: 1, timescale: 2)
+        // Avoid black intros and empty edits without a duration round trip.
+        // Include time zero so even a single-frame clip can provide a poster.
+        let sample = CMTime(value: 15, timescale: 1)
         generator.requestedTimeToleranceBefore = sample
         generator.requestedTimeToleranceAfter = sample
 

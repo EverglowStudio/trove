@@ -105,7 +105,7 @@ final class VideoPosterDecoderContracts: XCTestCase {
     }
 
     func testPosterHandlesLeadingEmptyEditAndVeryShortTrack() async throws {
-        for (start, count) in [(5, 90), (0, 3)] {
+        for (start, count) in [(5, 90), (0, 1), (0, 3), (390, 120)] {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
             defer { try? FileManager.default.removeItem(at: url) }
             try await VideoFixture.write(to: url, frames: start..<(start + count))
