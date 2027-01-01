@@ -6875,7 +6875,16 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let stage = MediaStageViewController(host: host, tabId: "tab-main", paneId: pane)
         stage.loadViewIfNeeded()
         XCTAssertNil(host.mediaStageSnapshot(for: pane))
+        var registeredAtFirstSnapshot: Bool?
+        let token = host.observeMediaStage(paneId: pane) { [weak host] _ in
+            if registeredAtFirstSnapshot == nil {
+                registeredAtFirstSnapshot = host?.hasMediaStageDriver(paneId: pane)
+            }
+        }
         await host.reconcileAndSyncPanes()
+        host.removeMediaStageObserver(paneId: pane, token: token)
+        XCTAssertEqual(registeredAtFirstSnapshot, true,
+                       "An already open first snapshot must be able to acquire its instance-bound reader")
         XCTAssertNotNil(host.mediaStageSnapshot(for: pane))
         let driver = try XCTUnwrap(app.mediaDrivers.withLock { $0[pane] })
         let report = await host.closeAll()

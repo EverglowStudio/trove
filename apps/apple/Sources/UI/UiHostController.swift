@@ -2739,7 +2739,7 @@ final class UiHostController {
             obs = fresh
         }
         let instanceId = obs.instanceId()
-        applyMediaStageEnvelope(paneId: paneId, envelope: obs.initialEnvelope())
+        let initial = obs.initialEnvelope()
         var tasks: [Task<Void, Never>] = []
         if let updates = try? obs.updates() {
             tasks.append(Task { @MainActor [weak self] in
@@ -2780,6 +2780,8 @@ final class UiHostController {
             })
         }
         observedMediaPanes[paneId] = ObservedPaneStream(instanceId: instanceId, sessionId: nil, tasks: tasks)
+        // A mounted stage can synchronously request its instance-bound reader.
+        applyMediaStageEnvelope(paneId: paneId, envelope: initial)
     }
 
     /// Routes `View -> Workspace -> MediaStage` opening exclusively through Rust `TroveUiCoordinator` (Sink 2).
