@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import ImageIO
 import TroveFfiApple
 import UIKit
 import XCTest
@@ -5773,8 +5774,9 @@ final class WorkspaceUIKitContracts: XCTestCase {
 
     private final class HeldThumbnailSource: MediaByteSource {
         let bytes: Data
-        let held = LockedBox<MediaReadCancellation?>(nil)
-        let barrier = ContractReturnBarrier()
+        let held = LockedBox<[MediaReadCancellation]>([])
+        let second = ContractReturnBarrier()
+        let third = ContractReturnBarrier()
 
         init(_ bytes: Data) { self.bytes = bytes }
 
@@ -5784,9 +5786,11 @@ final class WorkspaceUIKitContracts: XCTestCase {
         }
 
         func readAt(offset: UInt64, length: UInt32, cancellation: MediaReadCancellation) async throws -> SourceRead {
-            // Hold ImageIO's payload read beyond the Rust probe budget.
-            if offset >= 256 * 1024 {
-                held.withLock { $0 = cancellation }
+            // Hold separate reads beyond the Rust probe budget. Neither
+            // cancellation nor the first completed block can finish close.
+            if offset == 256 * 1024 || offset == 512 * 1024 {
+                held.withLock { $0.append(cancellation) }
+                let barrier = offset == 256 * 1024 ? second : third
                 await barrier.hold()
             }
             return .data(source: descriptor(), bytes: bytes.subdata(in: Int(offset)..<(Int(offset) + Int(length))))
@@ -5809,7 +5813,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let host = try await UiHostController.open(appDriver: app)
         self.host = host
         let source = HeldThumbnailSource(try largeRangePNG())
-        defer { Task { await source.barrier.release() } }
+        defer { Task { await source.second.release(); await source.third.release() } }
         let media = try TroveMediaSession.openSource(source: source)
         let pipeline = try AppleImagePipeline(media: media)
         let decodes = LockedBox(0)
@@ -5821,19 +5825,26 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let key = ThumbnailKey(fileHash: String(repeating: "a", count: 64), derivationKind: .imagePreview, pixelTier: .small)
         let request = ThumbnailRequest(key: key, fileId: "cover", expectedSize: source.descriptor().size)
         await host.updateGalleryThumbnailViewport(paneId: "gallery", visible: [request], prefetch: [])
-        try await eventually { source.held.withLock { $0 != nil } }
+        try await eventually { source.held.withLock { $0.count == 2 } }
         XCTAssertEqual(pipeline.snapshot().phase, .derivativeRequired)
+        XCTAssertLessThan(pipeline.budget().compressedBytes, 4 * 1024 * 1024)
+        func cancelled() -> Bool {
+            source.held.withLock { reads in reads.count == 2 && reads.allSatisfy { $0.isCancelled() } }
+        }
         if scrollOut {
             await host.clearGalleryThumbnailViewport(paneId: "gallery")
-            try await eventually { source.held.withLock { $0?.isCancelled() == true } }
+            try await eventually { cancelled() }
         }
         var report: UiCloseReport?
         let closing = Task { @MainActor in report = await host.closeAll() }
-        try await eventually { source.held.withLock { $0?.isCancelled() == true } }
+        try await eventually { cancelled() }
         XCTAssertNil(report)
         XCTAssertEqual(media.snapshot().phase, .closing)
         XCTAssertGreaterThan(pipeline.budget().compressedBytes, 0)
-        await source.barrier.release()
+        await source.third.release()
+        try await eventually { media.snapshot().budget.inFlight == 1 }
+        XCTAssertNil(report)
+        await source.second.release()
         try await eventually { report != nil }
         await closing.value
         self.host = nil
@@ -5925,6 +5936,77 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertEqual(pipeline.budget().decodedBytes, 0)
         XCTAssertEqual(pipeline.budget().inFlight, 0)
         XCTAssertEqual(try Data(contentsOf: file), jpeg)
+    }
+
+    func testRangePreviewHonorsBlockBoundariesAndEOF() async throws {
+        let encoded = try largeRangePNG()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        try encoded.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let media = try await TroveMediaSession.openFile(path: file.path)
+        let image = try TroveImageSession.open(media: media)
+        do {
+            _ = try await image.probe()
+            let block = 256 * 1024
+            let ranges = try XCTUnwrap(image.rangePreviewInput())
+            let window = try ranges.read(offset: 0, length: .max)
+            XCTAssertEqual(window, encoded.prefix(3 * block))
+            XCTAssertEqual(try ranges.read(offset: UInt64(block - 7), length: .max),
+                           encoded.subdata(in: (block - 7)..<block))
+            XCTAssertEqual(try ranges.read(offset: UInt64(encoded.count - 7), length: 7), encoded.suffix(7))
+            XCTAssertTrue(try ranges.read(offset: UInt64(encoded.count), length: .max).isEmpty)
+            XCTAssertThrowsError(try ranges.read(offset: UInt64(encoded.count) + 1, length: 1))
+            XCTAssertEqual(media.snapshot().budget.inFlight, 0)
+            XCTAssertLessThan(media.snapshot().budget.compressedBytes, 4 * 1024 * 1024)
+        } catch {
+            try await image.close()
+            throw error
+        }
+        try await image.close()
+        XCTAssertEqual(media.snapshot().budget.resources, 0)
+    }
+
+    func testLargeAnimatedGIFShowsFirstFrameAsBoundedPreview() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".gif")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(file as CFURL, "com.compuserve.gif" as CFString, 2, nil))
+        let size = CGSize(width: 2100, height: 2000)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.preferredRange = .standard
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        for color in [UIColor.red, .blue] {
+            let frame = renderer.image { context in
+                color.setFill()
+                context.fill(CGRect(origin: .zero, size: size))
+            }
+            CGImageDestinationAddImage(destination, try XCTUnwrap(frame.cgImage), nil)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(file as CFURL, nil))
+        XCTAssertEqual(CGImageSourceGetCount(source), 2)
+
+        let media = try await TroveMediaSession.openFile(path: file.path)
+        let pipeline = try AppleImagePipeline(media: media)
+        do {
+            try await pipeline.setView(ImageViewport(width: 320, height: 320, zoom: 1, centerX: 0.5, centerY: 0.5))
+            XCTAssertEqual(pipeline.snapshot().derivative?.reason, .wholeDecodeLimit)
+            XCTAssertNil(pipeline.snapshot().submitted)
+            XCTAssertEqual(pipeline.imageView.accessibilityValue, "Loaded preview")
+            let image = try XCTUnwrap(pipeline.imageView.image?.cgImage)
+            XCTAssertEqual(max(image.width, image.height), 320)
+            let data = try XCTUnwrap(image.dataProvider?.data)
+            let bytes = try XCTUnwrap(CFDataGetBytePtr(data))
+            let offset = image.bytesPerRow * (image.height / 2) + (image.width / 2) * 4
+            XCTAssertGreaterThan(bytes[offset], 200)
+            XCTAssertLessThan(bytes[offset + 2], 50)
+        } catch {
+            try await pipeline.close()
+            throw error
+        }
+        try await pipeline.close()
+        XCTAssertEqual(pipeline.budget().resources, 0)
+        XCTAssertEqual(pipeline.budget().inFlight, 0)
     }
 
     func testLargePNGUsesCurrentViewportAndReadsOversizeInputByRange() async throws {

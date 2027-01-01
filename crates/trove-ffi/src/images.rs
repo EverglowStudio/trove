@@ -88,7 +88,10 @@ impl TroveImageSession {
         let state = self.inner.snapshot();
         let (header, edge) = preview_limits(&state)?;
         let stored = (header.stored_width, header.stored_height);
-        if metadata.frame_count != 1
+        // A thumbnail always represents frame zero. Large animated GIFs can
+        // report their actual count without starting an animation decoder.
+        if !(1..=image::MAX_IMAGE_FRAMES).contains(&metadata.frame_count)
+            || (header.format != image::ImageFormat::Gif && metadata.frame_count != 1)
             || (stored != (metadata.width, metadata.height)
                 && stored != (metadata.height, metadata.width))
         {
@@ -161,8 +164,11 @@ impl TroveImageSession {
     }
 }
 
-// ImageIO makes synchronous random-access callbacks on its decoder thread.
-// Keep the read and its FFI copy charged. Recheck access on every callback.
+// ImageIO can request the entire file in one callback. Keep one bounded
+// window in flight, with independent access checks for every source block.
+#[cfg(feature = "apple-bindings")]
+const PREVIEW_WINDOW: usize = 3 * weft_media::READ_BLOCK_BYTES;
+
 #[cfg(feature = "apple-bindings")]
 #[derive(uniffi::Object)]
 pub struct TroveImageRangeInput {
@@ -184,7 +190,7 @@ impl TroveImageSession {
         let scratch = self.media.reserve_resource(
             state.source_generation,
             crate::ResourceKind::Compressed,
-            2 * weft_media::READ_BLOCK_BYTES as u64,
+            2 * PREVIEW_WINDOW as u64,
             crate::WorkPriority::Visible,
         )?;
         scratch.finish()?;
@@ -200,8 +206,8 @@ impl TroveImageSession {
 #[cfg(feature = "apple-bindings")]
 #[uniffi::export]
 impl TroveImageRangeInput {
-    /// A direct provider may request the entire source. Return only the part
-    /// in one block, so no FFI copy is ever proportional to file size.
+    /// Fill the caller's range in order. Finish every admitted read, even if
+    /// another block fails or the viewport is retired during the callback.
     pub fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>, MediaError> {
         self.scratch.ensure_current()?;
         if offset > self.size {
@@ -210,21 +216,38 @@ impl TroveImageRangeInput {
         if offset == self.size || length == 0 {
             return Ok(Vec::new());
         }
-        let count = length
-            .min(self.size - offset)
-            .min(weft_media::READ_BLOCK_BYTES as u64) as usize;
-        let task = self.media.inner.read_at(
-            self.generation,
-            offset,
-            count,
-            weft_media::WorkPriority::Visible,
-        )?;
-        let data = futures::executor::block_on(task.wait())?;
-        let bytes = data.bytes()?;
-        if bytes.len() != count {
-            return Err(MediaError::Integrity);
+        let block = weft_media::READ_BLOCK_BYTES;
+        let skip = (offset % block as u64) as usize;
+        let limit = if skip == 0 {
+            PREVIEW_WINDOW
+        } else {
+            block - skip
+        };
+        let count = length.min(self.size - offset).min(limit as u64) as usize;
+        let mut bytes = vec![0; count];
+        let reads = bytes
+            .chunks_mut(block)
+            .enumerate()
+            .map(|(i, dst)| async move {
+                let task = self.media.inner.read_at(
+                    self.generation,
+                    offset + (i * block) as u64,
+                    dst.len(),
+                    weft_media::WorkPriority::Visible,
+                )?;
+                let data = task.wait().await?;
+                let chunk = data.bytes()?;
+                if chunk.len() != dst.len() {
+                    return Err(MediaError::Integrity);
+                }
+                dst.copy_from_slice(chunk);
+                Ok(())
+            });
+        for result in futures::executor::block_on(futures::future::join_all(reads)) {
+            result?;
         }
-        Ok(bytes.to_vec())
+        self.scratch.ensure_current()?;
+        Ok(bytes)
     }
 }
 
@@ -245,6 +268,7 @@ fn preview_limits(state: &image::ImageState) -> Result<(&image::ImageHeader, u32
             header.format,
             image::ImageFormat::Jpeg
                 | image::ImageFormat::Png
+                | image::ImageFormat::Gif
                 | image::ImageFormat::Webp
                 | image::ImageFormat::Avif
         )

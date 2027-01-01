@@ -1,0 +1,90 @@
+//! Rust admission and byte-range contracts. The Catalyst tests decode real pixels.
+#![cfg(unix)]
+
+use std::io::Write;
+use trove_ffi::*;
+
+async fn open_preview(
+    header: &[u8],
+) -> (tempfile::NamedTempFile, std::sync::Arc<TroveImageSession>) {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(header).unwrap();
+    file.as_file().set_len(9 * 1024 * 1024).unwrap();
+    let media = TroveMediaSession::open_file(file.path().to_str().unwrap().into())
+        .await
+        .unwrap();
+    let image = TroveImageSession::open(media).unwrap();
+    let state = image.probe().await.unwrap();
+    assert_eq!(state.phase, ImagePhase::DerivativeRequired);
+    image
+        .set_view(ImageViewport {
+            width: 320,
+            height: 320,
+            zoom: 1.,
+            center_x: 0.5,
+            center_y: 0.5,
+        })
+        .unwrap();
+    (file, image)
+}
+
+fn metadata(frame_count: u32) -> ImageMetadata {
+    ImageMetadata {
+        width: 800,
+        height: 600,
+        frame_count,
+        loop_count: None,
+    }
+}
+
+const GIF: &[u8] = b"GIF89a\x20\x03\x58\x02\0\0\0";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x03\x20\0\0\x02\x58\x08\x06\0\0\0";
+
+#[tokio::test]
+async fn animated_preview_accepts_only_gif_and_only_within_the_frame_limit() {
+    for header in [GIF, PNG] {
+        let (_file, image) = open_preview(header).await;
+        for count in [0, 1, 61, 10_000, 10_001, u32::MAX] {
+            let request = image.preview_request(metadata(count));
+            if count == 1 || (header == GIF && (2..=10_000).contains(&count)) {
+                let request = request.unwrap();
+                assert_eq!(request.frame_index, 0);
+                assert_eq!((request.output_width, request.output_height), (320, 240));
+            } else {
+                assert!(matches!(request, Err(MediaError::Integrity)));
+            }
+        }
+        let mut changed = metadata(1);
+        changed.width += 1;
+        assert!(matches!(
+            image.preview_request(changed),
+            Err(MediaError::Integrity)
+        ));
+        image.close().await.unwrap();
+    }
+}
+
+#[cfg(feature = "apple-bindings")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_input_refuses_access_after_retirement_even_at_eof() {
+    let (_file, image) = open_preview(GIF).await;
+    let ranges = image.range_preview_input().unwrap().unwrap();
+    let data = ranges.read(0, u64::MAX).unwrap();
+    assert_eq!(&data[..GIF.len()], GIF);
+    assert_eq!(data.len(), 3 * weft_media::READ_BLOCK_BYTES);
+    assert_eq!(
+        ranges
+            .read(weft_media::READ_BLOCK_BYTES as u64 - 1, 40)
+            .unwrap(),
+        [0]
+    );
+    image.begin_close();
+    for offset in [0, 9 * 1024 * 1024] {
+        assert!(matches!(
+            ranges.read(offset, 1),
+            Err(MediaError::Stale | MediaError::Cancelled | MediaError::Closed)
+        ));
+    }
+    drop(ranges);
+    image.close().await.unwrap();
+}
