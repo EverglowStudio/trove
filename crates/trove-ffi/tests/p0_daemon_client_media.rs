@@ -11020,6 +11020,137 @@ async fn daemon_session_grants_are_owned_by_one_library_and_drained_on_failure()
 }
 
 #[tokio::test]
+async fn daemon_interrupted_cover_read_preserves_errors_for_manual_reconnect() {
+    use hyper::body::Incoming;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let host = TroveHost::initialize(host_config(dir.path().join("daemon")))
+        .await
+        .unwrap();
+    let endpoints = host.listen().unwrap();
+    let local = Library::local(host.files().owner(), WS_P0);
+    local.catalog().initialize().await.unwrap();
+    local.view_store().initialize().await.unwrap();
+
+    // Reset just the in-flight authorization stream first. Dropping the shared
+    // connection immediately could let watch cancellation win the read race.
+    let proxy = dir.path().join("cover.sock");
+    let listener = tokio::net::UnixListener::bind(&proxy).unwrap();
+    let interrupt = Arc::new(AtomicBool::new(false));
+    let armed = interrupt.clone();
+    let platform = endpoints.platform.clone();
+    let task = tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let upstream = tokio::net::UnixStream::connect(platform).await.unwrap();
+        let (sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(upstream))
+                .await
+                .unwrap();
+        let service = hyper::service::service_fn(move |request: http::Request<Incoming>| {
+            let mut sender = sender.clone();
+            let reset = request
+                .uri()
+                .path()
+                .ends_with("/weft.files.v1.FileService/Manifest")
+                && armed.swap(false, Ordering::AcqRel);
+            async move {
+                if reset {
+                    return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+                }
+                sender
+                    .send_request(request)
+                    .await
+                    .map_err(std::io::Error::other)
+            }
+        });
+        let server = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+        tokio::select! {
+            _ = connection => panic!("upstream closed before interruption"),
+            _ = server.serve_connection(TokioIo::new(client), service) => panic!("proxy closed early"),
+        }
+    });
+
+    let library = TroveLibrary::connect_daemon(
+        proxy.to_str().unwrap().into(),
+        Some(endpoints.management.to_str().unwrap().into()),
+        WS_P0.into(),
+        None,
+        dir.path().join("cache").to_str().unwrap().into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .unwrap();
+    let mut states = library.states();
+    let (item_id, file) = seed_file_item(
+        &host,
+        &local,
+        dir.path(),
+        "p0:cover",
+        "cover.png",
+        &generate_real_png(24, 24),
+        "image/png",
+    )
+    .await;
+    drop(local);
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let view = states.next().await.unwrap().unwrap();
+            if !view.loading && view.entries.iter().any(|row| row.item_id == item_id) {
+                break;
+            }
+        }
+        let cover = library
+            .open_thumbnail_target(LibraryMediaOpenTarget {
+                item_id,
+                entry_id: String::new(),
+                display_name: "cover.png".into(),
+                expected_hash: file.hash,
+                expected_size: file.size,
+                media_type: file.media_type,
+            })
+            .await
+            .unwrap();
+        interrupt.store(true, Ordering::Release);
+        assert_eq!(read_media_slice(&cover, 0, 8).await, Err(MediaError::Io));
+        assert!(!interrupt.load(Ordering::Acquire));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        while !states.next().await.unwrap().unwrap().closed {}
+        assert_eq!(library.snapshot().error, Some(LibraryError::Unavailable));
+        assert_eq!(
+            cover.media().close().await.unwrap(),
+            MediaCloseResult {
+                first_error: Some(MediaError::Io),
+                ..Default::default()
+            }
+        );
+    })
+    .await
+    .expect("cover and watch must settle");
+    let report = library.close().await;
+    assert_eq!(library.close().await, report);
+    assert_eq!(host.revoke_file_workspace(WS_P0), 0);
+    host.close().await.unwrap();
+    assert_eq!(report.first_error, Some(LibraryError::Media));
+    assert!(report.cleanup_errors.is_empty());
+    assert!(!report.media_drained && report.cache_closed && report.client_local_drained);
+    assert!(!report.client_cleanup_acknowledged && report.host_closed.is_none());
+
+    // Current manual reconnect gate, pending a distinct Rust completion fact.
+    let can_reconnect = report.first_error.is_none()
+        && report.cleanup_errors.is_empty()
+        && report.media_drained
+        && report.cache_closed
+        && report.client_local_drained;
+    assert!(
+        can_reconnect,
+        "interrupted cover blocks manual reconnect: {report:?}"
+    );
+}
+
+#[tokio::test]
 async fn daemon_session_grants_drain_after_established_platform_watch_disconnects() {
     disconnect_established_platform_watch(false).await;
 }
