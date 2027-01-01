@@ -77,6 +77,35 @@ pub(super) fn admit_reader(state: &weft_media::MediaState) -> Result<bool, Media
     }
 }
 
+/// Only route by signature here. The archive reader validates the index and entries.
+pub(super) async fn comic_signature(
+    media: &weft_media::MediaSession,
+) -> weft_media::MediaResult<Option<ComicFormat>> {
+    let state = media.snapshot();
+    admit_reader(&state).map_err(weft_media::MediaError::from)?;
+    if state.source.size < 8 {
+        return Ok(None);
+    }
+    let prefix = media
+        .read_at(state.generation, 0, 8, weft_media::WorkPriority::Visible)?
+        .wait()
+        .await?;
+    let bytes = prefix.bytes()?;
+    if bytes.starts_with(b"PK\x03\x04") {
+        return Ok(Some(ComicFormat::Zip));
+    }
+    #[cfg(all(feature = "native-file-bindings", unix))]
+    {
+        if bytes.starts_with(b"Rar!\x1a\x07\x00") || bytes == b"Rar!\x1a\x07\x01\x00" {
+            return Ok(Some(ComicFormat::Rar));
+        }
+        if bytes.starts_with(b"7z\xbc\xaf\x27\x1c") {
+            return Ok(Some(ComicFormat::SevenZip));
+        }
+    }
+    Ok(None)
+}
+
 #[uniffi::export]
 impl TroveMediaSession {
     /// An explicit video choice is valid only for the exact reopened Original.
@@ -102,6 +131,11 @@ impl TroveMediaSession {
             && weft_media::images::is_image_source(&self.inner).await?
         {
             return Ok(MediaSelectionKind::Image);
+        }
+        if matches!(hint, MediaSelectionKind::Source | MediaSelectionKind::Image)
+            && let Some(format) = comic_signature(&self.inner).await?
+        {
+            return Ok(MediaSelectionKind::Comic { format });
         }
         Ok(hint)
     }

@@ -5333,13 +5333,16 @@ final class WorkspaceUIKitContracts: XCTestCase {
             switch request.fileId {
             case "media" where count == 1: throw MediaError.Busy
             case "library" where count == 1: throw LibraryError.Busy
+            case "comic" where count == 1: throw ComicError.Busy
             case "persistent": throw MediaError.Busy
+            case "comicBusy": throw ComicError.Busy
+            case "comicInvalid": throw ComicError.Integrity
             case "denied": throw LibraryError.PermissionDenied
             case "invalid": throw MediaError.InvalidInput
             default: return (image, 16)
             }
         }
-        let cases = ["media", "library", "persistent", "denied", "invalid"]
+        let cases = ["media", "library", "comic", "persistent", "comicBusy", "comicInvalid", "denied", "invalid"]
         let requests = cases.enumerated().map { index, name in
             ThumbnailRequest(
                 key: ThumbnailKey(fileHash: String(repeating: String(index + 1), count: 64),
@@ -5355,8 +5358,8 @@ final class WorkspaceUIKitContracts: XCTestCase {
                 window.readyLeases.allSatisfy { host.decodedThumbnail(for: $0.key) != nil }
         }
         let counts = calls.withLock { $0 }
-        XCTAssertEqual(cases.map { counts[$0] ?? 0 }, [2, 2, 2, 1, 1])
-        XCTAssertEqual(requests.map { host.decodedThumbnail(for: $0.key) != nil }, [true, true, false, false, false])
+        XCTAssertEqual(cases.map { counts[$0] ?? 0 }, [2, 2, 2, 2, 2, 1, 1, 1])
+        XCTAssertEqual(requests.map { host.decodedThumbnail(for: $0.key) != nil }, [true, true, true, false, false, false, false, false])
         await host.clearGalleryThumbnailViewport(paneId: "gallery")
         let report = await host.closeAll()
         XCTAssertTrue(report.clean)
@@ -5830,8 +5833,13 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let held = LockedBox<[MediaReadCancellation]>([])
         let second = ContractReturnBarrier()
         let third = ContractReturnBarrier()
+        enum ReadMode { case ranges, holdIndex, busy }
+        let mode: ReadMode
 
-        init(_ bytes: Data) { self.bytes = bytes }
+        init(_ bytes: Data, mode: ReadMode = .ranges) {
+            self.bytes = bytes
+            self.mode = mode
+        }
 
         func descriptor() -> SourceDescriptor {
             SourceDescriptor(identity: .versioned(sourceId: "cover", version: "1"), size: UInt64(bytes.count),
@@ -5839,6 +5847,11 @@ final class WorkspaceUIKitContracts: XCTestCase {
         }
 
         func readAt(offset: UInt64, length: UInt32, cancellation: MediaReadCancellation) async throws -> SourceRead {
+            if mode == .busy { throw MediaError.Busy }
+            if mode == .holdIndex && length > 8 {
+                held.withLock { $0.append(cancellation) }
+                await second.hold()
+            }
             // Hold separate reads beyond the Rust probe budget. Neither
             // cancellation nor the first completed block can finish close.
             if offset == 256 * 1024 || offset == 512 * 1024 {
@@ -5853,9 +5866,9 @@ final class WorkspaceUIKitContracts: XCTestCase {
         func close() async throws {}
     }
 
-    func testUntypedZipSelectsComicAndDecodesFirstPageThumbnail() async throws {
+    private func portraitComic() throws -> Data {
         // Stored ZIP containing a portrait 01.png (32x64) and a landscape 02.png (64x32).
-        let archive = try XCTUnwrap(Data(base64Encoded: """
+        try XCTUnwrap(Data(base64Encoded: """
             UEsDBBQAAAAAAAAAIQAOqJMRawAAAGsAAAAGAAAAMDEucG5niVBORw0KGgoAAAANSUhEUgAAACAAAABACAIAAAD0
             7OL5AAAAMklEQVR4nO3NsQ0AAAyDsPz/dHsFmyVmvNvS2jsAAAAAAAAAAAAAAAAAAAAAAAAAgKAHulT4aq/iFzIA
             AAAASUVORK5CYIJQSwMEFAAAAAAAAAAhAFfc+MyBAAAAgQAAAAYAAAAwMi5wbmeJUE5HDQoaCgAAAA1JSERSAAAA
@@ -5864,6 +5877,10 @@ final class WorkspaceUIKitContracts: XCTestCase {
             AABrAAAABgAAAAAAAAAAAAAAgAEAAAAAMDEucG5nUEsBAhQDFAAAAAAAAAAhAFfc+MyBAAAAgQAAAAYAAAAAAAAA
             AAAAAIABjwAAADAyLnBuZ1BLBQYAAAAAAgACAGgAAAA0AQAAAAA=
             """, options: .ignoreUnknownCharacters))
+    }
+
+    func testUntypedZipSelectsComicAndDecodesFirstPageThumbnail() async throws {
+        let archive = try portraitComic()
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try archive.write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
@@ -5879,6 +5896,64 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertEqual(cover.height, 2 * cover.width)
         XCTAssertEqual(media.snapshot().phase, .closed)
         XCTAssertNil(media.snapshot().closeResult?.firstError)
+        XCTAssertEqual(media.snapshot().budget.resources, 0)
+        XCTAssertEqual(media.snapshot().budget.compressedBytes, 0)
+    }
+
+    func testComicThumbnailProbeAndFirstPageFailuresDrainWithoutFallback() async throws {
+        var archive = try portraitComic()
+        let busy = HeldThumbnailSource(archive, mode: .busy)
+        // Corrupt the first stored page while retaining a valid index and a readable second page.
+        let png = try XCTUnwrap(archive.range(of: Data([0x89, 0x50, 0x4e, 0x47])))
+        archive[png.lowerBound] ^= 1
+        for (source, expected) in [(busy, ComicError.Busy), (HeldThumbnailSource(archive), ComicError.Integrity)] {
+            let media = try TroveMediaSession.openSource(source: source)
+            do {
+                _ = try await UiHostController.decodeStillThumbnail(media: media, maxEdge: 160)
+                XCTFail("A failed cover must not publish pixels")
+            } catch {
+                XCTAssertEqual(error as? ComicError, expected)
+            }
+            XCTAssertEqual(media.snapshot().phase, .closed)
+            XCTAssertEqual(media.snapshot().budget.resources, 0)
+        }
+    }
+
+    func testComicThumbnailCancellationDrainsPendingIndexRead() async throws {
+        let source = HeldThumbnailSource(try portraitComic(), mode: .holdIndex)
+        defer { Task { await source.second.release() } }
+        let media = try TroveMediaSession.openSource(source: source)
+        let decode = Task { @MainActor in
+            _ = try await UiHostController.decodeStillThumbnail(media: media, maxEdge: 160)
+        }
+        try await eventually { source.held.withLock { !$0.isEmpty } }
+        decode.cancel()
+        try await eventually { source.held.withLock { $0.first?.isCancelled() == true } }
+        XCTAssertEqual(media.snapshot().phase, .closing)
+        XCTAssertGreaterThan(media.snapshot().budget.inFlight, 0)
+        await source.second.release()
+        if case .success = await decode.result { XCTFail("Cancelled cover returned pixels") }
+        try await eventually { media.snapshot().phase == .closed }
+        XCTAssertEqual(media.snapshot().budget.resources, 0)
+        XCTAssertNil(media.snapshot().closeResult?.firstError)
+    }
+
+    func testPlainImageThumbnailIgnoresArchiveFilename() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".cbz")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let size = CGSize(width: 64, height: 32)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let png = UIGraphicsImageRenderer(size: size, format: format).pngData { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+        try png.write(to: file)
+        let media = try await TroveMediaSession.openFile(path: file.path)
+        let image = try await UiHostController.decodeStillThumbnail(media: media, maxEdge: 160)
+        XCTAssertEqual(image.width, 2 * image.height)
+        XCTAssertEqual(media.snapshot().phase, .closed)
+        XCTAssertEqual(media.snapshot().budget.resources, 0)
     }
 
     func testThumbnailScrollOutCancelsRangeBeforeDrain() async throws {

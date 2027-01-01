@@ -4638,7 +4638,7 @@ final class UiHostController {
             }
             let failure: UiError
             switch error {
-            case MediaError.Busy, LibraryError.Busy:
+            case MediaError.Busy, LibraryError.Busy, ComicError.Busy:
                 // The Rust window owns the retry limit and rejects retired requests.
                 failure = UiError(code: .resourceExhausted, message: "Thumbnail capacity is busy.", retryable: true)
             default:
@@ -4691,7 +4691,19 @@ final class UiHostController {
     }
 
     static func decodeStillThumbnail(media: TroveMediaSession, maxEdge: UInt32) async throws -> CGImage {
-        let pipeline = try AppleImagePipeline(media: media)
+        let source = try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await media.openThumbnailImage()
+        } onCancel: {
+            _ = try? media.command(command: .close)
+        }
+        let pipeline: AppleImagePipeline
+        do {
+            pipeline = try AppleImagePipeline(media: source)
+        } catch {
+            try await source.close().requireSuccess()
+            throw error
+        }
         guard let raster = try await pipeline.decodeThumbnail(maxEdge: maxEdge) else {
             throw UiError(code: .unsupported, message: "Thumbnail decode produced no raster surface")
         }
@@ -4712,7 +4724,7 @@ final class UiHostController {
             displayName: request.fileId,
             expectedHash: request.key.fileHash,
             expectedSize: request.expectedSize,
-            mediaType: video ? "video/*" : "image/*"
+            mediaType: video ? "video/*" : "application/octet-stream"
         )
         try Task.checkCancellation()
         let libMedia = try await library.openThumbnailTarget(target: openTarget)

@@ -4,9 +4,10 @@ pub use types::*;
 
 use crate::{BudgetUsage, TroveMediaSession};
 use futures::StreamExt;
-use rust_runtime::BoxStream;
+use rust_runtime::{BoxFuture, BoxStream};
 use std::sync::Arc;
 use weft_archive as archive;
+use weft_media::{CancellationToken, MediaResult, MediaSource};
 
 #[derive(uniffi::Object)]
 pub struct TroveComicSession {
@@ -111,12 +112,7 @@ impl TroveComicSession {
 
     /// No encoded bytes or pixels cross FFI. The page source retains its archive reader lease.
     pub async fn open_page(&self, rank: u32) -> Result<Arc<TroveComicPage>, ComicError> {
-        let info = self.inner.page_info(rank)?;
-        let buffer = self
-            .inner
-            .read_page(info.id, weft_media::WorkPriority::Visible)?
-            .wait()
-            .await?;
+        let buffer = self.read_page(rank).await?;
         let info = buffer.info().clone().into();
         let cost = buffer.cost().clone().into();
         let generation = buffer.generation();
@@ -162,5 +158,93 @@ impl TroveComicPage {
     }
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+}
+
+impl TroveComicSession {
+    async fn read_page(&self, rank: u32) -> archive::ArchiveResult<archive::PageBuffer> {
+        let info = self.inner.page_info(rank)?;
+        self.inner
+            .read_page(info.id, weft_media::WorkPriority::Visible)?
+            .wait()
+            .await
+    }
+}
+
+/// Unlike an interactive page, a cover owns the entire archive. Closing the
+/// image must release the page lease before waiting for archive drain.
+struct CoverSource {
+    page: Arc<archive::ArchivePageSource>,
+    comic: Arc<TroveComicSession>,
+}
+
+impl MediaSource for CoverSource {
+    fn descriptor(&self) -> weft_media::SourceDescriptor {
+        self.page.descriptor()
+    }
+
+    fn read_at(
+        &self,
+        offset: u64,
+        length: usize,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, MediaResult<weft_media::SourceRead>> {
+        self.page.read_at(offset, length, cancel)
+    }
+
+    fn close(&self) -> BoxFuture<'_, MediaResult<()>> {
+        Box::pin(async move {
+            let page = self.page.close().await;
+            let archive = self.comic.inner.close().await.map_err(|error| match error {
+                archive::ArchiveError::Media(error) => error,
+                _ => weft_media::MediaError::Worker,
+            });
+            page.and(archive)
+        })
+    }
+}
+
+#[uniffi::export]
+impl TroveMediaSession {
+    /// A thumbnail target has no trustworthy filename. Keep plain images on
+    /// their original session and give the image decoder only page zero for comics.
+    pub async fn open_thumbnail_image(self: Arc<Self>) -> Result<Arc<Self>, ComicError> {
+        let result = self.clone().thumbnail_source().await;
+        if result.is_err() {
+            // Probe and archive admission can fail before an archive owns the source.
+            let report = self
+                .inner
+                .close()
+                .await
+                .map_err(archive::ArchiveError::from)?;
+            if let Some(error) = report.first_error {
+                return Err(archive::ArchiveError::from(error).into());
+            }
+        }
+        result
+    }
+}
+
+impl TroveMediaSession {
+    async fn thumbnail_source(self: Arc<Self>) -> Result<Arc<Self>, ComicError> {
+        let Some(format) = crate::reader::comic_signature(&self.inner)
+            .await
+            .map_err(archive::ArchiveError::from)?
+        else {
+            return Ok(self);
+        };
+        let comic = TroveComicSession::open(self, format).await?;
+        let result = comic.read_page(0).await.and_then(|buffer| {
+            let source = CoverSource {
+                page: buffer.into_source()?,
+                comic: comic.clone(),
+            };
+            let inner = weft_media::MediaSession::open(Arc::new(source))?;
+            Ok(Arc::new(Self { inner }))
+        });
+        if result.is_err() {
+            comic.close().await?;
+        }
+        result.map_err(Into::into)
     }
 }
