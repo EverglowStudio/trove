@@ -2564,6 +2564,7 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
         var firstNavigationGate: AsyncStream<Void>?
         var holdNavigationReply = false
         var deferNextItem = false
+        var beforeNextObservation: (@MainActor @Sendable () -> Void)?
         var navigationEntries: [String] = []
         var reducedNavigation: [String] = []
         var onObservePositionHook: (@Sendable () async -> Void)?
@@ -2766,8 +2767,17 @@ final class ContractMediaStageDriver: ReceiptContractDriver, @unchecked Sendable
     func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
     func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
 
+    func signalDeliveryGap() {
+        factChannel.yield(UiFactEvent(cursor: 1, kind: "delivery_gap", json: "{}"))
+    }
+
     func observe() throws -> any UiObservedStreamDriver {
-        ContractObservedStream(initial: try snapshot(), updates: stateChannel.stream(), facts: factChannel.stream())
+        let hook = withOwner { state in
+            defer { state.beforeNextObservation = nil }
+            return state.beforeNextObservation
+        }
+        if let hook { MainActor.assumeIsolated { hook() } }
+        return ContractObservedStream(initial: try snapshot(), updates: stateChannel.stream(), facts: factChannel.stream())
     }
 
     func activeMedia() -> TroveLibraryMedia? { nil }
@@ -11725,22 +11735,36 @@ extension WorkspaceUIKitContracts {
             release.finish()
             await stage.navigationTask?.value
             XCTAssertEqual(stage.currentSnapshot?.currentTarget?.fileId, "first")
-            // AttachSequenceWindow completes the accepted step after its dispatch has returned.
-            let advanced = try driver.withOwner { state in
-                guard case let .works(groups)? = state.sequence else {
-                    throw UiError(code: .internal, message: "Missing navigation fixture")
-                }
-                state.memberIndex = 1
-                state.revision += 1
-                state.snapshot = MediaStageSnapshot(
-                    paneId: stage.paneId, mediaGeneration: state.snapshot.mediaGeneration + 1,
-                    currentTarget: groups[0].members[1]
-                )
-                return try driver.makeSnapshot(s: state)
+            // Recovery applies the initial envelope synchronously on the main actor. Queue the
+            // reverse key inside that call, before the deferred step reaches the stage observer.
+            var delivered = false
+            let token = stage.host.observeMediaStage(paneId: stage.paneId) { snapshot in
+                guard snapshot.currentTarget?.fileId == "video", !delivered else { return }
+                XCTAssertNotNil(stage.navigationTask)
+                XCTAssertEqual(driver.withOwner { $0.navigationEntries }, ["navigate_next_item"])
+                delivered = true
             }
-            // Queue delivery on the main actor before the keyboard handler schedules its drain.
-            driver.publish(advanced)
-            stage.performNavigatePrevItem()
+            defer { stage.host.removeMediaStageObserver(paneId: stage.paneId, token: token) }
+            driver.withOwner { state in
+                state.beforeNextObservation = { [weak driver, weak stage] in
+                    guard let driver, let stage else { return }
+                    XCTAssertEqual(stage.currentSnapshot?.currentTarget?.fileId, "first")
+                    stage.performNavigatePrevItem()
+                    driver.withOwner { state in
+                        guard case let .works(groups)? = state.sequence else {
+                            return XCTFail("Missing navigation fixture")
+                        }
+                        state.memberIndex = 1
+                        state.revision += 1
+                        state.snapshot = MediaStageSnapshot(
+                            paneId: stage.paneId, mediaGeneration: state.snapshot.mediaGeneration + 1,
+                            currentTarget: groups[0].members[1]
+                        )
+                    }
+                }
+            }
+            driver.signalDeliveryGap()
+            try await self.eventually { delivered }
             await stage.navigationTask?.value
             XCTAssertEqual(driver.withOwner { $0.navigationEntries }, ["navigate_next_item", "navigate_prev_item"])
             XCTAssertEqual(driver.withOwner { $0.snapshot.currentTarget?.fileId }, "first")
