@@ -2,6 +2,8 @@ mod worker;
 use worker::run;
 #[cfg(all(test, unix))]
 pub(super) mod close_tests;
+#[cfg(all(test, unix))]
+mod foreground_tests;
 
 use super::directory::{
     self, Directory, Fact, Intent, Loaded, Navigation, Original, Query, Target,
@@ -497,10 +499,35 @@ pub(super) enum TargetUse {
     Cover,
 }
 
+// The observer and queued command can each retire an unclaimed cover.
+// Once the worker takes the reservation, only normal open/drain can release it.
+struct QueuedCover(Arc<Mutex<Option<Reservation>>>);
+
+impl QueuedCover {
+    fn pair(reservation: Reservation) -> (Self, Self) {
+        let slot = Arc::new(Mutex::new(Some(reservation)));
+        (Self(slot.clone()), Self(slot))
+    }
+
+    fn take(&self) -> Option<Reservation> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+}
+
+impl Drop for QueuedCover {
+    fn drop(&mut self) {
+        // Reservation::drop acquires Shared only after the handoff lock is free.
+        drop(self.take());
+    }
+}
+
 enum TargetAdmission {
     Foreground,
     Adjacent(watch::Sender<Prefetch>, CancellationToken),
-    Cover(Reservation, CancellationToken),
+    Cover(QueuedCover, CancellationToken),
 }
 
 // A queued foreground open consumes one of the same 16 command permits.
@@ -991,7 +1018,7 @@ impl Runtime {
     async fn open_cover(&self, entry: LibraryEntry) -> Result<Arc<TroveLibraryMedia>> {
         let guard = CancellationToken::new().drop_guard();
         let (reply, receive) = oneshot::channel();
-        loop {
+        let _observer = loop {
             let permit = tokio::select! {
                 _ = self.shared.stop.cancelled() => return Err(LibraryError::Closed),
                 permit = self.tx.reserve() => permit.map_err(|_| LibraryError::Closed)?,
@@ -1002,19 +1029,17 @@ impl Runtime {
                 state.prune();
                 if state.media.len() + state.reserved + 1 < LIBRARY_MAX_MEDIA {
                     state.reserved += 1;
-                    let admission = TargetAdmission::Cover(
-                        Reservation {
-                            shared: self.shared.clone(),
-                            pending: true,
-                        },
-                        guard.token().clone(),
-                    );
+                    let (observer, queued) = QueuedCover::pair(Reservation {
+                        shared: self.shared.clone(),
+                        pending: true,
+                    });
+                    let admission = TargetAdmission::Cover(queued, guard.token().clone());
                     permit.send(Command::OpenTarget {
                         entry,
                         admission,
                         reply,
                     });
-                    break;
+                    break observer;
                 }
                 // All waiters share one surrender until the owner actually drains.
                 let mut adjacent = state
@@ -1037,7 +1062,7 @@ impl Runtime {
                 _ = self.shared.stop.cancelled() => return Err(LibraryError::Closed),
                 result = released.changed() => result.map_err(|_| LibraryError::Closed)?,
             }
-        }
+        };
         receive.await.map_err(|_| LibraryError::Worker)?
     }
 

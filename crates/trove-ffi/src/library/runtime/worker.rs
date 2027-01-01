@@ -303,7 +303,8 @@ async fn dispatch(
                     TargetAdmission::Adjacent(signal, cancel) => {
                         (shared.reserve_with_headroom(1)?, Some(signal), Some(cancel))
                     }
-                    TargetAdmission::Cover(reservation, cancel) => {
+                    TargetAdmission::Cover(queued, cancel) => {
+                        let reservation = queued.take().ok_or(LibraryError::Cancelled)?;
                         (reservation, None, Some(cancel))
                     }
                     TargetAdmission::Foreground => {
