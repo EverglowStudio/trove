@@ -3,6 +3,7 @@
 use super::*;
 use crate::library::runtime::Prefetch;
 use crate::{Representation, SourceIdentity, TroveImageSession, TroveMediaBuffer, WorkPriority};
+use futures::StreamExt;
 use weft_media::images::MAX_IMAGE_INPUT_BYTES;
 
 const CHUNK: u64 = weft_media::READ_BLOCK_BYTES as u64;
@@ -50,8 +51,10 @@ pub(super) fn open_target(target: &MediaOpenTarget) -> LibraryMediaOpenTarget {
 
 type Buffers = Vec<Arc<TroveMediaBuffer>>;
 
-async fn read(media: &TroveLibraryMedia, target: &MediaOpenTarget) -> Result<Buffers, MediaError> {
-    let session = media.media();
+async fn read(
+    session: &crate::TroveMediaSession,
+    target: &MediaOpenTarget,
+) -> Result<Option<Buffers>, MediaError> {
     let state = session.snapshot();
     if state.source.representation != Representation::Original
         || state.source.identity
@@ -62,22 +65,31 @@ async fn read(media: &TroveLibraryMedia, target: &MediaOpenTarget) -> Result<Buf
     {
         return Err(MediaError::SourceChanged);
     }
-    let mut buffers = Vec::new();
-    let mut offset = 0;
-    while offset < state.source.size {
-        let length = CHUNK.min(state.source.size - offset) as u32;
-        let task = session.read_at(
-            state.generation,
-            offset,
-            length,
-            WorkPriority::AdjacentPrefetch,
-        )?;
-        let buffer = task.wait().await?;
-        if buffer.length() != length {
-            return Err(MediaError::Integrity);
+    // Warm the shared file cache for range previews. Never transfer a
+    // partial input or keep its session pinned for a future viewport.
+    let end = state.source.size.min(MAX_IMAGE_INPUT_BYTES);
+    let mut buffers = (end == state.source.size).then(Vec::new);
+    let mut reads = futures::stream::iter((0..end).step_by(CHUNK as usize))
+        .map(|offset| async move {
+            let length = CHUNK.min(end - offset) as u32;
+            let task = session.read_at(
+                state.generation,
+                offset,
+                length,
+                WorkPriority::AdjacentPrefetch,
+            )?;
+            let buffer = task.wait().await?;
+            if buffer.length() != length {
+                return Err(MediaError::Integrity);
+            }
+            Ok(buffer)
+        })
+        .buffered(weft_media::MAX_PREFETCH_IN_FLIGHT);
+    while let Some(result) = reads.next().await {
+        let buffer = result?;
+        if let Some(all) = &mut buffers {
+            all.push(buffer);
         }
-        buffers.push(buffer);
-        offset += u64::from(length);
     }
     Ok(buffers)
 }
@@ -140,7 +152,7 @@ impl Slot {
         }
         let targets = [view.next_image.as_ref(), view.previous_image.as_ref()];
         for (candidate, target) in self.candidates.iter_mut().zip(targets) {
-            let target = target.filter(|t| (1..=MAX_IMAGE_INPUT_BYTES).contains(&t.expected_size));
+            let target = target.filter(|t| t.expected_size > 0);
             let unchanged = match (&*candidate.plan.borrow(), target) {
                 (Some(plan), Some(target)) => {
                     plan.generation == self.generation && &plan.target == target
@@ -285,7 +297,7 @@ async fn run(
         let mut pressure = plan.signal.subscribe();
         let admission = rx.clone();
         let fill = async {
-            let Ok(buffers) = read(&media, &plan.target).await else {
+            let Ok(Some(buffers)) = read(&media.media(), &plan.target).await else {
                 return;
             };
             {
@@ -378,7 +390,7 @@ pub(super) async fn take_adjacent_for_stage(
         image_input_target_for_stage(current_view()?, active_media, library_closed(), &image)?;
     let target = view.current_target.as_ref().ok_or(MediaError::Stale)?;
     if target.expected_size > MAX_IMAGE_INPUT_BYTES {
-        // Range previews have no whole-input lease. Only arm eligible neighbors.
+        // Range previews always read through the current authorized source.
         return adjacent
             .lock()
             .map_err(|_| MediaError::Worker)?
@@ -638,8 +650,92 @@ pub(crate) mod tests {
         }
     }
 
+    struct PrefetchSource {
+        size: u64,
+        entered: tokio::sync::Barrier,
+        bytes: std::sync::atomic::AtomicU64,
+    }
+
+    impl weft_media::MediaSource for PrefetchSource {
+        fn descriptor(&self) -> weft_media::SourceDescriptor {
+            weft_media::SourceDescriptor {
+                identity: weft_media::SourceIdentity::Cas {
+                    hash: "a".repeat(64),
+                },
+                size: self.size,
+                representation: weft_media::Representation::Original,
+                channel: weft_media::ReadChannel::Pinned,
+            }
+        }
+
+        fn read_at(
+            &self,
+            offset: u64,
+            length: usize,
+            _cancel: weft_media::CancellationToken,
+        ) -> weft_media::BoxFuture<'_, weft_media::MediaResult<weft_media::SourceRead>> {
+            Box::pin(async move {
+                self.bytes
+                    .fetch_add(length as u64, std::sync::atomic::Ordering::Relaxed);
+                if offset < CHUNK * 2 {
+                    self.entered.wait().await;
+                }
+                Ok(weft_media::SourceRead {
+                    source: self.descriptor(),
+                    bytes: vec![(offset / CHUNK) as u8; length].into(),
+                })
+            })
+        }
+
+        fn close(&self) -> weft_media::BoxFuture<'_, weft_media::MediaResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn adjacent_reads_overlap_but_only_whole_inputs_are_handed_off() {
+        for size in [CHUNK + 13, MAX_IMAGE_INPUT_BYTES + 17] {
+            let source = Arc::new(PrefetchSource {
+                size,
+                entered: tokio::sync::Barrier::new(2),
+                bytes: std::sync::atomic::AtomicU64::new(0),
+            });
+            let session = crate::TroveMediaSession {
+                inner: weft_media::MediaSession::open(source.clone()).unwrap(),
+            };
+            let target = MediaOpenTarget {
+                expected_size: size,
+                ..image("a")
+            };
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(5), read(&session, &target))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                source.bytes.load(std::sync::atomic::Ordering::Relaxed),
+                size.min(MAX_IMAGE_INPUT_BYTES)
+            );
+            if size > MAX_IMAGE_INPUT_BYTES {
+                assert!(result.is_none());
+            } else {
+                let chunks = result.unwrap();
+                assert_eq!(chunks.len(), 2);
+                assert_eq!(chunks[0].length(), CHUNK as u32);
+                let mut last = [0; 13];
+                chunks[1].copy_into(&mut last).unwrap();
+                assert_eq!(last, [1; 13]);
+            }
+            assert_eq!(session.snapshot().budget.compressed_bytes, 0);
+            assert_eq!(
+                session.inner.close().await.unwrap(),
+                weft_media::MediaCloseResult::default()
+            );
+        }
+    }
+
     #[test]
-    fn input_limit_and_pressure_apply_to_both_directions() {
+    fn pressure_stops_whole_input_and_range_prefetch_in_both_directions() {
         let mut store = Store::new(MediaStageSession::new("images"));
         for reverse in [false, true] {
             let mut items = vec![
@@ -666,9 +762,7 @@ pub(crate) mod tests {
             let mut slot = Slot::new();
             slot.observe(&view);
             slot.consume(&view, Vec::new()).unwrap();
-            let eligible = usize::from(!reverse);
-            assert!(slot.candidates[eligible].plan.borrow().is_some());
-            assert!(slot.candidates[1 - eligible].plan.borrow().is_none());
+            assert!(slot.candidates.iter().all(|c| c.plan.borrow().is_some()));
             let shared = Arc::new(Mutex::new(slot));
             discard_slot(&shared);
             let mut slot = shared.lock().unwrap();
