@@ -10,6 +10,115 @@ import XCTest
 /// TROVE_E03_IMAGES=prefetch uses the production bidirectional handoff.
 @MainActor
 final class ImageSwitchContracts: XCTestCase {
+    func testStillImagePhysicalZoomAndGestureContinuity() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let clock = QueryClock()
+        try clock.start(scene)
+        defer { clock.stop() }
+        let library = try await TroveLibrary.initializeLocal(
+            root: root.appendingPathComponent("library").path, workspaceId: "zoom")
+        let app = try TroveUiApp.fromLibrary(library: library, nodeId: "node-zoom",
+            commandStorePath: root.appendingPathComponent("commands.sqlite").path)
+        let config = TroveLaunchConfiguration(workspaceId: "zoom", storeDir: root.path, nodeId: "node-zoom")
+        let host = try await UiHostController.open(appDriver: app, library: library, uiApp: app, launchConfiguration: config)
+        let stage = MediaStageViewController(host: host, tabId: "recent_imports", paneId: "zoom-pane")
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = stage
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        do {
+            try await checkStillZoom(stage, window, root, clock)
+        } catch {
+            host.unregisterMediaParticipant(paneId: "zoom-pane")
+            try? await stage.imagePresentation?.close()
+            _ = try? await stage.mediaSession?.close()
+            _ = await host.closeAll()
+            throw error
+        }
+        host.unregisterMediaParticipant(paneId: "zoom-pane")
+        try await stage.imagePresentation?.close()
+        try await stage.mediaSession?.close().requireSuccess()
+        let result = await host.closeAll()
+        XCTAssertTrue(result.clean, "\(result.errors)")
+    }
+
+    private func checkStillZoom(
+        _ stage: MediaStageViewController, _ window: UIWindow, _ root: URL, _ clock: QueryClock
+    ) async throws {
+        func attach(_ size: CGSize) async throws -> ImagePresentation {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let url = root.appendingPathComponent("\(UUID().uuidString).png")
+            try UIGraphicsImageRenderer(size: size, format: format).pngData { context in
+                UIColor.orange.setFill()
+                context.fill(CGRect(origin: .zero, size: size))
+            }.write(to: url)
+            try await stage.attachLocalFileSession(url: url)
+            window.layoutIfNeeded()
+            let image = try XCTUnwrap(stage.imagePresentation)
+            try await clock.until("current image") {
+                let state = image.pipeline.snapshot()
+                return state.phase == .submitted && state.submitted?.generation == state.generation
+                    && image.pipeline.imageView.image != nil
+            }
+            return image
+        }
+        func find(_ id: String, in view: UIView) -> UIView? {
+            if view.accessibilityIdentifier == id { return view }
+            for child in view.subviews {
+                if let hit = find(id, in: child) { return hit }
+            }
+            return nil
+        }
+        let image = try await attach(CGSize(width: 60, height: 41))
+        let view = image.pipeline.imageView
+        let surface = try XCTUnwrap(view.superview as? ImageStageView)
+        let hud = try XCTUnwrap(find("trove.media.zoom.label", in: stage.view) as? UILabel)
+        let plus = try XCTUnwrap(find("trove.media.zoom.in", in: stage.view) as? UIButton)
+        func pixels() -> CGSize {
+            window.layoutIfNeeded()
+            let frame = view.convert(view.bounds, to: window)
+            let raster = view.image!.size
+            let fit = min(frame.width / raster.width, frame.height / raster.height) * window.screen.scale
+            return CGSize(width: raster.width * fit, height: raster.height * fit)
+        }
+        let initial = pixels()
+        XCTAssertGreaterThan(initial.width, 60)
+        stage.performStillZoomAction(.actualSize100)
+        XCTAssertEqual(pixels().width, 60, accuracy: 1)
+        XCTAssertEqual(pixels().height, 41, accuracy: 1)
+        XCTAssertEqual(hud.text, "100%")
+        let pinch = try XCTUnwrap(surface.gestureRecognizers?.compactMap { $0 as? UIPinchGestureRecognizer }.first)
+        pinch.scale = 1.625
+        _ = surface.perform(NSSelectorFromString("pinch:"), with: pinch)
+        XCTAssertEqual(image.pipeline.snapshot().viewport?.zoom, 1.625)
+        plus.sendActions(for: .touchUpInside)
+        XCTAssertEqual(image.pipeline.snapshot().viewport?.zoom, 2.03125)
+        XCTAssertEqual(hud.text, "203%")
+        image.zoom(1.625)
+        stage.performStillZoomAction(.zoomIn)
+        XCTAssertEqual(image.pipeline.snapshot().viewport?.zoom, 2.03125)
+        let taps = [surface, surface.superview].compactMap { $0 }.flatMap { $0.gestureRecognizers ?? [] }
+        XCTAssertEqual(taps.compactMap { $0 as? UITapGestureRecognizer }.filter { $0.numberOfTapsRequired == 2 }.count, 1)
+        _ = stage.perform(NSSelectorFromString("handleStageDoubleTapped"))
+        XCTAssertEqual(hud.text, "Fit")
+        XCTAssertEqual(pixels().width, initial.width, accuracy: 1)
+        _ = stage.perform(NSSelectorFromString("handleStageDoubleTapped"))
+        XCTAssertEqual(hud.text, "100%")
+        XCTAssertEqual(pixels().width, 60, accuracy: 1)
+        stage.performStillZoomAction(.resetZoom)
+        XCTAssertEqual(hud.text, "Fit")
+        let viewport = try XCTUnwrap(image.pipeline.snapshot().viewport)
+        let next = try await attach(CGSize(width: CGFloat(viewport.width) + 1, height: 80))
+        XCTAssertEqual(hud.text, "Fit")
+        stage.performStillZoomAction(.actualSize100)
+        let current = try XCTUnwrap(next.pipeline.snapshot().viewport)
+        XCTAssertEqual(current.zoom, Double(viewport.width + 1) / Double(current.width), accuracy: 0.00001)
+    }
+
     func testE03ImageSwitchDemandBaseline() async throws {
         try await runSwitches(prefetch: false)
     }
