@@ -137,3 +137,108 @@ async fn whole_input_reader_returns_ordered_windows_and_releases_every_read() {
         (0, 0, 0)
     );
 }
+
+#[cfg(feature = "apple-bindings")]
+mod parallel_failure {
+    use super::*;
+    use rust_runtime::BoxFuture;
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    const BLOCK: u64 = weft_media::READ_BLOCK_BYTES as u64;
+
+    #[derive(Default)]
+    struct FailingSource {
+        started: Notify,
+        cancelled: Notify,
+        drain: Notify,
+    }
+
+    impl MediaByteSource for FailingSource {
+        fn descriptor(&self) -> SourceDescriptor {
+            SourceDescriptor {
+                identity: SourceIdentity::Versioned {
+                    source_id: "parallel-image".into(),
+                    version: "1".into(),
+                },
+                size: 3 * BLOCK,
+                representation: Representation::Original,
+                channel: ReadChannel::Pinned,
+            }
+        }
+
+        fn read_at(
+            &self,
+            offset: u64,
+            length: u32,
+            cancellation: Arc<MediaReadCancellation>,
+        ) -> BoxFuture<'_, Result<SourceRead, MediaError>> {
+            Box::pin(async move {
+                if offset < BLOCK {
+                    let mut bytes = vec![0; length as usize];
+                    for (dst, src) in bytes.iter_mut().zip(PNG.iter().skip(offset as usize)) {
+                        *dst = *src;
+                    }
+                    return Ok(SourceRead::Data {
+                        source: self.descriptor(),
+                        bytes,
+                    });
+                }
+                if offset == BLOCK {
+                    self.started.notify_one();
+                    cancellation.cancelled().await;
+                    self.cancelled.notify_one();
+                    self.drain.notified().await;
+                    return Err(MediaError::Cancelled);
+                }
+                assert_eq!(offset, 2 * BLOCK);
+                self.started.notified().await;
+                Err(MediaError::Io)
+            })
+        }
+
+        fn renew(
+            &self,
+            _: Arc<MediaReadCancellation>,
+        ) -> BoxFuture<'_, Result<SourceDescriptor, MediaError>> {
+            Box::pin(async { Err(MediaError::Unsupported) })
+        }
+
+        fn close(&self) -> BoxFuture<'_, Result<(), MediaError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn later_block_io_survives_sibling_cancellation_and_drain() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let source = Arc::new(FailingSource::default());
+            let media = TroveMediaSession::open_source(source.clone()).unwrap();
+            let image = TroveImageSession::open(media.clone()).unwrap();
+            image.probe().await.unwrap();
+            let reader = image.input_reader().unwrap();
+            let result = {
+                let window = reader.read_window(BLOCK, 2 * BLOCK);
+                tokio::pin!(window);
+                tokio::select! {
+                    _ = source.cancelled.notified() => {}
+                    _ = &mut window => panic!("window returned before sibling drained"),
+                }
+                assert!(futures::poll!(&mut window).is_pending());
+                source.drain.notify_one();
+                window.await
+            };
+            assert_eq!(media.snapshot().budget.in_flight, 0);
+            drop(reader);
+            assert_eq!(image.close().await, Err(MediaError::Io));
+            let budget = media.snapshot().budget;
+            assert_eq!(
+                (budget.compressed_bytes, budget.resources, budget.in_flight),
+                (0, 0, 0)
+            );
+            assert_eq!(result, Err(MediaError::Io));
+        })
+        .await
+        .expect("parallel reads and close must drain");
+    }
+}
