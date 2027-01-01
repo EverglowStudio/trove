@@ -843,7 +843,7 @@ final class ViewPaneViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        syncGalleryThumbnailViewport()
+        syncThumbnailViewport()
         checkLaunchViewport()
     }
 
@@ -1369,7 +1369,7 @@ final class ViewPaneViewController: UIViewController {
                 in: galleryCollectionView
             )
         }
-        syncGalleryThumbnailViewport()
+        syncThumbnailViewport()
         reportViewportAnchor(for: galleryCollectionView)
     }
 
@@ -2381,23 +2381,19 @@ final class ViewPaneViewController: UIViewController {
 
     // MARK: - Viewport Anchor, Pixel Offset & Sliding-Window Eviction Compensation (A03/A07/E02)
 
-    private func orderedVisibleCellAttributes(in collectionView: UICollectionView) -> [(indexPath: IndexPath, frame: CGRect)] {
-        let visiblePaths = collectionView.indexPathsForVisibleItems
-        var entries: [(indexPath: IndexPath, frame: CGRect)] = []
-        if !visiblePaths.isEmpty {
-            entries.reserveCapacity(visiblePaths.count)
-            for path in visiblePaths {
-                if let attrs = collectionView.layoutAttributesForItem(at: path) {
-                    entries.append((path, attrs.frame))
-                }
-            }
-        } else if collectionView.bounds.width > 0 && collectionView.bounds.height > 0 {
-            let visibleRect = CGRect(origin: collectionView.contentOffset, size: collectionView.bounds.size)
-            if let attrsList = collectionView.collectionViewLayout.layoutAttributesForElements(in: visibleRect) {
-                for attrs in attrsList where attrs.representedElementCategory == .cell {
-                    entries.append((attrs.indexPath, attrs.frame))
-                }
-            }
+    private typealias VisibleCell = (indexPath: IndexPath, frame: CGRect)
+
+    private func orderedVisibleCellAttributes(in collectionView: UICollectionView) -> [VisibleCell] {
+        // During scrollViewDidScroll the visible cells can still belong to the previous
+        // offset. Sample the new bounds once for thumbnails, anchors and pagination.
+        let bounds = collectionView.bounds
+        guard !bounds.isEmpty,
+              let attributes = collectionView.collectionViewLayout.layoutAttributesForElements(in: bounds)
+        else { return [] }
+        var entries: [VisibleCell] = []
+        entries.reserveCapacity(attributes.count)
+        for item in attributes where item.representedElementCategory == .cell && item.frame.intersects(bounds) {
+            entries.append((item.indexPath, item.frame))
         }
         entries.sort { lhs, rhs in
             if abs(lhs.frame.minY - rhs.frame.minY) > 1.0 {
@@ -2427,10 +2423,10 @@ final class ViewPaneViewController: UIViewController {
     }
 
     private func captureVisibleViewportAnchor(
-        in collectionView: UICollectionView
+        in collectionView: UICollectionView, cells: [VisibleCell]? = nil
     ) -> (firstVisibleRowId: String, visibleRowIds: [String], pixelOffset: Double)? {
         let offsetY = collectionView.contentOffset.y
-        let entries = orderedVisibleCellAttributes(in: collectionView)
+        let entries = cells ?? orderedVisibleCellAttributes(in: collectionView)
         guard !entries.isEmpty else { return nil }
 
         let intersecting = entries.filter { $0.frame.maxY > offsetY + 0.5 }
@@ -2444,8 +2440,8 @@ final class ViewPaneViewController: UIViewController {
         return (firstRow.rowId, visibleIds, safeOffset)
     }
 
-    private func reportViewportAnchor(for collectionView: UICollectionView) {
-        guard let captured = captureVisibleViewportAnchor(in: collectionView) else { return }
+    private func reportViewportAnchor(for collectionView: UICollectionView, cells: [VisibleCell]? = nil) {
+        guard let captured = captureVisibleViewportAnchor(in: collectionView, cells: cells) else { return }
         lastKnownViewportAnchor = ViewportAnchorState(
             firstVisibleRowId: captured.firstVisibleRowId,
             pixelOffset: captured.pixelOffset
@@ -3022,11 +3018,11 @@ final class ViewPaneViewController: UIViewController {
         return row.rowId
     }
 
-    private func syncGalleryThumbnailViewport(scrolling: Bool = false) {
-        syncThumbnailViewport(scrolling: scrolling)
+    private func visibleRowIndices(_ cells: [VisibleCell]) -> [Int] {
+        cells.compactMap { flatIndex(for: $0.indexPath) }.sorted()
     }
 
-    private func syncThumbnailViewport(scrolling: Bool = false) {
+    private func syncThumbnailViewport(scrolledIndices: [Int]? = nil) {
         guard let snapshot = currentSnapshot,
               snapshot.layout == .gallery || snapshot.layout == .list
         else { return }
@@ -3039,39 +3035,28 @@ final class ViewPaneViewController: UIViewController {
         let targetCollection: UICollectionView = (snapshot.layout == .list) ? listCollectionView : galleryCollectionView
         let requestWidth: CGFloat = (snapshot.layout == .list) ? 96 : galleryTileWidth
 
-        let visibleIndices = targetCollection.indexPathsForVisibleItems
-            .compactMap { flatIndex(for: $0) }
-            .sorted()
-        let visibleRange: [Int]
-        if visibleIndices.isEmpty {
-            visibleRange = Array(0..<min(rows.count, 16))
-        } else {
-            visibleRange = visibleIndices
-        }
+        let indices = scrolledIndices ?? visibleRowIndices(orderedVisibleCellAttributes(in: targetCollection))
+        let visibleRange = indices.isEmpty ? Array(0..<min(rows.count, 16)) : indices
 
-        // Only scroll callbacks can reuse the preceding window. A new snapshot or zoom
-        // may change file versions or thumbnail tiers even at identical indices.
-        if scrolling, lastThumbnailIndices == visibleRange { return }
+        // A new snapshot or zoom may change versions or tiers even at identical indices.
+        if scrolledIndices != nil, lastThumbnailIndices == visibleRange { return }
         lastThumbnailIndices = visibleRange
         let visibleRequests = visibleRange.compactMap { idx -> ThumbnailRequest? in
             guard rows.indices.contains(idx) else { return nil }
             return Self.thumbnailRequest(for: rows[idx], tileWidth: requestWidth)
         }
 
-        let maxVisible = visibleRange.last ?? 0
-        let prefetchEnd = min(rows.count, maxVisible + 13)
-        let prefetchRange = (maxVisible + 1)..<prefetchEnd
-        let prefetchRequests = prefetchRange.compactMap { idx -> ThumbnailRequest? in
-            guard rows.indices.contains(idx) else { return nil }
-            return Self.thumbnailRequest(for: rows[idx], tileWidth: requestWidth)
+        let next = min((visibleRange.last ?? 0) + 1, rows.count)
+        let prefetchRequests = rows.dropFirst(next).prefix(12).compactMap {
+            Self.thumbnailRequest(for: $0, tileWidth: requestWidth)
         }
 
-        guard !visibleRequests.isEmpty || !prefetchRequests.isEmpty else { return }
-
-        thumbnailViewportGeneration += 1
+        // An empty slice retires the previous viewport in Rust.
+        thumbnailViewportGeneration &+= 1
+        let generation = thumbnailViewportGeneration
         let paneId = self.paneId
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.thumbnailViewportGeneration == generation else { return }
             await self.host.updateGalleryThumbnailViewport(
                 paneId: paneId,
                 visible: visibleRequests,
@@ -3082,10 +3067,11 @@ final class ViewPaneViewController: UIViewController {
 
     private func withdrawThumbnailViewport() {
         lastThumbnailIndices = nil
-        thumbnailViewportGeneration += 1
+        thumbnailViewportGeneration &+= 1
+        let generation = thumbnailViewportGeneration
         let paneId = self.paneId
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.thumbnailViewportGeneration == generation else { return }
             await self.host.clearGalleryThumbnailViewport(paneId: paneId)
         }
     }
@@ -3589,17 +3575,15 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard !isApplyingSnapshot, !isAdjustingScrollOffset, let snapshot = currentSnapshot else { return }
-        if scrollView === galleryCollectionView && snapshot.layout == .gallery {
-            syncGalleryThumbnailViewport(scrolling: true)
-            reportViewportAnchor(for: galleryCollectionView)
-            triggerDirectionalPaginationIfNeeded(for: galleryCollectionView, snapshot: snapshot)
-        }
-        if scrollView === listCollectionView && snapshot.layout == .list {
-            syncThumbnailViewport(scrolling: true)
-            reportViewportAnchor(for: listCollectionView)
-            triggerDirectionalPaginationIfNeeded(for: listCollectionView, snapshot: snapshot)
-        }
+        guard !isApplyingSnapshot, !isAdjustingScrollOffset, let snapshot = currentSnapshot,
+              let collection = scrollView as? UICollectionView,
+              (collection === galleryCollectionView && snapshot.layout == .gallery)
+                || (collection === listCollectionView && snapshot.layout == .list) else { return }
+        let cells = orderedVisibleCellAttributes(in: collection)
+        let indices = visibleRowIndices(cells)
+        syncThumbnailViewport(scrolledIndices: indices)
+        reportViewportAnchor(for: collection, cells: cells)
+        triggerDirectionalPaginationIfNeeded(for: collection, snapshot: snapshot, indices: indices)
     }
 
     /// 3A-P1-1 & A03/A07/G01: Trigger directional next/previous page fetches when scrolling near boundaries.
@@ -3607,7 +3591,7 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
     /// so the 3-page sliding window (e.g. steady 192 rows on page 4 -> 5 -> 6+) keeps paginating cleanly!
     private func triggerDirectionalPaginationIfNeeded(
         for collectionView: UICollectionView,
-        snapshot: ViewSnapshot
+        snapshot: ViewSnapshot, indices: [Int]? = nil
     ) {
         guard snapshot.phase != .loading, !snapshot.rows.isEmpty else { return }
         let firstId = snapshot.rows.first?.rowId ?? ""
@@ -3615,9 +3599,9 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
         let nextKey = "\(snapshot.generation)|next|\(firstId)|\(lastId)"
         let prevKey = "\(snapshot.generation)|prev|\(firstId)|\(lastId)"
 
-        let visibleFlatIndices = collectionView.indexPathsForVisibleItems.compactMap { flatIndex(for: $0) }
-        let maxVisible = visibleFlatIndices.max() ?? 0
-        let minVisible = visibleFlatIndices.min() ?? 0
+        let visible = indices ?? visibleRowIndices(orderedVisibleCellAttributes(in: collectionView))
+        let maxVisible = visible.last ?? 0
+        let minVisible = visible.first ?? 0
         let nearBottom = (collectionView.contentSize.height > 0 &&
             collectionView.contentOffset.y + collectionView.bounds.height >= collectionView.contentSize.height - 160)
             || maxVisible >= max(0, snapshot.rows.count - 3)
