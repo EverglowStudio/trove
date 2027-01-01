@@ -108,7 +108,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private(set) var isPinned: Bool = false
     private(set) var currentControlsSpec: MediaStageControlsSpec?
     private(set) var isHudVisible: Bool = true
-    private(set) var stillZoomFactor: Double = 1.0
+    var stillZoomFactor: Double { imageStageView?.presentation.pipeline.snapshot().viewport?.zoom ?? 1 }
     private(set) var comicReadingDirection: ComicDirection = .leftToRight
     private(set) var comicSpreadEnabled: Bool = false
     private(set) var displayedRating100: Int64?
@@ -394,7 +394,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                 return
             }
             imagePresentation = presentation
-            let stage = ImageStageView(presentation: presentation)
+            let stage = ImageStageView(presentation: presentation) { [weak self, weak presentation] label in
+                guard let self, let presentation, self.imageStageView?.presentation === presentation else { return }
+                self.zoomPercentLabel.text = label
+            }
             stage.translatesAutoresizingMaskIntoConstraints = false
             stageCanvas.addSubview(stage)
             NSLayoutConstraint.activate([
@@ -599,31 +602,13 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     /// Executes a still-image zoom action from `MediaStageControlsSpec.stillZoomActions`.
     func performStillZoomAction(_ action: StillZoomAction) {
         registerHudInteraction()
-        let nextZoom: Double
+        guard let stage = imageStageView else { return }
         switch action {
-        case .fitToWindow, .resetZoom:
-            nextZoom = 1.0
-        case .actualSize100:
-            if let meta = imagePresentation?.state.metadata,
-               let stageBounds = imageStageView?.bounds,
-               stageBounds.width > 1, stageBounds.height > 1
-            {
-                let scale = Double(view.window?.screen.scale ?? traitCollection.displayScale)
-                let fitW = Double(stageBounds.width) * scale
-                let fitH = Double(stageBounds.height) * scale
-                let ratio = max(Double(meta.width) / max(1, fitW), Double(meta.height) / max(1, fitH))
-                nextZoom = max(1.0, min(8.0, ratio > 1.05 ? ratio : 2.0))
-            } else {
-                nextZoom = 2.0
-            }
-        case .zoomIn:
-            nextZoom = min(8.0, stillZoomFactor * 1.25)
-        case .zoomOut:
-            nextZoom = max(1.0, stillZoomFactor / 1.25)
+        case .fitToWindow, .resetZoom: stage.fit()
+        case .actualSize100: stage.actualSize()
+        case .zoomIn: stage.zoomBy(1.25)
+        case .zoomOut: stage.zoomBy(1 / 1.25)
         }
-        stillZoomFactor = nextZoom
-        imagePresentation?.zoom(nextZoom, centerX: nextZoom <= 1.01 ? 0.5 : nil, centerY: nextZoom <= 1.01 ? 0.5 : nil)
-        updateZoomIndicatorLabel()
     }
 
     /// Executes a comic page or reading-direction action from `MediaStageControlsSpec.comicActions`.
@@ -1127,11 +1112,6 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             canRate: hasRateableWork
         )
         currentControlsSpec = controlsSpec
-
-        if snapshot.currentTarget?.fileId != previous?.currentTarget?.fileId {
-            stillZoomFactor = 1.0
-            updateZoomIndicatorLabel()
-        }
 
         let timed = controlsSpec.showPlaybackTransport
         playPauseButton.isHidden = !controlsSpec.showPlaybackTransport
@@ -1708,6 +1688,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         videoSurfaceView.setVideoLayer(nil)
         imageStageView?.removeFromSuperview()
         imageStageView = nil
+        zoomPercentLabel.text = "Fit"
         comicReaderView?.removeFromSuperview()
         comicReaderView = nil
     }
@@ -1856,14 +1837,6 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         topClearRatingButton.alpha = topClearRatingButton.isEnabled ? 1.0 : 0.45
     }
 
-    private func updateZoomIndicatorLabel() {
-        if stillZoomFactor <= 1.01 {
-            zoomPercentLabel.text = "Fit"
-        } else {
-            zoomPercentLabel.text = "\(Int((stillZoomFactor * 100.0).rounded()))%"
-        }
-    }
-
     private func updateComicControlsAppearance() {
         if let state = comicPresentation?.state, !state.closed {
             let pages = state.visible.map { String($0 + 1) }.joined(separator: "·")
@@ -1894,8 +1867,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
     @objc private func handleStageDoubleTapped() {
         registerHudInteraction()
-        if currentControlsSpec?.showStillZoomControls == true && currentControlsSpec?.showComicPageControls != true {
-            performStillZoomAction(stillZoomFactor > 1.05 ? .fitToWindow : .actualSize100)
+        if let stage = imageStageView {
+            performStillZoomAction(stage.isFitting ? .actualSize100 : .fitToWindow)
             return
         }
         if currentControlsSpec?.supportsDoubleClickMaximize == true {

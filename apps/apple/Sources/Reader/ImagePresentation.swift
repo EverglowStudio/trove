@@ -61,9 +61,9 @@ final class ImagePresentation: ObservableObject {
         catch { reportOperation(error); return }
         Task { do { try await work.value } catch { reportOperation(error) } }
     }
-    func zoom(_ zoom: Double, centerX: Double? = nil, centerY: Double? = nil) {
+    func zoom(_ zoom: Double, centerX: Double? = nil, centerY: Double? = nil, maximum: Double = 8) {
         guard !retired, let view = viewport else { return }
-        setView(ImageViewport(width: view.width, height: view.height, zoom: max(1, min(8, zoom)),
+        setView(ImageViewport(width: view.width, height: view.height, zoom: max(1, min(maximum, zoom)),
             centerX: max(0, min(1, centerX ?? view.centerX)), centerY: max(0, min(1, centerY ?? view.centerY))))
     }
     func animate(_ enabled: Bool) {
@@ -113,8 +113,16 @@ private final class ImageClockTarget: NSObject {
 @MainActor
 final class ImageStageView: UIView, UIGestureRecognizerDelegate {
     let presentation: ImagePresentation
-    init(presentation: ImagePresentation) {
+    private let zoomLabel: ((String) -> Void)?
+    private var observation: AnyCancellable?
+    // Rust never upscales Fit. UIKit may fill the window or center the same 1x raster.
+    private var fillsWindow = true
+    var isFitting: Bool { fillsWindow && presentation.viewport?.zoom == 1 }
+    private static let maximumZoom = 64.0
+
+    init(presentation: ImagePresentation, zoomLabel: ((String) -> Void)? = nil) {
         self.presentation = presentation
+        self.zoomLabel = zoomLabel
         super.init(frame: .zero)
         clipsToBounds = true
         backgroundColor = .secondarySystemBackground
@@ -123,31 +131,131 @@ final class ImageStageView: UIView, UIGestureRecognizerDelegate {
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:))))
         let pan = UIPanGestureRecognizer(target: self, action: #selector(pan(_:)))
         pan.delegate = self; addGestureRecognizer(pan)
-        let reset = UITapGestureRecognizer(target: self, action: #selector(fit))
-        reset.numberOfTapsRequired = 2; addGestureRecognizer(reset)
+        if zoomLabel == nil {
+            let reset = UITapGestureRecognizer(target: self, action: #selector(fit))
+            reset.numberOfTapsRequired = 2; addGestureRecognizer(reset)
+        } else {
+            observation = presentation.$state.sink { [weak self] _ in self?.updateDisplay() }
+        }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+    private var displayScale: CGFloat { window?.screen.scale ?? traitCollection.displayScale }
     override func layoutSubviews() {
         super.layoutSubviews()
-        presentation.pipeline.imageView.frame = bounds
-        presentation.resize(bounds.size, scale: window?.screen.scale ?? traitCollection.displayScale)
+        presentation.resize(bounds.size, scale: displayScale)
+        updateDisplay()
     }
+
+    // Reciprocal of Weft's oriented source scale at zoom 1, using its capped pixel viewport.
+    private func actualZoom(_ view: ImageViewport, _ metadata: ImageMetadata) -> Double {
+        max(1, Double(metadata.width) / Double(view.width), Double(metadata.height) / Double(view.height))
+    }
+
+    func actualSize() {
+        let state = presentation.pipeline.snapshot()
+        guard let view = state.viewport, let metadata = state.metadata, state.canAdjustView,
+              state.derivative == nil, presentation.pipeline.imageView.image != nil else { return }
+        let target = actualZoom(view, metadata)
+        guard target <= Self.maximumZoom else { return }
+        fillsWindow = false
+        presentation.zoom(target, maximum: Self.maximumZoom)
+        updateDisplay()
+    }
+
+    func zoomBy(_ factor: Double) {
+        let state = presentation.pipeline.snapshot()
+        guard let view = state.viewport, factor.isFinite, factor > 0, factor != 1 else { return }
+        if zoomLabel != nil && presentation.pipeline.imageView.image == nil { return }
+        guard zoomLabel != nil, let metadata = state.metadata else {
+            presentation.zoom(view.zoom * factor)
+            return
+        }
+        let actual = actualZoom(view, metadata)
+        var current = view.zoom
+        if fillsWindow && view.zoom == 1 {
+            let fit = min(Double(bounds.width * displayScale) / Double(metadata.width),
+                          Double(bounds.height * displayScale) / Double(metadata.height))
+            current = fit * actual
+            // A capped Rust output cannot cover a larger fitted surface at 1:1.
+            if factor > 1 && (current >= Self.maximumZoom ||
+                (Double(metadata.width) * fit).rounded() > Double(view.width) ||
+                (Double(metadata.height) * fit).rounded() > Double(view.height)) { return }
+        }
+        let target = max(1, min(Self.maximumZoom, current * factor))
+        if target == 1 && actual > 1 {
+            fit()
+            return
+        }
+        fillsWindow = false
+        presentation.zoom(target, maximum: Self.maximumZoom)
+        updateDisplay()
+    }
+
+    private func updateDisplay() {
+        let image = presentation.pipeline.imageView
+        guard let zoomLabel else { image.frame = bounds; return }
+        let state = presentation.pipeline.snapshot()
+        let fitting = fillsWindow && (state.viewport?.zoom ?? 1) == 1
+        guard let view = state.viewport, !fitting, let metadata = state.metadata,
+              displayScale > 0 else {
+            image.frame = bounds
+            zoomLabel(fitting ? "Fit" : "—")
+            return
+        }
+        let scale = view.zoom / actualZoom(view, metadata)
+        let width = min(Double(view.width), (Double(metadata.width) * scale).rounded())
+        let height = min(Double(view.height), (Double(metadata.height) * scale).rounded())
+        let pixels = CGSize(width: max(1, width), height: max(1, height))
+        let x = (bounds.midX * displayScale - pixels.width / 2).rounded()
+        let y = (bounds.midY * displayScale - pixels.height / 2).rounded()
+        image.frame = CGRect(x: x / displayScale, y: y / displayScale,
+                             width: pixels.width / displayScale, height: pixels.height / displayScale)
+        let percent = Int((scale * 100).rounded())
+        if percent == 100 && scale != 1 {
+            zoomLabel(scale < 1 ? "<100%" : ">100%")
+            return
+        }
+        if scale == 1 {
+            // A previous crop can have the same output dimensions as the new one.
+            let whole = metadata.width <= view.width && metadata.height <= view.height
+            guard whole || state.submitted?.generation == state.generation,
+                  let raster = image.image?.cgImage,
+                  raster.width == Int(pixels.width), raster.height == Int(pixels.height),
+                  state.derivative == nil, state.canAdjustView else {
+                zoomLabel("—")
+                return
+            }
+        }
+        zoomLabel("\(percent)%")
+    }
+
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer is UIPanGestureRecognizer { return (presentation.viewport?.zoom ?? 1) > 1 }
         return true
     }
     @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
-        presentation.zoom((presentation.viewport?.zoom ?? 1) * Double(gesture.scale))
+        zoomBy(Double(gesture.scale))
         gesture.scale = 1
     }
     @objc private func pan(_ gesture: UIPanGestureRecognizer) {
         guard let view = presentation.viewport, view.zoom > 1 else { return }
         let delta = gesture.translation(in: self)
-        presentation.zoom(view.zoom, centerX: view.centerX - Double(delta.x) / max(1, Double(bounds.width) * view.zoom),
-            centerY: view.centerY - Double(delta.y) / max(1, Double(bounds.height) * view.zoom))
+        var width = Double(bounds.width) * view.zoom
+        var height = Double(bounds.height) * view.zoom
+        if zoomLabel != nil, let metadata = presentation.pipeline.snapshot().metadata, displayScale > 0 {
+            let points = view.zoom / actualZoom(view, metadata) / Double(displayScale)
+            width = Double(metadata.width) * points
+            height = Double(metadata.height) * points
+        }
+        presentation.zoom(view.zoom, centerX: view.centerX - Double(delta.x) / max(1, width),
+            centerY: view.centerY - Double(delta.y) / max(1, height), maximum: view.zoom)
         gesture.setTranslation(.zero, in: self)
     }
-    @objc private func fit() { presentation.zoom(1, centerX: 0.5, centerY: 0.5) }
+    @objc func fit() {
+        fillsWindow = true
+        presentation.zoom(1, centerX: 0.5, centerY: 0.5)
+        updateDisplay()
+    }
 }
 
 /// Pure UIKit controls hosting `ImageStageView` and image metadata/zoom/animation controls.
