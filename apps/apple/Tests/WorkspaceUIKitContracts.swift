@@ -4166,6 +4166,11 @@ private final class ContractCoordinatorDriver: ContractCoordinatorStub, @uncheck
         // Rust resolves new view references before spawning any pane or publishing rows.
         if let pending = app.closedLibraryPendingPane.withLock({ $0 }),
            paneLookup(pending)?.pane.viewState != nil {
+            let beforeFailure = app.beforeClosedResolution.withLock { hook in
+                defer { hook = nil }
+                return hook
+            }
+            await beforeFailure?()
             throw UiFfiError.Closed
         }
         app.pendingPane.withLock { $0 = nil }
@@ -4503,6 +4508,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let openViewDelayMs = LockedBox<UInt64>(0)
     let pendingPane = LockedBox<String?>(nil)
     let closedLibraryPendingPane = LockedBox<String?>(nil)
+    let beforeClosedResolution = LockedBox<(@MainActor @Sendable () async -> Void)?>(nil)
     let deferMediaOpenForNewStages = LockedBox(false)
     let attachedManagementDrivers = LockedBox<[SpyManagementDriver]>([])
     let pairedLibraryAttachments = LockedBox<[(nodeId: String, token: String, workspaceId: String)]>([])
@@ -8696,6 +8702,82 @@ final class WorkspaceUIKitContracts: XCTestCase {
         )
     }
 
+    private func checkInterruptedResolution(
+        _ interrupt: @escaping @MainActor @Sendable (UiHostController) async -> Void
+    ) async throws {
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()))
+        let host = try await UiHostController.open(appDriver: app)
+        self.host = host
+        host.onReconnectLocalService = { XCTFail("Reconnect requires confirmation") }
+        XCTAssertTrue(host.canReconnectLocalService)
+        app.closedLibraryPendingPane.withLock { $0 = "pane-next" }
+        app.beforeClosedResolution.withLock { hook in
+            hook = { await interrupt(host) }
+        }
+        _ = await host.dispatchWorkspace(.addViewTab(
+            tabId: "next", viewId: "imported-file", title: "Next", layout: .list, select: true
+        ))
+        _ = await host.reconcileCoordinatorPanes()
+        XCTAssertNil(app.beforeClosedResolution.withLock { $0 })
+        XCTAssertFalse(app.connection.receivedIntentKinds.contains("disconnect"))
+        XCTAssertNil(host.lastErrorMessage)
+    }
+
+    func testRetiredPaneResolutionCannotDisconnectRemainingSplit() async throws {
+        try await checkInterruptedResolution { host in
+            _ = await host.dispatchWorkspace(.closeTab(tabId: "next"))
+        }
+        XCTAssertEqual(host?.workspaceSnapshot?.activeTabId, "tab-main")
+        XCTAssertEqual(host?.connectionSnapshot?.phase, .connected)
+        XCTAssertNotNil(host?.viewSnapshot(for: "sess-view-1"))
+    }
+
+    func testRevocationDuringResolutionDoesNotOfferReconnect() async throws {
+        try await checkInterruptedResolution { host in
+            await host.handleAuthorizationRevoked(reason: "Revoked")
+        }
+        XCTAssertTrue(host?.isAuthorizationRevoked == true)
+        XCTAssertFalse(host?.canReconnectLocalService == true)
+    }
+
+    func testShutdownDuringResolutionDoesNotOfferReconnect() async throws {
+        try await checkInterruptedResolution { host in
+            _ = await host.closeAll()
+        }
+        XCTAssertTrue(host?.isClosed == true)
+        XCTAssertFalse(host?.canReconnectLocalService == true)
+    }
+
+    func testClosedViewSessionAndRetryableReadKeepLocalLibraryConnected() async throws {
+        let driver = ContractViewDriver(initial: ViewSnapshot(
+            sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent"
+        ))
+        let app = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: makeSplitWorkspace()),
+                                    views: ["sess-view-1": driver])
+        let host = try await UiHostController.open(appDriver: app)
+        self.host = host
+        host.onReconnectLocalService = { XCTFail("Reconnect requires confirmation") }
+        let pane = ViewPaneViewController(
+            host: host, tabId: "tab-main", paneId: "pane-view-1", sessionId: "sess-view-1", viewId: "recent_imports"
+        )
+        pane.loadViewIfNeeded()
+        await pane.firstPageTask?.value
+        try driver.pushCustomSnapshot { _ in
+            ViewSnapshot(sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent",
+                         generation: 2, phase: .error(UiError(code: .unavailable, message: "Closed", retryable: true)))
+        }
+        try await eventually { pane.currentSnapshot?.generation == 2 }
+        let retry = try XCTUnwrap(findView(withAccessibilityId: "trove.view.phase-retry", in: pane.view) as? UIButton)
+        XCTAssertFalse(retry.isHidden)
+        try driver.pushCustomSnapshot { _ in
+            ViewSnapshot(sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent", generation: 3, phase: .closed)
+        }
+        try await eventually { pane.currentSnapshot?.phase == .closed }
+        XCTAssertTrue(retry.isHidden)
+        XCTAssertEqual(host.connectionSnapshot?.phase, .connected)
+        XCTAssertFalse(app.connection.receivedIntentKinds.contains("disconnect"))
+    }
+
     func testClosedLocalLibraryDuringViewResolutionOffersReconnectWithoutRetryingPane() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         tempURLs.append(directory)
@@ -8734,6 +8816,7 @@ final class WorkspaceUIKitContracts: XCTestCase {
                 root.sidebarController.targetStatusButton.accessibilityValue?.contains("Offline") == true
         }
         XCTAssertTrue(pane.visiblePhaseBannerText?.contains("Connection Settings") == true)
+        XCTAssertEqual(app.connection.receivedIntentKinds.filter { $0 == "disconnect" }.count, 1)
         XCTAssertTrue(cached === tree.viewPaneController(for: "pane-view-1"))
         XCTAssertEqual(cached.currentSnapshot?.rows.map(\.rowId), rows)
         XCTAssertTrue(pane.connectionStatusBadgeLabel.accessibilityActivate())

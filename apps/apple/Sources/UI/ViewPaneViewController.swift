@@ -756,6 +756,11 @@ final class ViewPaneViewController: UIViewController {
                         sessionId: self.sessionId, viewId: self.viewId, contextJson: try await self.openContextJson()
                     )
                 }
+            } catch UiHostError.localLibraryDisconnected {
+                guard self.host.canReconnectLocalService,
+                      self.currentSnapshot == nil || self.currentSnapshot?.phase == .idle else { return }
+                self.showOpenFailure(canRetry: false, message: UiHostError.localLibraryDisconnected.localizedDescription)
+                return
             } catch {
                 if self.currentSnapshot == nil || self.currentSnapshot?.phase == .idle {
                     self.showOpenFailure(canRetry: (error as? UiError)?.retryable ?? true)
@@ -2689,10 +2694,10 @@ final class ViewPaneViewController: UIViewController {
         phaseRetryButton.isHidden = true
     }
 
-    private func showOpenFailure(canRetry: Bool) {
+    private func showOpenFailure(canRetry: Bool, message: String = "Couldn’t open this view.") {
         phaseBannerView.isHidden = false
         phaseBannerView.backgroundColor = UIColor.systemRed.withAlphaComponent(0.14)
-        phaseBannerLabel.text = "Couldn’t open this view."
+        phaseBannerLabel.text = message
         phaseRetryButton.isHidden = !canRetry || host.isClosed || host.isAuthorizationRevoked
     }
 
@@ -2763,6 +2768,8 @@ final class ViewPaneViewController: UIViewController {
             phaseBannerView.isHidden = false
             phaseBannerView.backgroundColor = UIColor.systemRed.withAlphaComponent(0.14)
             switch err.code {
+            case .closed where host.canReconnectLocalService:
+                phaseBannerLabel.text = UiHostError.localLibraryDisconnected.localizedDescription
             case .deadlineExceeded: phaseBannerLabel.text = "Loading items timed out."
             case .notFound where snapshot.sourceKind == .directory:
                 phaseBannerLabel.text = "This folder is unavailable. Check the mounted view."

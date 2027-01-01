@@ -179,7 +179,8 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
         if let config = host.launchConfiguration, config.platformSock != nil,
            config.managementSock != nil, config.libraryRoot == nil, config.pairingId == nil, config.fileGrantToken == nil {
             host.onReconnectLocalService = { [weak self, weak host] in
-                guard let self, let host, self.hostController === host, !self.isShuttingDown else { return }
+                guard let self, let host, self.hostController === host, !self.isShuttingDown,
+                      host.canReconnectLocalService else { return }
                 // Reopen only the same service. Preserve restrictions applied after launch.
                 let updated = TroveTargetProfile.load().map {
                     TroveLaunchConfiguration.fromProcessArguments(savedProfile: $0)

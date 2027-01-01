@@ -807,6 +807,7 @@ enum UiHostError: Error, LocalizedError, Sendable {
     case managementUnavailable
     case viewEditorUnavailable
     case alreadyClosed
+    case localLibraryDisconnected
 
     var errorDescription: String? {
         switch self {
@@ -814,6 +815,8 @@ enum UiHostError: Error, LocalizedError, Sendable {
             return "Management sessions require a live TroveUiApp connection."
         case .viewEditorUnavailable:
             return "View editor requires a live TroveUiApp connection."
+        case .localLibraryDisconnected:
+            return "Library disconnected. Reconnect in Connection Settings."
         case .alreadyClosed:
             return "UiHostController has already been closed."
         }
@@ -1785,12 +1788,12 @@ final class UiHostController {
 
     // Workspace membership is published before the Rust pane can be observed.
     // Resolve session identity again after the coordinator finishes reconciling.
-    private func activeViewPaneId(for sessionId: String) async -> String? {
+    private func activeViewPaneId(for sessionId: String) async throws -> String? {
         if let id = paneId(forViewSessionId: sessionId),
            observedViewPanes[id] != nil || (try? coordinatorDriver.viewPaneInstanceId(paneId: id)) != nil {
             return id
         }
-        await reconcileAndSyncPanes()
+        try await reconcilePaneTopology()
         guard !isClosed, !isAuthorizationRevoked,
               let id = paneId(forViewSessionId: sessionId), observedViewPanes[id] != nil
         else { return nil }
@@ -2516,12 +2519,58 @@ final class UiHostController {
 
     @discardableResult
     func reconcileAndSyncPanes() async -> PaneReconcileSummary? {
-        await paneReconcileLock.withLock {
+        // Background reconciliation has no opening pane to receive the disconnect banner.
+        try? await reconcilePaneTopology()
+    }
+
+    var canReconnectLocalService: Bool {
+        onReconnectLocalService != nil && permissionsInitialized && !isClosed && closeTask == nil
+            && !isAuthorizationRevoked && connectionSnapshot?.closed == false
+            && connectionSnapshot?.phase != .unauthorized && workspaceSnapshot?.closed == false
+    }
+
+    private func reportClosedLocalLibrary() async {
+        guard connectionSnapshot?.phase == .connected else { return }
+        _ = await dispatchConnection(.disconnect(reason: UiHostError.localLibraryDisconnected.localizedDescription))
+    }
+
+    private func hasUnresolvedViewReference() -> Bool {
+        guard let workspaceSnapshot else { return false }
+        for tab in workspaceSnapshot.tabs.values {
+            for pane in tab.root.collectPanes() {
+                guard let view = pane.viewState, !view.context.viewId.hasPrefix("batch:"),
+                      observedViewPanes[pane.paneId] == nil else { continue }
+                do { _ = try coordinatorDriver.viewPaneInstanceId(paneId: pane.paneId) }
+                catch UiFfiError.NotFound { return true }
+                catch { continue }
+            }
+        }
+        return false
+    }
+
+    @discardableResult
+    private func reconcilePaneTopology() async throws -> PaneReconcileSummary? {
+        try await paneReconcileLock.withLock {
             guard !isClosed, !isAuthorizationRevoked else { return nil }
+            let route = connectionSnapshot?.routeGeneration
+            let sessions = viewSessionIdByPaneId
             let summary: PaneReconcileSummary
             do {
                 let json = try await coordinatorDriver.reconcilePanesJson()
                 summary = try UiJson.decode(PaneReconcileSummary.self, from: json)
+            } catch UiFfiError.Closed {
+                // Resolution precedes pane creation. A retired row stream or a closed
+                // ViewSession is not evidence that the library itself was lost.
+                guard !Task.isCancelled, !isClosed, closeTask == nil, !isAuthorizationRevoked,
+                      workspaceSnapshot?.closed == false, connectionSnapshot?.closed == false,
+                      connectionSnapshot?.phase != .unauthorized, connectionSnapshot?.routeGeneration == route,
+                      sessions == viewSessionIdByPaneId else { return nil }
+                guard canReconnectLocalService, hasUnresolvedViewReference() else {
+                    recordError(UiFfiError.Closed)
+                    return nil
+                }
+                await reportClosedLocalLibrary()
+                throw UiHostError.localLibraryDisconnected
             } catch {
                 if !isClosed { recordError(error) }
                 return nil
@@ -2894,7 +2943,7 @@ final class UiHostController {
         contextJson: String?
     ) async throws -> ViewSnapshot? {
         guard !isClosed, !isAuthorizationRevoked else { return nil }
-        guard let paneId = await activeViewPaneId(for: sessionId) else {
+        guard let paneId = try await activeViewPaneId(for: sessionId) else {
             return viewSnapshots[sessionId]
         }
         if observedViewPanes[paneId] == nil {
@@ -3024,7 +3073,7 @@ final class UiHostController {
         context: BatchViewOpenContext
     ) async throws -> ViewSnapshot? {
         guard !isClosed, !isAuthorizationRevoked else { return nil }
-        guard let paneId = await activeViewPaneId(for: sessionId) else {
+        guard let paneId = try await activeViewPaneId(for: sessionId) else {
             return viewSnapshots[sessionId]
         }
         if observedViewPanes[paneId] == nil {
@@ -3396,13 +3445,14 @@ final class UiHostController {
                 restoreInspectorSelection(from: decoded)
             }
         }
-        if case let .error(error) = decoded.phase, error.code == .closed, onReconnectLocalService != nil {
+        if case let .error(error) = decoded.phase, error.code == .closed, canReconnectLocalService {
+            let route = connectionSnapshot?.routeGeneration
             Task { @MainActor [weak self] in
-                guard let self, self.closeTask == nil, !self.isAuthorizationRevoked,
-                      self.connectionSnapshot?.phase == .connected,
-                      self.connectionSnapshot?.closed == false,
+                guard let self, self.canReconnectLocalService, self.connectionSnapshot?.routeGeneration == route,
+                      self.viewSessionIdByPaneId[paneId] == sessionId,
+                      self.observedViewPanes[paneId]?.instanceId == envelope.instanceId,
                       self.viewSnapshots[sessionId]?.phase == decoded.phase else { return }
-                _ = await self.dispatchConnection(.disconnect(reason: "Library session closed. Reconnect in Connection Settings."))
+                await self.reportClosedLocalLibrary()
             }
         }
         for observer in viewObservers[sessionId, default: [:]].values {
@@ -3584,7 +3634,7 @@ final class UiHostController {
         if isClosed || isAuthorizationRevoked {
             if case .close = intent {} else { return viewSnapshots[sessionId] }
         }
-        guard let paneId = await activeViewPaneId(for: sessionId) else { return viewSnapshots[sessionId] }
+        guard let paneId = try? await activeViewPaneId(for: sessionId) else { return viewSnapshots[sessionId] }
         do {
             let json = try UiJson.encode(intent)
             let decisionJson = try await coordinatorDriver.dispatchViewJson(paneId: paneId, intentJson: json)
