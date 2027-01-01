@@ -162,6 +162,14 @@ pub(super) enum Backing {
 }
 
 impl Backing {
+    fn daemon_location(&self) -> Option<&super::LibraryLocation> {
+        match self {
+            #[cfg(unix)]
+            Self::Daemon(daemon) => Some(&daemon.location),
+            _ => None,
+        }
+    }
+
     pub(super) async fn verify_pairing_live(&self, space: &ItemSpaceKey) -> Result<()> {
         match self {
             #[cfg(unix)]
@@ -345,6 +353,7 @@ pub(super) struct State {
     capacity_changed: watch::Sender<()>,
     selection: Option<Arc<Selection>>,
     disconnect: Option<LibraryError>,
+    workspace_denied: bool,
     daemon_interrupted: bool,
     // Monotonic across every error owner. A positive report also requires a failure.
     only_cover_failures: bool,
@@ -1267,6 +1276,7 @@ impl Shared {
             capacity_changed: watch::channel(()).0,
             selection: None,
             disconnect: None,
+            workspace_denied: false,
             daemon_interrupted: false,
             only_cover_failures: true,
             failure: None,
@@ -1291,8 +1301,17 @@ impl Shared {
     pub(super) fn dispatch(
         &self,
         state: &mut State,
-        input: Input<Intent, directory::Read>,
+        mut input: Input<Intent, directory::Read>,
     ) -> Result<Option<(TaskId, Query)>> {
+        // Swift consumes both closing and closed views. Preserve the actual watch
+        // failure in disconnect and leave operation and drain results untouched.
+        if state.workspace_denied
+            && state.disconnect == Some(LibraryError::Unavailable)
+            && let Input::Send(Intent::Close(error) | Intent::Closed(error)) = &mut input
+            && *error == state.disconnect
+        {
+            *error = Some(LibraryError::PermissionDenied);
+        }
         // A stale page or row proof can still carry a real authorization denial.
         if let Input::Receive { reply, .. } = &input
             && matches!(reply.result, Err(LibraryError::PermissionDenied))

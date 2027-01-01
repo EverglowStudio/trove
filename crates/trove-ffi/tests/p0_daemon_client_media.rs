@@ -11055,6 +11055,9 @@ enum InterruptedRead {
     BackendCleanup,
     Revoked,
     RevokedPreflight,
+    RevokedForeground,
+    PendingProof,
+    ConfirmedOrdinaryClose,
     RevokedManifest,
     UnboundManifest,
     RevokedPage,
@@ -11094,6 +11097,24 @@ async fn daemon_interrupted_cover_read_rejects_other_failures_and_ordinary_close
 #[tokio::test]
 async fn daemon_interrupted_cover_read_rejects_revoked_preflight_before_watch_loss() {
     let report = interrupt_daemon_read(InterruptedRead::RevokedPreflight).await;
+    assert!(!report.interrupted_cover_reads_only, "{report:?}");
+}
+
+#[tokio::test]
+async fn daemon_interrupted_cover_read_rejects_revoked_foreground_before_watch_loss() {
+    let report = interrupt_daemon_read(InterruptedRead::RevokedForeground).await;
+    assert!(!report.interrupted_cover_reads_only, "{report:?}");
+}
+
+#[tokio::test]
+async fn daemon_interrupted_cover_read_ordinary_close_preserves_media_after_denial() {
+    let report = interrupt_daemon_read(InterruptedRead::ConfirmedOrdinaryClose).await;
+    assert!(!report.interrupted_cover_reads_only, "{report:?}");
+}
+
+#[tokio::test]
+async fn daemon_interrupted_cover_read_close_cancels_pending_workspace_proof() {
+    let report = interrupt_daemon_read(InterruptedRead::PendingProof).await;
     assert!(!report.interrupted_cover_reads_only, "{report:?}");
 }
 
@@ -11143,14 +11164,19 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
     let listener = tokio::net::UnixListener::bind(&proxy).unwrap();
     let interrupt = Arc::new(AtomicBool::new(false));
     let armed = interrupt.clone();
-    let pause_manifest = Arc::new(AtomicBool::new(false));
-    let armed_manifest = pause_manifest.clone();
-    let denied = matches!(case, RevokedPreflight | RevokedManifest | RevokedPage);
+    let pause_rpc = Arc::new(AtomicBool::new(false));
+    let armed_rpc = pause_rpc.clone();
+    let denied = matches!(
+        case,
+        RevokedPreflight | RevokedForeground | RevokedManifest | RevokedPage
+    );
     let observe = denied || matches!(case, MissingItem | StaleItem | UnboundManifest);
+    let manual = matches!(case, PendingProof | ConfirmedOrdinaryClose);
+    let gate_watch = observe || manual;
     let watch = Arc::new(WatchGate::default());
     let freeze = watch.clone();
-    let manifest_gate = Arc::new(WatchGate::default());
-    let barrier = manifest_gate.clone();
+    let rpc_gate = Arc::new(WatchGate::default());
+    let barrier = rpc_gate.clone();
     let platform = endpoints.platform.clone();
     let task = tokio::spawn(async move {
         let (client, _) = listener.accept().await.unwrap();
@@ -11169,7 +11195,12 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
                 .path()
                 .ends_with("/weft.files.v1.FileService/Manifest");
             let reset = manifest && armed.swap(false, Ordering::AcqRel);
-            let pause = manifest && armed_manifest.swap(false, Ordering::AcqRel);
+            let gated_rpc = if case == PendingProof {
+                request.uri().path() == "/weft.items.v1.ItemService/State"
+            } else {
+                manifest
+            };
+            let pause = gated_rpc && armed_rpc.swap(false, Ordering::AcqRel);
             async move {
                 if reset {
                     return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
@@ -11183,7 +11214,7 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
                     .await
                     .map_err(std::io::Error::other)?;
                 Ok(response.map(move |body| {
-                    if !is_watch || !observe {
+                    if !is_watch || !gate_watch {
                         return Either::Left(body);
                     }
                     // Stop forwarding the established Watch before changing the grant.
@@ -11252,7 +11283,7 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
         };
         // Keep the foreground selection and its full PNG buffer alive until Swift's
         // closing observation point. The interrupted cover owns a separate session.
-        let displayed = if observe {
+        let displayed = if gate_watch {
             let original = library.open_media_target(target.clone()).await.unwrap();
             let source = original.media();
             let read = source
@@ -11322,10 +11353,32 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
                 .unwrap();
             expected.cleanup_errors.push(MediaError::Io);
         }
-        if observe {
+        if gate_watch {
             assert_eq!(session.close().await.unwrap(), expected);
             watch.release.cancel();
             watch.ready.notified().await;
+        }
+        if case == PendingProof {
+            assert_eq!(host.revoke_file_workspace(WS_P0), 1);
+            pause_rpc.store(true, Ordering::Release);
+            let (open, ()) = tokio::join!(library.open_thumbnail_target(target.clone()), async {
+                rpc_gate.ready.notified().await;
+                assert!(!library.snapshot().closing);
+                library.begin_close();
+            });
+            // The probe has no response. Close must interrupt it without changing
+            // the caller's preflight error or claiming a workspace denial.
+            assert_eq!(open.err(), Some(LibraryError::PermissionDenied));
+            rpc_gate.release.cancel();
+        }
+        if case == ConfirmedOrdinaryClose {
+            assert_eq!(host.revoke_file_workspace(WS_P0), 1);
+            let open = library.open_thumbnail_target(target.clone()).await;
+            assert_eq!(open.err(), Some(LibraryError::PermissionDenied));
+            assert!(!library.snapshot().closing);
+            library.begin_close();
+        }
+        if observe {
             let mut next = target;
             let error = match case {
                 RevokedManifest | UnboundManifest => {
@@ -11346,11 +11399,11 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
                         next.expected_size = file.size;
                     }
                     let item = next.item_id.clone();
-                    pause_manifest.store(true, Ordering::Release);
+                    pause_rpc.store(true, Ordering::Release);
                     let (open, ()) = tokio::join!(library.open_thumbnail_target(next), async {
                         // Item lookup succeeded. Change only the intended authorization
                         // before the daemon receives the real Manifest request.
-                        manifest_gate.ready.notified().await;
+                        rpc_gate.ready.notified().await;
                         if case == UnboundManifest {
                             local
                                 .apply(
@@ -11365,7 +11418,7 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
                         } else {
                             assert_eq!(host.revoke_file_workspace(WS_P0), 1);
                         }
-                        manifest_gate.release.cancel();
+                        rpc_gate.release.cancel();
                     });
                     open.err()
                 }
@@ -11381,13 +11434,17 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
                     assert_eq!(host.revoke_file_workspace(WS_P0), 1);
                     library.refresh().await.err()
                 }
+                RevokedForeground => {
+                    assert_eq!(host.revoke_file_workspace(WS_P0), 1);
+                    library.open_media_target(next).await.err()
+                }
                 RevokedPreflight => {
                     assert_eq!(host.revoke_file_workspace(WS_P0), 1);
                     library.open_thumbnail_target(next).await.err()
                 }
                 _ => unreachable!(),
             };
-            assert!(!pause_manifest.load(Ordering::Acquire));
+            assert!(!pause_rpc.load(Ordering::Acquire));
             let expected_error = match case {
                 MissingItem => LibraryError::NotFound,
                 StaleItem => LibraryError::VersionChanged,
@@ -11428,7 +11485,12 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
             let late = library.states().next().await.unwrap().unwrap();
             let snapshot = library.snapshot();
             assert!(late.closing && !late.closed && snapshot.closing && !snapshot.closed);
-            observed.extend([closing.error, late.error, snapshot.error]);
+            let errors = [closing.error, late.error, snapshot.error];
+            if manual {
+                assert_eq!(errors, [None; 3]);
+            } else {
+                observed.extend(errors);
+            }
             drop(buffer);
             while !states.next().await.unwrap().unwrap().closed {}
             assert_eq!(selection.snapshot().phase, LibraryImagePhase::Closed);
@@ -11473,6 +11535,8 @@ async fn interrupt_daemon_read(case: InterruptedRead) -> LibraryCloseReport {
     }
     let terminal = if denied || case == RevokedWatch {
         LibraryError::PermissionDenied
+    } else if manual {
+        LibraryError::Media
     } else {
         LibraryError::Unavailable
     };

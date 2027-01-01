@@ -1,6 +1,7 @@
 //! The bounded owner overlaps foreground I/O, watch proofs and thumbnail cleanup.
 //! Pending resource work remains polled through cancellation and shutdown.
 use super::*;
+use crate::library::LibraryLocation;
 
 pub(super) async fn run(
     shared: Arc<Shared>,
@@ -13,11 +14,7 @@ pub(super) async fn run(
 ) -> LibraryCloseReport {
     let library = Arc::new(library);
     let mut changes = library.watch();
-    let daemon_location = match backing.as_ref() {
-        #[cfg(unix)]
-        Backing::Daemon(daemon) => Some(&daemon.location),
-        _ => None,
-    };
+    let daemon_location = backing.daemon_location();
     let start = |value| -> BoxFuture<'static, ()> {
         Box::pin(dispatch(
             shared.clone(),
@@ -284,6 +281,10 @@ async fn dispatch(
             if matches!(result, Err(LibraryError::VersionChanged)) {
                 refresh_after_conflict(&shared, revision);
             }
+            #[cfg(unix)]
+            if matches!(result, Err(LibraryError::PermissionDenied)) {
+                confirm_workspace_denial(&shared, &library, &backing).await;
+            }
             deliver(&shared, revision, result, reply).await;
         }
         Command::OpenTarget {
@@ -335,6 +336,10 @@ async fn dispatch(
                 Ok(reservation.register_source(media, revision, None, adjacent, cover))
             }
             .await;
+            #[cfg(unix)]
+            if matches!(result, Err(LibraryError::PermissionDenied)) {
+                confirm_workspace_denial(&shared, &library, &backing).await;
+            }
             deliver_target(&shared, result, reply).await;
         }
         Command::Preview {
@@ -465,6 +470,42 @@ async fn dispatch(
     }
 }
 
+// State has no file or parent selector. On the local daemon it checks this
+// Library's workspace grant, unlike Manifest which can deny a single blob.
+async fn workspace_state(
+    shared: &Shared,
+    library: &Library,
+    backing: &Backing,
+) -> Result<weft_core::items::ItemSpaceState> {
+    let result = library.state().await.map_err(LibraryError::from);
+    if matches!(backing.daemon_location(), Some(LibraryLocation::Local))
+        && matches!(result, Err(LibraryError::PermissionDenied))
+    {
+        let mut state = shared.lock();
+        state.workspace_denied = true;
+        state.only_cover_failures = false;
+    }
+    result
+}
+
+#[cfg(unix)]
+async fn confirm_workspace_denial(shared: &Shared, library: &Library, backing: &Backing) {
+    if matches!(backing.daemon_location(), Some(LibraryLocation::Local))
+        && !shared.lock().workspace_denied
+    {
+        // A missing or failed proof never replaces the original operation error.
+        // No reader is owned by this probe and shutdown need not wait for it.
+        tokio::select! {
+            biased;
+            _ = shared.stop.cancelled() => {}
+            _ = tokio::time::timeout(
+                crate::library::authorized::LIVE_AUTH_TIMEOUT,
+                workspace_state(shared, library, backing),
+            ) => {}
+        }
+    }
+}
+
 async fn load_page(
     shared: &Shared,
     library: &Library,
@@ -490,7 +531,7 @@ async fn load_page(
     };
     let result = async {
         backing.verify_pairing_live(&library.space()).await?;
-        let before = library.state().await?;
+        let before = workspace_state(shared, library, backing).await?;
         if expected
             .as_ref()
             .is_some_and(|stamp| !directory::same_stamp(stamp, &before))
@@ -500,7 +541,7 @@ async fn load_page(
         backing.verify_pairing_live(&library.space()).await?;
         let page = library.children(parent, after, LIBRARY_PAGE_SIZE).await?;
         backing.verify_pairing_live(&library.space()).await?;
-        let stamp = library.state().await?;
+        let stamp = workspace_state(shared, library, backing).await?;
         if !directory::same_stamp(&before, &stamp) {
             return Err(LibraryError::NotReady);
         }
@@ -513,6 +554,10 @@ async fn load_page(
         })
     }
     .await;
+    #[cfg(unix)]
+    if matches!(result, Err(LibraryError::PermissionDenied)) {
+        confirm_workspace_denial(shared, library, backing).await;
+    }
     shared
         .dispatch(
             &mut shared.lock(),
