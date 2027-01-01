@@ -315,3 +315,64 @@ async fn page_and_foreground_drain_independently_on_close() {
     timeout(DEADLINE, task).await.unwrap().unwrap();
     host.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn abandoned_queued_covers_leave_room_for_two_foreground_targets() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let Fixture {
+        host,
+        local,
+        first,
+        library,
+        gates,
+        task,
+        ..
+    } = fixture(dir.path()).await;
+    let second = seed(&host, &local, dir.path(), "second.png", 32).await;
+    drop(local);
+    timeout(DEADLINE, gates.window.ready.notified())
+        .await
+        .expect("watch change must reach reconcile's ChildrenWindow");
+
+    // Queue the entire viewport in one turn, then abandon all four observers
+    // before the worker can start a cover preflight.
+    let mut covers = Vec::new();
+    for target in [&first, &second, &first, &second] {
+        let mut cover = Box::pin(library.open_thumbnail_target(target.clone()));
+        assert!(futures::poll!(&mut cover).is_pending());
+        covers.push(cover);
+    }
+    drop(covers);
+
+    let a = timeout(DEADLINE, library.open_media_target(first.clone()))
+        .await
+        .expect("first foreground target waited for the window")
+        .unwrap();
+    let b = timeout(DEADLINE, library.open_media_target(second.clone()))
+        .await
+        .expect("second foreground target waited for the window");
+    assert_eq!(a.info().file.hash, first.expected_hash);
+    if let Ok(media) = &b {
+        assert_eq!(media.info().file.hash, second.expected_hash);
+        // Read each PNG's IHDR width while both handles are live.
+        assert_eq!(
+            read_media_slice(&a, 16, 4).await.unwrap(),
+            24u32.to_be_bytes()
+        );
+        assert_eq!(
+            read_media_slice(media, 16, 4).await.unwrap(),
+            32u32.to_be_bytes()
+        );
+    }
+
+    // Both opens have settled with the window still held. Drain the real
+    // handles and queued covers even on the Busy regression.
+    gates.window.release.cancel();
+    let report = timeout(DEADLINE, library.close()).await.unwrap();
+    assert_eq!(report.first_error, None);
+    assert!(report.media_drained && report.cache_closed && report.client_local_drained);
+    gates.stop.cancel();
+    timeout(DEADLINE, task).await.unwrap().unwrap();
+    host.close().await.unwrap();
+    b.expect("abandoned cover reservations blocked the second foreground target");
+}
