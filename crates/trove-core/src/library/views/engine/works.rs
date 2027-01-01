@@ -2624,7 +2624,7 @@ pub(crate) fn civil_days_to_midnight_ms(
     tz: &jiff::tz::TimeZone,
 ) -> Option<i64> {
     let base = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?
-        .checked_add_signed(chrono::Duration::days(days_since_epoch))?;
+        .checked_add_signed(chrono::Duration::try_days(days_since_epoch)?)?;
     use chrono::Datelike;
     let date = jiff::civil::Date::new(
         i16::try_from(base.year()).ok()?,

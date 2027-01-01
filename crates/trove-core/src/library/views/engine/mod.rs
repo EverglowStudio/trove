@@ -255,6 +255,8 @@ impl CompactIndexedRow {
 
 #[derive(Clone, Debug)]
 struct CachedViewIndex {
+    /// Exact snapshot count. A shorter rows vector holds only complete leading days.
+    total_rows: u64,
     rows: Vec<CompactIndexedRow>,
     /// Deduplicated table of distinct group-segment paths referenced by `group_path_idx`.
     group_paths: Vec<Vec<GroupSegment>>,
@@ -319,10 +321,19 @@ impl CachedViewIndex {
             }
         }
         Self {
+            total_rows: compact.len() as u64,
             rows: compact,
             group_paths,
             section_counts,
         }
+    }
+
+    fn complete(&self) -> bool {
+        self.total_rows == self.rows.len() as u64
+    }
+
+    fn covers(&self, window: &SelectedPageWindow) -> bool {
+        self.complete() || (window.end < self.rows.len() && window.anchor_exact != Some(false))
     }
 
     fn group_segments(&self, row: &CompactIndexedRow) -> &[GroupSegment] {
@@ -399,6 +410,14 @@ impl SharedViewIndexCache {
     fn insert(&self, key: ViewIndexCacheKey, index: Arc<CachedViewIndex>) {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let row_count = index.rows.len();
+        if !index.complete()
+            && inner
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.index.complete())
+        {
+            return;
+        }
 
         // Immediately evict obsolete snapshot versions for this same space so memory
         // never lingers after the library advances.
@@ -727,39 +746,38 @@ impl<'a> AppViewEngine<'a> {
 
         // Phase 1: Retrieve cached version-bound sorted index, or build/incrementally refresh it
         // from our versioned fact projection before full page hydration.
-        let index = if let Some(cached) = self.cache.get(&cache_key) {
-            cached
+        let select = |index: &CachedViewIndex| {
+            select_page_window(
+                index,
+                &read_version,
+                &query_digest,
+                &scope_digest,
+                &seed_digest,
+                decoded_cursor.as_ref(),
+                request.anchor.as_ref(),
+                request.limit as usize,
+            )
+        };
+        let cached = self.cache.get(&cache_key);
+        let (index, window) = if let Some(index) = &cached
+            && let window = select(index)?
+            && index.covers(&window)
+        {
+            (Arc::clone(index), window)
         } else {
-            let indexed_rows = match &spec.source {
-                ViewSource::Works => {
-                    self.index_works_incremental(
-                        &spec.query,
-                        &space,
-                        &canonical_scope,
-                        &scope_digest,
-                        &read_version,
-                        &applied_key,
-                    )
-                    .await?
-                }
-                ViewSource::Similar => {
-                    self.index_similar_incremental(
-                        &spec.query,
-                        &space,
-                        &canonical_scope,
-                        &scope_digest,
-                        &read_version,
-                        &applied_key,
-                    )
-                    .await?
-                }
-                other => {
-                    return Err(ConnectError::unimplemented(format!(
-                        "app view engine does not execute source `{:?}` directly",
-                        other.kind()
-                    )));
-                }
-            };
+            let first_page =
+                (cached.is_none() && decoded_cursor.is_none() && request.anchor.is_none())
+                    .then_some(request.limit as usize);
+            let built = self
+                .build_index(
+                    spec,
+                    &cache_key,
+                    &canonical_scope,
+                    &scope_digest,
+                    &read_version,
+                    first_page,
+                )
+                .await?;
 
             let mid_state = self.library.state().await?;
             let mid_version = ItemReadVersion::from(&mid_state);
@@ -769,22 +787,12 @@ impl<'a> AppViewEngine<'a> {
                 ));
             }
 
-            let built = Arc::new(CachedViewIndex::from_rows(indexed_rows));
+            let built = Arc::new(built);
+            let window = select(&built)?;
             self.cache.insert(cache_key, Arc::clone(&built));
-            built
+            (built, window)
         };
 
-        // Select the bounded page window BEFORE hydrating display properties/relations/members.
-        let window = select_page_window(
-            &index,
-            &read_version,
-            &query_digest,
-            &scope_digest,
-            &seed_digest,
-            decoded_cursor.as_ref(),
-            request.anchor.as_ref(),
-            request.limit as usize,
-        )?;
         let selected_rows: Vec<IndexedRow> = index.rows[window.start..window.end]
             .iter()
             .map(|r| r.to_indexed_row(&index.group_paths))
@@ -841,7 +849,7 @@ impl<'a> AppViewEngine<'a> {
             prev_cursor: window.prev_cursor,
             has_more: window.has_more,
             has_previous: window.has_previous,
-            total_rows: index.rows.len() as u64,
+            total_rows: index.total_rows,
             anchor_index: window.anchor_index,
             anchor_exact: window.anchor_exact,
         })
@@ -972,6 +980,46 @@ impl<'a> AppViewEngine<'a> {
     // Incremental Work & Similar projection coordination
     // ------------------------------------------------------------------------
 
+    async fn build_index(
+        &self,
+        spec: &ViewSpec,
+        key: &ViewIndexCacheKey,
+        scope: &ItemQueryScope,
+        scope_digest: &str,
+        version: &ItemReadVersion,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] first_page: Option<usize>,
+    ) -> Result<CachedViewIndex, ConnectError> {
+        let space = &key.space;
+        let applied = &key.applied_version;
+        let query = &spec.query;
+        let rows = match &spec.source {
+            ViewSource::Works => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if *scope == ItemQueryScope::All
+                    && *query == super::presets::recent_imports_query()
+                    && let Some(index) =
+                        works::recent::index(self, query, space, version, applied, first_page)
+                            .await?
+                {
+                    return Ok(index);
+                }
+                self.index_works_incremental(query, space, scope, scope_digest, version, applied)
+                    .await?
+            }
+            ViewSource::Similar => {
+                self.index_similar_incremental(query, space, scope, scope_digest, version, applied)
+                    .await?
+            }
+            other => {
+                return Err(ConnectError::unimplemented(format!(
+                    "app view engine does not execute source `{:?}` directly",
+                    other.kind()
+                )));
+            }
+        };
+        Ok(CachedViewIndex::from_rows(rows))
+    }
+
     async fn index_works_incremental(
         &self,
         query: &super::AppViewQuery,
@@ -984,15 +1032,6 @@ impl<'a> AppViewEngine<'a> {
         if self.library.local_owner().is_none() {
             self.projections.record_full_build();
             return works::index_works_direct(self.library, query, scope, read_version).await;
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        if *scope == ItemQueryScope::All
-            && *query == super::presets::recent_imports_query()
-            && let Some(rows) =
-                works::recent::index(self, query, space, read_version, applied_key).await?
-        {
-            return Ok(rows);
         }
 
         let sql_filter = query
