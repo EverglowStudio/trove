@@ -49,7 +49,7 @@ final class MediaUIContracts: XCTestCase {
                 aliasOccurrence: nil, mediaKind: .video
             )
             return MediaStageSnapshot(
-                paneId: "pane", mediaGeneration: generation, currentTarget: target,
+                paneId: "pane", openId: "test-open", mediaGeneration: generation, currentTarget: target,
                 playbackState: .playing, playbackIntent: .playing, closePhase: phase
             )
         }

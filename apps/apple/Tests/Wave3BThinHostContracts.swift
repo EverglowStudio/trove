@@ -1252,7 +1252,7 @@ final class Wave3BThinHostContracts: XCTestCase {
 
         let stageSnap = try UiJson.decode(
             MediaStageSnapshot.self,
-            from: #"{"pane_id":"p1","media_generation":"3","playback_state":{"state":"paused"},"playback_intent":"paused","position_ms":1200,"volume":1.0,"user_muted":false,"close_phase":{"phase":"idle"}}"#
+            from: #"{"pane_id":"p1","open_id":"test-open","media_generation":"3","playback_state":{"state":"paused"},"playback_intent":"paused","position_ms":1200,"volume":1.0,"user_muted":false,"close_phase":{"phase":"idle"}}"#
         )
         XCTAssertEqual(stageSnap.targetPositionMs, 0)
         XCTAssertFalse(stageSnap.positionIsExplicit)
