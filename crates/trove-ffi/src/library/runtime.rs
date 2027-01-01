@@ -322,6 +322,7 @@ pub(super) struct Runtime {
     space: ItemSpaceKey,
     backing: Arc<Backing>,
     tx: mpsc::Sender<Command>,
+    foreground: mpsc::Sender<ForegroundOpen>,
     done: Owned<LibraryCloseReport>,
     capture: Arc<super::capture::Registry>,
 }
@@ -500,6 +501,14 @@ enum TargetAdmission {
     Foreground,
     Adjacent(watch::Sender<Prefetch>, CancellationToken),
     Cover(Reservation, CancellationToken),
+}
+
+// A queued foreground open consumes one of the same 16 command permits.
+// Only the worker releases it, at dispatch or shutdown.
+struct ForegroundOpen {
+    permit: mpsc::OwnedPermit<Command>,
+    entry: LibraryEntry,
+    reply: oneshot::Sender<Result<Arc<TroveLibraryMedia>>>,
 }
 
 enum Command {
@@ -727,6 +736,7 @@ impl Runtime {
         let library = Library::new(client.clone(), workspace);
         let shared = Arc::new(Shared::new(library.space()));
         let (tx, rx) = mpsc::channel(LIBRARY_COMMAND_CAPACITY);
+        let (foreground, opens) = mpsc::channel(LIBRARY_COMMAND_CAPACITY);
         let (complete, done) = Owned::channel(shared.stop.clone(), failed_close);
         let backing = Arc::new(backing);
         let capture = Arc::new(super::capture::Registry::default());
@@ -736,12 +746,13 @@ impl Runtime {
             space: library.space(),
             backing: backing.clone(),
             tx,
+            foreground,
             done,
             capture: capture.clone(),
         });
         // The owned worker holds Shared, never Runtime or a foreign object.
         // Detaching a method/close observer cannot cancel accepted resource work.
-        let worker = weft_core::spawn(run(shared, library, client, backing, rx, capture));
+        let worker = weft_core::spawn(run(shared, library, client, backing, rx, opens, capture));
         let final_state = runtime.shared.clone();
         let final_capture = runtime.capture.clone();
         // The completion channel owns the close result after the initiator leaves.
@@ -942,25 +953,37 @@ impl Runtime {
                 media_type: target.media_type,
             }),
         };
-        // Dropping the waiter interrupts only pre-resource checks. The worker
-        // still owns any cache open, registration and late delivery cleanup.
-        let guard;
-        let admission = match purpose {
-            TargetUse::Foreground => TargetAdmission::Foreground,
-            TargetUse::Adjacent(signal) => {
-                guard = CancellationToken::new().drop_guard();
-                TargetAdmission::Adjacent(signal, guard.token().clone())
+        match purpose {
+            TargetUse::Foreground => {
+                let (reply, receive) = oneshot::channel();
+                {
+                    let state = self.shared.lock();
+                    state.ensure_open()?;
+                    let permit = self.tx.clone().try_reserve_owned().map_err(queue_error)?;
+                    self.foreground
+                        .try_send(ForegroundOpen {
+                            permit,
+                            entry,
+                            reply,
+                        })
+                        .map_err(queue_error)?;
+                }
+                receive.await.map_err(|_| LibraryError::Worker)?
             }
-            TargetUse::Cover => return self.open_cover(entry).await,
-        };
-        self.submit(|_, reply| {
-            Ok(Command::OpenTarget {
-                entry,
-                admission,
-                reply,
-            })
-        })
-        .await
+            TargetUse::Adjacent(signal) => {
+                // Dropping a speculative waiter interrupts only pre-resource checks.
+                let guard = CancellationToken::new().drop_guard();
+                self.submit(|_, reply| {
+                    Ok(Command::OpenTarget {
+                        entry,
+                        admission: TargetAdmission::Adjacent(signal, guard.token().clone()),
+                        reply,
+                    })
+                })
+                .await
+            }
+            TargetUse::Cover => self.open_cover(entry).await,
+        }
     }
 
     // Wait outside the serial worker. An old viewport can still be draining

@@ -8,6 +8,7 @@ pub(super) async fn run(
     client: Client,
     backing: Arc<Backing>,
     mut rx: mpsc::Receiver<Command>,
+    mut opens: mpsc::Receiver<ForegroundOpen>,
     capture: Arc<crate::library::capture::Registry>,
 ) -> LibraryCloseReport {
     let library = Arc::new(library);
@@ -17,6 +18,16 @@ pub(super) async fn run(
         Backing::Daemon(daemon) => Some(&daemon.location),
         _ => None,
     };
+    let start = |value| -> BoxFuture<'static, ()> {
+        Box::pin(dispatch(
+            shared.clone(),
+            library.clone(),
+            client.clone(),
+            backing.clone(),
+            value,
+        ))
+    };
+    let mut directory: Option<BoxFuture<'static, ()>> = None;
     let mut command: Option<BoxFuture<'static, ()>> = None;
     let mut thumbnail: Option<BoxFuture<'static, ()>> = None;
     let mut stopping = false;
@@ -25,14 +36,14 @@ pub(super) async fn run(
         if !stopping {
             // S1 keeps its admitted revision until its owned command settles.
             // Watch still seals guards immediately and coalesces the latest proof.
-            if command.is_none() {
-                command = reconcile::start(&shared, &library, &client, &backing);
+            if command.is_none() && directory.is_none() {
+                directory = reconcile::start(&shared, &library, &client, &backing);
             }
             if thumbnail.is_none() {
                 thumbnail = thumbnail_control::start(&shared, &client, &library.space(), &backing);
             }
         }
-        if stopping && command.is_none() && thumbnail.is_none() {
+        if stopping && command.is_none() && directory.is_none() && thumbnail.is_none() {
             break;
         }
         let media = shared
@@ -46,6 +57,7 @@ pub(super) async fn run(
                 stopping = true;
                 #[cfg(unix)]
                 shared.jobs.owner.cancel();
+                opens.close();
                 rx.close();
                 let session = capture.lock().as_ref().and_then(crate::library::capture::Slot::session);
                 if let Some(session) = session { session.begin_close(); }
@@ -64,9 +76,28 @@ pub(super) async fn run(
                 }
             },
             _ = poll(&mut command), if command.is_some() => { command = None; },
-            value = rx.recv(), if !stopping && command.is_none() => {
+            // Only fixed foreground targets are independent of the current page.
+            // They still serialize with every other resource-owning command.
+            open = opens.recv(), if !stopping && command.is_none() => {
+                if let Some(ForegroundOpen { permit, entry, reply }) = open {
+                    drop(permit);
+                    command = Some(start(Command::OpenTarget {
+                        entry,
+                        reply,
+                        admission: TargetAdmission::Foreground,
+                    }));
+                } else {
+                    shared.fail(LibraryError::Closed);
+                }
+            },
+            _ = poll(&mut directory), if directory.is_some() => { directory = None; },
+            value = rx.recv(), if !stopping && command.is_none() && directory.is_none() => {
                 if let Some(value) = value {
-                    command = Some(Box::pin(dispatch(shared.clone(), library.clone(), client.clone(), backing.clone(), value)));
+                    if matches!(value, Command::Page { .. }) {
+                        directory = Some(start(value));
+                    } else {
+                        command = Some(start(value));
+                    }
                 } else {
                     shared.fail(LibraryError::Closed);
                 }
@@ -76,8 +107,11 @@ pub(super) async fn run(
             _ = thumbnail_control::media_changed(media) => {},
         }
     }
-    rx.close();
     drop(changes);
+    // Return every reserved slot before waiting for the closed receiver to drain.
+    while let Some(open) = opens.recv().await {
+        let _ = open.reply.send(Err(LibraryError::Closed));
+    }
     while let Some(command) = rx.recv().await {
         match command {
             #[cfg(unix)]

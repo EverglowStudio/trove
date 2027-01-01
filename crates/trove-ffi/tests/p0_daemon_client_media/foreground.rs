@@ -8,10 +8,13 @@ use tokio::time::timeout;
 struct Gates {
     watched: tokio::sync::Notify,
     window: WatchGate,
+    hold_page: weft_core::CancellationToken,
+    page: WatchGate,
+    manifest: WatchGate,
     stop: weft_core::CancellationToken,
 }
 
-// Hold only the live-anchor RPC. File authorization uses the same multiplexed
+// Hold individual RPCs. File authorization uses the same multiplexed
 // connection and the real daemon, including its workspace grant checks.
 async fn proxy(listener: tokio::net::UnixListener, platform: PathBuf, gates: Arc<Gates>) {
     let (client, _) = listener.accept().await.unwrap();
@@ -26,9 +29,19 @@ async fn proxy(listener: tokio::net::UnixListener, platform: PathBuf, gates: Arc
         let gates = gates.clone();
         async move {
             let watch = request.uri().path() == "/weft.items.v1.ItemService/Watch";
-            if request.uri().path() == "/weft.items.v1.ItemService/ChildrenWindow" {
-                gates.window.ready.notify_one();
-                gates.window.release.cancelled().await;
+            let gate = match request.uri().path() {
+                "/weft.items.v1.ItemService/ChildrenWindow" => Some(&gates.window),
+                "/weft.items.v1.ItemService/Children" if gates.hold_page.is_cancelled() => {
+                    Some(&gates.page)
+                }
+                "/weft.files.v1.FileService/Manifest" if gates.hold_page.is_cancelled() => {
+                    Some(&gates.manifest)
+                }
+                _ => None,
+            };
+            if let Some(gate) = gate {
+                gate.ready.notify_one();
+                gate.release.cancelled().await;
             }
             let response = sender.send_request(request).await?;
             Ok::<_, hyper::Error>(response.map(move |body| {
@@ -76,10 +89,17 @@ async fn seed(
     }
 }
 
-#[tokio::test]
-async fn fixed_targets_progress_during_reconcile() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let root = dir.path();
+struct Fixture {
+    host: Arc<TroveHost>,
+    local: Library,
+    first: LibraryMediaOpenTarget,
+    grant: String,
+    library: Arc<TroveLibrary>,
+    gates: Arc<Gates>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn fixture(root: &Path) -> Fixture {
     let host = TroveHost::initialize(host_config(root.join("daemon")))
         .await
         .unwrap();
@@ -114,6 +134,30 @@ async fn fixed_targets_progress_during_reconcile() {
             .iter()
             .any(|e| e.item_id == first.item_id)
     );
+    Fixture {
+        host,
+        local,
+        first,
+        grant,
+        library,
+        gates,
+        task,
+    }
+}
+
+#[tokio::test]
+async fn fixed_targets_progress_during_reconcile() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path();
+    let Fixture {
+        host,
+        local,
+        first,
+        grant,
+        library,
+        gates,
+        task,
+    } = fixture(root).await;
     let second = seed(&host, &local, root, "second.png", 32).await;
     drop(local);
     timeout(DEADLINE, gates.window.ready.notified())
@@ -194,4 +238,80 @@ async fn fixed_targets_progress_during_reconcile() {
         !blocked,
         "both fixed targets succeeded only after ChildrenWindow was released"
     );
+}
+
+#[tokio::test]
+async fn page_and_foreground_drain_independently_on_close() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let Fixture {
+        host,
+        first,
+        library,
+        gates,
+        task,
+        ..
+    } = fixture(dir.path()).await;
+    gates.window.release.cancel();
+    gates.hold_page.cancel();
+    let mut page = Box::pin(library.refresh());
+    assert!(futures::poll!(&mut page).is_pending());
+    timeout(DEADLINE, gates.page.ready.notified())
+        .await
+        .unwrap();
+    // A waiting cover retains its reservation without blocking foreground admission.
+    let mut cover = Box::pin(library.open_thumbnail_target(first.clone()));
+    assert!(futures::poll!(&mut cover).is_pending());
+    let mut opening = Box::pin(library.open_media_target(first.clone()));
+    assert!(futures::poll!(&mut opening).is_pending());
+    timeout(DEADLINE, gates.manifest.ready.notified())
+        .await
+        .expect("foreground authorization must start before the page returns");
+
+    // Both active operations are outside the shared queue budget.
+    let mut queued = Vec::new();
+    for _ in 2..LIBRARY_COMMAND_CAPACITY {
+        let mut open = Box::pin(library.open_media_target(first.clone()));
+        assert!(futures::poll!(&mut open).is_pending());
+        queued.push(open);
+    }
+    let mut refresh = Box::pin(library.refresh());
+    assert!(futures::poll!(&mut refresh).is_pending());
+    assert_eq!(
+        library.refresh().now_or_never(),
+        Some(Err(LibraryError::Busy))
+    );
+    assert!(matches!(
+        library.open_media_target(first.clone()).now_or_never(),
+        Some(Err(LibraryError::Busy))
+    ));
+
+    library.begin_close();
+    assert_eq!(
+        library.open_media_target(first).await.err(),
+        Some(LibraryError::Closed)
+    );
+    gates.page.release.cancel();
+    assert_eq!(
+        timeout(DEADLINE, page).await.unwrap(),
+        Err(LibraryError::Closed)
+    );
+    assert!(
+        timeout(Duration::from_millis(200), library.close())
+            .await
+            .is_err()
+    );
+    assert!(futures::poll!(&mut opening).is_pending());
+    gates.manifest.release.cancel();
+    let report = timeout(DEADLINE, library.close()).await.unwrap();
+    assert_eq!(opening.await.err(), Some(LibraryError::Closed));
+    assert_eq!(refresh.await, Err(LibraryError::Closed));
+    assert_eq!(cover.await.err(), Some(LibraryError::Closed));
+    for open in queued {
+        assert_eq!(open.await.err(), Some(LibraryError::Closed));
+    }
+    assert_eq!(report.first_error, None);
+    assert!(report.media_drained && report.cache_closed && report.client_local_drained);
+    gates.stop.cancel();
+    timeout(DEADLINE, task).await.unwrap().unwrap();
+    host.close().await.unwrap();
 }
