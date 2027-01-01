@@ -118,6 +118,29 @@ final class VideoPosterDecoderContracts: XCTestCase {
         }
     }
 
+    func testHEV1PosterUsesTheTrackTransform() async throws {
+        try await NativePlaybackFixture.temporaryFile("rotated.mp4") { url in
+            let transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 96, ty: 0)
+            try await VideoFixture.write(to: url, frames: 0..<30, codec: .hevc, transform: transform)
+            // The writer emits hvc1. The less restrictive hev1 entry permits the same
+            // out-of-band parameter sets. Only change the sample entry of this fixture.
+            var bytes = try Data(contentsOf: url)
+            let stsd = try XCTUnwrap(bytes.range(of: Data("stsd".utf8)))
+            let entry = stsd.upperBound + 12
+            guard bytes.count >= entry + 4, bytes[entry..<(entry + 4)] == Data("hvc1".utf8) else {
+                throw VideoFixture.FixtureError.encoding
+            }
+            bytes.replaceSubrange(entry..<(entry + 4), with: "hev1".utf8)
+            try bytes.write(to: url)
+            let media = try await TroveMediaSession.openFile(path: url.path)
+            let result = await Task { try await VideoPosterDecoder.decode(media: media, maxEdge: 160) }.result
+            NativePlaybackFixture.assertDrained(media, try await media.close())
+            let image = try result.get()
+            XCTAssertEqual(image.width, 96)
+            XCTAssertEqual(image.height, 160)
+        }
+    }
+
     func testMP4PosterHonorsTierAndReleasesReads() async throws {
         guard ProcessInfo.processInfo.environment["TROVE_MEDIA_FIXTURES"] != nil else {
             throw XCTSkip("Requires e1.mp4 in TROVE_MEDIA_FIXTURES")

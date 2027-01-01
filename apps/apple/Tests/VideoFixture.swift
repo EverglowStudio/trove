@@ -5,13 +5,15 @@ import Foundation
 /// lifecycle fixture does not replace the separately pinned media corpus format matrix.
 enum VideoFixture {
     @MainActor
-    static func write(to url: URL, frames: Range<Int> = 0..<90) async throws {
+    static func write(to url: URL, frames: Range<Int> = 0..<90, codec: AVVideoCodecType = .h264,
+                      transform: CGAffineTransform = .identity) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoCodecKey: codec,
             AVVideoWidthKey: 160,
             AVVideoHeightKey: 96,
         ])
+        input.transform = transform
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input,
             sourcePixelBufferAttributes: [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
