@@ -921,15 +921,16 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
         .await
         .expect("reopen clip1 on pane_1");
     settle_retire_native_media(&coord, &pane_1).await;
-    tokio::time::timeout(DEADLINE, async {
+    let clip1_reopened_generation = tokio::time::timeout(DEADLINE, async {
         while let Some(Ok(env)) = stage_updates_1.next().await {
             let v: Value = serde_json::from_str(&env.json).unwrap();
             if v["current_target"]["file_id"].as_str() == Some(clip1_target.file_id.as_str())
                 && v["active_media_generation"].as_str() == v["media_generation"].as_str()
             {
-                break;
+                return parse_canonical_u64(v["media_generation"].as_str().unwrap()).unwrap();
             }
         }
+        panic!("stage stream ended before clip1 reopened");
     })
     .await
     .expect("clip1 reopened on pane_1");
@@ -988,6 +989,7 @@ async fn media_minimal_loop_open_seek_restore_adjacent_dual_audio_retire_and_del
             serde_json::to_string(&WorkspaceIntent::UpdateMediaStageState {
                 tab_id: tab_1_id.clone(),
                 pane_id: pane_1.clone(),
+                media_generation: clip1_reopened_generation,
                 binding: Some(trove_ui::MediaPaneBinding::from(&clip1_target)),
                 media_kind: MediaItemKind::Video,
                 position_ms: 0,

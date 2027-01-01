@@ -93,7 +93,8 @@ impl SyncedStageSignature {
     fn already_synced(&self, pane: &MediaPaneState, previous: Option<&Self>) -> bool {
         // Even a repeated paused frame at zero must acknowledge a reused player.
         !pane.awaiting_stage_open
-            && pane.binding.as_ref() == Some(&self.binding)
+            && pane.stage_generation == self.media_generation
+            && pane.matches_target(&self.binding)
             && (previous == Some(self)
                 || (pane.is_playing == self.is_playing && pane.position_ms == self.position_ms))
     }
@@ -2002,6 +2003,7 @@ impl TroveUiCoordinatorHandle {
                             view.to_workspace_stage_update(tab_id, kind_changed_to_audible)
                             && let WorkspaceIntent::UpdateMediaStageState {
                                 ref tab_id,
+                                media_generation,
                                 binding: Some(ref binding),
                                 position_ms,
                                 is_playing,
@@ -2012,13 +2014,15 @@ impl TroveUiCoordinatorHandle {
                         {
                             let next_sig = SyncedStageSignature {
                                 tab_id: tab_id.clone(),
+                                media_generation,
                                 binding: binding.clone(),
                                 is_playing,
                                 position_ms,
                                 restore_pending,
                                 position_is_explicit,
                             };
-                            if current_ws_media.accepts_stage_binding(Some(binding))
+                            if current_ws_media
+                                .accepts_stage_update(media_generation, Some(binding))
                                 && (next_sig
                                     .already_synced(&current_ws_media, last_synced.as_ref())
                                     || bridge_ws.dispatch_decision(intent).await.is_ok())
@@ -4115,9 +4119,11 @@ mod reconcile_tests {
 
     #[test]
     fn reused_player_must_acknowledge_even_the_last_synced_zero_frame() {
-        let signature = SyncedStageSignature {
-            tab_id: "split".into(),
-            binding: trove_ui::MediaPaneBinding {
+        let mut stage = Store::new(MediaStageSession::new("player"));
+        let first = stage.send(MediaStageIntent::OpenTarget {
+            target: MediaOpenTarget {
+                session_id: "source".into(),
+                query_generation: 1,
                 title: "Media".into(),
                 row_id: "row".into(),
                 work_id: None,
@@ -4129,13 +4135,30 @@ mod reconcile_tests {
                 alias_occurrence: None,
                 media_kind: MediaItemKind::Video,
             },
+        });
+        let signature = SyncedStageSignature {
+            tab_id: "split".into(),
+            media_generation: first.view.media_generation,
+            binding: trove_ui::MediaPaneBinding::from(first.view.current_target.as_ref().unwrap()),
             is_playing: false,
             position_ms: 0,
             restore_pending: false,
             position_is_explicit: false,
         };
         let mut pane = MediaPaneState::paused(signature.binding.clone());
+        assert!(!signature.already_synced(&pane, None));
+        pane.stage_generation = signature.media_generation;
         assert!(signature.already_synced(&pane, None));
+        pane.binding.as_mut().unwrap().title = "Renamed".into();
+        assert!(signature.already_synced(&pane, None));
+        let retry = SyncedStageSignature {
+            media_generation: stage
+                .send(MediaStageIntent::RetryCurrent)
+                .view
+                .media_generation,
+            ..signature.clone()
+        };
+        assert!(!retry.already_synced(&pane, Some(&signature)));
         pane.awaiting_stage_open = true;
         assert!(!signature.already_synced(&pane, None));
         assert!(!signature.already_synced(&pane, Some(&signature)));

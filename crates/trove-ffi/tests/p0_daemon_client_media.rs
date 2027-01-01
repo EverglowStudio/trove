@@ -9120,21 +9120,17 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
         }
     });
     assert!(!media_pane_id.is_empty(), "expected split media pane id");
+    let mut stage = rust_state::Store::new(trove_ui::MediaStageSession::new(media_pane_id.clone()));
+    let _ = stage.send(MediaStageIntent::OpenTarget {
+        target: target.clone(),
+    });
+    let paused = stage.send(MediaStageIntent::Seek { target_ms: 83_000 });
+    let progress = paused
+        .view
+        .to_workspace_stage_update(&split_tab_id, false)
+        .unwrap();
     coord_init
-        .dispatch_workspace_json(
-            serde_json::to_string(&WorkspaceIntent::UpdateMediaStageState {
-                tab_id: split_tab_id.clone(),
-                pane_id: media_pane_id.clone(),
-                binding: Some(MediaPaneBinding::from(&target)),
-                media_kind: MediaItemKind::Video,
-                position_ms: 83_000,
-                is_playing: false,
-                activate_audio: false,
-                position_is_explicit: true,
-                restore_pending: false,
-            })
-            .unwrap(),
-        )
+        .dispatch_workspace_json(serde_json::to_string(&progress).unwrap())
         .await
         .expect("record 83_000 ms pause position");
     let persisted_ws_json = persist_coordinator_workspace_json(&coord_init);

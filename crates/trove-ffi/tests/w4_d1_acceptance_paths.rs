@@ -1183,7 +1183,7 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         .await
         .unwrap();
     ack_coordinator_media_pending_work(&coord1, &split_media_pane_id).await;
-    let _back_to_vid: MediaStageSnapshot =
+    let back_to_vid: MediaStageSnapshot =
         wait_json_envelope(&mut stage1_states, |s: &MediaStageSnapshot| {
             s.current_target
                 .as_ref()
@@ -1195,6 +1195,7 @@ async fn w4_d1_business_path_1_find_work_full_lifecycle_restart_and_undo() {
         .dispatch_workspace_json(
             serde_json::to_string(&WorkspaceIntent::UpdateMediaStageState {
                 tab_id: split_tab_id.clone(),
+                media_generation: back_to_vid.media_generation,
                 pane_id: split_media_pane_id.clone(),
                 binding: Some(MediaPaneBinding {
                     title: "xinghe_clip.mp4".into(),

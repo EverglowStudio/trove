@@ -363,6 +363,8 @@ struct ViewViewportAnchor {
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
 struct SyncedStageSignature {
     tab_id: String,
+    #[serde(with = "trove_ui::u64_decimal_serde")]
+    media_generation: u64,
     binding: MediaPaneBinding,
     is_playing: bool,
     position_ms: u64,

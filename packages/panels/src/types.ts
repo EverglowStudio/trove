@@ -2031,6 +2031,7 @@ export type WorkspaceIntent =
       readonly kind: "update_media_stage_state";
       readonly tab_id: string;
       readonly pane_id: string;
+      readonly media_generation: U64String;
       readonly binding?: MediaPaneBinding | null;
       readonly media_kind: MediaItemKind;
       readonly position_ms: number;

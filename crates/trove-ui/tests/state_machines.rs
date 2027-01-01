@@ -1434,6 +1434,7 @@ fn make_media_pane(pane_id: &str) -> Pane {
         kind: PaneKind::Media(MediaPaneState {
             binding: None,
             awaiting_stage_open: false,
+            stage_generation: 0,
             position_ms: 0,
             is_playing: false,
             was_playing_before_leave: false,
@@ -1701,6 +1702,13 @@ fn workspace_double_click_only_skips_host_open_for_the_confirmed_current_item() 
     let mut stage = Store::new(MediaStageSession::new(player.clone()));
     let first = stage.send(MediaStageIntent::OpenTarget { target: b.clone() });
     let ack = first.view.to_workspace_stage_update(tab, false).unwrap();
+    let mut wire = serde_json::to_value(&ack).unwrap();
+    assert_eq!(
+        wire["media_generation"],
+        first.view.media_generation.to_string()
+    );
+    wire.as_object_mut().unwrap().remove("media_generation");
+    assert!(serde_json::from_value::<WorkspaceIntent>(wire).is_err());
     let _ = ws.send(ack.clone());
 
     // C's host open never reaches the stage. B can confirm with its original frame.
@@ -1717,6 +1725,16 @@ fn workspace_double_click_only_skips_host_open_for_the_confirmed_current_item() 
             .clone()
     };
     assert!(!media(&confirmed.view).awaiting_stage_open);
+    assert_eq!(
+        media(&confirmed.view).stage_generation,
+        first.view.media_generation
+    );
+    assert_eq!(
+        media(&confirmed.view.for_restart_recovery()).stage_generation,
+        0
+    );
+    let persisted = serde_json::to_string(&confirmed.view).unwrap();
+    assert!(!persisted.contains("stage_generation"));
     assert!(!ws.send(click(&b)).step.effects.iter().any(opens_player));
     b.title = "New title".into();
     let renamed = ws.send(click(&b));

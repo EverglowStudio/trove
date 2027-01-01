@@ -198,6 +198,7 @@ impl MediaStageSnapshot {
         Some(WorkspaceIntent::UpdateMediaStageState {
             tab_id: tab_id.into(),
             pane_id: self.pane_id.clone(),
+            media_generation: self.media_generation,
             binding: Some(MediaPaneBinding::from(target)),
             media_kind: target.media_kind,
             position_ms: if ended {
@@ -222,6 +223,9 @@ pub struct MediaPaneState {
     /// A reused player still publishes its old stage until the requested target opens.
     #[serde(skip)]
     pub awaiting_stage_open: bool,
+    /// Last accepted generation in this live stage. Zero means no target has been observed.
+    #[serde(skip)]
+    pub stage_generation: u64,
     pub position_ms: u64,
     pub is_playing: bool,
     pub was_playing_before_leave: bool,
@@ -237,6 +241,7 @@ impl MediaPaneState {
         Self {
             binding: Some(binding),
             awaiting_stage_open: false,
+            stage_generation: 0,
             position_ms: 0,
             is_playing: false,
             was_playing_before_leave: false,
@@ -246,11 +251,22 @@ impl MediaPaneState {
         }
     }
 
-    pub fn accepts_stage_binding(&self, incoming: Option<&MediaPaneBinding>) -> bool {
-        !self.awaiting_stage_open || incoming.is_some_and(|next| self.matches_target(next))
+    pub fn accepts_stage_update(
+        &self,
+        generation: u64,
+        incoming: Option<&MediaPaneBinding>,
+    ) -> bool {
+        if generation == 0 || generation < self.stage_generation {
+            return false;
+        }
+        // A burst may return to the already displayed item without a new generation.
+        if self.awaiting_stage_open {
+            return incoming.is_some_and(|next| self.matches_target(next));
+        }
+        generation > self.stage_generation || incoming.is_none_or(|next| self.matches_target(next))
     }
 
-    fn matches_target(&self, next: &MediaPaneBinding) -> bool {
+    pub fn matches_target(&self, next: &MediaPaneBinding) -> bool {
         let Some(current) = &self.binding else {
             return false;
         };
@@ -1234,6 +1250,7 @@ impl WorkspaceSnapshot {
             tab.root.for_each_pane_mut(&mut |pane| {
                 if let Some(media) = pane.as_media_mut() {
                     media.awaiting_stage_open = false;
+                    media.stage_generation = 0;
                     media.is_playing = false;
                     media.was_playing_before_leave = false;
                 }
@@ -1332,6 +1349,8 @@ pub enum WorkspaceIntent {
     UpdateMediaStageState {
         tab_id: TabId,
         pane_id: PaneId,
+        #[serde(with = "crate::u64_decimal_serde")]
+        media_generation: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binding: Option<MediaPaneBinding>,
         media_kind: MediaItemKind,
@@ -2700,7 +2719,7 @@ impl Feature for WorkspaceSession {
                                     .unwrap_or_else(|| source_tab.title.clone()),
                                 TabKind::Independent { .. } => source_tab.title.clone(),
                             };
-                            let mut stop_audio_for_image = false;
+                            let mut already_open = false;
                             if let Some(tab) = self.tabs.get_mut(tab_id) {
                                 tab.title = format!("{source_prefix} + {}", media.title);
                                 if let Some(m) = tab
@@ -2708,11 +2727,11 @@ impl Feature for WorkspaceSession {
                                     .find_pane_mut(&target_media_pane_id)
                                     .and_then(Pane::as_media_mut)
                                 {
-                                    if !media.media_kind.supports_audio() {
-                                        stop_audio_for_image = true;
-                                    }
-                                    // A host double-click on the current target may emit no new frame.
                                     let changed = !m.matches_target(media);
+                                    already_open = emit_host_open_work
+                                        && !changed
+                                        && !m.awaiting_stage_open
+                                        && m.stage_generation != 0;
                                     if changed {
                                         m.awaiting_stage_open = true;
                                         m.is_playing = false;
@@ -2726,7 +2745,7 @@ impl Feature for WorkspaceSession {
                                     m.binding = Some(media.clone());
                                 }
                             }
-                            if stop_audio_for_image {
+                            if !already_open && !media.media_kind.supports_audio() {
                                 cx.run(WorkspaceWork::StopAudioTrack {
                                     pane_id: target_media_pane_id.clone(),
                                 });
@@ -2740,8 +2759,10 @@ impl Feature for WorkspaceSession {
                                     });
                                 }
                             }
-                            self.children.remove(&target_media_pane_id, cx);
-                            if emit_host_open_work {
+                            if !already_open {
+                                self.children.remove(&target_media_pane_id, cx);
+                            }
+                            if emit_host_open_work && !already_open {
                                 self.children.open(
                                     &target_media_pane_id,
                                     &media.file_id,
@@ -2981,6 +3002,7 @@ impl Feature for WorkspaceSession {
                 WorkspaceIntent::UpdateMediaStageState {
                     tab_id,
                     pane_id,
+                    media_generation,
                     binding,
                     media_kind,
                     position_ms,
@@ -2996,9 +3018,10 @@ impl Feature for WorkspaceSession {
                     else {
                         return;
                     };
-                    if !media.accepts_stage_binding(binding.as_ref()) {
+                    if !media.accepts_stage_update(*media_generation, binding.as_ref()) {
                         return;
                     }
+                    media.stage_generation = *media_generation;
                     media.awaiting_stage_open = false;
                     let effective_position_ms = if let Some((restored_file_id, restored_pos)) =
                         self.restored_pending_positions.get(pane_id).cloned()
@@ -3051,27 +3074,21 @@ impl Feature for WorkspaceSession {
                     let prev_kind = media.media_kind();
                     let prev_playing = media.is_playing;
                     let prev_position = media.position_ms;
-                    let binding_changed = match binding {
-                        Some(next_raw) => {
-                            let mut next = next_raw.clone();
-                            next.media_kind = *media_kind;
-                            let diff = media.binding.as_ref() != Some(&next);
-                            if diff && matches!(tab.kind, TabKind::Split { .. }) {
-                                tab.title.clone_from(&next.title);
-                            }
-                            media.binding = Some(next);
-                            diff
+                    // The workspace owns title changes while an open stage reports progress.
+                    let binding_changed = if let Some(next) = binding
+                        && !media.matches_target(next)
+                    {
+                        if matches!(tab.kind, TabKind::Split { .. }) {
+                            tab.title.clone_from(&next.title);
                         }
-                        None => {
-                            if let Some(existing) = &mut media.binding {
-                                let diff = existing.media_kind != *media_kind;
-                                existing.media_kind = *media_kind;
-                                diff
-                            } else {
-                                false
-                            }
-                        }
+                        media.binding = Some(next.clone());
+                        true
+                    } else {
+                        false
                     };
+                    if let Some(current) = &mut media.binding {
+                        current.media_kind = *media_kind;
+                    }
                     let kind_changed = prev_kind != *media_kind;
                     media.position_ms = effective_position_ms;
                     let became_playing = if media_kind.supports_audio() {
