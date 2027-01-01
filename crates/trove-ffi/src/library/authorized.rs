@@ -224,12 +224,11 @@ pub(super) fn cache_error(error: CacheError) -> LibraryError {
     }
 }
 
-// Preserve transport provenance before the public error mapping loses it.
+// Preserve local daemon interruption evidence before the public error mapping loses it.
 // Only source reads supply this witness, never preflight or resident-block checks.
 fn authorization_error(error: ConnectError, interrupted: Option<&AtomicBool>) -> LibraryError {
     if let Some(interrupted) = interrupted
-        && error.code == ErrorCode::Unavailable
-        && error.source_arc().is_some()
+        && super::runtime::local_daemon_interrupted(&error)
     {
         interrupted.store(true, Ordering::Release);
     }
@@ -266,6 +265,9 @@ async fn verify_file_authorized(
         return Err(LibraryError::Cancelled);
     }
     let (transport, config) = client.connection().ok_or(LibraryError::Unsupported)?;
+    let interrupted = interrupted.filter(|_| {
+        pairing_auth.is_none() && matches!(&transport, weft_core::transport::Transport::Unix(_))
+    });
     let file_client = FileClient::new(transport, config);
     let hash = manifest.hash.clone();
     let check = async {

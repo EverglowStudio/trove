@@ -539,10 +539,47 @@ struct GrantEntry {
     bound_ticket_scopes: HashMap<String, Instant>,
 }
 
+const GRANT_SHUTDOWN: &str = "trove.host.v1.LocalFileGrantShutdown";
+
+fn grant_shutdown() -> ConnectError {
+    ConnectError::unavailable("local daemon is shutting down").with_detail(
+        connectrpc::ErrorDetail {
+            type_url: GRANT_SHUTDOWN.into(),
+            value: None,
+            debug: None,
+        },
+    )
+}
+
+/// Only meaningful on a direct local daemon connection. This identifies an
+/// interrupted grant check and never authorizes a request or a retry.
+pub fn is_local_grant_shutdown(error: &ConnectError) -> bool {
+    error.code == weft_core::ErrorCode::Unavailable
+        && error.source_arc().is_none()
+        && matches!(error.details.as_slice(), [detail]
+            if detail.type_url == GRANT_SHUTDOWN && detail.value.is_none() && detail.debug.is_none())
+}
+
+fn denied_grant() -> ConnectError {
+    ConnectError::permission_denied("unknown or revoked file workspace grant")
+}
+
+enum GrantScope {
+    Active(String),
+    Shutdown,
+}
+
+struct StoppedGrant {
+    workspace_id: String,
+    scope: String,
+}
+
 #[derive(Default)]
 struct GrantsState {
     by_token_digest: HashMap<[u8; 32], GrantEntry>,
     by_scope: HashMap<String, [u8; 32]>,
+    // Only during listener drain. No tokens, ticket claims or live lookups.
+    stopped: Option<HashMap<[u8; 32], StoppedGrant>>,
 }
 
 /// Host-owned registry of workspace-scoped local UDS file read capability grants.
@@ -577,6 +614,9 @@ impl FileWorkspaceGrants {
     pub(crate) fn issue(&self, workspace_id: &str) -> Result<String> {
         validate_workspace_id(workspace_id)?;
         let mut state = self.state.lock().expect("Trove host file grants");
+        if state.stopped.is_some() {
+            return Err(Error::Invalid("host closing"));
+        }
         if state.by_token_digest.len() >= MAX_FILE_WORKSPACE_GRANTS {
             return Err(Error::Invalid("file workspace grant capacity reached"));
         }
@@ -603,16 +643,25 @@ impl FileWorkspaceGrants {
         Ok(token)
     }
 
-    fn record_ticket_scope(&self, grant_scope: &str, composite_scope: String) -> bool {
-        let Ok(mut state) = self.state.lock() else {
-            return false;
-        };
-        let Some(digest) = state.by_scope.get(grant_scope).copied() else {
-            return false;
-        };
-        let Some(entry) = state.by_token_digest.get_mut(&digest) else {
-            return false;
-        };
+    fn record_ticket_scope(
+        &self,
+        grant_scope: &str,
+        composite_scope: String,
+    ) -> std::result::Result<(), ConnectError> {
+        let mut state = self.state.lock().map_err(|_| denied_grant())?;
+        // Shutdown can race the asynchronous Ready/lineage check. Only the
+        // exact previously checked scope may receive the shutdown detail.
+        if let Some(stopped) = &state.stopped {
+            if stopped.values().any(|grant| grant.scope == grant_scope) {
+                return Err(grant_shutdown());
+            }
+            return Err(denied_grant());
+        }
+        let digest = *state.by_scope.get(grant_scope).ok_or_else(denied_grant)?;
+        let entry = state
+            .by_token_digest
+            .get_mut(&digest)
+            .ok_or_else(denied_grant)?;
         let now = Instant::now();
         entry
             .bound_ticket_scopes
@@ -628,7 +677,7 @@ impl FileWorkspaceGrants {
             entry.bound_ticket_scopes.remove(&oldest);
         }
         entry.bound_ticket_scopes.insert(composite_scope, now);
-        true
+        Ok(())
     }
 
     fn remove_ticket_scope(&self, grant_scope: &str, composite_scope: &str) {
@@ -640,17 +689,25 @@ impl FileWorkspaceGrants {
         }
     }
 
-    fn resolve_token(&self, token: &str) -> Option<(String, String)> {
+    fn resolve_token(&self, token: &str) -> Option<(String, GrantScope)> {
         if !is_hex_64(token) {
             return None;
         }
         let digest = *blake3::hash(token.as_bytes()).as_bytes();
         let state = self.state.lock().ok()?;
+        if let Some(stopped) = &state.stopped {
+            let (key, grant) = stopped.get_key_value(&digest)?;
+            return bool::from(key.ct_eq(&digest))
+                .then(|| (grant.workspace_id.clone(), GrantScope::Shutdown));
+        }
         let entry = state.by_token_digest.get(&digest)?;
         if !bool::from(entry.token_digest.ct_eq(&digest)) {
             return None;
         }
-        Some((entry.workspace_id.clone(), entry.scope.clone()))
+        Some((
+            entry.workspace_id.clone(),
+            GrantScope::Active(entry.scope.clone()),
+        ))
     }
 
     fn workspace_for_scope(&self, scope: &str) -> Option<String> {
@@ -690,10 +747,32 @@ impl FileWorkspaceGrants {
         (revoked_grants, scopes)
     }
 
+    pub(crate) fn begin_shutdown(&self) {
+        if let Ok(mut state) = self.state.lock()
+            && state.stopped.is_none()
+        {
+            // Remove all authority under the same lock as explicit revocation.
+            // SessionGrant drops during shutdown cannot erase the cause.
+            state.by_scope.clear();
+            let mut stopped = HashMap::with_capacity(state.by_token_digest.len());
+            for (digest, grant) in state.by_token_digest.drain() {
+                stopped.insert(
+                    digest,
+                    StoppedGrant {
+                        workspace_id: grant.workspace_id,
+                        scope: grant.scope,
+                    },
+                );
+            }
+            state.stopped = Some(stopped);
+        }
+    }
+
     pub(crate) fn clear(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.by_token_digest.clear();
             state.by_scope.clear();
+            state.stopped = Some(HashMap::new());
         }
     }
 }
@@ -1019,12 +1098,7 @@ fn authorize_local_workspace_headers(
 ) -> std::result::Result<(), ConnectError> {
     let headers = ctx.headers();
     if headers.contains_key(FILE_GRANT_HEADER) {
-        let (trusted_workspace, _) = authorize_workspace_grant(ctx, grants)?;
-        if app_id != "trove" || workspace_id != trusted_workspace {
-            return Err(ConnectError::permission_denied(
-                "workspace is not authorized for this file workspace grant",
-            ));
-        }
+        authorize_workspace_grant(ctx, grants, Some((app_id, workspace_id)))?;
         return Ok(());
     }
     let mut workspace_values = headers.get_all(WORKSPACE_HEADER).iter();
@@ -1070,6 +1144,7 @@ fn local_workspace_authorizer(
 fn authorize_workspace_grant(
     ctx: &connectrpc::RequestContext,
     grants: &FileWorkspaceGrants,
+    requested: Option<(&str, &str)>,
 ) -> std::result::Result<(String, String), ConnectError> {
     let headers = ctx.headers();
     if headers.contains_key("x-weft-remote") || headers.contains_key("x-weft-pair") {
@@ -1091,9 +1166,13 @@ fn authorize_workspace_grant(
     let grant_token = raw_grant
         .to_str()
         .map_err(|_| ConnectError::permission_denied("invalid x-trove-file-grant header"))?;
-    let (trusted_workspace, bound_scope) = grants.resolve_token(grant_token).ok_or_else(|| {
-        ConnectError::permission_denied("unknown or revoked file workspace grant")
-    })?;
+    let (trusted_workspace, bound_scope) =
+        grants.resolve_token(grant_token).ok_or_else(denied_grant)?;
+    if requested.is_some_and(|(app, workspace)| app != "trove" || workspace != trusted_workspace) {
+        return Err(ConnectError::permission_denied(
+            "workspace is not authorized for this file workspace grant",
+        ));
+    }
 
     let mut workspace_values = headers.get_all(WORKSPACE_HEADER).iter();
     if let Some(raw_workspace) = workspace_values.next() {
@@ -1115,7 +1194,10 @@ fn authorize_workspace_grant(
             ));
         }
     }
-    Ok((trusted_workspace, bound_scope))
+    match bound_scope {
+        GrantScope::Active(scope) => Ok((trusted_workspace, scope)),
+        GrantScope::Shutdown => Err(grant_shutdown()),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1212,7 +1294,7 @@ fn local_file_authorizer(
         let grants = grants.clone();
         let hash = hash.to_owned();
         let source = source.clone();
-        let auth_result = authorize_workspace_grant(ctx, &grants);
+        let auth_result = authorize_workspace_grant(ctx, &grants, None);
         Box::pin(async move {
             let (trusted_workspace, grant_scope) = auth_result?;
             if !is_hex_64(&hash) {
@@ -1258,11 +1340,7 @@ fn local_file_authorizer(
                 lineage: auth.lineage,
             })
             .map_err(|_| ConnectError::internal("failed to encode ticket scope"))?;
-            if !grants.record_ticket_scope(&grant_scope, encoded.clone()) {
-                return Err(ConnectError::permission_denied(
-                    "unknown or revoked file workspace grant",
-                ));
-            }
+            grants.record_ticket_scope(&grant_scope, encoded.clone())?;
             Ok(Some(encoded))
         })
     })
@@ -1311,7 +1389,8 @@ fn local_ticket_authorizer(
                 }
             };
             match valid {
-                Ok(true) => true,
+                // Revocation or shutdown may have won while the Owner checked lineage.
+                Ok(true) => grants.workspace_for_scope(&bound.grant_scope).is_some(),
                 Ok(false) => {
                     if let Some(raw) = raw_scope.as_deref() {
                         grants.remove_ticket_scope(&bound.grant_scope, raw);
@@ -1344,6 +1423,62 @@ mod tests {
             HeaderValue::from_str(workspace).unwrap(),
         );
         RequestContext::new(headers)
+    }
+
+    #[test]
+    fn local_grant_shutdown_only_marks_live_matching_grants_during_drain() {
+        let grants = FileWorkspaceGrants::default();
+        let token = grants.issue("a").unwrap();
+        let valid = ctx_with_grant("a", &token);
+        let revoked = grants.issue("a").unwrap();
+        assert!(grants.revoke(&revoked, &Mutex::new(None)));
+        let other = grants.issue("b").unwrap();
+        assert_eq!(grants.revoke_workspace("b").0, 1);
+        let check = |ctx: &RequestContext, app: &str, workspace: &str| {
+            authorize_local_workspace_headers(ctx, &grants, app, workspace)
+        };
+        check(&valid, "trove", "a").unwrap();
+        grants.begin_shutdown();
+        assert!(grants.issue("a").is_err());
+        assert_eq!(grants.revoke_workspace("a").0, 0);
+        assert!(is_local_grant_shutdown(
+            &check(&valid, "trove", "a").unwrap_err()
+        ));
+        for error in [
+            check(&valid, "trove", "b").unwrap_err(),
+            check(&valid, "other", "a").unwrap_err(),
+            check(&ctx_with_grant("b", &token), "trove", "a").unwrap_err(),
+            check(&ctx_with_grant("a", &revoked), "trove", "a").unwrap_err(),
+            check(&ctx_with_grant("b", &other), "trove", "b").unwrap_err(),
+            check(&ctx_with_grant("a", &"0".repeat(64)), "trove", "a").unwrap_err(),
+        ] {
+            assert_eq!(error.code, ErrorCode::PermissionDenied);
+            assert!(error.details.is_empty());
+        }
+        grants.clear();
+        assert_eq!(
+            check(&valid, "trove", "a").unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+        assert!(grants.issue("a").is_err());
+    }
+
+    #[test]
+    fn local_grant_shutdown_rejects_unmarked_malformed_and_mixed_errors() {
+        let mut error = grant_shutdown();
+        error.message = None;
+        assert!(is_local_grant_shutdown(&error));
+        assert!(!is_local_grant_shutdown(&ConnectError::unavailable(
+            "local daemon is shutting down"
+        )));
+        let mut denied = error.clone();
+        denied.code = ErrorCode::PermissionDenied;
+        assert!(!is_local_grant_shutdown(&denied));
+        let mut malformed = error.clone();
+        malformed.details[0].value = Some("AA".into());
+        assert!(!is_local_grant_shutdown(&malformed));
+        let detail = error.details[0].clone();
+        assert!(!is_local_grant_shutdown(&error.with_detail(detail)));
     }
 
     #[tokio::test]
@@ -1658,6 +1793,25 @@ mod tests {
             ErrorCode::PermissionDenied
         );
         assert!(ticket_auth(&src_manifest.hash, Some(&src_scope_b)).await);
+
+        // The first request has already resolved its grant, but has yet to
+        // finish the asynchronous binding check and register its ticket.
+        let pending = file_auth(&ctx_b, &src_manifest.hash);
+        let pending_ticket = ticket_auth(&src_manifest.hash, Some(&src_scope_b));
+        grants.begin_shutdown();
+        assert!(!pending_ticket.await);
+        assert!(is_local_grant_shutdown(&pending.await.unwrap_err()));
+        assert!(is_local_grant_shutdown(
+            &file_auth(&ctx_b, &src_manifest.hash).await.unwrap_err()
+        ));
+        assert!(!ticket_auth(&src_manifest.hash, Some(&src_scope_b)).await);
+        assert_eq!(
+            file_auth(&ctx_a, &src_manifest.hash)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
 
         owner.close().await.unwrap();
     }

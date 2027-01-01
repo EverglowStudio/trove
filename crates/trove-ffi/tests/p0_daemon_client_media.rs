@@ -11327,6 +11327,9 @@ async fn shutdown_during_warm_cover_reads(revoke_first: bool) {
     while !states.next().await.unwrap().unwrap().closed {}
     let terminal = library.snapshot().error;
     assert!(terminal.is_some());
+    if !revoke_first {
+        assert_eq!(terminal, Some(LibraryError::Unavailable));
+    }
     assert!(states.next().await.is_none());
     for cover in &covers {
         let session = cover.media();

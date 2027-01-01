@@ -267,7 +267,7 @@ async fn only_local_daemon_watch_disconnects_are_excluded_from_close_failures() 
         {
             let state = shared.lock();
             assert_eq!(
-                state.transport_lost,
+                state.daemon_interrupted,
                 expected == Ok(Unavailable)
                     && matches!(code, Some(ErrorCode::Unavailable | ErrorCode::Internal)),
                 "{location:?} {code:?}"

@@ -180,10 +180,17 @@ of its error group; every caller must also inspect first/cleanup errors. Panic/f
 cannot promise successful cleanup.
 
 `interrupted_cover_reads_only` is a separate fact for an explicitly confirmed
-reconnect to the same local daemon after transport watch loss. Every failure
-must come from a background Cover session with a transport failure during
-live read authorization, a successful unrevoked reader close, and no further
-or omitted media errors. Multiple such sessions retain their errors in order.
+reconnect to the same local daemon. Both the watch and each failed Cover read
+must independently establish a local daemon interruption. The Unix transport
+may fail, or a live grant may end during cooperative daemon shutdown. The Host
+immediately removes grant and ticket access before stopping its listeners.
+During drain only, a matching grant and workspace can receive the payload-free
+Connect detail `trove.host.v1.LocalFileGrantShutdown` with `Unavailable`.
+Prior revocation, unknown grants and workspace mismatches remain denied.
+
+Each failed session must have failed live read authorization, closed its reader
+successfully without revocation, and retained no further or omitted media errors.
+Multiple such sessions retain their errors in order.
 Unattributed I/O, foreground or adjacent failures, independent cleanup failures
 and uncertain drains do not qualify. Cache and local Client drain must complete.
 This fact never clears an error, changes `media_drained`, or initiates a retry.

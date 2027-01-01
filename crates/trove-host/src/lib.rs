@@ -40,8 +40,9 @@ use std::{
 pub use transport::{
     Endpoints, FILE_GRANT_HEADER, ISSUE_FILE_GRANT_PATH, LOCAL_CONTROL_SERVICE,
     LocalFileGrantLease, PairingRoute, RESOLVE_PAIRED_ENDPOINT_PATH, ResolvedPairedEndpoint,
-    WORKSPACE_HEADER, analyzer_platform_router, file_grant_headers, issue_local_file_grant,
-    platform_router, platform_router_for_workspace, resolve_local_paired_endpoint,
+    WORKSPACE_HEADER, analyzer_platform_router, file_grant_headers, is_local_grant_shutdown,
+    issue_local_file_grant, platform_router, platform_router_for_workspace,
+    resolve_local_paired_endpoint,
 };
 use trove_management::{Management, ManagementStore};
 use weft_file_host::FileHost;
@@ -761,9 +762,9 @@ impl TroveHost {
                 Some(warmup) => warmup.close().await,
                 None => Ok(()),
             };
+            file_grants.begin_shutdown();
             local_stop.cancel();
             platform_stop.cancel();
-            file_grants.clear();
             if let Some(http) = file_http.lock().expect("Trove host file_http").as_ref() {
                 http.begin_close();
             }
@@ -806,6 +807,7 @@ impl TroveHost {
                 },
                 management.close(),
             );
+            file_grants.clear();
             let result = Error::combine(
                 preview,
                 Error::combine(transport, management_close.map_err(Error::from)),

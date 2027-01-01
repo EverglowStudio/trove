@@ -30,6 +30,17 @@ use weft_core::{client::Client, task::Owned};
 
 type Result<T> = std::result::Result<T, LibraryError>;
 
+// Callers establish the local Unix route before using this evidence.
+pub(super) fn local_daemon_interrupted(error: &weft_core::ConnectError) -> bool {
+    #[cfg(unix)]
+    if trove_host::is_local_grant_shutdown(error) {
+        return true;
+    }
+    error.code == weft_core::ErrorCode::Unavailable
+        && error.source_arc().is_some()
+        && error.details.is_empty()
+}
+
 /// A speculative source has a single reader. A failed fill cancels that
 /// candidate before MediaSession records a terminal operation failure.
 /// Source close (including any retained storage error) is always forwarded.
@@ -331,7 +342,7 @@ pub(super) struct State {
     capacity_changed: watch::Sender<()>,
     selection: Option<Arc<Selection>>,
     disconnect: Option<LibraryError>,
-    transport_lost: bool,
+    daemon_interrupted: bool,
     // Monotonic across every error owner. A positive report also requires a failure.
     only_cover_failures: bool,
     failure: Option<LibraryError>,
@@ -1202,7 +1213,7 @@ impl Shared {
             capacity_changed: watch::channel(()).0,
             selection: None,
             disconnect: None,
-            transport_lost: false,
+            daemon_interrupted: false,
             only_cover_failures: true,
             failure: None,
             cleanup_failures: Vec::new(),
@@ -1387,7 +1398,7 @@ impl Shared {
         }
 
         // Keep the session error separate from failures of the resource drain.
-        let (disconnect, transport_lost) = match error {
+        let (disconnect, daemon_interrupted) = match error {
             None => (LibraryError::Unavailable, false),
             Some(err) => match err.code {
                 ErrorCode::PermissionDenied | ErrorCode::Unauthenticated => {
@@ -1395,9 +1406,8 @@ impl Shared {
                 }
                 ErrorCode::Canceled => (LibraryError::Cancelled, false),
                 ErrorCode::DeadlineExceeded => (LibraryError::Unavailable, false),
-                // Item database failures are also Unavailable, but lack the source
-                // retained by Weft's unavailable_from_transport.
-                ErrorCode::Unavailable if err.source_arc().is_some() => {
+                // Database failures also use Unavailable but lack both witnesses.
+                ErrorCode::Unavailable if local_daemon_interrupted(&err) => {
                     (LibraryError::Unavailable, true)
                 }
                 ErrorCode::Internal
@@ -1416,7 +1426,7 @@ impl Shared {
         let mut state = self.lock();
         state.disconnect = Some(disconnect);
         // An ordinary close already in progress must not become a reconnect.
-        state.transport_lost = transport_lost && !state.directory().page.closing;
+        state.daemon_interrupted = daemon_interrupted && !state.directory().page.closing;
         self.stop_with_error(&mut state, disconnect);
     }
 
@@ -1491,7 +1501,7 @@ impl State {
     }
 
     fn interrupted_cover_reads_only(&self) -> bool {
-        self.transport_lost
+        self.daemon_interrupted
             && self.only_cover_failures
             && self.media_close_failed
             && self.failure.is_some()
