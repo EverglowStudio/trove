@@ -1,5 +1,10 @@
 //! Apple presentation for versioned, Rust-owned media sessions.
 // The renderer owns Apple objects. Keep it out of browser metadata and Node bindings.
+#[cfg(feature = "apple-bindings")]
+mod poster;
+#[cfg(feature = "apple-bindings")]
+pub use poster::*;
+
 use super::TroveOnlinePlayback;
 use crate::{LibraryError, MediaCloseResult, MediaError, TroveMediaSession};
 use std::sync::Arc;

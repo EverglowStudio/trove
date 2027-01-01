@@ -16,7 +16,7 @@ final class VideoPosterDecoder: NSObject, @preconcurrency AVAssetResourceLoaderD
     private var readFailure: Error?
 
     // Bound cumulative I/O even when AVFoundation requests data through EOF.
-    private var remaining = 16 * 1024 * 1024
+    private var remaining = 0
     private static let chunk = 64 * 1024
 
     private init(media: TroveMediaSession) throws {
@@ -36,18 +36,42 @@ final class VideoPosterDecoder: NSObject, @preconcurrency AVAssetResourceLoaderD
         return try await loader.poster(maxEdge: maxEdge)
     }
 
-    // Thumbnail keys carry no filename. Older QuickTime movies may omit the file type box.
-    static func container(_ header: Data) throws -> AVFileType {
-        guard header.count == 12 else { throw MediaError.InvalidInput }
-        switch String(decoding: header.dropFirst(4).prefix(4), as: UTF8.self) {
-        case "ftyp": return header.suffix(4).elementsEqual("qt  ".utf8) ? .mov : .mp4
-        case "moov", "mdat", "wide", "free", "skip": return .mov
-        default: throw MediaError.Unsupported
+    private static func image(_ raster: TrovePosterRaster, maxEdge: UInt32) throws -> CGImage {
+        let width = Int(raster.width()), height = Int(raster.height())
+        guard width > 0, height > 0, max(width, height) <= min(Int(maxEdge), 640) else {
+            throw MediaError.Integrity
         }
+        var bytes = Data(count: width * height * 4)
+        try raster.copyInto(destination: &bytes)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let provider = CGDataProvider(data: bytes as CFData),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: width * 4, space: space,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        else { throw MediaError.Backend }
+        return image
     }
 
     private func poster(maxEdge: UInt32) async throws -> CGImage {
-        try await read(offset: 0, count: 12) { fileType = try Self.container($0) }
+        try Task.checkCancellation()
+        let request = media.videoPoster(generation: generation, maxEdge: maxEdge)
+        let prepared = try await withTaskCancellationHandler {
+            try await request.wait()
+        } onCancel: {
+            request.cancel()
+        }
+        try Task.checkCancellation()
+        guard media.snapshot().generation == generation else { throw MediaError.Stale }
+        switch prepared {
+        case .mp4(let budget):
+            fileType = .mp4
+            remaining = Int(budget)
+        case .quickTime(let budget):
+            fileType = .mov
+            remaining = Int(budget)
+        case .image(let raster): return try Self.image(raster, maxEdge: maxEdge)
+        }
         let suffix = fileType == .mov ? "mov" : "mp4"
         guard let url = URL(string: "trove-poster://\(UUID().uuidString)/frame.\(suffix)") else {
             throw MediaError.InvalidInput
@@ -61,12 +85,15 @@ final class VideoPosterDecoder: NSObject, @preconcurrency AVAssetResourceLoaderD
         self.generator = generator
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: CGFloat(maxEdge), height: CGFloat(maxEdge))
-        generator.requestedTimeToleranceBefore = .zero
-        generator.requestedTimeToleranceAfter = .zero
+        // A leading empty edit can leave zero outside the video track. Let
+        // AVFoundation choose a decodable frame in the first second.
+        let sample = CMTime(value: 1, timescale: 2)
+        generator.requestedTimeToleranceBefore = sample
+        generator.requestedTimeToleranceAfter = sample
 
         let result: Result<CGImage, Error> = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) {
+                generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: sample)]) {
                     _, image, _, _, error in
                     if let error { continuation.resume(returning: .failure(error)) }
                     else if let image { continuation.resume(returning: .success(image)) }

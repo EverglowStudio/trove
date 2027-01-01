@@ -4,6 +4,12 @@ import XCTest
 @testable import Trove
 
 private actor HeldPosterSource: MediaByteSource {
+    let header: Data
+
+    init(header: Data = Data([0, 0, 0, 24]) + Data("ftypisom".utf8)) {
+        self.header = header
+    }
+
     private(set) var waiting = false
     private(set) var cancelled = false
     private(set) var closed = false
@@ -14,11 +20,11 @@ private actor HeldPosterSource: MediaByteSource {
     }
 
     func readAt(offset: UInt64, length: UInt32, cancellation: MediaReadCancellation) async throws -> SourceRead {
-        guard length > 0, length <= 64 * 1024, offset + UInt64(length) <= descriptor().size else {
+        guard length > 0, length <= 256 * 1024, offset + UInt64(length) <= descriptor().size else {
             throw MediaError.InvalidInput
         }
-        if offset == 0, length == 12 {
-            return .data(source: descriptor(), bytes: Data([0, 0, 0, 24]) + Data("ftypisom".utf8))
+        if offset == 0, length == 5 * 188 {
+            return .data(source: descriptor(), bytes: header + Data(count: Int(length) - header.count))
         }
         waiting = true
         try await cancellation.cancelled()
@@ -32,13 +38,31 @@ private actor HeldPosterSource: MediaByteSource {
 
 @MainActor
 final class VideoPosterDecoderContracts: XCTestCase {
-    func testContainerWithoutFilename() throws {
+    func testContainerWithoutFilename() async throws {
         let size = Data([0, 0, 0, 24])
-        XCTAssertEqual(try VideoPosterDecoder.container(size + Data("ftypisom".utf8)), .mp4)
-        XCTAssertEqual(try VideoPosterDecoder.container(size + Data("ftypqt  ".utf8)), .mov)
-        XCTAssertEqual(try VideoPosterDecoder.container(size + Data("moovabcd".utf8)), .mov)
-        XCTAssertThrowsError(try VideoPosterDecoder.container(Data("#EXTM3U\nfile".utf8)))
-        XCTAssertThrowsError(try VideoPosterDecoder.container(size))
+        for (header, quickTime) in [(size + Data("ftypisom".utf8), false),
+                                    (size + Data("ftypqt  ".utf8), true),
+                                    (size + Data("moovabcd".utf8), true)] {
+            let media = try TroveMediaSession.openSource(source: HeldPosterSource(header: header))
+            let request = media.videoPoster(generation: media.snapshot().generation, maxEdge: 160)
+            switch try await request.wait() {
+            case .mp4: XCTAssertFalse(quickTime)
+            case .quickTime: XCTAssertTrue(quickTime)
+            case .image: XCTFail("ISO BMFF posters need the preferred track transform")
+            }
+            do {
+                _ = try await request.wait()
+                XCTFail("Poster request was reused")
+            } catch MediaError.InvalidInput {}
+            NativePlaybackFixture.assertDrained(media, try await media.close())
+        }
+        let invalid = HeldPosterSource(header: Data("#EXTM3U\nfile".utf8))
+        let media = try TroveMediaSession.openSource(source: invalid)
+        do {
+            _ = try await VideoPosterDecoder.decode(media: media, maxEdge: 160)
+            XCTFail("A playlist is not a single-file movie")
+        } catch MediaError.Unsupported {}
+        NativePlaybackFixture.assertDrained(media, try await media.close())
     }
 
     func testRangesClampAtEOFWithoutOverflow() throws {
@@ -55,7 +79,14 @@ final class VideoPosterDecoderContracts: XCTestCase {
     }
 
     func testCancelDuringAVFoundationReadDrainsRustSource() async throws {
-        let source = HeldPosterSource()
+        try await cancelPoster(HeldPosterSource())
+    }
+
+    func testCancelDuringControlledPosterReadDrainsRustSource() async throws {
+        try await cancelPoster(HeldPosterSource(header: Data("RIFFxxxxAVI ".utf8)))
+    }
+
+    private func cancelPoster(_ source: HeldPosterSource) async throws {
         let media = try TroveMediaSession.openSource(source: source)
         let decode = Task { try await VideoPosterDecoder.decode(media: media, maxEdge: 160) }
         let deadline = ContinuousClock.now + .seconds(10)
@@ -71,6 +102,20 @@ final class VideoPosterDecoderContracts: XCTestCase {
         let closed = await source.closed
         XCTAssertTrue(cancelled)
         XCTAssertTrue(closed)
+    }
+
+    func testPosterHandlesLeadingEmptyEditAndVeryShortTrack() async throws {
+        for (start, count) in [(5, 90), (0, 3)] {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+            defer { try? FileManager.default.removeItem(at: url) }
+            try await VideoFixture.write(to: url, frames: start..<(start + count))
+            let media = try await TroveMediaSession.openFile(path: url.path)
+            let result = await Task { try await VideoPosterDecoder.decode(media: media, maxEdge: 160) }.result
+            NativePlaybackFixture.assertDrained(media, try await media.close())
+            let image = try result.get()
+            XCTAssertEqual(image.width, 160)
+            XCTAssertEqual(image.height, 96)
+        }
     }
 
     func testMP4PosterHonorsTierAndReleasesReads() async throws {

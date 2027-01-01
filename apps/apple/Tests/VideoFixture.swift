@@ -5,7 +5,7 @@ import Foundation
 /// lifecycle fixture does not replace the separately pinned media corpus format matrix.
 enum VideoFixture {
     @MainActor
-    static func write(to url: URL) async throws {
+    static func write(to url: URL, frames: Range<Int> = 0..<90) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264,
@@ -21,7 +21,7 @@ enum VideoFixture {
         writer.add(input)
         guard writer.startWriting() else { throw writer.error ?? FixtureError.encoding }
         writer.startSession(atSourceTime: .zero)
-        for frame in 0..<90 {
+        for frame in frames {
             while !input.isReadyForMoreMediaData {
                 guard writer.status == .writing else { throw writer.error ?? FixtureError.encoding }
                 try await Task.sleep(for: .milliseconds(1))
